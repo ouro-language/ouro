@@ -367,7 +367,7 @@ def managed_unbox_boolean (compiler : ManagedCompiler) (value : MirValue) (state
                                 (fun bits after =>
                                   managed_convert MirU8 MirNarrow bits after))))))))));
 
-def managed_capture_scope : ManagedScope -> Nat -> ManagedState
+private def managed_capture_fields : ManagedScope -> Nat -> ManagedState
     -> Either NativeLowerError (Pair ManagedScope ManagedState) :=
   fix capture (scope : ManagedScope) (index : Nat) (state : ManagedState)
       : Either NativeLowerError (Pair ManagedScope ManagedState) :=
@@ -387,20 +387,43 @@ def managed_capture_scope : ManagedScope -> Nat -> ManagedState
                 MkPair ManagedScope ManagedState (Cons(Maybe MirValue, Just MirValue value, values)) after end)
               (capture rest (S index) next) end) end end;
 
+-- The environment argument is already a traced pointer. Zero captures use
+-- null. A single capture uses that pointer directly, retaining erased slots
+-- in the lexical scope. Two or more use the ordinary kind-2 environment.
+def managed_capture_scope (scope : ManagedScope) (index : Nat) (state : ManagedState)
+    : Either NativeLowerError (Pair ManagedScope ManagedState) :=
+    if eqNat index 0 && nullb MirValue (drop MirValue 1 (managed_values scope)) then
+      let bind (slot : Maybe MirValue) : Maybe MirValue := match slot with
+        | Nothing => Nothing MirValue | Just _ => Just MirValue (MirUse 0) end in
+      Right NativeLowerError (Pair ManagedScope ManagedState)
+        (MkPair ManagedScope ManagedState (map (Maybe MirValue) (Maybe MirValue) bind scope) state)
+    else managed_capture_fields scope index state;
+
+private def managed_link_callable (compiler : ManagedCompiler) (kind code : Nat)
+    (environment : MirValue) (self : Bool) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    managed_then (managed_allocate_value compiler kind 48 state) (fun closure after =>
+      managed_then (managed_address code after) (fun pointer ready =>
+        Right NativeLowerError ManagedResult (ManagedResultOf closure
+          (managed_emit_all [MirStore closure (codegen_disp 32) pointer,
+            MirStore closure (codegen_disp 40) (if self then closure else environment)] ready))));
+
 def managed_emit_callable (compiler : ManagedCompiler) (kind code : Nat) (recursive : Bool)
     (captures : List MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    let capture_count : Nat := length MirValue captures in
-    managed_then (managed_allocate_value compiler 2 (40 + 8 * capture_count) state)
-      (fun environment next =>
-        let saved : ManagedState := managed_store_fields environment captures 40
-          (managed_emit(MirStore(environment, codegen_disp 32, managed_bits MirUSize capture_count), next)) in
-        managed_then (managed_allocate_value compiler kind 48 saved) (fun closure after =>
-          lower_map ManagedResult ManagedResult (fun (address : ManagedResult) => match address with
-            | ManagedResultOf pointer ready => let complete : ManagedState := managed_emit_all
-                ([MirStore closure (codegen_disp 32) pointer, MirStore closure (codegen_disp 40) environment] : List MirInstruction) ready in
-              ManagedResultOf closure (match recursive with | False => complete
-                | True => managed_emit(MirStore environment (codegen_disp 40) closure, complete) end) end)
-            (managed_address code after)));
+    match captures with
+    | Nil => managed_link_callable compiler kind code (managed_bits MirManagedPtr 0) False state
+    | Cons first rest => if nullb MirValue rest then
+        -- A fixpoint includes its own placeholder as the first capture.
+        managed_link_callable compiler kind code first recursive state
+      else
+        let count := length MirValue captures in
+        managed_then (managed_allocate_value compiler 2 (40 + 8 * count) state)
+          (fun environment next =>
+            let saved := managed_store_fields environment captures 40
+              (managed_emit (MirStore environment (codegen_disp 32) (managed_bits MirUSize count)) next) in
+            managed_then (managed_link_callable compiler kind code environment False saved) (fun closure after =>
+              Right NativeLowerError ManagedResult (ManagedResultOf closure
+                (if recursive then managed_emit (MirStore environment (codegen_disp 40) closure) after else after))))
+    end;
 
 def managed_invoke (compiler : ManagedCompiler) (kind : Nat) (closure : MirValue) (argument : MirValue)
     (state : ManagedState) : Either NativeLowerError ManagedResult :=

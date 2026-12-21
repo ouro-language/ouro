@@ -1,6 +1,6 @@
 -- Checked Native MIR -> x64 bytes -> PE32+. No host compiler, assembler,
 -- linker, shell, IO, or foreign code-generation API is called by this path.
-import "codegen_ops.ouro", "codegen_assembly.ouro", "image_types.ouro", "codegen_model.ouro",
+import "codegen_ops.ouro", "codegen_word_access.ouro", "codegen_assembly.ouro", "image_types.ouro", "codegen_model.ouro",
   "codegen_roots.ouro", "mir_model.ouro", "x64.ouro", "pe_model.ouro",
   "mir_flow.ouro", "mir_managed.ouro", "mir_live.ouro", "pe_unwind.ouro",
   "mir.ouro", "mir_reachable.ouro", "mir_dominating_guards.ouro", "mir_tail_loop.ouro", "mir_inline.ouro", "pe.ouro";
@@ -56,6 +56,11 @@ def codegen_pe_frame (allocation base : Nat) : PeFrame :=
     | True => PeCallFrame([] : List X64Register, allocation)
     | False => PeProbedFrame([] : List X64Register, allocation, codegen_relative(0, base + 10)) end;
 
+-- Incremental preparation emits one function at a time. Share the immutable
+-- last segment instead of rebuilding its entire spine against an empty tail.
+private def codegen_join_segment (A : Type) (part tail : List A) : List A :=
+    match tail with | Nil => part | Cons _ _ => append A part tail end;
+
 def codegen_functions_with (emit : MirFunction -> CodegenFrame -> Either NativeCodegenError (List CodegenAtom))
     : List MirFunction -> Nat -> Either NativeCodegenError CodegenFunctions :=
   fix codegen_functions (functions : List MirFunction) (base : Nat) : Either NativeCodegenError CodegenFunctions :=
@@ -80,13 +85,26 @@ def codegen_functions_with (emit : MirFunction -> CodegenFrame -> Either NativeC
               | True => match codegen_functions(rest, base + size) with
                 | Left err => Left NativeCodegenError CodegenFunctions err
                 | Right tail => match tail with | CodegenFunctionsOf more symbols more_fixups records frames =>
-                  Right NativeCodegenError CodegenFunctions (CodegenFunctionsOf (append Nat bytes more)
-                    (Cons PeSymbol (PeNamedSymbol id PeText base) symbols) (append PeFixup fixups more_fixups)
+                  Right NativeCodegenError CodegenFunctions (CodegenFunctionsOf (codegen_join_segment Nat bytes more)
+                    (Cons PeSymbol (PeNamedSymbol id PeText base) symbols) (codegen_join_segment PeFixup fixups more_fixups)
                     (Cons PeFunction (PeCodeFunction id size name pe_frame) records)
                     (Cons NativeFrameInfo (NativeFrameAt id allocation (codegen_root_slots slots) calls) frames)) end end end end end end end end end end end;
 
 def codegen_functions (program : MirProgram) : List MirFunction -> Nat -> Either NativeCodegenError CodegenFunctions :=
-    codegen_functions_with (codegen_body program);
+    -- Keep complete-function selection before the hosted body adapter so
+    -- hosted and native producers take the very same checked shortcut.
+    let (MirProgramDef _ _ _ startup) := program in
+    let ordinary := codegen_body program in
+    codegen_functions_with (fun (function : MirFunction) (frame : CodegenFrame) =>
+      let access := if eq_nat (mir_function_id function) startup then Nothing X64Instruction
+        else codegen_word_access function in
+      match access with
+      | Nothing => ordinary function frame
+      | Just memory =>
+        let (CodegenFrameOf allocation _) := frame in
+        codegen_ready (codegen_raw [memory, X64ArithmeticImm32 X64Bits64 X64Add X64Rsp (pe_word32 allocation),
+          X64Return])
+      end);
 
 def codegen_data : List MirData -> Nat -> Nat -> CodegenData :=
   fix codegen_data (objects : List MirData) (readonly_offset : Nat) (writable_offset : Nat) : CodegenData :=
@@ -94,13 +112,15 @@ def codegen_data : List MirData -> Nat -> Nat -> CodegenData :=
     | Cons object rest => match object with | MirDataDef id writable bytes =>
       let byte_count : Nat := length Nat bytes in
       let size : Nat := pe_align 8 byte_count in
-      let padded : List Nat := append Nat bytes (pe_zeros (size - byte_count)) in
+      let padding : List Nat := pe_zeros (size - byte_count) in
       let following : CodegenData := codegen_data rest
         (match writable with | True => readonly_offset | False => readonly_offset + size end)
         (match writable with | True => writable_offset + size | False => writable_offset end) in
       match following with | CodegenDataOf readonly_data writable_data symbols =>
-        CodegenDataOf (match writable with | True => readonly_data | False => append Nat padded readonly_data end)
-          (match writable with | True => append Nat padded writable_data | False => writable_data end)
+        let tail : List Nat := if writable then writable_data else readonly_data in
+        let combined : List Nat := codegen_join_segment Nat bytes (append Nat padding tail) in
+        CodegenDataOf (if writable then readonly_data else combined)
+          (if writable then combined else writable_data)
           (Cons PeSymbol (PeNamedSymbol id (match writable with | True => PeWritable | False => PeReadOnly end)
             (match writable with | True => writable_offset | False => readonly_offset end)) symbols) end end end;
 
@@ -161,8 +181,14 @@ def codegen_prepare_step (program : MirProgram) : CodegenBuild -> Either NativeC
         Right NativeCodegenError CodegenBuild (CodegenFinished (codegen_finish_preparation program probe encoded))
       | Cons function rest => match encode ([function] : List MirFunction) base with
         | Left error => Left NativeCodegenError CodegenBuild error
-        | Right encoded => match encoded with | CodegenFunctionsOf bytes _ _ _ _ =>
-          Right NativeCodegenError CodegenBuild (CodegenPending probe rest (add(base, length Nat bytes))
+        | Right encoded => match encoded with | CodegenFunctionsOf bytes _ _ records _ =>
+          -- Only this freshly encoded singleton supplies its measured size.
+          -- The PE writer still checks the bytes, extents and function table.
+          let size : Nat := match records with
+            | Nil => length Nat bytes
+            | Cons item more => let (PeCodeFunction _ measured _ _) := item in
+                if nullb PeFunction more then measured else length Nat bytes end in
+          Right NativeCodegenError CodegenBuild (CodegenPending probe rest (add base size)
             (Cons CodegenFunctions encoded completed)) end end end end;
 
 -- The complete entry point consumes the same continuation sequence. Its

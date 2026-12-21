@@ -1,0 +1,93 @@
+import "../compiler/native/managed_list_length.ouro", "../compiler/native/managed_terms.ouro",
+  "../compiler/native/mir.ouro", "native_word_checked_fixtures.ouro", "compiler_test_list_equal.ouro",
+  "compiler_startup_test_support.ouro";
+
+private def list_length_source : String :=
+    r#"inductive Nat : Type := | Z : Nat | S : Nat -> Nat;
+       representation Nat := "ouro.nat";
+       inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A;
+       representation List := "ouro.list";
+       def length (A : Type) : List A -> Nat :=
+         fix length (xs : List A) : Nat := match xs with
+           | Nil => Z | Cons _ rest => S (length rest) end;"#;
+
+-- A zero denotes a call. Descriptor IDs record allocations in block order.
+private def list_length_events (function : MirFunction) : List Nat :=
+    let (MirFunctionDef _ _ _ _ _ _ blocks) := function in
+    concat_map MirBlock Nat (fun (block : MirBlock) =>
+      let (MirBlockDef _ instructions _) := block in
+      foldr MirInstruction (List Nat) (fun (instruction : MirInstruction) (rest : List Nat) =>
+        if let MirManagedAlloc _ _ _ descriptor _ := instruction then Cons Nat descriptor rest
+        else if let MirCall _ _ _ _ := instruction then Cons Nat 0 rest
+        else rest) [] instructions) blocks;
+
+-- Supply the same synthetic allocator and collector as the checked word laws.
+private def list_length_valid (compiler : ManagedCompiler) (id : Nat) (functions : List MirFunction) : Bool :=
+    match functions with
+    | Nil => False
+    | Cons first rest =>
+      let (MirProgramDef support _ libraries _) := checked_word_validation_program first in
+      let data : List MirData := map Nat MirData (fun (kind : Nat) =>
+        MirDataDef (managed_descriptor compiler kind) False (mir_managed_descriptor_bytes kind)) [1, 2, 3, 8] in
+      let program := MirProgramDef (append MirFunction rest support) data libraries (managed_global_symbol compiler id) in
+      if let Right _ := mir_validate mir_default_limits program then True else False
+    end;
+
+private def list_length_lowered (compiler : ManagedCompiler) (fuel id : Nat) (selected : Bool) : Bool :=
+    match managed_global_function compiler fuel id (checked_word_state 0) with
+    | Left _ => False
+    | Right state =>
+      let (ManagedStateOf _ functions _ _ _ _ _) := state in
+      let events := map MirFunction (List Nat) list_length_events functions in
+      let shape : Bool := if selected then
+          compiler_test_list_equal (List Nat) pe_bytes_equal events
+            [map Nat Nat (managed_descriptor compiler) [3], [managed_descriptor compiler 8]]
+        else any (List Nat) (memNat 0) events in
+      shape && list_length_valid compiler id functions
+    end;
+
+private def list_length_checked (source name : String) (expected : Bool) : Bool :=
+    let fuel : Nat := 3000 in
+    if let COk program := compile_checked_source fuel (prim_string_to_char_codes source) then
+    if let Right checked := lower_recheck_program fuel program then
+    if let COk compiler := checked_word_source_compiler fuel checked then
+    if let Just id := compiler_test_name checked name then
+    if let Just annotation := check_environment_type id (managed_compiler_environment compiler) then
+    if let Right body := managed_global_body compiler fuel id then
+      let selected : Bool := match managed_list_length_recognize compiler fuel annotation body with
+        | Nothing => False
+        | Just family => if let Just owner := compiler_test_name checked "List" then eqNat family owner else False end in
+      if let Just _ := managed_list_length_recognize compiler 0 annotation body then False
+      else if let Just _ := managed_list_length_recognize compiler fuel (CSort 0) body then False
+      else if selected then expected && list_length_lowered compiler fuel id True
+      else notb expected && list_length_lowered compiler fuel id False
+    else False else False else False else False else False else False;
+
+def native_list_length_tests (_ : Unit) : List StartupTest :=
+    let changed := prim_string_replace list_length_source "| Nil => Z" "| Nil => S Z" in
+    let skipped := prim_string_replace list_length_source "S (length rest)" "length rest" in
+    let renamed := prim_string_replace list_length_source "length" "cardinality" in
+    let list_role := "representation List := \"ouro.list\";" in
+    let nat_role := "representation Nat := \"ouro.nat\";" in
+    let other_list := prim_string_replace list_length_source list_role
+      r#"inductive Chain (T : Type) : Type := | Empty : Chain T | More : T -> Chain T -> Chain T;
+         representation Chain := "ouro.list";"# in
+    let other_nat := prim_string_replace list_length_source nat_role
+      r#"inductive Count : Type := | Zero : Count | Next : Count -> Count;
+         representation Count := "ouro.nat";"# in
+      [startup_test_assert "length keeps its unary closure and boxes one Nat without recursive calls"
+         (list_length_checked list_length_source "length" True),
+       startup_test_assert "a renamed checked length selects the same loop"
+         (list_length_checked renamed "cardinality" True),
+       startup_test_assert "a changed Nil result keeps ordinary recursion"
+         (list_length_checked changed "length" False),
+       startup_test_assert "a changed Cons result keeps ordinary recursion"
+         (list_length_checked skipped "length" False),
+       startup_test_assert "an unregistered list family keeps ordinary recursion"
+         (list_length_checked (prim_string_replace list_length_source list_role "") "length" False),
+       startup_test_assert "an unregistered result family keeps ordinary recursion"
+         (list_length_checked (prim_string_replace list_length_source nat_role "") "length" False),
+       startup_test_assert "a distinct registered list does not authorize length"
+         (list_length_checked other_list "length" False),
+       startup_test_assert "a distinct registered Nat does not authorize length"
+         (list_length_checked other_nat "length" False)];

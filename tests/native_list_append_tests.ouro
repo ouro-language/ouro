@@ -1,0 +1,149 @@
+import "../compiler/native/managed_join_shape.ouro", "../compiler/native/managed_terms.ouro",
+  "../compiler/native/mir_live.ouro", "../compiler/native/origin_model.ouro",
+  "native_word_checked_fixtures.ouro", "compiler_test_list_equal.ouro",
+  "compiler_startup_test_support.ouro";
+
+private def append_law_source : String :=
+    r#"inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A;
+       representation List := "ouro.list";
+       def append (A : Type) : List A -> List A -> List A :=
+         fix append (xs : List A) : List A -> List A := match xs with
+           | Nil => fun (ys : List A) => ys
+           | Cons x rest => fun (ys : List A) => Cons A x (append rest ys) end;"#;
+
+private def append_law_instructions (function : MirFunction) : List MirInstruction :=
+    let (MirFunctionDef _ _ _ _ _ _ blocks) := function in
+    concat_map MirBlock MirInstruction (fun (block : MirBlock) =>
+      let (MirBlockDef _ ops _) := block in ops) blocks;
+
+private def append_law_events (function : MirFunction) : List Nat :=
+    concat_map MirInstruction Nat (fun (op : MirInstruction) =>
+      if let MirManagedAlloc _ _ _ descriptor _ := op then [descriptor]
+      else if let MirCall _ _ _ _ := op then [0] else []) (append_law_instructions function);
+
+-- Descriptor, header size, family, tag, field count and payload size.
+private def append_law_guards (function : MirFunction) : Bool :=
+    let (MirFunctionDef _ _ _ _ _ _ blocks) := function in
+    eqNat 6 (count_if MirBlock (fun (block : MirBlock) =>
+      let (MirBlockDef _ _ term) := block in if let MirTrap := (term : MirTerminator) then True else False) blocks);
+
+-- The Cons callback takes environment 0 and right 1, loads head 2 and tail 3,
+-- then allocates root 4 and initializes previous 5 and cursor 6. The loop
+-- loads the new head and tail immediately before its allocation.
+private def append_law_roots (function : MirFunction) : Bool :=
+    let (MirFunctionDef _ _ _ _ _ _ blocks) := function in
+    let roots := mir_live_roots function in
+    if let Right facts := mir_live_facts 64 roots blocks then
+      all MirBlock (fun (block : MirBlock) =>
+        let (MirBlockDef _ ops _) := block in
+        if let Right after := mir_live_after roots facts block then
+          let (MkPair _ sites) := mir_live_instructions roots ops after in
+          all (Pair MirInstruction (List Nat)) (fun (site : Pair MirInstruction (List Nat)) =>
+            let (MkPair op live) := site in
+            if let MirManagedAlloc id _ _ _ _ := (op : MirInstruction) then
+              mir_set_equal live (if eqNat id 4 then [1, 2, 3] else [1, 4, 5, sub id 2, sub id 1])
+            else True) sites
+        else False) blocks
+    else False;
+
+-- Besides constructor initialization there is one store, to previous.tail.
+-- Both assignments to previous must originate from the two allocation sites.
+private def append_law_writes (function : MirFunction) : Bool :=
+    let ops := append_law_instructions function in
+    let nodes := concat_map MirInstruction Nat (fun (op : MirInstruction) =>
+      if let MirManagedAlloc id _ _ _ _ := op then [id] else []) ops in
+    if let Right pair := lower_pair Nat nodes then
+      let (MkPair root next) := pair in
+      let updates := concat_map MirInstruction (List Nat) (fun (op : MirInstruction) =>
+        if let MirMove local value := op then
+          if eqNat local 5 then if let MirUse id := (value : MirValue) then [[id]] else [[]] else []
+        else if let MirStore base offset value := op then
+          if checked_word_use root base || checked_word_use next base then []
+          else if checked_word_use 5 base && checked_word_use next value then
+            if let X64Forward word := (offset : X64Displacement) then
+              if let Right bytes := x64_word32_bytes word then [bytes] else [[]]
+            else [[]]
+          else [[]]
+        else if let MirStoreAt _ _ _ := op then [[]] else []) ops in
+      eqNat root 4 && compiler_test_list_equal (List Nat) pe_bytes_equal updates [[root], [64, 0, 0, 0], [next]]
+    else False;
+
+private def append_law_shape (compiler : ManagedCompiler) (functions : List MirFunction) (fast : Bool) : Bool :=
+    let events := map MirFunction (List Nat) append_law_events functions in
+    if fast then
+      if let Just outer := compiler_nth MirFunction functions 1 then
+      if let Just copy := compiler_nth MirFunction functions 3 then
+        let ids : List Nat -> List Nat := map Nat Nat (managed_descriptor compiler) in
+        compiler_test_list_equal (List Nat) pe_bytes_equal events
+          [ids [3], ids [2, 3, 3], [], ids [1, 1]] &&
+        append_law_guards outer && append_law_guards copy &&
+        append_law_roots copy && append_law_writes copy
+      else False else False
+    else any (List Nat) (memNat 0) events;
+
+private def append_law_origins (source : Nat) (functions : List MirFunction) (capture : NativeOriginCapture) : Bool :=
+    if let NativeOriginsEnabled parent rows := capture then
+    if let Just prior := (parent : Maybe Nat) then
+      eqNat prior 777 &&
+      pe_bytes_equal (map MirFunction Nat mir_function_id functions)
+        (map NativeFunctionOrigin Nat native_origin_symbol rows) &&
+      all NativeFunctionOrigin (fun (row : NativeFunctionOrigin) =>
+        let (NativeFunctionOriginOf _ owner) := row in
+        if let NativeFunctionSource id generated := (owner : NativeFunctionOwner)
+        then generated && eqNat source id else False) rows
+    else False else False;
+
+private def append_law_lowered (compiler : ManagedCompiler) (fuel source : Nat) (fast : Bool) : Bool :=
+    let initial := ManagedStateOf 300 [] [] [] [] (lower_empty_state 0) (NativeOriginsEnabled (Just Nat 777) []) in
+    if let Right result := managed_global_function compiler fuel source initial then
+      let (ManagedStateOf _ functions _ _ _ _ capture) := result in
+      if let Cons getter rest := (functions : List MirFunction) then
+        let (MirProgramDef support data libraries _) := checked_word_validation_program getter in
+        let closures := map Nat MirData (fun (kind : Nat) =>
+          MirDataDef (managed_descriptor compiler kind) False (mir_managed_descriptor_bytes kind)) [2, 3] in
+        let program := MirProgramDef (append MirFunction rest support) (append MirData closures data)
+          libraries (managed_global_symbol compiler source) in
+        if let Right _ := mir_validate mir_default_limits program then
+          append_law_origins source functions capture && append_law_shape compiler functions fast
+        else False
+      else False
+    else False;
+
+private def append_law_checked (source name : String) (fast : Bool) : Bool :=
+    let fuel : Nat := 3000 in
+    if let COk program := compile_checked_source fuel (prim_string_to_char_codes source) then
+    if let Right checked := lower_recheck_program fuel program then
+    if let Just id := compiler_test_name checked name then
+    if let Just owner := compiler_test_name checked "List" then
+    if let COk compiler := checked_word_source_compiler fuel checked then
+    if let Right body := managed_global_body compiler fuel id then
+    if let Just typ := check_environment_type id (managed_compiler_environment compiler) then
+    if let CPi _ codomain := (typ : CoreTerm) then
+      let recognize := managed_list_append_recognize compiler in
+      if let Just _ := recognize 0 typ body then False
+      else if let Just _ := recognize fuel (CPi (CSort 1) codomain) body then False
+      else if let Just family := recognize fuel typ body then
+        fast && eqNat family owner && append_law_lowered compiler fuel id True
+      else notb fast && append_law_lowered compiler fuel id False
+    else False else False else False else False else False else False else False else False;
+
+def native_list_append_tests (_ : Unit) : List StartupTest :=
+    let replace (before after : String) : String := prim_string_replace append_law_source before after in
+    let changed := replace "| Nil => fun (ys : List A) => ys" "| Nil => fun (ys : List A) => Nil A" in
+    let skipped := replace "(append rest ys)" "(append rest (Nil A))" in
+    let role := "representation List := \"ouro.list\";" in
+    let distinct := replace role
+      r#"inductive Chain (T : Type) : Type := | Empty : Chain T | More : T -> Chain T -> Chain T;
+         representation Chain := "ouro.list";"# in
+      [startup_test_assert "append validates each list node and roots the private prefix across allocations"
+         (append_law_checked append_law_source "append" True),
+       startup_test_assert "a renamed checked append preserves both closure stages"
+         (append_law_checked (replace "append" "concatenate") "concatenate" True),
+       startup_test_assert "an altered Nil arm keeps ordinary append lowering"
+         (append_law_checked changed "append" False),
+       startup_test_assert "an altered Cons arm keeps ordinary append lowering"
+         (append_law_checked skipped "append" False),
+       startup_test_assert "an unregistered family cannot select the append loop"
+         (append_law_checked (replace role "") "append" False),
+       startup_test_assert "a different registered family cannot authorize the append loop"
+         (append_law_checked distinct "append" False)];

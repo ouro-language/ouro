@@ -286,6 +286,7 @@ def behavior_plan(suite: str, work: Path) -> tuple[dict, list[str]]:
                 Case("read-at-cap", (HELLO, "6"), 0, HELLO),
                 Case("reject-over-cap", (HELLO, "5"), 1, EMPTY, "tests/native_stage/limit.golden"),
             ],
+            "tests/native_managed/source_capture_environment.ouro": [Case("closure-captures", (), 42)],
             "tests/native_gc/index_collisions.ouro": [Case("index-collisions", (), 42)],
             "tests/native_gc/standalone_membership.ouro": [Case("membership", (), 42)],
             "tests/native_gc/reject_index_fabricated_root.ouro": [Case("reject-invalid-root", (), 73)],
@@ -325,6 +326,12 @@ def run_case(work: Path, binary: Path, case: Case, sources: dict) -> dict:
 
 def behavior(stage: str, suite: str) -> None:
     require(stage in ("N2", "N3"), "expected a self-built compiler")
+    measure_suite(stage, suite)
+
+
+def measure_suite(stage: str, suite: str) -> None:
+    """The N1 pilot uses the same runtime checks, outside the six P7 observations."""
+    require(stage in STAGES and (stage != "N1" or suite == "runtime"), "unexpected behavior producer")
     graph = inputs()
     verify_stage(stage, graph)
     binary = stage_image(stage)
@@ -370,6 +377,11 @@ def behavior(stage: str, suite: str) -> None:
     print(f"{stage} {suite}: {len(programs)} programs and {len(checks)} checks passed")
 
 
+def verify_case_command(check: dict, case: Case, tool: Path) -> None:
+    require(check["argv"] == [tool.as_posix(), *case.args] and check["producer"]["path"] == tool.as_posix(),
+            f"unexpected executable or arguments for {case.name}")
+
+
 def verify_call(row: dict, head: str, sources: dict) -> None:
     """Rebind the external measurements to their transported files."""
     for name in ("before", "after", "job", "command_file", "stdout", "stderr", "producer"):
@@ -378,6 +390,9 @@ def verify_call(row: dict, head: str, sources: dict) -> None:
     after = evidence.native_json(Path(row["after"]["path"]))
     job = evidence.native_json(Path(row["job"]["path"]))
     check_job(job, row["argv"], ROOT)
+    if os.environ.get("GITHUB_RUN_ID"):
+        require(before["run_id"] == os.environ["GITHUB_RUN_ID"] and before["run_attempt"].isdecimal(),
+                "unexpected workflow run")
     require(before["observer"] == observer() and before["producer"] == after["producer"] == row["producer"]
             and before["argv"] == row["argv"] and job == row["process"] and job["exit_code"] == row["exit_code"]
             and before["source_revision"] == row["source_revision"] == head
@@ -410,15 +425,17 @@ def assemble() -> None:
             work = DIR / (stage + "-" + suite)
             result = evidence.native_json(work / "result.json")
             plan, _ = behavior_plan(suite, work)
-            cases = [case for group in plan.values() for case in group]
+            cases = [(entry, case) for entry, group in plan.items() for case in group]
             require(result["source_revision"] == head and result["stage"] == stage and result["suite"] == suite
                     and [program["inputs"]["entry"] for program in result["programs"]]
                     == [entry for entry in plan if entry], "unexpected behavior fixture list")
             for program in result["programs"]:
                 verify_call(program, head, program["inputs"]["sources"])
-            for case, check in zip(cases, result["checks"], strict=True):
+            for (entry, case), check in zip(cases, result["checks"], strict=True):
+                tool = work / Path(entry).stem / "test.exe" if entry else stage_image(stage)
+                verify_case_command(check, case, tool)
                 verify_call(check, head, result["sources"])
-                require(case.name == check["name"] and list(case.args) == check["argv"][1:]
+                require(case.name == check["name"]
                         and case.status == check["expected_exit_code"]
                         and ref(case.stdout) == check["expected_stdout"] and ref(case.stderr) == check["expected_stderr"],
                         "missing or altered behavior case")
@@ -438,6 +455,7 @@ def main() -> None:
         child.add_argument("stage", choices=STAGES)
         if name == "behavior":
             child.add_argument("suite", choices=SUITES)
+    commands.add_parser("pilot")
     commands.add_parser("assemble")
     args = parser.parse_args()
     require(ROOT == Path.cwd() and sys.platform == "win32" and platform.machine().lower() in {"amd64", "x86_64"}
@@ -446,6 +464,8 @@ def main() -> None:
         prepare_stage(args.stage)
     elif args.action == "collect":
         collect_stage(args.stage)
+    elif args.action == "pilot":
+        measure_suite("N1", "runtime")
     elif args.action == "behavior":
         behavior(args.stage, args.suite)
     else:

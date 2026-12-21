@@ -60,6 +60,18 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(argv[3:], stage.evidence.native_units(ROOT, argv[1]))
             self.assertLessEqual(len(subprocess.list2cmdline(argv).encode("utf-16-le")), 65532)
 
+    def test_case_is_bound_to_the_expected_executable(self):
+        tool = stage.stage_image("N2")
+        case = stage.Case("version", ("--version",), 0)
+        row = dict(argv=[tool.as_posix(), "--version"], producer=dict(path=tool.as_posix()))
+        stage.verify_case_command(row, case, tool)
+        with self.assertRaises(ValueError):
+            stage.verify_case_command(row, case, stage.stage_image("N3"))
+        with self.assertRaises(ValueError):
+            stage.verify_case_command(dict(row, producer=dict(path="other.exe")), case, tool)
+        with self.assertRaises(ValueError):
+            stage.verify_case_command(dict(row, argv=[tool.as_posix()]), case, tool)
+
     def test_observer_rejects_mismatched_job_or_command(self):
         argv = ["test.exe", "one two"]
         row = dict(command_line=subprocess.list2cmdline(argv), argv=argv, cwd=str(ROOT),

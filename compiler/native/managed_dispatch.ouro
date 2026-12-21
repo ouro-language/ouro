@@ -12,6 +12,7 @@ import "managed_word.ouro", "managed_string_lists.ouro", "managed_string_replace
   "managed_extern.ouro", "managed_u32_worker.ouro", "mir_model.ouro", "../file_check_model.ouro",
   "../file_check_environment.ouro", "../file_elab_lookup.ouro", "managed_closures.ouro", "../erasure.ouro",
   "lower_types.ouro", "managed_case.ouro", "managed_nat_shapes.ouro", "managed_join_shape.ouro",
+  "managed_list_length.ouro", "managed_list_append.ouro", "managed_list_member.ouro",
   "managed_string_join.ouro", "managed_for.ouro", "managed_static_array.ouro", "managed_array_fold.ouro";
 
 def ManagedPrimitiveCall : Type :=
@@ -182,6 +183,60 @@ def managed_apply_spine_with (invoke : ManagedPrimitiveCall)
     (state : ManagedState) : Either NativeLowerError ManagedResult :=
     managed_apply_spine_using (managed_compiler_entries compiler) invoke compiler step scope fuel spine application state;
 
+-- Uncurry only two literal value binders returning a Bool-valued case.
+-- No meaning is inferred from its scrutinee, arm order or name. The entire
+-- prepared case is lowered through the ordinary expression path.
+private def managed_direct_predicate (roles : List Entry) (annotation body : CoreTerm) : Maybe CoreTerm :=
+    let miss := Nothing CoreTerm in
+    if let CLam first rest := body then
+      if let CLam second inner := (rest : CoreTerm) then
+        if let CCase _ _ _ _ := (inner : CoreTerm) then
+          if let Just parts := managed_nat_type_parts annotation then
+            let (MkPair family result) := parts in
+            let domain := CInd family in
+            if andb (eqTerm 1 first domain) (eqTerm 1 second domain) then
+              if lower_is_role roles (CInd result) PrimitiveBoolRole then
+                if orb (eqNat family result) (lower_is_role roles domain PrimitiveNatRole) then
+                  Just CoreTerm inner
+                else miss
+              else miss
+            else miss
+          else miss
+        else miss
+      else miss
+    else miss;
+
+-- A probe only predicts the calling convention. The pending global still
+-- undergoes managed_global_body and must match the exact checked template
+-- before its worker exists. Those templates have only saturated constructors,
+-- inductive binder types and non-erased operands, so preparation preserves them.
+-- For literal binary fixpoints, the role list and one indexed
+-- enum declaration suffice for the recognizer, even on a large program.
+private def managed_direct_target (compiler : ManagedCompiler) (roles : List Entry)
+    (fuel id : Nat) : Bool :=
+    let environment := managed_compiler_environment compiler in
+    let available (_ : Unit) : Bool :=
+      if let Just _ := lower_find_contract id (managed_compiler_raw compiler) then False else True in
+    if let Just entry := check_environment_lookup id environment then
+      if let MkEntry _ annotation value := (entry : Entry) then
+        if let Just body := (value : Maybe CoreTerm) then
+          if let CFix _ _ _ _ _ := (body : CoreTerm) then
+            if let Just parts := managed_nat_type_parts annotation then
+              let (MkPair _ result) := parts in
+              if let Just declaration := check_environment_lookup result environment then
+                match managed_nat_recognize (Cons Entry declaration roles) (minNat fuel 32) id annotation body with
+                | Left _ => False
+                | Right operation => match operation with | Nothing => False
+                    | Just _ => available MkUnit
+                    end end
+              else False
+            else False
+          else if let Just _ := managed_direct_predicate roles annotation body then available MkUnit
+          else False
+        else False
+      else False
+    else False;
+
 def managed_expression_using (merge : Bool) (roles : List Entry)
     (host : ManagedIntrinsicValue) (invoke : ManagedPrimitiveCall)
     (compiler : ManagedCompiler) : Nat -> ManagedStep :=
@@ -206,7 +261,24 @@ def managed_expression_using (merge : Bool) (roles : List Entry)
                 step (Cons(Maybe MirValue, Just MirValue actual, scope)) body after end)) state end
       | CApp function argument => lower_bind (Pair(CoreTerm, List CoreTerm)) ManagedResult
           (lower_spine next term ([] : List CoreTerm)) (fun (spine : Pair CoreTerm (List CoreTerm)) =>
-            managed_apply_spine_using roles invoke compiler step scope next spine (MkPair CoreTerm CoreTerm function argument) state)
+            let ordinary (_ : Unit) : Either NativeLowerError ManagedResult :=
+              managed_apply_spine_using roles invoke compiler step scope next spine
+                (MkPair CoreTerm CoreTerm function argument) state in
+            if let CApp head left := (function : CoreTerm) then
+              if let CConst id := (head : CoreTerm) then
+                if managed_direct_target compiler roles next id then
+                  if orb (managed_erased_argument compiler scope left) (managed_erased_argument compiler scope argument)
+                  then ordinary MkUnit
+                  else match next with | Z => ordinary MkUnit
+                    -- Preserve the discovery order and the depth budget of
+                    -- ((global left) right), including the nested application.
+                    | S inner => managed_then (expression inner scope left (managed_request_global id state))
+                        (fun first after => managed_then (step scope argument after) (fun second ready =>
+                          managed_fresh MirManagedPtr (fun (local : Nat) =>
+                            MirCall MirMayGc (Just Nat local) (MirDirect id) [first, second]) ready)) end
+                else ordinary MkUnit
+              else ordinary MkUnit
+            else ordinary MkUnit)
       | CConst id => managed_global_value_with host compiler step next id state
       | CConstruct family index parameters => managed_constructor_using roles compiler step scope next family index parameters ([] : List CoreTerm) state
       | CCase info _ scrutinee branches => managed_case_using merge roles compiler step next scope info scrutinee branches state
@@ -231,14 +303,30 @@ def managed_global_expression_with (expression : ManagedCompiler -> Nat -> Manag
     (body : CoreTerm) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     match check_environment_type id (managed_compiler_environment compiler) with
     | Nothing => Left NativeLowerError ManagedResult (LowerUnknownGlobal id)
-    | Just annotation => if managed_join_recognize compiler fuel annotation body then
+    | Just annotation => if let Just family := managed_list_length_recognize compiler fuel annotation body then
+        managed_list_length_value compiler family state
+      else if let Just owner := managed_list_append_recognize compiler fuel annotation body then
+        managed_list_append_value compiler owner state
+      else if let Just member := managed_list_member_recognize compiler fuel annotation body then
+        managed_list_member_value compiler member state
+      else if managed_join_recognize compiler fuel annotation body then
         managed_fast_nat_binary_value compiler (managed_string_join_values compiler) 2 ([] : List MirValue) state
       else lower_bind (Maybe ManagedNatOperation) ManagedResult
         (managed_nat_recognize (managed_compiler_entries compiler) fuel id annotation body)
         (fun (operation : Maybe ManagedNatOperation) => match operation with
-          | Nothing => managed_fast_nat_mul_global compiler (expression compiler fuel)
-              fuel id annotation body state
-          | Just selected => managed_fast_nat_value compiler selected 2 ([] : List MirValue) state end) end;
+          | Nothing =>
+              let ordinary (_ : Unit) : Either NativeLowerError ManagedResult :=
+                managed_fast_nat_mul_global compiler (expression compiler fuel) fuel id annotation body state in
+              -- The Bool result excludes all guarded Nat arithmetic templates.
+              -- Each removed lambda consumes one unit of expression depth.
+              if let Just inner := managed_direct_predicate (managed_compiler_entries compiler) annotation body then
+                if let Just _ := lower_find_contract id (managed_compiler_raw compiler) then ordinary MkUnit
+                else managed_binary_worker compiler id
+                  (fun left right entered =>
+                    let scope : List (Maybe MirValue) := [Just MirValue right, Just MirValue left] in
+                    expression compiler (fuel - 2) scope inner entered) state
+              else ordinary MkUnit
+          | Just selected => managed_fast_nat_global compiler id selected state end) end;
 
 def managed_global_function_with
     (lower_body : CoreTerm -> ManagedState -> Either NativeLowerError ManagedResult)

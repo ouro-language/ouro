@@ -1,0 +1,81 @@
+-- Select the complete, straight-line word accessor after MIR validation
+-- and scalar inlining. The Win64 argument registers already contain all
+-- three operands. Base + 8 * index wraps at 64 bits, just like the original
+-- shift and pointer addition. Exactly one memory access remains.
+import "codegen_model.ouro", "mir_model.ouro", "mir_managed.ouro", "x64.ouro", "pe_model.ouro";
+
+private def access_scale (value : MirValue) : Bool :=
+    if let MirBits kind bits := value then
+      match x64_word64_bytes bits with
+      | Left _ => False
+      | Right bytes => mir_type_equal kind MirU32 && pe_bytes_equal bytes [3,0,0,0,0,0,0,0]
+      end
+    else False;
+
+private def access_address (shift pointer : MirInstruction) (base index : Nat)
+    (parameters : List MirLocal) : Maybe Nat :=
+    let miss := Nothing Nat in
+    if let MirBinaryOp scaled op input count := shift then
+      if let MirShl := (op : MirBinary) then
+        if let MirPointerAdd address start offset := pointer then
+          -- Locals are mutable. A shift overwriting the store argument would
+          -- change the word to write, even in a well-typed single block.
+          if let Just _ := mir_find_local scaled parameters then miss else
+          if codegen_uses_local index input && access_scale count && codegen_uses_local base start && codegen_uses_local scaled offset
+            then Just Nat address else miss
+        else miss
+      else miss
+    else miss;
+
+private def access_memory (parameters : List MirLocal) (output : Maybe MirType)
+    (shift pointer operation : MirInstruction) (returned : Maybe MirValue) : Maybe X64Instruction :=
+    let miss := Nothing X64Instruction in
+    let address := X64Indexed X64Rcx X64Rdx X64Scale8 (codegen_disp 0) in
+    if let Cons base tail := parameters then
+      if let Cons index rest := (tail : List MirLocal) then
+        if mir_type_equal (mir_local_type base) MirRawPtr && mir_type_equal (mir_local_type index) MirUSize then
+          if let Just dest := access_address shift pointer (mir_local_id base) (mir_local_id index) parameters then
+            match rest, returned with
+            | Nil, Just value =>
+              if let Just ty := output then
+                if let MirLoad id source disp := operation then
+                  if mir_type_equal ty MirUSize && codegen_uses_local id value && codegen_uses_local dest source &&
+                      x64_displacement_zero disp
+                    then Just X64Instruction (X64Load X64Bits64 X64Rax address) else miss
+                else miss
+              else miss
+            | Cons word more, Nothing =>
+              if let Nothing := output then
+                if let MirStore source disp value := operation then
+                  if nullb MirLocal more && mir_type_equal (mir_local_type word) MirUSize &&
+                      codegen_uses_local (mir_local_id word) value && codegen_uses_local dest source && x64_displacement_zero disp
+                    then Just X64Instruction (X64Store X64Bits64 address X64R8) else miss
+                else miss
+              else miss
+            | Nil, Nothing => miss | Cons _ _, Just _ => miss end
+          else miss
+        else miss
+      else miss
+    else miss;
+
+-- Called on the backend's checked functions. No slot in these leaves is a
+-- GC root. The normal PE frame allocation, epilogue and unwind row remain.
+def codegen_word_access (function : MirFunction) : Maybe X64Instruction :=
+    let (MirFunctionDef _ _ parameters _ output entry blocks) := function in
+    let miss := Nothing X64Instruction in
+    if let Cons block more := blocks then
+      if nullb MirBlock more then
+        let (MirBlockDef label instructions term) := block in
+        if let MirReturn returned := term then
+          if let Cons shift a := instructions then
+            if let Cons pointer b := (a : List MirInstruction) then
+              if let Cons operation tail := (b : List MirInstruction) then
+                if nullb MirInstruction tail && eq_nat label entry && notb (mir_function_has_roots function) then
+                  access_memory parameters output shift pointer operation returned
+                else miss
+              else miss
+            else miss
+          else miss
+        else miss
+      else miss
+    else miss;

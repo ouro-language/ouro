@@ -427,6 +427,13 @@ scratch-buffer entry point keep their list scans. Full checks before and after
 collection and cleanup after failed release remain. Unrepresentable scratch
 sizes or failed reservations report failure before changing the heap.
 
+The [allocation index](../runtime/managed_index.ouro) mixes aligned heap
+addresses in units of 16 bytes. Each probe checks the complete address.
+For shadow frames, the [descriptor lookup](../runtime/managed_layout.ouro)
+probes the ordered table and checks the address and role together. A miss
+runs the full scan, including in hand-built contexts with unsorted or
+repeated entries.
+
 Allocation sites retain their `MayGc` effect and clear dead roots before
 checking a runtime budget. A due allocation calls the existing collector and
 requires exactly `True` before entering the allocator. Direct `managed_collect`
@@ -460,6 +467,21 @@ signatures, rechecked, and passed through ordinary managed closure conversion.
 Partial applications use those closures. Saturated calls keep direct intrinsic
 lowering. The compiler selects operations by registered identity.
 
+Each callable retains one traced environment pointer. A closed callable
+uses null. A single capture goes directly in that slot, including a recursive
+closure's self reference. Larger environments retain their descriptor and
+field order. The decoder counts the same live captures and preserves the
+positions of erased binders.
+
+Exact checked list bodies have bounded recognition rules for
+[length](../compiler/native/managed_list_length.ouro),
+[append](../compiler/native/managed_list_append.ouro) and
+[member](../compiler/native/managed_list_member.ouro). Their loops check
+each visited constructor. Append links only freshly allocated cells and
+shares the right operand. Membership requires the checked equality
+dependency and stops at the first match. A missed pattern leaves the
+ordinary closure path available.
+
 The registered `Nat` representation stores variable-length unsigned limbs.
 Successor, predecessor, machine-word conversions and decimal rendering retain
 values beyond 64 bits. Native addition with either operand zero and subtraction
@@ -473,7 +495,18 @@ ordinary lowering. See [binary literal lowering](../compiler/native/lower_binary
 Machine-word arithmetic keeps its separate width and overflow contracts.
 Exact checked Nat addition, subtraction, equality, and comparison bodies can
 select operations over complete limb values. Selection is independent of
-display names.
+display names. Saturated calls can pass the two managed values directly
+to the arithmetic worker. A partial application retains the ordinary unary
+closure interface. Selected two-argument predicates use that same calling
+convention and lower the complete checked case expression.
+
+[Scalar lowering](../compiler/native/lower_types.ouro) derives the ordered
+primitive and role bindings once per body or contract. Global lookup and
+normalization use the full indexed environment. After MIR validation, a
+[straight-line word accessor](../compiler/native/codegen_word_access.ouro)
+can use an indexed Win64 load or store. The selector checks the complete
+body, argument types and return value. The frame, unwind record and single
+memory access are preserved.
 
 Multiplication has a bounded machine-word path when the checked body and its
 addition dependency match their Core templates. If both operands fit in `U32`,

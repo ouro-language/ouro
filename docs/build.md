@@ -329,6 +329,14 @@ compares the two complete generated C files at p1 and p2 and builds
 `tools/native_build.ouro` with hosted fuel 60000. It retains the installed
 seed, C comparison inputs, P and their receipts.
 
+A separate Windows worker uses the same verified seed for the hosted
+regressions on lowering, managed workers, arithmetic, GC, MIR and code
+generation. They run in parallel with N1. The final job requires these
+checks and the six native behavior runs. An additional Windows worker runs
+the runtime suite with N1 alongside the N2 build. Its separate
+`pilot-N1-runtime` artifact records the bounded-file probe and GC fixtures.
+Only N2 and N3 supply behavior observations to the verifier.
+
 For each of N1, N2 and N3, a fresh Windows worker downloads the preceding
 compiler and the tested [observer](../scripts/native_stage_watch.c). Only
 the N1 job receives the C-hosted producer. The
@@ -341,7 +349,10 @@ Job accounting, command line, process IDs and memory peaks. The collector
 then rechecks the input and producer hashes and inspects the full PE.
 
 Run the compiler, runtime and tools suites independently for each self-built
-compiler. They require both accepted and rejected cases. The CLI oracle
+compiler. Each check records which binary it ran and the complete argument list.
+The runtime suite includes a capture test covering collections, recursion
+and partial applications. Each suite requires both accepted and rejected
+cases. The CLI oracle
 comes from the ordered law labels and the precision runner's output format.
 Regenerate it from the repository root after reviewing any law changes.
 
