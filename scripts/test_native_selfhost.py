@@ -2,14 +2,79 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
+import native_selfhost as stage
+
 ROOT = Path(__file__).resolve().parents[1]
 WATCH = ROOT / "_build/p7/watch.exe"
+
+
+def cli_oracle():
+    """Follow main's append order and precision_run without executing the compiler."""
+    def labels(text):
+        return re.findall(r'MkPair String Bool "(native-cli-check/[^"]+)"', text)
+
+    def source(name):
+        return (ROOT / "tests" / name).read_text(encoding="utf-8")
+
+    work, laws = source("native_cli_check_tests.ouro").split("def native_cli_check_laws")
+    laws, main = laws.split("def main : IO Unit")
+    names = (labels(laws) + labels(source("native_cli_type_locations.ouro")) + labels(main)
+             + labels(work) + labels(source("native_cli_work_erasure.ouro")))
+    if len(set(names)) != len(names) or len(names) != 92:
+        raise ValueError("unexpected native CLI laws")
+    lines = [f"PRECISION_OK {name}" for name in names]
+    lines.append(f"PRECISION_SUITE native-cli-check rows={len(names)}")
+    return ("\n".join(lines) + "\n").encode()
+
+
+class PlanTests(unittest.TestCase):
+    def test_exact_cli_laws(self):
+        self.assertEqual((ROOT / "tests/native_stage/cli-check.golden").read_bytes(), cli_oracle())
+
+    def test_sources_and_oracles_exist_and_cover_both_outcomes(self):
+        for suite in stage.SUITES:
+            plan, fixtures = stage.behavior_plan(suite, stage.DIR / ("N2-" + suite))
+            cases = [case for group in plan.values() for case in group]
+            self.assertTrue(any(c.status in (0, 42) for c in cases))
+            self.assertTrue(any(c.status in (1, 73) for c in cases))
+            self.assertEqual(len(set(c.name for c in cases)), len(cases))
+            for entry in plan:
+                if entry:
+                    self.assertIn(entry, stage.inputs(entry)["units"])
+            for name in [*fixtures, *(p for c in cases for p in (c.stdout, c.stderr))]:
+                self.assertEqual(stage.ref(name)["path"], name)
+                self.assertNotIn("_build", Path(name).parts)
+
+    def test_native_command_has_the_complete_ordered_closure(self):
+        graph = stage.inputs()
+        for name in stage.STAGES:
+            argv = stage.emission_argv(stage.previous(name), stage.stage_image(name), graph)
+            self.assertEqual(argv[1], stage.evidence.NATIVE_ENTRY)
+            self.assertEqual(argv[3:], stage.evidence.native_units(ROOT, argv[1]))
+            self.assertLessEqual(len(subprocess.list2cmdline(argv).encode("utf-16-le")), 65532)
+
+    def test_observer_rejects_mismatched_job_or_command(self):
+        argv = ["test.exe", "one two"]
+        row = dict(command_line=subprocess.list2cmdline(argv), argv=argv, cwd=str(ROOT),
+                   image=str(ROOT / "test.exe"), pid=16, observer_pid=20, thread_id=28,
+                   initial_active=1, total_processes=1, active_limit=1, active_processes=0,
+                   terminated_by_limit=0, job_flags=0x2008, peak_commit_bytes=100, elapsed_ms=1,
+                   environment=dict(SystemRoot="w", windir="w", TEMP="t", TMP="t", PATH=""))
+        stage.check_job(row, argv, ROOT)
+        for key, value in (("job_flags", 0x3008), ("active_processes", 1), ("initial_active", 2),
+                           ("total_processes", 2), ("active_limit", 0), ("terminated_by_limit", 1),
+                           ("peak_commit_bytes", 0), ("observer_pid", 16), ("command_line", "test.exe"),
+                           ("argv", argv[::-1]), ("cwd", str(ROOT.parent)), ("image", str(ROOT / "wrong.exe")),
+                           ("environment", dict(row["environment"], PATH="tools"))):
+            with self.subTest(field=key), self.assertRaises(ValueError):
+                stage.check_job(dict(row, **{key: value}), argv, ROOT)
 
 
 @unittest.skipUnless(sys.platform == "win32", "requires a Windows x64 Job Object")
@@ -38,6 +103,7 @@ class WindowsObservationTests(unittest.TestCase):
         self.assertEqual(json.loads(self.stdout.read_bytes()), values)
         self.assertEqual(self.stderr.read_bytes(), bytes([255, 0, 10, 13]))
         row = json.loads(self.report.read_bytes())
+        stage.check_job(row, argv, ROOT)
         self.assertEqual(row["argv"], argv)
         self.assertEqual(row["exit_code"], 42)
         self.assertEqual(row["total_processes"], 1)
@@ -47,6 +113,13 @@ class WindowsObservationTests(unittest.TestCase):
         self.assertTrue(Path(row["image"]).samefile(sys.executable))
         self.assertNotEqual(row["pid"], row["observer_pid"])
         self.assertEqual(Path(row["cwd"]), ROOT)
+
+    def test_hosted_observer_cannot_pass_as_native(self):
+        stage.observer()
+        info = stage.inspect(WATCH, hosted=True)
+        self.assertEqual(info["sha256"], stage.ref(stage.WATCH)["sha256"])
+        with self.assertRaises(ValueError):
+            stage.inspect(WATCH, compiler=True)
 
     def test_refuse_output_alias(self):
         self.stdout.write_bytes(b"existing")

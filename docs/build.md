@@ -319,6 +319,53 @@ performance evidence with exact hardware, input, cache mode, and repetitions;
 build-driver elapsed time and end-to-end wall time are different measurements.
 Local reports under `_build/` remain uncommitted outputs.
 
+## Verify native self-hosting on Windows x64
+
+The [native self-host workflow](../.github/workflows/ouro-native-selfhost.yml)
+runs on a push to `native-selfhost` whose head commit message contains
+`[p7]`. Use `[p7-watch]` for the external observer tests alone. All jobs
+check out the triggering revision. The producer uses the pinned C bootstrap,
+compares the two complete generated C files at p1 and p2 and builds
+`tools/native_build.ouro` with hosted fuel 60000. It retains the installed
+seed, C comparison inputs, P and their receipts.
+
+For each of N1, N2 and N3, a fresh Windows worker downloads the preceding
+compiler and the tested [observer](../scripts/native_stage_watch.c). Only
+the N1 job receives the C-hosted producer. The
+[collector](../scripts/native_selfhost.py) uses the verifier's ordered
+import closure and positional configuration. Python exits before the direct
+emission. The observer starts the producer suspended, checks its image and
+assigns it to a new Windows Job limited to one process with no breakaway.
+It supplies an empty PATH, captures the original streams, and records the
+Job accounting, command line, process IDs and memory peaks. The collector
+then rechecks the input and producer hashes and inspects the full PE.
+
+Run the compiler, runtime and tools suites independently for each self-built
+compiler. They require both accepted and rejected cases. The CLI oracle
+comes from the ordered law labels and the precision runner's output format.
+Regenerate it from the repository root after reviewing any law changes.
+
+```sh
+PYTHONPATH=scripts python -c "from test_native_selfhost import ROOT, cli_oracle; (ROOT / 'tests/native_stage/cli-check.golden').write_bytes(cli_oracle())"
+```
+
+To recheck downloaded evidence, use a clean checkout of the exact source
+revision on Windows x64 at the recorded absolute working directory. Restore
+the `producer` artifact under `_build/` and `observer` under `_build/p7/`.
+Extract each of the three stage archives and six suite archives into
+`_build/p7/<artifact-name>/`. Keep the published `evidence` archive
+separate for comparison. From the repository root run
+
+```sh
+python scripts/native_selfhost.py assemble
+python scripts/selfhost_bootstrap_evidence.py --native-result _build/p7/observation.json --out _build/p7/evidence.json
+```
+
+The verifier compares every byte of the unsigned N2 and N3 images.
+Acceptance of this chain does not promote a seed or certify an isolated
+release host. The bootstrap and external validation jobs still use host
+tools.
+
 ## Host-bound build boundary
 
 The build and bootstrap path is still host-bound. `scripts/bootstrap.sh`,
