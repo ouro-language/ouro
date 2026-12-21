@@ -330,8 +330,10 @@ compares the two complete generated C files at p1 and p2 and builds
 seed, C comparison inputs, P and their receipts.
 
 A separate Windows worker uses the same verified seed for the hosted
-regressions on syntax, incremental compilation, constructor lookup, lowering,
-managed workers, arithmetic, string intrinsics, GC, MIR and code generation.
+regressions on syntax, module names, the compiler driver, incremental
+compilation, constructor lookup, lowering, runtime helper identities, managed
+calls, arithmetic, string intrinsics, GC, MIR, liveness, code generation
+and PE emission.
 They run in parallel with N1. The final job requires these
 checks and the six native behavior runs. An additional Windows worker runs
 the runtime suite with N1 alongside the N2 build. Its separate

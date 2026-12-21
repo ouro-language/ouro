@@ -118,6 +118,9 @@ when a selective import is reached. [Name resolution](../compiler/module_names.o
 respects lexical binders. A selective import filters the target's direct
 declarations. A plain import inherits the target's visible names. Private
 members remain local to the defining file, including generated record members.
+When merging common and exported names, the registry indexes numeric export
+keys in a right-to-left pass. Each key keeps its last position. The ordered
+exports still determine symbol identity and ambiguity.
 
 Visibility controls which names a file can use. The
 [import traversal](../compiler/import_resolve.ouro) still includes every
@@ -335,6 +338,12 @@ collection effects and checks call annotations. The
 [validation contract](tcb.md#mir-budgets-and-validation-order) defines the
 limits and failure order.
 
+Strictly increasing IDs prove uniqueness in a single pass. Other input keeps
+the merge order used to select duplicate errors. [Read-only lookups](../compiler/native/mir_lookup.ouro)
+build trees directly from ordered rows for locals, blocks, liveness facts
+and frame slots. Unordered and repeated keys use the original insertion
+order, retaining the first matching row.
+
 After validating the entire program, the Windows backend can inline a direct
 `MirNoGc` call with up to four integer arguments and an integer result.
 The callee must have one block and at most one local besides its parameters.
@@ -487,7 +496,24 @@ Saturated applications evaluate operands in source order and call a worker.
 Escaping and partial applications retain their unary closures and enter the
 same worker after receiving the last argument. The global still undergoes
 constructor closure, checking and execution erasure. Raw contracts and
-specialized arithmetic paths retain their calling conventions.
+specialized arithmetic paths retain their calling conventions. Static byte
+readers and constant record projections see the original arguments before
+a saturated call can select a worker.
+
+A closed recursive definition can use the same path for two through four
+data binders. The selector checks the fixpoint signature and arity. After
+replay and erasure, substitution replaces the self binder with the original
+global at the correct depth, including under nested binders. Direct recursive
+calls can then use the existing checked MIR tail loop transformation.
+
+Managed lowering derives label and raw contract lookups from the original
+ordered tables. Both keep the first row for a repeated numeric ID. The
+[runtime name index](../compiler/native/managed_symbol_index.ouro) selects
+an unqualified helper only if the program contains exactly one matching
+definition and spelling. Qualified queries, collisions and missing rows go
+through the ordered lookup. A helper still needs its checked body and
+normalized signature. Globals share the environment's erasure markers and
+type lookup, with fresh checks and the original fuel for each body.
 
 Exact checked list bodies have bounded recognition rules for
 [length](../compiler/native/managed_list_length.ouro),

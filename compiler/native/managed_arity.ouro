@@ -1,7 +1,7 @@
 -- Select only literal non-word binders. A direct caller and an escaping
 -- curried value enter the same fully checked worker. This pass never folds
 -- a branch, interprets a display name or authorizes a raw call.
-import "managed_model.ouro", "lower_model.ouro", "mir_model.ouro", "../core.ouro",
+import "managed_static_array.ouro", "managed_model.ouro", "lower_model.ouro", "mir_model.ouro", "../core.ouro",
   "../file_check_model.ouro", "../file_check_environment.ouro", "../file_elab_core.ouro",
   "../file_elab_lookup.ouro", "../erasure.ouro", "managed_nat_shapes.ouro", "../../std/listx.ouro";
 
@@ -52,13 +52,41 @@ private def managed_arity_scan : Nat -> Bool -> Nat -> CoreTerm -> CoreTerm -> M
         else miss
       else managed_arity_end erased arity term end;
 
+-- A closed recursive definition has one extra binding under its lambdas.
+-- Keep arithmetic, erased prefixes and partial telescopes on their own path.
+private def managed_recursive_arity (annotation : CoreTerm) (arity : Nat)
+    (signature body : CoreTerm) : Maybe ManagedArity :=
+    let miss := Nothing ManagedArity in
+    if compiler_le_nat 2 arity && compiler_le_nat arity 4 then
+      if let Just _ := managed_nat_type_parts annotation then miss else
+      if eqTerm 16 annotation signature then
+        if let Just plan := managed_arity_scan 4 False 0 annotation body then
+          let (ManagedArityOf erased count term) := plan in
+          if erased || notb (eqNat arity count) then miss else
+          if let CLam _ _ := (term : CoreTerm) then miss else Just ManagedArity plan
+        else miss
+      else miss
+    else miss;
+
 def managed_arity (annotation body : CoreTerm) : Maybe ManagedArity :=
     -- Homogeneous Nat binary functions can be guarded small operations.
     -- Their own recognizer must keep control of both entry and call sites.
-    if let Just families := managed_nat_type_parts annotation then
+    if let CFix _ _ arity signature inner := body then
+      managed_recursive_arity annotation arity signature inner
+    else if let Just families := managed_nat_type_parts annotation then
       let (MkPair first result) := families in
       if eqNat first result then Nothing ManagedArity else managed_arity_scan 5 False 0 annotation body
     else managed_arity_scan 5 False 0 annotation body;
+
+-- Only the already replayed, closed emission body is rebound. Substitution
+-- follows nested binders and fixpoints. Referencing the same global keeps
+-- partial applications on its unary closure chain. Saturated recursive
+-- applications name the checked worker and can become MIR tail loops.
+def managed_arity_rebind (id : Nat) (body : CoreTerm) (plan : ManagedArity) : ManagedArity :=
+    if let CFix _ _ _ _ _ := body then
+      let (ManagedArityOf erased arity inner) := plan in
+      ManagedArityOf erased arity (subst_rec inner arity (CConst id))
+    else plan;
 
 private def managed_arity_call (id : Nat) (args : List MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
@@ -105,7 +133,7 @@ private def managed_arity_operands (id : Nat) (expression : Nat -> ManagedStep) 
     | Cons term rest => managed_then (expression (length CoreTerm rest) scope term state)
         (fun value after => lower_values rest (Cons MirValue value values) after) end;
 
-def managed_arity_apply (compiler : ManagedCompiler) (scope : ManagedScope)
+def managed_arity_apply (compiler : ManagedCompiler) (scope : ManagedScope) (fuel : Nat)
     (expression : Nat -> ManagedStep) (spine : Pair CoreTerm (List CoreTerm))
     (ordinary : Unit -> Either NativeLowerError ManagedResult) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
@@ -119,8 +147,12 @@ def managed_arity_apply (compiler : ManagedCompiler) (scope : ManagedScope)
       let actual (terms : List CoreTerm) : Either NativeLowerError ManagedResult :=
         if eqNat arity (length CoreTerm terms) then
           if any CoreTerm (managed_erased_argument compiler scope) terms then ordinary MkUnit else
-          if let Just _ := lower_find_contract id (managed_compiler_raw compiler) then ordinary MkUnit else
-            managed_arity_operands id expression scope terms [] (managed_request_global id state)
+          if let Just _ := managed_compiler_contract compiler id then ordinary MkUnit else
+            -- Static record projection and literal byte readers can remove
+            -- the whole call. Offer them the original unmodified spine first.
+            managed_static_application compiler (expression 0) scope fuel entry args
+              (fun (_ : Unit) => managed_arity_operands id expression scope terms []
+                (managed_request_global id state)) state
         else ordinary MkUnit in
       if erased then match args with | Nil => ordinary MkUnit
         | Cons first rest => if managed_erased_argument compiler scope first then actual rest else ordinary MkUnit end

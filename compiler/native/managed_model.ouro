@@ -1,6 +1,6 @@
 -- Internal checked-Core managed lowering. Machine/raw functions retain their
 -- existing ABI; ordinary captured values use the managed object ABI v1.
-import "../erasure.ouro", "../source_text.ouro", "mir_model.ouro", "lower_model.ouro",
+import "managed_symbol_index.ouro", "../erasure_checked.ouro", "nat_index.ouro", "../erasure.ouro", "../source_text.ouro", "mir_model.ouro", "lower_model.ouro",
   "x64.ouro", "pe_model.ouro", "codegen_model.ouro", "../primitive_model.ouro",
   "../file_check_model.ouro", "../file_check_environment.ouro", "lower_boundary.ouro", "lower_loop.ouro",
   "lower_constants.ouro", "lower_types.ouro", "../primitive_roles.ouro", "origin_model.ouro";
@@ -10,9 +10,31 @@ import "../erasure.ouro", "../source_text.ouro", "mir_model.ouro", "lower_model.
 inductive ManagedProgramParts : Type :=
   | ManagedProgramOf : CheckedProgram -> List LowerContract -> MirProgram -> ManagedProgramParts;
 
+-- Construction derives both lookups from the original ordered tables.
+-- nat_index_lookup_from retains the first occurrence, as do lower_label
+-- and lower_find_contract. No new checked declaration or role is added.
+inductive ManagedLookups : Type :=
+  | ManagedLookupsOf : (Nat -> Maybe (Pair (List Nat) Nat)) -> (Nat -> Bool)
+      -> (Nat -> CoreTerm -> CheckResult CoreTerm) -> List Entry -> (List Nat -> Maybe Nat) -> ManagedLookups;
+
 inductive ManagedCompiler : Type :=
-  | ManagedCompilerOf : CheckedProgram -> List Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat
-      -> List LowerContract -> CheckEnvironment -> ManagedCompiler;
+  | ManagedCompilerUsing : CheckedProgram -> List Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat
+      -> (Nat -> Maybe LowerContract) -> CheckEnvironment
+      -> ManagedLookups -> ManagedCompiler;
+
+def ManagedCompilerOf (program : CheckedProgram) (types : List Nat)
+    (allocator collector release inspect exit base : Nat) (contracts : List LowerContract)
+    (environment : CheckEnvironment) : ManagedCompiler :=
+    let (MkIntern rows _ _ _) := checked_program_intern program in
+    let identify (item : Pair (List Nat) Nat) : Nat := let (MkPair _ id) := item in id in
+    let names := nat_index_lookup_from (Pair (List Nat) Nat) identify rows in
+    let is_type := erasure_type_global_lookup types in
+    let roles := filter Entry (fun (item : Entry) =>
+      if let MkRoleEntry _ := item then True else False) (checked_program_entries program) in
+    ManagedCompilerUsing program types allocator collector release inspect exit base
+      (nat_index_lookup_from LowerContract lower_contract_id contracts) environment
+      (ManagedLookupsOf names is_type (erasure_prepare_in environment is_type) roles
+        (managed_symbol_projection program environment));
 
 -- Fresh symbol, generated functions/data, pending/known globals, current flow,
 -- and optional source parentage.
@@ -39,7 +61,7 @@ def ManagedScope : Type := List (Maybe MirValue);
 def ManagedStep : Type := ManagedScope -> CoreTerm -> ManagedState -> Either NativeLowerError ManagedResult;
 
 def managed_compiler_program (compiler : ManagedCompiler) : CheckedProgram :=
-    match compiler with | ManagedCompilerOf program _ _ _ _ _ _ _ _ _ => program end;
+    match compiler with | ManagedCompilerUsing program _ _ _ _ _ _ _ _ _ _ => program end;
 
 def managed_compiler_entries (compiler : ManagedCompiler) : List Entry :=
     checked_program_entries (managed_compiler_program compiler);
@@ -47,39 +69,32 @@ def managed_compiler_entries (compiler : ManagedCompiler) : List Entry :=
 -- Derived once from the same ordered checked entries, never separate
 -- acceptance evidence. Updating raw contracts retains this lookup state.
 def managed_compiler_environment (compiler : ManagedCompiler) : CheckEnvironment :=
-    match compiler with | ManagedCompilerOf _ _ _ _ _ _ _ _ _ environment => environment end;
+    match compiler with | ManagedCompilerUsing _ _ _ _ _ _ _ _ _ environment _ => environment end;
 
-def managed_compiler_types (compiler : ManagedCompiler) : List Nat :=
-    match compiler with | ManagedCompilerOf _ types _ _ _ _ _ _ _ _ => types end;
+def managed_compiler_lookups (compiler : ManagedCompiler) : ManagedLookups :=
+    match compiler with | ManagedCompilerUsing _ _ _ _ _ _ _ _ _ _ tables => tables end;
 
 def managed_descriptor (compiler : ManagedCompiler) (kind : Nat) : Nat :=
-    match compiler with | ManagedCompilerOf _ _ _ _ _ _ _ base _ _ => add base kind end;
+    match compiler with | ManagedCompilerUsing _ _ _ _ _ _ _ base _ _ _ => add base kind end;
 
-def managed_compiler_raw (compiler : ManagedCompiler) : List LowerContract :=
-    match compiler with | ManagedCompilerOf _ _ _ _ _ _ _ _ contracts _ => contracts end;
+def managed_compiler_contract (compiler : ManagedCompiler) (id : Nat) : Maybe LowerContract :=
+    match compiler with | ManagedCompilerUsing _ _ _ _ _ _ _ _ raw _ _ => raw id end;
+
+def managed_compiler_label (compiler : ManagedCompiler) (id : Nat) : Either NativeLowerError (List Nat) :=
+    match managed_compiler_lookups compiler with | ManagedLookupsOf names _ _ _ _ =>
+      match names id with
+      | Nothing => Left NativeLowerError (List Nat) (LowerMetadataMismatch id)
+      | Just item => let (MkPair name _) := item in Right NativeLowerError (List Nat) name end end;
 
 def managed_compiler_with_raw (compiler : ManagedCompiler) (contracts : List LowerContract) : ManagedCompiler :=
-    match compiler with | ManagedCompilerOf program types allocator collector release inspect exit base _ environment =>
-      ManagedCompilerOf program types allocator collector release inspect exit base contracts environment end;
-
-def managed_source_module_prefix : List Nat := b"_ouro_m_";
+    match compiler with | ManagedCompilerUsing program types allocator collector release inspect exit base _ environment lookups =>
+      ManagedCompilerUsing program types allocator collector release inspect exit base
+        (nat_index_lookup_from LowerContract lower_contract_id contracts) environment lookups end;
 
 -- Module envelopes select ordinary definitions. They do not prove source ownership.
-def managed_source_spelling (requested : List Nat) (spelling : List Nat) : Bool :=
-    match source_bytes_equal requested spelling with | True => True
-    | False => match source_starts managed_source_module_prefix spelling with | False => False
-        | True => match source_drop_prefix managed_source_module_prefix spelling with | Nil => False
-          | Cons first rest => match eqNat first 48 with
-            | True => match rest with | Nil => False
-              | Cons separator tail => andb(eqNat separator 95, source_bytes_equal requested tail) end
-            | False => match source_is_digit first with | False => False
-              | True => (fix digits (remaining : List Nat) : Bool :=
-                  match remaining with | Nil => False
-                  | Cons digit tail => match eqNat digit 95 with | True => source_bytes_equal requested tail
-                    | False => match source_is_digit digit with | False => False | True => digits tail end
-                    end end) rest
-              end end
-          end end end;
+def managed_source_spelling (requested spelling : List Nat) : Bool :=
+    if source_bytes_equal requested spelling then True
+    else if let Just tail := managed_source_suffix spelling then source_bytes_equal requested tail else False;
 
 -- The derived index filters candidates. Ordered tables establish uniqueness.
 def managed_source_symbol_using (program : CheckedProgram) (environment : CheckEnvironment)
@@ -113,6 +128,11 @@ def managed_source_symbol_using (program : CheckedProgram) (environment : CheckE
             end end
         end) names (Nothing Nat) end;
 
+def managed_compiler_symbol (compiler : ManagedCompiler) (name : List Nat) : Either NativeLowerError Nat :=
+    let (ManagedLookupsOf _ _ _ _ candidate) := managed_compiler_lookups compiler in
+    if let Just id := candidate name then Right NativeLowerError Nat id
+    else managed_source_symbol_using (managed_compiler_program compiler) (managed_compiler_environment compiler) name;
+
 def managed_source_symbol (program : CheckedProgram) (name : List Nat) : Either NativeLowerError Nat :=
     managed_source_symbol_using program
       (check_environment_from_entries (checked_program_entries program)) name;
@@ -122,7 +142,7 @@ def managed_source_symbol (program : CheckedProgram) (name : List Nat) : Either 
 -- Pointer pointees and Runtime/Bool identities are part of this comparison.
 def managed_runtime_definition (compiler : ManagedCompiler) (fuel : Nat) (name : List Nat)
     (expected : CoreTerm) : Either NativeLowerError Nat :=
-    lower_bind Nat Nat (managed_source_symbol_using(managed_compiler_program compiler, managed_compiler_environment compiler, name)) (fun (id : Nat) =>
+    lower_bind Nat Nat (managed_compiler_symbol compiler name) (fun (id : Nat) =>
       match lower_find_entry(id, managed_compiler_entries compiler) with
       | Nothing => Left NativeLowerError Nat (LowerUnknownGlobal id)
       | Just entry => match entry with
@@ -139,7 +159,7 @@ def managed_runtime_definition (compiler : ManagedCompiler) (fuel : Nat) (name :
 def managed_runtime_contract (compiler : ManagedCompiler) (fuel : Nat) (name : List Nat)
     (expected : CoreTerm) : Either NativeLowerError LowerContract :=
     lower_bind Nat LowerContract (managed_runtime_definition compiler fuel name expected) (fun (id : Nat) =>
-      match lower_find_contract(id, managed_compiler_raw compiler) with
+      match managed_compiler_contract compiler id with
       | Nothing => Left NativeLowerError LowerContract (LowerInvalidCall id)
       | Just contract => match contract with | LowerContractOf _ annotation _ _ binding =>
         match binding with | Just _ => Left NativeLowerError LowerContract (LowerBodyMismatch id)
@@ -272,7 +292,8 @@ def managed_require_equal (left : MirValue) (right : MirValue) (state : ManagedS
       (fun (result : ManagedResult) => match result with | ManagedResultOf condition next => managed_guard condition next end);
 
 def managed_erased_argument (compiler : ManagedCompiler) (scope : ManagedScope) (argument : CoreTerm) : Bool :=
-    is_type_arg_by (managed_compiler_types compiler) (fun (index : Nat) =>
+    let (ManagedLookupsOf _ is_type _ _ _) := managed_compiler_lookups compiler in
+    is_type_arg_using is_type (fun (index : Nat) =>
       match compiler_nth (Maybe MirValue) scope index with
       | Nothing => False | Just binding => match binding with | Nothing => True | Just _ => False end end) argument;
 
@@ -290,7 +311,7 @@ def managed_store_fields (base : MirValue) : List MirValue -> Nat -> ManagedStat
 -- sizes; this bridge preserves both descriptor identity and collector hooks.
 def managed_allocate_sized (compiler : ManagedCompiler) (kind : Nat) (bytes : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    match compiler with | ManagedCompilerOf _ _ allocator collector _ _ _ _ _ _ =>
+    match compiler with | ManagedCompilerUsing _ _ allocator collector _ _ _ _ _ _ _ =>
       managed_fresh MirManagedPtr (fun (local : Nat) =>
         MirManagedAlloc local allocator collector (managed_descriptor compiler kind) bytes) state end;
 
