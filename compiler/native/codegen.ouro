@@ -4,6 +4,7 @@ import "codegen_ops.ouro", "codegen_assembly.ouro", "image_types.ouro", "codegen
   "codegen_roots.ouro", "mir_model.ouro", "x64.ouro", "pe_model.ouro",
   "mir_flow.ouro", "mir_managed.ouro", "mir_live.ouro", "pe_unwind.ouro",
   "mir.ouro", "mir_reachable.ouro", "mir_dominating_guards.ouro", "mir_tail_loop.ouro", "mir_inline.ouro", "pe.ouro";
+import "../../std/string_prims.ouro" exposing (String);
 
 inductive CodegenFunctions : Type :=
   | CodegenFunctionsOf : List Nat -> List PeSymbol -> List PeFixup
@@ -34,6 +35,7 @@ def codegen_spill_args_with (lookup_slot : CodegenSlotLookup) (allocation : Nat)
 -- Applying each stage to the program once shares its layout across functions and allocation sites.
 def codegen_body (program : MirProgram) : MirFunction -> CodegenFrame -> Either NativeCodegenError (List CodegenAtom) :=
     let (CodegenRuntimeAt runtime_id budget_offset initialize) := codegen_runtime_layout program in
+    let symbols : CodegenSymbols := codegen_index_symbols program runtime_id in
     fun (function : MirFunction) (frame : CodegenFrame) =>
     match function with | MirFunctionDef id _ args _ _ entry blocks =>
       match frame with | CodegenFrameOf allocation slots =>
@@ -43,10 +45,10 @@ def codegen_body (program : MirProgram) : MirFunction -> CodegenFrame -> Either 
         match analyzed with | Left err => Left(NativeCodegenError, List CodegenAtom, NativeMirError err)
         | Right facts => let lookup_slot : CodegenSlotLookup := codegen_index_slots slots in
           codegen_parts ([codegen_ready (codegen_zero_roots slots), codegen_spill_args_with lookup_slot allocation args 0,
-            codegen_ready (initialize id), codegen_shadow_enter program id allocation slots,
+            codegen_ready (initialize id), codegen_shadow_enter_with symbols id allocation slots,
             codegen_ready ([CodegenJump (CodegenBlockLabel entry)] : List CodegenAtom),
             codegen_parts (map MirBlock (Either(NativeCodegenError, List CodegenAtom))
-              (codegen_block_selector_with lookup_slot program runtime_id budget_offset slots allocation facts blocks) blocks)]
+              (codegen_select_blocks lookup_slot symbols runtime_id budget_offset slots allocation facts blocks) blocks)]
                 : List (Either(NativeCodegenError, List CodegenAtom))) end end end;
 
 def codegen_pe_frame (allocation base : Nat) : PeFrame :=
@@ -215,9 +217,51 @@ def codegen_optimize_with (required : List Nat) (limits : MirLimits) (checked : 
 def codegen_optimize : MirLimits -> MirCheckedProgram -> Either MirError MirProgram :=
     codegen_optimize_with ([] : List Nat);
 
-def codegen_program (limits : MirLimits) (program : MirProgram) : Either NativeCodegenError NativeImage :=
+private def codegen_buffer_checked (program : MirProgram) : Either NativeCodegenError String :=
+    let step := codegen_prepare_step program in
+    let write (prepared : CodegenPrepared) (segments : List String) : Either NativeCodegenError String :=
+      let (CodegenPreparedOf pe _) := prepared in
+      mapLeft PeError String NativeCodegenError NativePeError (pe_write_segments pe (reverse_lin String segments)) in
+    let invalid := Left NativeCodegenError String NativeCodeTooLarge in
+    let run := fix run (remaining : List MirFunction) (state : CodegenBuild) (segments : List String)
+        : Either NativeCodegenError String :=
+      match step state with
+      | Left error => Left NativeCodegenError String error
+      | Right next => match remaining with
+        | Nil => match next with | CodegenFinished prepared => write prepared segments
+          | CodegenPending _ _ _ _ => invalid end
+        | Cons _ tail => match next with
+          | CodegenFinished _ => invalid
+          | CodegenPending probe pending base completed => match completed with
+            | Nil => invalid
+            | Cons encoded previous =>
+              let (CodegenFunctionsOf bytes symbols fixups functions frames) := encoded in
+              match pe_checked_buffer bytes with
+              | Left error => Left NativeCodegenError String (NativePeError error)
+              | Right part =>
+                let metadata := CodegenFunctionsOf [] symbols fixups functions frames in
+                run tail (CodegenPending probe pending base (Cons CodegenFunctions metadata previous))
+                  (Cons String part segments)
+              end
+            end
+          end
+        end
+      end in
+    match codegen_prepare_begin program with
+    | Left error => Left NativeCodegenError String error
+    | Right state => let (MirProgramDef functions _ _ _) := program in run functions state []
+    end;
+
+private def codegen_program_with (A : Type) (emit : MirProgram -> Either NativeCodegenError A)
+    (limits : MirLimits) (program : MirProgram) : Either NativeCodegenError A :=
     match mir_validate limits program with
-    | Left err => Left NativeCodegenError NativeImage (NativeMirError err)
+    | Left err => Left NativeCodegenError A (NativeMirError err)
     | Right checked => match codegen_optimize limits checked with
-      | Left err => Left NativeCodegenError NativeImage (NativeMirError err)
-      | Right verified => codegen_checked verified end end;
+      | Left err => Left NativeCodegenError A (NativeMirError err)
+      | Right verified => emit verified end end;
+
+def codegen_program (limits : MirLimits) (program : MirProgram) : Either NativeCodegenError NativeImage :=
+    codegen_program_with NativeImage codegen_checked limits program;
+
+def codegen_program_bytes (limits : MirLimits) (program : MirProgram) : Either NativeCodegenError String :=
+    codegen_program_with String codegen_buffer_checked limits program;

@@ -181,16 +181,23 @@ def pe_align (alignment : Nat) (value : Nat) : Nat :=
     let remainder : Nat := value % alignment in
     match remainder with | Z => value | S _ => value + (alignment - remainder) end;
 
--- Each base-256 digit needs at most 255 subtractions of its place value.
--- The enclosing layout or table bounds the input value.
+-- Eight quotient bits preserve the 255 cap, including for a zero place.
+-- Any excess stays in the remainder for the enclosing byte check.
 def pe_digit (value : Nat) (place : Nat) : Pair Nat Nat :=
-    (fix go (fuel : Nat) (rest : Nat) (digit : Nat) : Pair Nat Nat :=
-      match fuel with | Z => MkPair Nat Nat digit rest
-      | S next => match ltb_nat rest place with
-        | True => MkPair Nat Nat digit rest | False => go(next, sub rest place, S digit) end
-      end) 255 value 0;
+    (fix divide (bits divisor : Nat) : Pair Nat Nat :=
+      match bits with
+      | Z => MkPair Nat Nat 0 value
+      | S next => if ltb_nat value divisor then MkPair Nat Nat 0 value else
+          let rest := sub value divisor in
+          if ltb_nat rest divisor then MkPair Nat Nat 1 rest else
+            let (MkPair high remainder) := divide next (add divisor divisor) in
+            let digit := add high high in
+            if ltb_nat remainder divisor then MkPair Nat Nat digit remainder
+            else MkPair Nat Nat (S digit) (sub remainder divisor)
+      end) 8 place;
 
 def pe_word32 (value : Nat) : X64Word32 :=
+    if ltb_nat value native_byte_base then X64Bytes32 value 0 0 0 else
     match pe_digit value pe_byte3_place with | MkPair byte3 rest3 =>
       match pe_digit rest3 pe_byte2_place with | MkPair byte2 rest2 =>
         match pe_digit rest2 native_byte_base with
@@ -239,9 +246,9 @@ def pe_advance (alignment : Nat) (start : Nat) (size : Nat) : Either PeError Nat
       else Left PeError Nat PeImageTooLarge
     else Left PeError Nat PeImageTooLarge;
 
-def pe_place_section (layout : PeLayout) (kind : PeSection) (bytes : List Nat) : Either PeError PeLayout :=
+private def pe_place_span (layout : PeLayout) (kind : PeSection) (bytes : List Nat) (size : Nat)
+    : Either PeError PeLayout :=
     let (PeLayoutAt next_rva next_file sections) := layout in
-    let size : Nat := length Nat bytes in
     match pe_advance pe_section_alignment next_rva size with | Left err => Left PeError PeLayout err
     | Right end_rva => match pe_advance pe_file_alignment next_file size with
       | Left err => Left PeError PeLayout err
@@ -249,6 +256,13 @@ def pe_place_section (layout : PeLayout) (kind : PeSection) (bytes : List Nat) :
           (PeLayoutAt end_rva end_file
             (append PePlacedSection sections ([PeSectionAt kind next_rva next_file (sub end_file next_file) bytes] : List PePlacedSection)))
     end end;
+
+def pe_place_section (layout : PeLayout) (kind : PeSection) (bytes : List Nat) : Either PeError PeLayout :=
+    pe_place_span layout kind bytes (length Nat bytes);
+
+def pe_reserve_text (size : Nat) : Either PeError PeLayout :=
+    match size with | Z => Left PeError PeLayout PeEmptyText
+    | S _ => pe_place_span pe_layout_empty PeText [] size end;
 
 def pe_layout_sections (layout : PeLayout) : List PePlacedSection :=
     match layout with | PeLayoutAt _ _ sections => sections end;
@@ -299,7 +313,8 @@ private def pe_first_duplicate_position (symbols : List PeSymbol) : Maybe Nat :=
           scan rest seen next (Just Nat first) end
       end) symbols (Index.NatIndexEmpty Nat) 0 (Nothing Nat);
 
-def pe_validate_symbols (sections : List PePlacedSection) : List PeSymbol -> Either PeError Unit :=
+def pe_validate_symbols_with (measure : PeSection -> Maybe (Pair PePlacedSection Nat))
+    : List PeSymbol -> Either PeError Unit :=
   fun symbols =>
     -- Check the duplicate at its original row so an earlier location error still wins.
     let duplicate : Maybe Nat := pe_first_duplicate_position symbols in
@@ -318,7 +333,7 @@ def pe_validate_symbols (sections : List PePlacedSection) : List PeSymbol -> Eit
               match pe_symbol_rva_in name offset measured with | Left error => Left PeError Unit error
               | Right _ => validate rest next_lookup (add position 1) end in
             match lookup kind with | Just measured => advance measured lookup
-            | Nothing => match pe_section_lookup sections kind with
+            | Nothing => match measure kind with
               | Nothing => Left PeError Unit (PeInvalidSymbol name)
               | Just measured => advance measured (fun (candidate : PeSection) =>
                     if pe_section_equal kind candidate then Just(Pair PePlacedSection Nat, measured)
@@ -326,3 +341,6 @@ def pe_validate_symbols (sections : List PePlacedSection) : List PeSymbol -> Eit
           end end
         end
       end end) symbols (fun (_kind : PeSection) => Nothing (Pair PePlacedSection Nat)) 0;
+
+def pe_validate_symbols (sections : List PePlacedSection) : List PeSymbol -> Either PeError Unit :=
+    pe_validate_symbols_with (pe_section_lookup sections);

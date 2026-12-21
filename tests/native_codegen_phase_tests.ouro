@@ -228,9 +228,77 @@ private def phase_root_plans : List Test :=
      phase_root_plan "Win64 starts each block with unknown roots and keeps backedge operands"
       (MirBlockDef 5 [collect, collect] (MirJump 5)) [MirFact 5 [3]] [[0,2],[]]];
 
+private def phase_clear_parity (slots : List CodegenSlot) (clear : List Nat) : Bool :=
+    let expected : List NativeRootSlot := filter NativeRootSlot
+      (fun (root : NativeRootSlot) => let (NativeRootAt id _) := root in mir_has id clear)
+      (codegen_root_slots slots) in
+    let same (selected expected_atoms : List CodegenAtom) : Bool :=
+      match codegen_assemble selected 0 0 with
+      | Left _ => False | Right actual =>
+        match codegen_assemble expected_atoms 0 0 with
+        | Left _ => False | Right reference =>
+          let (CodegenEncodedParts bytes fixups sites) := actual in
+          let (CodegenEncodedParts wanted _ _) := reference in
+          andb (pe_bytes_equal bytes wanted) (andb (nullb PeFixup fixups) (nullb NativeCallSite sites))
+        end end in
+    andb (same (codegen_clear_planned_roots slots clear) (codegen_clear_root_slots expected))
+      (same (codegen_clear_entry_roots slots clear) (codegen_clear_dead_roots slots clear));
+
+private def phase_clear_sequences : Test :=
+    let wide : Nat := S (pow_nat 2 64) in
+    let ids : List Nat := nat_range_count 1 32 in
+    let slots : List CodegenSlot := map Nat CodegenSlot
+      (fun (id : Nat) => CodegenSlotAt id MirManagedPtr (32 + 8 * id)) ids in
+    let ordered : List CodegenSlot := append CodegenSlot slots [CodegenSlotAt wide MirManagedPtr 296] in
+    let repeated : List CodegenSlot := append CodegenSlot slots [CodegenSlotAt 1 MirManagedPtr 296] in
+    let gap : List CodegenSlot := append CodegenSlot slots [CodegenSlotAt 33 MirManagedPtr 312] in
+    let cases : List (List Nat) := [[], ids, [1,3,7,wide], [1,3,3,7], [wide,1], [1,32,33], [1],
+      append Nat ids [wide], [26,16,3,14,9,15,12]] in
+    assert_true "Win64 clears dense, repeated, wide and unordered IDs in exact frame order"
+      (all (List CodegenSlot) (fun (frame : List CodegenSlot) =>
+        all (List Nat) (phase_clear_parity frame) cases) [ordered, repeated, gap, reverse_lin CodegenSlot ordered]);
+
+private def phase_shadow_symbols : Test :=
+    let wide : Nat := S (pow_nat 2 64) in
+    let ids : List Nat := [9, wide, 9, 3] in
+    let make (id : Nat) : MirFunction :=
+      MirFunctionDef id [103] [] [MirLocalDef 1 MirManagedPtr] mir_fixture_void 0 [MirBlockDef 0 [] MirTrap] in
+    let program : MirProgram := MirProgramDef (map Nat MirFunction make ids) [] [] 9 in
+    let runtime : Nat := codegen_runtime_id program in
+    let slots : List CodegenSlot := [CodegenSlotAt 1 MirManagedPtr 32] in
+    let address (atom : CodegenAtom) : List Nat := match atom with
+      | CodegenSymbolAddress id external => if external then [0] else [id]
+      | CodegenInstruction _ | CodegenMark _ | CodegenJump _ | CodegenJumpIf _ _
+      | CodegenDirectCall _ | CodegenImportCall _ | CodegenBoundary _ _ => [] end in
+    let context : Bool :=
+      let layout := [CodegenSlotAt 1 MirRawPtr 32] in
+      let lookup := codegen_index_slots layout in
+      let block := MirBlockDef 0 [MirManagedContext 1] MirTrap in
+      let selects (result : Either NativeCodegenError (List CodegenAtom)) : Bool :=
+        match result with | Left _ => False
+        | Right body => eq_nat_list (concat_map CodegenAtom Nat address body) [runtime] end in
+      selects (codegen_block_selector_with lookup program runtime 0 layout 72 [] [block] block) &&
+        selects (codegen_select_blocks lookup (codegen_index_symbols program runtime)
+          runtime 0 layout 72 [] [block] block) in
+    let valid (symbols : CodegenSymbols) : Bool :=
+      let enter (id rank : Nat) : Bool := match codegen_shadow_enter_with symbols id 72 slots with
+        | Left _ => False
+        | Right body => eq_nat_list (concat_map CodegenAtom Nat address body) [runtime, S runtime + rank, runtime]
+        end in
+      let missing : Bool := match codegen_shadow_enter_with symbols 7 72 slots with
+        | Right _ => False
+        | Left error => match error with | NativeMissingLabel id => eq_nat id 7
+          | NativeCodeTooLarge | NativeMirError _ | NativeEncodingError _ | NativePeError _ | NativeMissingSlot _ => False end
+        end in
+      enter 9 0 && enter wide 1 && enter 3 3 && missing &&
+        eq_nat_list (concat_map CodegenAtom Nat address (codegen_shadow_leave_with symbols 72 slots 0 0)) [runtime] in
+    assert_true "Win64 descriptor positions include gaps and preserve the first definition for wide and repeated symbols"
+      (context && valid (codegen_list_symbols program) && valid (codegen_index_symbols program runtime));
+
 def native_codegen_phase_tests : List Test :=
     append Test (append Test phase_root_plans phase_successor_facts)
-    [phase_same_image "Incremental control code retains every image byte" mir_fixture_control,
+    [phase_clear_sequences, phase_shadow_symbols,
+      phase_same_image "Incremental control code retains every image byte" mir_fixture_control,
       phase_same_image "Incremental arithmetic retains every image byte" mir_fixture_arithmetic,
       phase_same_image "Incremental memory code retains every image byte" mir_fixture_memory,
       phase_same_image "Incremental calls retain fixups, root slots and return PCs" mir_fixture_calls,

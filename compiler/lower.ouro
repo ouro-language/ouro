@@ -8,21 +8,41 @@
 import "lower_support.ouro", "lower_fallible.ouro", "lower_spread.ouro", "lower_implicit.ouro",
   "lower_implicit_function.ouro", "lower_named.ouro", "lower_iflet.ouro", "lower_nat.ouro",
   "../std/types.ouro", "pipeline_abi.ouro", "lower_env.ouro", "lower_numeric.ouro", "lower_interpolation.ouro",
-  "lower_operator.ouro";
+  "lower_operator.ouro", "native/nat_index.ouro";
+
+private inductive LowerGlobalLookup : Type :=
+  | LowerGlobalLookupOf : (Nat -> Surface) -> (Nat -> Maybe CtorInfo) ->
+      (Nat -> Maybe DefInfo) -> (LowerEnv -> Nat -> Maybe Surface) -> LowerGlobalLookup;
+
+private def lower_global_scan (env : LowerEnv) : LowerGlobalLookup :=
+    LowerGlobalLookupOf (resolve_var env)
+      (fun (id : Nat) => lookup_ctor id (env_ctors env))
+      (fun (id : Nat) => lookup_def_info id (env_defInfos env)) lookup_decl_type;
+
+private def lower_name_set (ids : List Nat) : Nat -> Bool :=
+    let search : Nat -> Maybe Nat := nat_index_lookup_from Nat (fun (n : Nat) => n) ids in
+    fun (id : Nat) => match search id with | Nothing => False | Just _ => True end;
+
+private def lower_global_index (env : LowerEnv) : LowerGlobalLookup :=
+    let ctor : Nat -> Maybe CtorInfo := nat_index_lookup_from CtorInfo ctor_nameId (env_ctors env) in
+    let global_name : Nat -> Surface :=
+      resolve_global_using ctor (lower_name_set (env_indIds env)) (lower_name_set (env_constIds env)) in
+    LowerGlobalLookupOf global_name ctor (nat_index_lookup_from DefInfo def_info_name (env_defInfos env)) lookup_decl_type;
 
 -- @bound(cyclo <= 94)
-def lower_xvvar
+private def lower_xvvar_using (names : LowerGlobalLookup)
   (lower_run : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat -> List (Pair Nat Surface) -> LowerMode -> LowerVal)
   (fuel' : Nat) (env : LowerEnv) (er : Maybe Surface) (fixSelf : Maybe Nat) (locals : List (Pair Nat Surface))
   (n : Nat) : LowerVal :=
-    let resolved : Surface := resolve_var_fix env fixSelf locals n in
+    let (LowerGlobalLookupOf global_name ctor definition _) := names in
+    let resolved : Surface := resolve_var_fix_using global_name fixSelf locals n in
     -- Local names must reduce even when the remaining fuel is unknown.
     match resolved with
     | SConstruct _ _ nparams => match nparams with
         | Z => VSurf resolved
         | S _ => match lower_implicit_constructor_head lower_run fuel' env er fixSelf locals
               (match fuel' with | Z => Nothing (Pair CtorInfo (List Expr))
-               | S _ => implicit_ctor_head_resolved env n (Nil Expr) resolved
+               | S _ => implicit_ctor_head_resolved_using ctor n (Nil Expr) resolved
                end) with
             | InferredCtor term => VSurf term
             | NoMarkedCtor => VSurf resolved | MarkedCtorWithoutHint => VSurf resolved end
@@ -33,7 +53,7 @@ def lower_xvvar
         | Just _ =>
             match lower_implicit_function_head lower_run fuel' env er fixSelf locals
                 (match fuel' with | Z => Nothing (Pair DefInfo (List Expr))
-                 | S _ => implicit_def_head_resolved env n (Nil Expr) resolved
+                 | S _ => implicit_def_head_resolved_using definition n (Nil Expr) resolved
                  end) with
             | InferredDef term => VSurf term
             | NoMarkedDef => VSurf resolved | MarkedDefWithoutHint => VSurf resolved end
@@ -43,6 +63,12 @@ def lower_xvvar
     | SInd _ => VSurf resolved | SCase _ _ _ _ => VSurf resolved
     | SFix _ _ _ _ _ => VSurf resolved | SHole _ => VSurf resolved
     | SEffectRow _ => VSurf resolved | SPerform _ _ => VSurf resolved | SStr _ _ => VSurf resolved end;
+
+def lower_xvvar
+  (lower_run : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat -> List (Pair Nat Surface) -> LowerMode -> LowerVal)
+  (fuel' : Nat) (env : LowerEnv) (er : Maybe Surface) (fixSelf : Maybe Nat) (locals : List (Pair Nat Surface))
+  (n : Nat) : LowerVal :=
+    lower_xvvar_using (lower_global_scan env) lower_run fuel' env er fixSelf locals n;
 
 def lower_xvhole
   (_lower_run : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat -> List (Pair Nat Surface) -> LowerMode -> LowerVal)
@@ -173,15 +199,16 @@ def lower_xvlist
   (elems : List Expr) : LowerVal :=
   lower_trace_value (lower_xvlist_with_cause lower_run fuel' env er fixSelf locals elems);
 
-def lower_xvapp
+private def lower_xvapp_using (names : LowerGlobalLookup)
   (lower_run : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat -> List (Pair Nat Surface) -> LowerMode -> LowerVal)
   (fuel' : Nat) (env : LowerEnv) (er : Maybe Surface) (fixSelf : Maybe Nat) (locals : List (Pair Nat Surface))
   (f : Expr) (a : Expr) : LowerVal :=
+    let (LowerGlobalLookupOf global_name ctor definition declared) := names in
     let ordinary_app (function_expected : Maybe Surface) : LowerVal :=
       let function : Surface :=
         vsurf_or_hole (lower_run fuel' env function_expected fixSelf locals (LExpr f)) in
       let argument : Surface := vsurf_or_hole
-          (lower_run fuel' env (lower_argument_expected env locals function a) fixSelf locals (LExpr a)) in
+          (lower_run fuel' env (lower_argument_expected_using (declared env) env locals function a) fixSelf locals (LExpr a)) in
       VSurf (SApp function argument) in
     match implicit_app_head_with_arg fuel' f a with
     | Nothing => match lower_operator_application lower_run fuel' env er fixSelf locals f a with
@@ -192,17 +219,17 @@ def lower_xvapp
     | Just spine =>
         -- A successful probe reaches a variable through applications and spans.
         match spine with
-        | MkPair name args => let resolved : Surface := resolve_var_fix env fixSelf locals name in
+        | MkPair name args => let resolved : Surface := resolve_var_fix_using global_name fixSelf locals name in
             match resolved with
             | SConstruct _ _ nparams => match nparams with
                 | Z => ordinary_app er
                 | S _ => match lower_implicit_constructor_head lower_run fuel' env er fixSelf locals
-                      (implicit_ctor_head_resolved env name args resolved) with
+                      (implicit_ctor_head_resolved_using ctor name args resolved) with
                     | InferredCtor term => VSurf term | NoMarkedCtor => ordinary_app er
                     | MarkedCtorWithoutHint => ordinary_app (Nothing Surface) end
                 end
             | SConst _ =>
-                match implicit_def_head_resolved env name args resolved with | Nothing => ordinary_app er
+                match implicit_def_head_resolved_using definition name args resolved with | Nothing => ordinary_app er
                 | Just head => let (MkPair info values) := head in
                     match implicit_def_application lower_run fuel' env er fixSelf locals info values with
                     | Just value => value | Nothing => ordinary_app (Nothing Surface) end
@@ -216,6 +243,12 @@ def lower_xvapp
             | SStr _ _ => ordinary_app er end
         end
     end;
+
+def lower_xvapp
+  (lower_run : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat -> List (Pair Nat Surface) -> LowerMode -> LowerVal)
+  (fuel' : Nat) (env : LowerEnv) (er : Maybe Surface) (fixSelf : Maybe Nat) (locals : List (Pair Nat Surface))
+  (f : Expr) (a : Expr) : LowerVal :=
+    lower_xvapp_using (lower_global_scan env) lower_run fuel' env er fixSelf locals f a;
 
 def lower_xvlam
   (lower_run : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat -> List (Pair Nat Surface) -> LowerMode -> LowerVal)
@@ -508,7 +541,8 @@ def lower_xvcoalesce
         end
     end;
 
-def lower_run_with_cause : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat -> List (Pair Nat Surface) -> LowerMode -> LowerTraceVal :=
+private def lower_run_using (names : LowerGlobalLookup)
+    : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat -> List (Pair Nat Surface) -> LowerMode -> LowerTraceVal :=
   fix run (fuel : Nat) (env : LowerEnv) (er : Maybe Surface) (fixSelf : Maybe Nat) (locals : List (Pair Nat Surface)) (mode : LowerMode) : LowerTraceVal :=
     match fuel with | Z => lower_without_cause (empty_lower mode)
     | S fuel' =>
@@ -517,7 +551,7 @@ def lower_run_with_cause : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat -> List
             lower_trace_value (run fuel' next_env next_er next_self next_locals next_mode) in
         match mode with
         | LExpr expr => match view_expr expr with
-            | XVVar n => lower_without_cause (lower_xvvar recur fuel' env er fixSelf locals n)
+            | XVVar n => lower_without_cause (lower_xvvar_using names recur fuel' env er fixSelf locals n)
             | XVHole m => lower_xvhole_with_cause m
             | XVSort u => lower_without_cause (lower_xvsort recur fuel' env er fixSelf locals u)
             | XVNat n => lower_numeric_trace False Z env er (lower_xvnat recur fuel' env er fixSelf locals n)
@@ -532,7 +566,7 @@ def lower_run_with_cause : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat -> List
             | XVList elems => lower_xvlist_with_cause recur fuel' env er fixSelf locals elems
             | XVListSpread elems tail =>
                 lower_without_cause (lower_xvlistspread recur fuel' env er fixSelf locals elems tail)
-            | XVApp f a => lower_without_cause (lower_xvapp recur fuel' env er fixSelf locals f a)
+            | XVApp f a => lower_without_cause (lower_xvapp_using names recur fuel' env er fixSelf locals f a)
             | XVLam name ann body => lower_without_cause (lower_xvlam recur fuel' env er fixSelf locals name ann body)
             | XVPi name dom cod => lower_without_cause (lower_xvpi recur fuel' env er fixSelf locals name dom cod)
             | XVLet name ann val body => lower_without_cause (lower_xvlet recur fuel' env er fixSelf locals name ann val body)
@@ -578,6 +612,24 @@ def lower_run_with_cause : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat -> List
             end)
         end
     end;
+
+def lower_run_with_cause : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat -> List (Pair Nat Surface) -> LowerMode -> LowerTraceVal :=
+  fun (fuel : Nat) (env : LowerEnv) => lower_run_using (lower_global_scan env) fuel env;
+
+def lower_expr_with_globals (bindings : LowerEnv) : LowerExpressionPlan :=
+  let names : LowerGlobalLookup := lower_global_index bindings in
+  let lower (index : LowerGlobalLookup) (env : LowerEnv) (expected : Maybe Surface) (expr : Expr)
+      : LoweredSurface :=
+    lower_trace_surface (lower_run_using index fuel1k env expected (Nothing Nat) [] (LExpr expr)) in
+  let fixed (env : LowerEnv) : Maybe Surface -> Expr -> LoweredSurface :=
+    let search : Nat -> Maybe (Pair Nat Surface) := nat_index_lookup_from (Pair Nat Surface)
+      (fun pair => let (MkPair id _) := pair in id) (env_declTypes env) in
+    let declared (_ : LowerEnv) (id : Nat) : Maybe Surface :=
+      match search id with | Nothing => Nothing Surface
+      | Just pair => let (MkPair _ ty) := pair in Just Surface ty end in
+    let (LowerGlobalLookupOf global_name ctor definition _) := names in
+    lower (LowerGlobalLookupOf global_name ctor definition declared) env in
+  LowerExpressionPlanOf (lower names) fixed;
 
 def lower_run : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat -> List (Pair Nat Surface) -> LowerMode -> LowerVal :=
   fun (fuel : Nat) (env : LowerEnv) (er : Maybe Surface) (fixSelf : Maybe Nat)
