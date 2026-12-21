@@ -330,8 +330,9 @@ compares the two complete generated C files at p1 and p2 and builds
 seed, C comparison inputs, P and their receipts.
 
 A separate Windows worker uses the same verified seed for the hosted
-regressions on lowering, managed workers, arithmetic, GC, MIR and code
-generation. They run in parallel with N1. The final job requires these
+regressions on syntax, incremental compilation, constructor lookup, lowering,
+managed workers, arithmetic, string intrinsics, GC, MIR and code generation.
+They run in parallel with N1. The final job requires these
 checks and the six native behavior runs. An additional Windows worker runs
 the runtime suite with N1 alongside the N2 build. Its separate
 `pilot-N1-runtime` artifact records the bounded-file probe and GC fixtures.
@@ -350,8 +351,8 @@ then rechecks the input and producer hashes and inspects the full PE.
 
 Run the compiler, runtime and tools suites independently for each self-built
 compiler. Each check records which binary it ran and the complete argument list.
-The runtime suite includes a capture test covering collections, recursion
-and partial applications. Each suite requires both accepted and rejected
+The runtime suite includes a capture test covering collections, recursion,
+erased parameters, argument order and partial applications. Each suite requires both accepted and rejected
 cases. The CLI oracle
 comes from the ordered law labels and the precision runner's output format.
 Regenerate it from the repository root after reviewing any law changes.

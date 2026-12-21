@@ -19,6 +19,17 @@ private def direct_source : String := prim_string_concat fast_nat_fixture_canoni
        def predicate_saved : Bool -> Bool := both (test_order one two);
        def predicate_escaped : Bool := predicate_saved False;"#;
 
+private def direct_data_source : String := prim_string_concat direct_source
+    r#"def choose_three (a b : Nat) (flag : Bool) : Nat :=
+         match flag with | True => a | False => b end;
+       def choose_four (w x y : Nat) (use_x : Bool) : Nat :=
+         match use_x with | True => x | False => sub w y end;
+       def choose_generic (T : Type) (flag : Bool) (x y : T) : T :=
+         match flag with | True => x | False => y end;
+       def choose_unary (flag : Bool) : Nat :=
+         match flag with | True => one | False => two end;
+       def changed_eq (x y : Nat) : Bool := match x with | Z => False | S _ => eqNat x y end;"#;
+
 private def direct_fuel : Nat := 5000;
 
 private def direct_check (source : String) (test : ManagedCompiler -> Bool) : Bool :=
@@ -171,9 +182,81 @@ private def direct_budget (compiler : ManagedCompiler) : Bool :=
       else False
     else False;
 
+-- Check the exact call direction in a case over a literal Nat operation.
+-- A different body still has to call its own fully prepared definition.
+private def direct_compare_case (compiler : ManagedCompiler) (name result : String) (is_order fused : Bool) : Bool :=
+    let find := compiler_test_name (managed_compiler_program compiler) in
+    if let Just id := find name then
+    if let Just family := find result then
+      let arities : List Nat := if is_order then ([0,0,0] : List Nat) else ([0,0] : List Nat) in
+      let info : CaseInfo := MkCaseInfo family 0 arities in
+      let subject := CApp (CApp (CConst id) (CRel 1)) (CRel 0) in
+      let branches : List CoreTerm := if is_order then ([CRel 0,CRel 1,CRel 0] : List CoreTerm)
+        else ([CRel 1,CRel 0] : List CoreTerm) in
+      let term := CCase info (CSort 0) subject branches in
+      let scope : List (Maybe MirValue) := [Just MirValue (MirUse 1), Just MirValue (MirUse 0)] in
+      match managed_expression compiler 128 scope term (checked_word_state 2) with
+      | Left _ => False | Right lowered =>
+        let (ManagedResultOf value state) := lowered in
+        let instructions := direct_instructions (managed_finish_function 0 [99]
+          [MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirManagedPtr] value state) in
+        let scalar := any MirInstruction (direct_call (managed_descriptor compiler 24)) instructions in
+        let boxed := any MirInstruction (direct_call id) instructions in
+        if fused then scalar && notb boxed else boxed && notb scalar
+      end
+    else False else False;
+
+private def direct_arguments (compiler : ManagedCompiler) (name : String) (erased : Bool)
+    (indices : List Nat) (saturated : Bool) : Bool :=
+    let find := compiler_test_name (managed_compiler_program compiler) in
+    if let Just id := find name then
+    if let Just natural := find "Nat" then
+      let head := if erased then CApp (CConst id) (CInd natural) else CConst id in
+      let term := foldl Nat CoreTerm (fun (f : CoreTerm) (i : Nat) => CApp f (CRel i)) head indices in
+      let slots : List Nat := [0,1,2,3] in
+      let scope := map Nat (Maybe MirValue) (fun (i : Nat) => Just MirValue (MirUse i)) slots in
+      match managed_expression compiler 128 scope term (checked_word_state 4) with
+      | Left _ => False | Right lowered =>
+        let (ManagedResultOf value state) := lowered in
+        let params := map Nat MirLocal (fun (i : Nat) => MirLocalDef i MirManagedPtr) slots in
+        let code := direct_instructions (managed_finish_function 0 [99] params value state) in
+        let matches (op : MirInstruction) : Bool :=
+          if let MirCall gc _ target args := op then
+            if let MirMayGc := (gc : MirGc) then
+              if let MirDirect symbol := (target : MirCallTarget) then
+                eqNat symbol id && list_eq MirValue
+                  (fun (expected found : MirValue) =>
+                    if let MirUse local := expected then checked_word_use local found else False)
+                  (map Nat MirValue MirUse indices) args
+              else False
+            else False
+          else False in
+        if saturated then eqNat (length MirInstruction code) 1 && any MirInstruction matches code
+        else notb (any MirInstruction matches code) && any MirInstruction direct_indirect code
+      end
+    else False else False;
+
 def native_direct_tests (_ : Unit) : List (Pair String Bool) :=
     let test : String -> Bool -> Pair String Bool := MkPair String Bool in
-    [test "exact Nat calls preserve argument order and request the checked global once"
+    [test "one to four data arguments retain the source operand order"
+       (direct_check direct_data_source (fun (compiler : ManagedCompiler) =>
+         direct_arguments compiler "choose_unary" False [3] True &&
+         direct_arguments compiler "choose_three" False [1,3,2] True &&
+         direct_arguments compiler "choose_four" False [2,0,3,1] True)),
+     test "type erasure keeps the leading hole and all live arguments"
+       (direct_check direct_data_source (fun (compiler : ManagedCompiler) =>
+         direct_arguments compiler "choose_generic" True [3,0,2] True)),
+     test "undersaturated data calls still produce a curried result"
+       (direct_check direct_data_source (fun (compiler : ManagedCompiler) =>
+         direct_arguments compiler "choose_four" False [0,1] False)),
+     test "checked equality and comparison cases consume unboxed orders"
+       (direct_check direct_data_source (fun (compiler : ManagedCompiler) =>
+         direct_compare_case compiler "compareNat" "Ordering" True True &&
+         direct_compare_case compiler "eqNat" "Bool" False True)),
+     test "another equality definition keeps its own boxed result"
+       (direct_check direct_data_source (fun (compiler : ManagedCompiler) =>
+         direct_compare_case compiler "changed_eq" "Bool" False False)),
+     test "exact Nat calls preserve argument order and request the checked global once"
        (direct_check direct_source (fun (compiler : ManagedCompiler) =>
          all String (direct_shape True compiler) ["eqNat", "add", "sub", "compareNat"])),
      test "direct Nat worker survives MIR validation while the unused getter drops"

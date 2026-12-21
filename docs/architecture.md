@@ -145,6 +145,14 @@ type when lowering a definition body to `Surface`. The
 to de Bruijn indices in `CoreTerm`. Both representations live in
 [`core.ouro`](../compiler/core.ouro).
 
+Multi-file lowering indexes constructors by name and groups them by family.
+A name lookup returns the first matching declaration. The family list retains
+every row in its original order, including shadowed names and duplicate
+indices. Matches use the name index to resolve each arm and the family list to
+reconstruct the arities. Conditional matches use the selected family's
+signatures for the motive and alternatives. The subject, hints and branch
+bodies still see the full environment.
+
 The [plan builder](../compiler/pipeline_check.ouro) pairs bodies with their
 signatures and adds the other declarations, including inductives, axioms,
 effect operations, intrinsics, externs and representation requests. The
@@ -473,6 +481,14 @@ closure's self reference. Larger environments retain their descriptor and
 field order. The decoder counts the same live captures and preserves the
 positions of erased binders.
 
+The [managed call selector](../compiler/native/managed_arity.ouro) recognizes
+one to four literal data parameters, optionally preceded by a type parameter.
+Saturated applications evaluate operands in source order and call a worker.
+Escaping and partial applications retain their unary closures and enter the
+same worker after receiving the last argument. The global still undergoes
+constructor closure, checking and execution erasure. Raw contracts and
+specialized arithmetic paths retain their calling conventions.
+
 Exact checked list bodies have bounded recognition rules for
 [length](../compiler/native/managed_list_length.ouro),
 [append](../compiler/native/managed_list_append.ouro) and
@@ -480,7 +496,15 @@ Exact checked list bodies have bounded recognition rules for
 each visited constructor. Append links only freshly allocated cells and
 shares the right operand. Membership requires the checked equality
 dependency and stops at the first match. A missed pattern leaves the
-ordinary closure path available.
+ordinary closure path available. A list fixpoint that returns its accumulator
+on the empty list and calls itself on the tail can loop in its second closure.
+The update must be independent of the recursive binding. The first closure,
+self reference and original operand depths are retained.
+
+A case over a recognized Nat comparison or equality can branch on the
+validated limb comparison result directly. It must match the result family,
+number of branches and nullary constructor arities. Other consumers get
+the boxed result through the original worker.
 
 The registered `Nat` representation stores variable-length unsigned limbs.
 Successor, predecessor, machine-word conversions and decimal rendering retain
