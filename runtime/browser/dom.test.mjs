@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setImmediate as flush } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
 
 import { bindTextForm } from "./dom.mjs";
@@ -24,14 +25,6 @@ function submit(form) {
   form.dispatchEvent(event);
   return event.defaultPrevented;
 }
-
-function deferred() {
-  let resolve;
-  const promise = new Promise((finish) => { resolve = finish; });
-  return { promise, resolve };
-}
-
-const flush = () => new Promise((resolve) => setImmediate(resolve));
 
 test("renders literal output and passes independent immutable string snapshots", () => {
   const controls = fixture();
@@ -62,7 +55,7 @@ test("renders literal output and passes independent immutable string snapshots",
 
 test("accepts one asynchronous submission while its button is disabled", async () => {
   const controls = fixture();
-  const completion = deferred();
+  const completion = Promise.withResolvers();
   const captured = [];
   const dispose = bindTextForm({
     ...controls,
@@ -161,7 +154,7 @@ test("disposal removes its listener and leaves a rebound form untouched by an ol
     removed += 1;
     originalRemove(type, listener);
   };
-  const earlier = deferred();
+  const earlier = Promise.withResolvers();
   const disposeEarlier = bindTextForm({ ...controls, onSubmit: () => earlier.promise });
   assert.equal(submit(controls.form), true);
   assert.equal(controls.button.disabled, true);
@@ -171,7 +164,7 @@ test("disposal removes its listener and leaves a rebound form untouched by an ol
   assert.equal(controls.button.disabled, false);
   assert.equal(submit(controls.form), false);
 
-  const later = deferred();
+  const later = Promise.withResolvers();
   const disposeLater = bindTextForm({ ...controls, onSubmit: () => later.promise });
   assert.equal(submit(controls.form), true);
   earlier.resolve("Stale");

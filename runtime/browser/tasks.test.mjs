@@ -3,9 +3,8 @@ import test from "node:test";
 import { createCancelToken, createTaskScheduler, defineAsync, TaskError } from "./tasks.mjs";
 
 function deferredOperation(scheduler, options) {
-  let accept;
-  const started = new Promise((resolve) => { accept = resolve; });
-  const description = defineAsync(scheduler.grant("Network"), (callbacks) => { accept(callbacks); });
+  const { promise: started, resolve } = Promise.withResolvers();
+  const description = defineAsync(scheduler.grant("Network"), resolve);
   const task = scheduler.start(description, options);
   return { task, started, joined: scheduler.join(task) };
 }

@@ -17,9 +17,9 @@ from frontend_native_process import ARGV_IMPORTS, ARGV_TEMP_IMPORTS, inspect_ima
 
 TOOLS = {
     "lsp": ("coil.exe", "ouro-fmt.exe", "ouro-lsp.exe", "ouro-native-build.exe"),
-    "pkg": ("coil.exe", "ouro-pkg.exe"),
-    "test": ("coil.exe", "ouro-test.exe"),
-    "samples": ("coil.exe", "ouro-test.exe"),
+    "pkg": ("coil.exe", "ouro-pkg.exe", "ouro-native-build.exe"),
+    "test": ("coil.exe", "ouro-test.exe", "ouro-native-build.exe"),
+    "samples": ("coil.exe", "ouro-test.exe", "ouro-native-build.exe"),
 }
 IMPORTS = {
     "coil.exe": ARGV_IMPORTS,

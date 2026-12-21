@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import ast
-import hashlib
 import io
 import json
 import math
@@ -18,6 +17,7 @@ from pathlib import Path
 
 from redundant_work_report import normalize_findings, summary, write_reports
 from redundant_work_support import run_bounded
+from repo_support import sha256_bytes
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -48,10 +48,11 @@ def issue(file: str, phase: str, message: str) -> dict:
 
 
 def source_role(relative: str) -> str:
-    parts = Path(relative).parts
+    path = Path(relative)
+    parts = path.parts
     if "fixtures" in parts or "bad" in parts or "good" in parts:
         return "fixture"
-    if parts[0] in {"tests", "test"} or Path(relative).stem.endswith(("_test", "_tests", "_suite", "_selftest")):
+    if parts[0] in {"tests", "test"} or path.stem.endswith(("_test", "_tests", "_suite", "_selftest")):
         return "test"
     return "production"
 
@@ -77,14 +78,15 @@ def inventory(root: Path, scopes: list[str], max_files: int) -> tuple[list[dict]
         if entries_seen >= max_files * 8:
             raise ValueError("inventory directory-entry limit exceeded")
         entries_seen += 1
-        relative = path.relative_to(root).as_posix()
+        local = path.relative_to(root)
+        relative = local.as_posix()
         if relative in visited:
             return
         visited.add(relative)
         if path.is_symlink():
             excluded[relative] = "symlink"
             return
-        if (any(part in SKIP_DIRS for part in Path(relative).parts)
+        if (not SKIP_DIRS.isdisjoint(local.parts)
                 or any(relative == prefix or relative.startswith(prefix + "/") for prefix in GENERATED)):
             excluded[relative] = "generated or dependency directory"
             return
@@ -145,7 +147,7 @@ def read_source(path: Path, limit: int) -> tuple[bytes, str]:
         data = handle.read(limit + 1)
     if len(data) > limit:
         raise ValueError(f"source exceeds the {limit}-byte limit")
-    return data, hashlib.sha256(data).hexdigest()
+    return data, sha256_bytes(data)
 
 
 def python_worker(path: Path, relative: str, limit: int) -> dict:
@@ -251,15 +253,18 @@ def analyze_inventory(items: list[dict], root: Path, tools: dict, options: argpa
             if rechecked_sha256 != source_sha256 or result.get("source_sha256", source_sha256) != source_sha256:
                 raise ValueError("source changed during analysis; findings discarded")
             candidates = normalize_findings(result["findings"])
+            line_count = None
             for finding in candidates:
                 if finding["file"] != item["file"]:
                     raise ValueError("analyzer attributed a finding to another source")
-                if finding["end_line"] > max(1, len(source_bytes.splitlines())):
+                if line_count is None:
+                    line_count = max(1, len(source_bytes.splitlines()))
+                if finding["end_line"] > line_count:
                     raise ValueError("analyzer location is beyond the current source")
                 finding.update(role=item["role"], source_sha256=source_sha256)
             if len(findings) + len(candidates) > options.max_findings:
                 raise ValueError("finding limit exceeded; this file's results were not retained")
-            batch_bytes = len(json.dumps([candidates, result.get("issues", [])], ensure_ascii=True).encode())
+            batch_bytes = len(json.dumps([candidates, result.get("issues", [])], ensure_ascii=True))
             if evidence_bytes + batch_bytes > options.max_evidence_bytes:
                 raise ValueError("cumulative evidence byte limit exceeded; this file's results were not retained")
             evidence_bytes += batch_bytes

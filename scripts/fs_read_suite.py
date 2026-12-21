@@ -193,8 +193,8 @@ def native_source_snapshot(*, parse_bytes=None, read_source=None):
 
 
 def run_native_section(producer, work, run, build_timeout, verify_inputs, *, parse_bytes=None):
-    from frontend_native_process import inspect_image, verify_rejection
-    from repo_support import sha256_file, write_json_atomic
+    from frontend_native_process import inspect_image, native_section_report, verify_rejection
+    from repo_support import sha256_file
 
     if os.name != "nt":
         return dict(status="unavailable", reason="Windows x86-64 runtime required")
@@ -209,7 +209,7 @@ def run_native_section(producer, work, run, build_timeout, verify_inputs, *, par
         if native_source_snapshot(parse_bytes=parse_bytes) != before or sha256_file(producer) != producer_hash:
             raise ValueError("read status source or producer changed")
 
-    try:
+    with native_section_report(directory, report):
         rejections = []
         for name, diagnostic, fallback in NATIVE_REJECTIONS:
             unchanged()
@@ -251,11 +251,6 @@ def run_native_section(producer, work, run, build_timeout, verify_inputs, *, par
         if sha256_file(output) != image["sha256"]:
             raise ValueError("read status native image changed")
         report["status"] = "passed"
-    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
-        report.update(status="failed", error=str(error))
-        raise
-    finally:
-        write_json_atomic(directory / "report.json", report)
     return report
 
 

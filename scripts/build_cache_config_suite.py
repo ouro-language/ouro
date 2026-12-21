@@ -4343,9 +4343,9 @@ def test_native_suite_tools_protocol(tmp: Path) -> None:
         (candidates / name).write_bytes(coil_image if name == "coil.exe" else tool_image)
     receipt = work / "observed.json"
 
-    def rejected(action):
+    def rejected(action, *args):
         try:
-            action()
+            action(*args)
         except (OSError, ValueError):
             return
         raise AssertionError("invalid native candidate observation was accepted")
@@ -4355,34 +4355,49 @@ def test_native_suite_tools_protocol(tmp: Path) -> None:
         assert observed["source_bound"] is False and observed["native_bootstrap"] is False
         assert tuple(observed["images"]) == ("coil.exe", "ouro-fmt.exe", "ouro-lsp.exe", "ouro-native-build.exe")
         assert native.observe(candidates, "lsp", receipt, True) == observed
-        assert tuple(native.snapshot(candidates, "test")["images"]) == ("coil.exe", "ouro-test.exe")
         worker = candidates / "ouro-native-build.exe"
+        changed = bytearray(tool_image)
+        changed[-1] = 1
+        malformed = bytearray(tool_image)
+        malformed[128] = 0
+        for suite, runner in (("pkg", "ouro-pkg.exe"), ("test", "ouro-test.exe"), ("samples", "ouro-test.exe")):
+            suite_receipt = work / (suite + "-observed.json")
+            before = native.observe(candidates, suite, suite_receipt, False)
+            assert tuple(before["images"]) == ("coil.exe", runner, "ouro-native-build.exe")
+            assert native.observe(candidates, suite, suite_receipt, True) == before
+            worker.write_bytes(changed)
+            rejected(native.observe, candidates, suite, suite_receipt, True)
+            worker.unlink()
+            rejected(native.snapshot, candidates, suite)
+            worker.write_bytes(malformed)
+            rejected(native.snapshot, candidates, suite)
+            worker.write_bytes(tool_image)
         worker.write_bytes(tool_image + b"changed")
-        rejected(lambda: native.observe(candidates, "lsp", receipt, True))
+        rejected(native.observe, candidates, "lsp", receipt, True)
         worker.unlink()
-        rejected(lambda: native.snapshot(candidates, "lsp"))
+        rejected(native.snapshot, candidates, "lsp")
         worker.write_bytes(coil_image)
-        rejected(lambda: native.snapshot(candidates, "lsp"))
+        rejected(native.snapshot, candidates, "lsp")
         worker.write_bytes(tool_image)
-        rejected(lambda: native.observe(candidates, "lsp", receipt, False))
-        rejected(lambda: native.observe(candidates, "pkg", receipt, True))
-        rejected(lambda: native.snapshot(work / "absent", "pkg"))
+        rejected(native.observe, candidates, "lsp", receipt, False)
+        rejected(native.observe, candidates, "pkg", receipt, True)
+        rejected(native.snapshot, work / "absent", "pkg")
         (candidates / "coil.exe").write_bytes(coil_image + b"changed")
-        rejected(lambda: native.observe(candidates, "lsp", receipt, True))
+        rejected(native.observe, candidates, "lsp", receipt, True)
         (candidates / "coil.exe").write_bytes(tool_image)
-        rejected(lambda: native.snapshot(candidates, "pkg"))
+        rejected(native.snapshot, candidates, "pkg")
         (candidates / "coil.exe").write_bytes(pe(["kernel32.dll", "ucrtbase.dll"]))
-        rejected(lambda: native.snapshot(candidates, "pkg"))
+        rejected(native.snapshot, candidates, "pkg")
         (candidates / "coil.exe").write_bytes(b"not a native image")
-        rejected(lambda: native.snapshot(candidates, "pkg"))
+        rejected(native.snapshot, candidates, "pkg")
         (candidates / "coil.exe").write_bytes(coil_image)
         receipt.write_text("not-json", encoding="utf-8")
-        rejected(lambda: native.observe(candidates, "lsp", receipt, True))
+        rejected(native.observe, candidates, "lsp", receipt, True)
         (candidates / "ouro-fmt.exe").unlink()
-        rejected(lambda: native.snapshot(candidates, "lsp"))
-        assert tuple(native.snapshot(candidates, "pkg")["images"]) == ("coil.exe", "ouro-pkg.exe")
+        rejected(native.snapshot, candidates, "lsp")
+        assert tuple(native.snapshot(candidates, "pkg")["images"]) == ("coil.exe", "ouro-pkg.exe", "ouro-native-build.exe")
     with patch.object(native.os, "name", "posix"):
-        rejected(lambda: native.snapshot(candidates, "pkg"))
+        rejected(native.snapshot, candidates, "pkg")
 
     repo = work / "launcher-repo"
     scripts = repo / "scripts"

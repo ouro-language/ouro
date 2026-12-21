@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import contextlib
-from copy import deepcopy
 import hashlib
 import io
 import os
@@ -105,8 +104,7 @@ class HistoricalCacheTest(unittest.TestCase):
         self.assertEqual(out.read_bytes(), b"existing output")
 
     def test_untrusted_candidate_cannot_hide_a_valid_same_name_within_the_lookup_budget(self):
-        bad = deepcopy(self.artifact)
-        bad["workflow_run"]["id"] = 20
+        bad = {**self.artifact, "workflow_run": {**self.origin, "id": 20}}
         result, calls = self.invoke("verify", [{"artifacts": [bad, bad, self.artifact]},
                                    {**self.run_data, "id": 20, "event": "pull_request"}, self.run_data])
         self.assertEqual(result, f"verified_sha256={self.digest}\n")

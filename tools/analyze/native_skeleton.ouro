@@ -62,35 +62,32 @@ def native_skeleton_line_separator : Nat := add 40 (pow_nat 2 13);
 
 def native_skeleton_paragraph_separator : Nat := S native_skeleton_line_separator;
 
-private def native_skeleton_source_problem_bytes (allow_cr : Bool)
-    (initial_fuel : Nat) (source_codes : List Nat) : Maybe NativeSkeletonProblem :=
-    (fix check (fuel : Nat) (bytes : List Nat) : Maybe NativeSkeletonProblem := match bytes with
-      | Nil => Nothing NativeSkeletonProblem
-      | Cons _ _ => match fuel with
-        | Z => Just NativeSkeletonProblem SkeletonInvalidUtf8
-        | S left => match source_take_scalar bytes with
-          | Nothing => Just NativeSkeletonProblem SkeletonInvalidUtf8
-          | Just decoded => let (MkPair scalar rest) := decoded in
-            let unsupported : Bool :=
-              if orb(elem Nat eq_nat scalar ([11, 12, 28, 29, 30, 133] : List Nat),
-                orb(eq_nat scalar native_skeleton_line_separator,
-                  eq_nat scalar native_skeleton_paragraph_separator)) then True
-              else if andb(eq_nat scalar 13, notb allow_cr) then
-                match rest with | Nil => True | Cons next _ => notb(eq_nat next 10) end
-              else False in
-            if unsupported then
-              -- Invalid UTF-8 takes precedence over unsupported line breaks.
-              if native_skeleton_utf8_bytes left rest then
-                Just NativeSkeletonProblem SkeletonUnsupportedLineBreak
-              else Just NativeSkeletonProblem SkeletonInvalidUtf8
-            else check left rest
-          end
-        end
-      end) initial_fuel source_codes;
-
 -- LF token lines cannot represent Python's other line separators.
+-- Defer line break errors until all UTF-8 has been checked.
 def native_skeleton_source_problem (allow_cr : Bool) (source : String) : Maybe NativeSkeletonProblem :=
-    native_skeleton_source_problem_bytes allow_cr (S (prim_string_length source)) (str_codes source);
+    let size : Nat := str_len source in
+    (fix check (fuel : Nat) (offset : Nat) (unsupported : Bool) : Maybe NativeSkeletonProblem :=
+      if eq_nat offset size then
+        if unsupported then Just NativeSkeletonProblem SkeletonUnsupportedLineBreak
+        else Nothing NativeSkeletonProblem
+      else match fuel with
+      | Z => Just NativeSkeletonProblem SkeletonInvalidUtf8
+      | S left => let byte : Nat := prim_string_byte_at source offset in
+          if byte < 128 then
+            let invalid_break : Bool :=
+              if eq_nat byte 13 then notb allow_cr &&
+                (eq_nat (S offset) size || notb (eq_nat (prim_string_byte_at source (S offset)) 10))
+              else 10 < byte && byte <= 30 && elem Nat eq_nat byte [11, 12, 28, 29, 30] in
+            check left (S offset) (orb unsupported invalid_break)
+          else let width : Nat := qt_utf8_len byte in
+            let next : Nat := add offset width in
+            if eq_nat width Z || size < next then Just NativeSkeletonProblem SkeletonInvalidUtf8
+            else match source_scalar_only (str_codes (str_slice source offset width)) with
+              | Nothing => Just NativeSkeletonProblem SkeletonInvalidUtf8
+              | Just scalar => check left next (unsupported || eq_nat scalar 133 ||
+                  eq_nat scalar native_skeleton_line_separator || eq_nat scalar native_skeleton_paragraph_separator)
+              end
+      end) size Z False;
 
 def native_skeleton_relative (rel : String) : Bool :=
     let length : Nat := prim_string_length rel in
@@ -362,10 +359,9 @@ private def native_skeleton_render_ordered (mode : NativeSkeletonMode)
         | Cons row rest => let (MkNativeSkeletonRow raw _) := row in
           let candidates : List NativeSkeletonRegion := unexpired line pending in
           -- If the first unexpired region starts after this line, so do all later regions.
-          let retained : Bool := native_skeleton_keep mode row ||
-            (match candidates with
+          let retained : Bool := (match candidates with
             | Nil => False | Cons region _ => native_skeleton_contains line region
-            end) in
+            end) || native_skeleton_keep mode row in
           let contents : String := if retained then raw
             else match str_ends raw "\r" with | True => "\r" | False => "" end in
           Cons String contents (render rest (S line) candidates)
@@ -383,14 +379,14 @@ def native_skeleton_project (mode : NativeSkeletonMode) (rel : String) (source :
       fun (problem : NativeSkeletonProblem) =>
         Left NativeSkeletonRefusal (Pair String (List NativeSkeletonRegion))
           (MkNativeSkeletonRefusal mode rel source problem) in
-    if native_skeleton_relative rel then let source_codes : List Nat := str_codes source in
-      match native_skeleton_source_problem_bytes False (S (prim_string_length source)) source_codes with
+    if native_skeleton_relative rel then
+      match native_skeleton_source_problem False source with
       | Just problem => refusal problem
       | Nothing => match st_lex_byte_offsets source "ouro" with
           | Left problem => refusal (SkeletonLexical problem)
           | Right lexed => let (MkPair tokens _) := lexed in
             match native_skeleton_rows (str_lines source)
-              (str_lines (str_of_codes (source_mask_literals source_codes))) with
+              (str_lines (str_of_codes (source_mask_literals (str_codes source)))) with
             | Nothing => refusal SkeletonRowMismatch
             | Just rows => if all NativeSkeletonRow native_skeleton_comment_prefix rows then
                 let declarations : List NativeSkeletonRegion :=

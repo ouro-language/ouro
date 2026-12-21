@@ -47,11 +47,10 @@ SMITH_PRODUCER_HASHES = ("compiler_key", "compiler_sha256", "compiler_receipt_sh
 def consumes(family: str, gate: str) -> bool:
     if family == "analyzer-drive":
         return gate in {"analyze-precision", "analyze-precision-affected", "fix", "memory-budget"}
-    if family == PRODUCTION_LINT:
+    if family == "lint" and gate in {"lint-fixtures", "lint-clippy", "lint-semantic-contracts", "fix"}:
+        return True
+    if family in ("lint", PRODUCTION_LINT):
         return bool(re.fullmatch(r"lint-production-[1-4]", gate))
-    if family == "lint":
-        return gate in {"lint-fixtures", "lint-clippy", "lint-semantic-contracts", "fix"} or bool(
-            re.fullmatch(r"lint-production-[1-4]", gate))
     if family == "smith":
         return gate in {"ouro-smith", "ouro-smith-nightly"}
     if family == "repo-gate":

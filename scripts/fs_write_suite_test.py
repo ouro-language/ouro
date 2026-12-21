@@ -2,6 +2,7 @@
 """Protocol regressions for the C writer observer; actual IO remains separate."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import tempfile
@@ -10,6 +11,18 @@ from unittest.mock import patch
 
 import fs_write_suite as observer
 from ourosmith.limits import RunBytesResult
+
+
+@contextmanager
+def writer_inputs(prefix):
+    with tempfile.TemporaryDirectory(prefix=prefix) as directory:
+        root = Path(directory).resolve()
+        source, compiler, output = root / "source.c", root / "cc", root / "output"
+        source.write_bytes(b"source")
+        compiler.write_bytes(b"compiler")
+        with patch.object(observer, "ROOT", root), patch.object(observer, "INPUTS", (source.name,)), \
+                patch.object(observer.shutil, "which", return_value=str(compiler)):
+            yield source, compiler, output
 
 
 class WriteProtocol(unittest.TestCase):
@@ -74,18 +87,19 @@ class WriteProtocol(unittest.TestCase):
                 observer.run_suite(Path("missing-configured-cc"), output)
             self.assertFalse(output.exists())
 
+    def _failed_report(self, output):
+        report = json.loads((output / "report.json").read_text(encoding="utf-8"))
+        self.assertIs(report["complete"], False)
+        return report
+
     def _failing_observation(self, mutation=None):
-        with tempfile.TemporaryDirectory(prefix="write-protocol-") as directory:
-            root = Path(directory).resolve()
-            source, compiler, output = root / "source.c", root / "cc", root / "output"
-            source.write_bytes(b"source")
-            compiler.write_bytes(b"compiler")
+        with writer_inputs("write-protocol-") as (source, compiler, output):
             calls = []
 
             def run(command, **options):
                 calls.append((command, options))
                 self.assertEqual(options["memory_mb"], 3072)
-                self.assertEqual(options["cwd"], root)
+                self.assertEqual(options["cwd"], source.parent)
                 self.assertGreater(options["timeout_s"], 0)
                 self.assertLessEqual(options["timeout_s"], 30)
                 if command[0] == str(compiler):
@@ -101,14 +115,10 @@ class WriteProtocol(unittest.TestCase):
                 result.argv = command
                 return result
 
-            with patch.object(observer, "ROOT", root), patch.object(observer, "INPUTS", (source.name,)), \
-                    patch.object(observer.shutil, "which", return_value=str(compiler)), \
-                    patch.object(observer, "run_limited_bytes", side_effect=run), patch("builtins.print"), \
+            with patch.object(observer, "run_limited_bytes", side_effect=run), patch("builtins.print"), \
                     self.assertRaises(ValueError):
                 observer.run_suite(compiler, output)
-            report = json.loads((output / "report.json").read_text(encoding="utf-8"))
-            self.assertIs(report["complete"], False)
-            return report, calls
+            return self._failed_report(output), calls
 
     def test_forced_header_is_confined_to_io_translation_unit(self):
         report, calls = self._failing_observation()
@@ -131,38 +141,23 @@ class WriteProtocol(unittest.TestCase):
                 self.assertEqual(report["checks"][0]["status"], "fail")
 
     def test_suite_deadline_refuses_before_any_child(self):
-        with tempfile.TemporaryDirectory(prefix="write-deadline-") as directory:
-            root = Path(directory).resolve()
-            source, compiler, output = root / "source.c", root / "cc", root / "output"
-            source.write_bytes(b"source")
-            compiler.write_bytes(b"compiler")
-            with patch.object(observer, "ROOT", root), patch.object(observer, "INPUTS", (source.name,)), \
-                    patch.object(observer.shutil, "which", return_value=str(compiler)), \
-                    patch.object(observer.time, "monotonic", side_effect=(0.0, 91.0)), \
+        with writer_inputs("write-deadline-") as (_source, compiler, output):
+            with patch.object(observer.time, "monotonic", side_effect=(0.0, 91.0)), \
                     patch.object(observer, "run_limited_bytes") as child, self.assertRaises(ValueError):
                 observer.run_suite(compiler, output)
             child.assert_not_called()
-            report = json.loads((output / "report.json").read_text(encoding="utf-8"))
-            self.assertIs(report["complete"], False)
+            report = self._failed_report(output)
             self.assertEqual(report["builds"], [])
             self.assertIn("exceeded 90s", report["error"])
 
     def test_compile_transport_failure_preserves_raw_observation(self):
-        with tempfile.TemporaryDirectory(prefix="write-build-") as directory:
-            root = Path(directory).resolve()
-            source, compiler, output = root / "source.c", root / "cc", root / "output"
-            source.write_bytes(b"source")
-            compiler.write_bytes(b"compiler")
+        def failed(command, **_options):
+            return RunBytesResult("memory", 0, b"\0partial\r\n", b"\xfffailed\r\n", 0.0, 0.0, command)
 
-            def failed(command, **_options):
-                return RunBytesResult("memory", 0, b"\0partial\r\n", b"\xfffailed\r\n", 0.0, 0.0, command)
-
-            with patch.object(observer, "ROOT", root), patch.object(observer, "INPUTS", (source.name,)), \
-                    patch.object(observer.shutil, "which", return_value=str(compiler)), \
-                    patch.object(observer, "run_limited_bytes", side_effect=failed), self.assertRaises(ValueError):
+        with writer_inputs("write-build-") as (_source, compiler, output):
+            with patch.object(observer, "run_limited_bytes", side_effect=failed), self.assertRaises(ValueError):
                 observer.run_suite(compiler, output)
-            report = json.loads((output / "report.json").read_text(encoding="utf-8"))
-            self.assertIs(report["complete"], False)
+            report = self._failed_report(output)
             row = report["builds"][0]
             self.assertEqual((row["status"], row["transport_status"], row["returncode"]), ("fail", "memory", 0))
             self.assertEqual(row["stdout_hex"], b"\0partial\r\n".hex())

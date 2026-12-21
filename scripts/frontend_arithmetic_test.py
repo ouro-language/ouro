@@ -582,6 +582,62 @@ class PreludeArithmeticControls(unittest.TestCase):
             self.assertEqual(output.read_bytes(), expected)
 
 
+def assert_root_homonym_emission(case: unittest.TestCase, export: str, gid: int, source: str) -> None:
+    for bridge in (False, True):
+        with case.subTest(historical_bridge=bridge), tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary).resolve()
+            graph, seed = lookup_controls.LookupCtorSourceControls().setup_repo(repo, capable=False)
+            root, module = "compiler/parse_a.ouro", "_pa"
+            units = ["std/types.ouro", root]
+            (repo / "std").mkdir(exist_ok=True)
+            (repo / units[0]).write_text(SOURCES[units[0]], encoding="utf-8")
+            (repo / root).write_text('import "../std/types.ouro";\n' + source, encoding="utf-8")
+            graph[root] = units
+            work = repo / "work"
+            work.mkdir()
+            raw = export_source(((export, gid),), module, arities={gid: 2})
+            raw = raw.replace("return arg;}", "return ouro_ctor(0,0,0);}", 1)
+            legacy = raw.replace(f"ouro_c{gid}=ouro_clos(ouro_f{gid}_,env)", f'ouro_c{gid}=ouro_fast("{export}")')
+            emission = [legacy if bridge else raw]
+            def emit_mock(_command, _bridge=bridge, _emission=emission, **kwargs):
+                if _bridge:
+                    case.assertNotIn("OURO_EMIT_SCOPED_ARITHMETIC", kwargs["env"])
+                else:
+                    case.assertEqual(kwargs["env"]["OURO_EMIT_SCOPED_ARITHMETIC"], "1")
+                    case.assertIn("OURO_EMIT_SCOPED_ARITHMETIC", kwargs["env"]["WSLENV"].split(":"))
+                kwargs["stdout"].write(_emission[0].encode())
+                return SimpleNamespace(returncode=0)
+            with ExitStack() as stack:
+                for name, value in (("ROOT", repo),
+                                    ("rel", lambda path, _repo=repo: path.relative_to(_repo).as_posix()),
+                                    ("collect_units_many", lambda _roots, _graph=graph, **_options: _graph),
+                                    ("collect_units", lambda selected, _graph=graph: _graph[selected]),
+                                    ("ouro1_cmd", lambda _seed: ["SOURCE-mocked-compiler"])):
+                    stack.enter_context(patch.object(regen, name, value))
+                stack.enter_context(patch.dict(os.environ, {"OURO_EMIT_SCOPED_ARITHMETIC": "inherited"}))
+                _graph, inputs, _signature = regen.all_frontend_inputs(seed, "16000", historical_bridge=bridge)
+                options = dict(ouro1=seed, fuel="16000", work=work, cache_enabled=True,
+                               tu_cache=repo / "cache", tag="pa", mod=module, root=root,
+                               file_name="pa.c", units=units, digests=inputs, historical_bridge=bridge)
+                calls = stack.enter_context(patch.object(regen.subprocess, "run", side_effect=emit_mock))
+                cold, warm = regen.emit_one(**options), regen.emit_one(**options)
+                case.assertEqual((cold.cache, warm.cache, calls.call_count), ("miss", "hit", 1))
+                installed = (work / "pa.c").read_text(encoding="utf-8")
+                if bridge:
+                    case.assertEqual(installed, legacy)
+                else:
+                    case.assertEqual(installed, raw)
+                    case.assertNotIn(f'ouro_fast("{export}")', installed)
+                    case.assertIn("return ouro_ctor(0,0,0);", installed)
+                    case.assertNotEqual(cold.key, regen.tu_key("pa", module, root, units, inputs,
+                                                              "16000", historical_bridge=True))
+                    emission[0] = legacy
+                    previous = (work / "pa.c").read_bytes()
+                    with case.assertRaises(RuntimeError):
+                        regen.emit_one(**{**options, "cache_enabled": False})
+                    case.assertEqual((work / "pa.c").read_bytes(), previous)
+
+
 class CanonicalNatSubControls(unittest.TestCase):
     def test_sub_binary_curry_and_exact_installed_readback(self):
         for module, qualified, offset in (("", True, 0), ("_pl", True, 37), ("_pa", False, 19)):
@@ -690,62 +746,9 @@ class CanonicalNatSubControls(unittest.TestCase):
                     units=only, canonical=only, sources=bodies)
 
     def test_current_and_historical_sub_root_homonym_emit_protocol(self):
-        for bridge in (False, True):
-            with self.subTest(historical_bridge=bridge), tempfile.TemporaryDirectory() as temporary:
-                repo = Path(temporary).resolve()
-                graph, seed = lookup_controls.LookupCtorSourceControls().setup_repo(repo, capable=False)
-                root, module = "compiler/parse_a.ouro", "_pa"
-                units = ["std/types.ouro", root]
-                (repo / "std").mkdir(exist_ok=True)
-                (repo / units[0]).write_text(SOURCES[units[0]], encoding="utf-8")
-                (repo / root).write_text('import "../std/types.ouro";\n'
-                    + "def sub : Nat -> Nat -> Nat := fun n m => Z;\n"
-                    + "private def main : Nat := sub 3 1;\n", encoding="utf-8")
-                graph[root] = units
-                work = repo / "work"
-                work.mkdir()
-                raw = export_source((("sub", 261),), module, arities={261: 2})
-                raw = raw.replace("return arg;}", "return ouro_ctor(0,0,0);}", 1)
-                legacy = raw.replace("ouro_c261=ouro_clos(ouro_f261_,env)",
-                                     'ouro_c261=ouro_fast("sub")')
-                emission = [legacy if bridge else raw]
-                def emit_mock(_command, _bridge=bridge, _emission=emission, **kwargs):
-                    if _bridge:
-                        self.assertNotIn("OURO_EMIT_SCOPED_ARITHMETIC", kwargs["env"])
-                    else:
-                        self.assertEqual(kwargs["env"]["OURO_EMIT_SCOPED_ARITHMETIC"], "1")
-                        self.assertIn("OURO_EMIT_SCOPED_ARITHMETIC", kwargs["env"]["WSLENV"].split(":"))
-                    kwargs["stdout"].write(_emission[0].encode())
-                    return SimpleNamespace(returncode=0)
-                with ExitStack() as stack:
-                    for name, value in (("ROOT", repo),
-                                        ("rel", lambda path, _repo=repo: path.relative_to(_repo).as_posix()),
-                                        ("collect_units_many", lambda _roots, _graph=graph, **_options: _graph),
-                                        ("collect_units", lambda selected, _graph=graph: _graph[selected]),
-                                        ("ouro1_cmd", lambda _seed: ["SOURCE-mocked-compiler"])):
-                        stack.enter_context(patch.object(regen, name, value))
-                    stack.enter_context(patch.dict(os.environ, {"OURO_EMIT_SCOPED_ARITHMETIC": "inherited"}))
-                    _graph, inputs, _signature = regen.all_frontend_inputs(seed, "16000", historical_bridge=bridge)
-                    options = dict(ouro1=seed, fuel="16000", work=work, cache_enabled=True,
-                                   tu_cache=repo / "cache", tag="pa", mod=module, root=root,
-                                   file_name="pa.c", units=units, digests=inputs, historical_bridge=bridge)
-                    calls = stack.enter_context(patch.object(regen.subprocess, "run", side_effect=emit_mock))
-                    cold, warm = regen.emit_one(**options), regen.emit_one(**options)
-                    self.assertEqual((cold.cache, warm.cache, calls.call_count), ("miss", "hit", 1))
-                    installed = (work / "pa.c").read_text(encoding="utf-8")
-                    if bridge:
-                        self.assertEqual(installed, legacy)
-                    else:
-                        self.assertEqual(installed, raw)
-                        self.assertNotIn('ouro_fast("sub")', installed)
-                        self.assertIn("return ouro_ctor(0,0,0);", installed)
-                        self.assertNotEqual(cold.key, regen.tu_key("pa", module, root, units, inputs,
-                                                                  "16000", historical_bridge=True))
-                        emission[0] = legacy
-                        previous = (work / "pa.c").read_bytes()
-                        with self.assertRaises(RuntimeError):
-                            regen.emit_one(**{**options, "cache_enabled": False})
-                        self.assertEqual((work / "pa.c").read_bytes(), previous)
+        assert_root_homonym_emission(self, "sub", 261,
+            "def sub : Nat -> Nat -> Nat := fun n m => Z;\n"
+            "private def main : Nat := sub 3 1;\n")
 
 
 class CanonicalNatCompareControls(unittest.TestCase):
@@ -1429,62 +1432,9 @@ class PreludeListAppendControls(unittest.TestCase):
                          arithmetic_source(qualified=False, fast=True))
 
     def test_current_and_historical_emit_protocol_and_root_homonym(self):
-        for bridge in (False, True):
-            with self.subTest(historical_bridge=bridge), tempfile.TemporaryDirectory() as temporary:
-                repo = Path(temporary).resolve()
-                graph, seed = lookup_controls.LookupCtorSourceControls().setup_repo(repo, capable=False)
-                root, module = "compiler/parse_a.ouro", "_pa"
-                units = ["std/types.ouro", root]
-                (repo / "std").mkdir(exist_ok=True)
-                (repo / units[0]).write_text(SOURCES[units[0]], encoding="utf-8")
-                (repo / root).write_text('import "../std/types.ouro";\n'
-                    + "def append (A : Type) (xs : List A) (ys : List A) : List A := Nil A;\n"
-                    + "private def main : List Nat := append Nat [1] [2];\n", encoding="utf-8")
-                graph[root] = units
-                work = repo / "work"
-                work.mkdir()
-                raw = export_source((("append", 191),), module, arities={191: 2})
-                raw = raw.replace("return arg;}", "return ouro_ctor(0,0,0);}", 1)
-                legacy = raw.replace("ouro_c191=ouro_clos(ouro_f191_,env)",
-                                     'ouro_c191=ouro_fast("append")')
-                emission = [legacy if bridge else raw]
-                def emit_mock(_command, _bridge=bridge, _emission=emission, **kwargs):
-                    if _bridge:
-                        self.assertNotIn("OURO_EMIT_SCOPED_ARITHMETIC", kwargs["env"])
-                    else:
-                        self.assertEqual(kwargs["env"]["OURO_EMIT_SCOPED_ARITHMETIC"], "1")
-                        self.assertIn("OURO_EMIT_SCOPED_ARITHMETIC", kwargs["env"]["WSLENV"].split(":"))
-                    kwargs["stdout"].write(_emission[0].encode())
-                    return SimpleNamespace(returncode=0)
-                with ExitStack() as stack:
-                    for name, value in (("ROOT", repo),
-                                        ("rel", lambda path, _repo=repo: path.relative_to(_repo).as_posix()),
-                                        ("collect_units_many", lambda _roots, _graph=graph, **_options: _graph),
-                                        ("collect_units", lambda selected, _graph=graph: _graph[selected]),
-                                        ("ouro1_cmd", lambda _seed: ["SOURCE-mocked-compiler"])):
-                        stack.enter_context(patch.object(regen, name, value))
-                    stack.enter_context(patch.dict(os.environ, {"OURO_EMIT_SCOPED_ARITHMETIC": "inherited"}))
-                    _graph, inputs, _signature = regen.all_frontend_inputs(seed, "16000", historical_bridge=bridge)
-                    options = dict(ouro1=seed, fuel="16000", work=work, cache_enabled=True,
-                                   tu_cache=repo / "cache", tag="pa", mod=module, root=root,
-                                   file_name="pa.c", units=units, digests=inputs, historical_bridge=bridge)
-                    calls = stack.enter_context(patch.object(regen.subprocess, "run", side_effect=emit_mock))
-                    cold, warm = regen.emit_one(**options), regen.emit_one(**options)
-                    self.assertEqual((cold.cache, warm.cache, calls.call_count), ("miss", "hit", 1))
-                    installed = (work / "pa.c").read_text(encoding="utf-8")
-                    if bridge:
-                        self.assertEqual(installed, legacy)
-                    else:
-                        self.assertEqual(installed, raw)
-                        self.assertNotIn('ouro_fast("append")', installed)
-                        self.assertIn("return ouro_ctor(0,0,0);", installed)
-                        self.assertNotEqual(cold.key, regen.tu_key("pa", module, root, units, inputs,
-                                                                  "16000", historical_bridge=True))
-                        emission[0] = legacy
-                        previous = (work / "pa.c").read_bytes()
-                        with self.assertRaises(RuntimeError):
-                            regen.emit_one(**{**options, "cache_enabled": False})
-                        self.assertEqual((work / "pa.c").read_bytes(), previous)
+        assert_root_homonym_emission(self, "append", 191,
+            "def append (A : Type) (xs : List A) (ys : List A) : List A := Nil A;\n"
+            "private def main : List Nat := append Nat [1] [2];\n")
 
     def test_append_source_body_arity_layout_and_import_mutations(self):
         changes = (

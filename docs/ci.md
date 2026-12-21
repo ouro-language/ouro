@@ -618,9 +618,9 @@ checks these files for each suite.
 | Suite | Required sibling images |
 | --- | --- |
 | LSP | `coil.exe`, `ouro-fmt.exe`, `ouro-lsp.exe`, `ouro-native-build.exe` |
-| Packages | `coil.exe`, `ouro-pkg.exe` |
-| User tests and compiler checking | `coil.exe`, `ouro-test.exe` |
-| Samples | `coil.exe`, `ouro-test.exe` |
+| Packages | `coil.exe`, `ouro-pkg.exe`, `ouro-native-build.exe` |
+| User tests and compiler checking | `coil.exe`, `ouro-test.exe`, `ouro-native-build.exe` |
+| Samples | `coil.exe`, `ouro-test.exe`, `ouro-native-build.exe` |
 
 Use fresh output directories. Each suite creates `native-candidates.json`
 exclusively and refuses to overwrite a previous snapshot.

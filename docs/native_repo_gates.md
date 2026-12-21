@@ -89,6 +89,12 @@ explicit `remove` rows for retired scripts. Each row records `kind`, `path`,
 `evidence`, and `migration_status` (`remove`, `migrate`, `thin-wrapper`, or
 `host-bound`).
 
+For a `migrate` row, read `native_replacement` with `parity_status` and
+`blocker`. A partial replacement can cover only one execution path.
+For example, [native Strict](../tools/strict/main.ouro) checks sources and
+writes reports. Its [Python launcher](../scripts/strict_quality_firewall.py)
+still runs the [structural gate](quality.md#repository-structural-gate).
+
 Inspect `ci-summary.json` for the overall result and `host-bound-report.json`
 for the gate result. The delegated repository profile `control-plane-native`
 checks [inventory consistency](../tools/repo_gate/parity_closure.ouro).

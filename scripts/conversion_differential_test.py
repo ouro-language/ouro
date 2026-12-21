@@ -19,40 +19,44 @@ SORT_ZERO = ("CSort", 0)
 SORT_ONE = ("CSort", 1)
 
 
-def query_records(fuel: int, left: tuple, right: tuple, outcome: str, fault: str | None) -> list[list]:
-    rows = [[trace.TRACE_KIND, 1, None]]
+class QueryNodes:
+    def __init__(self, rows: list[list]) -> None:
+        self.rows = rows
 
-    def node(tag: int, size: int, payload: list[int] | None) -> int:
-        ref = len(rows)
-        rows.append(["node", ref, tag, size, payload])
+    def constructor(self, tag: int, *fields: int) -> int:
+        ref = len(self.rows)
+        self.rows.append(["node", ref, tag, len(fields), list(fields)])
         return ref
 
-    def constructor(tag: int, *fields: int) -> int:
-        return node(tag, len(fields), list(fields))
+    def nat(self, value: int) -> int:
+        ref = len(self.rows)
+        self.rows.append(["node", ref, trace.NAT, value, None])
+        return ref
 
-    def nat(value: int) -> int:
-        return node(trace.NAT, value, None)
-
-    def core(term: tuple) -> int:
+    def core(self, term: tuple) -> int:
         name, *fields = term
-        refs = [core(field) if isinstance(field, tuple) else nat(field) for field in fields]
-        return constructor(CORE_TAGS[name], *refs)
+        refs = [self.core(field) if isinstance(field, tuple) else self.nat(field) for field in fields]
+        return self.constructor(CORE_TAGS[name], *refs)
 
+
+def query_records(fuel: int, left: tuple, right: tuple, outcome: str, fault: str | None) -> list[list]:
+    rows = [[trace.TRACE_KIND, 1, None]]
+    nodes = QueryNodes(rows)
     if outcome == "equal":
-        result = constructor(0, constructor(0))
+        result = nodes.constructor(0, nodes.constructor(0))
     elif outcome == "unequal":
-        result = constructor(0, constructor(1))
+        result = nodes.constructor(0, nodes.constructor(1))
     elif outcome == "exhausted":
-        result = constructor(1)
+        result = nodes.constructor(1)
     elif outcome == "malformed" and fault is not None:
-        result = constructor(2, constructor(trace.FAULTS.index(fault)))
+        result = nodes.constructor(2, nodes.constructor(trace.FAULTS.index(fault)))
     else:
         raise ValueError(f"invalid reference outcome {outcome}")
 
     # The empty entry list and the empty index both use tag zero.
-    empty = constructor(0)
-    environment = constructor(0, empty, empty)
-    fuel_ref, left_ref, right_ref = nat(fuel), core(left), core(right)
+    empty = nodes.constructor(0)
+    environment = nodes.constructor(0, empty, empty)
+    fuel_ref, left_ref, right_ref = nodes.nat(fuel), nodes.core(left), nodes.core(right)
     rows.extend([
         ["query", 1, None, fuel_ref, environment, left_ref, right_ref, result],
         ["complete", len(rows) - 1, 1],
@@ -60,22 +64,41 @@ def query_records(fuel: int, left: tuple, right: tuple, outcome: str, fault: str
     return rows
 
 
-class ConversionDifferentialTests(unittest.TestCase):
+class QueryFixture(unittest.TestCase):
     executable: Path
+    temp_prefix: str
+    trace_name: str
 
     def setUp(self) -> None:
-        temporary = TemporaryDirectory(prefix="ouro-conversion-differential-")
+        temporary = TemporaryDirectory(prefix=self.temp_prefix)
         self.addCleanup(temporary.cleanup)
-        self.path = Path(temporary.name) / "synthetic.jsonl"
+        self.path = Path(temporary.name) / self.trace_name
 
-    def check_query(self, fuel: int, left: tuple, right: tuple, outcome: str, *,
-                    fault: str | None = None, require_decision: bool = False) -> None:
-        self.path.write_bytes(jsonl(query_records(fuel, left, right, outcome, fault)))
+    def replay_coverage(self, rows: list[list]) -> dict:
+        self.path.write_bytes(jsonl(rows))
         stdout, stderr = StringIO(), StringIO()
         with redirect_stdout(stdout), redirect_stderr(stderr):
             code = replay.main(["--replay", str(self.executable), "--trace", str(self.path), "--timeout", "10"])
         self.assertEqual(code, 0, stderr.getvalue())
-        coverage = json.loads(stdout.getvalue())["traces"][0]["coverage"]
+        return json.loads(stdout.getvalue())["traces"][0]["coverage"]
+
+    @classmethod
+    def run_tests(cls, description: str | None) -> int:
+        parser = argparse.ArgumentParser(description=description)
+        parser.add_argument("--replay", type=Path, required=True, help="built offline replay executable")
+        options = parser.parse_args()
+        cls.executable = options.replay
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(cls)
+        return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
+
+
+class ConversionDifferentialTests(QueryFixture):
+    temp_prefix = "ouro-conversion-differential-"
+    trace_name = "synthetic.jsonl"
+
+    def check_query(self, fuel: int, left: tuple, right: tuple, outcome: str, *,
+                    fault: str | None = None, require_decision: bool = False) -> None:
+        coverage = self.replay_coverage(query_records(fuel, left, right, outcome, fault))
         permitted = [outcome] if outcome in ("equal", "unequal") else []
         if not require_decision:
             permitted.extend(("unsupported", "exhausted"))
@@ -132,12 +155,7 @@ class ConversionDifferentialTests(unittest.TestCase):
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--replay", type=Path, required=True, help="built offline replay executable")
-    options = parser.parse_args()
-    ConversionDifferentialTests.executable = options.replay
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(ConversionDifferentialTests)
-    return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
+    return ConversionDifferentialTests.run_tests(__doc__)
 
 
 if __name__ == "__main__":

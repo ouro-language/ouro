@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from copy import deepcopy
 from hashlib import sha256
 from io import StringIO
@@ -61,6 +61,31 @@ def synthetic_records() -> list[list]:
 
 def jsonl(rows: list[list]) -> bytes:
     return "".join(json.dumps(row) + "\n" for row in rows).encode("ascii")
+
+
+class SourceFixture(unittest.TestCase):
+    def setup_sources(self, prefix: str) -> ExitStack:
+        resources = ExitStack()
+        self.addCleanup(resources.close)
+        self.work = Path(resources.enter_context(TemporaryDirectory(prefix=prefix))).resolve()
+        self.repo = self.work / "repo"
+        self.root = "src/main.ouro"
+        self.imported = "lib/types.ouro"
+        self.sources = {
+            self.imported: b"-- Dependency with CRLF\r\n",
+            self.root: b'import r#"../lib\\types.ouro"#;\r\n-- Root with CRLF\r\n',
+        }
+        for name, data in self.sources.items():
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        (self.repo / "unused.ouro").write_bytes(b"-- Outside the import closure\n")
+        return resources
+
+    def assert_snapshot(self, cwd: Path, output: Path) -> None:
+        self.assertTrue(cwd.is_relative_to(output))
+        self.assertEqual({path.relative_to(cwd).as_posix(): path.read_bytes()
+                          for path in cwd.rglob("*") if path.is_file()}, self.sources)
 
 
 class TraceFixture(unittest.TestCase):

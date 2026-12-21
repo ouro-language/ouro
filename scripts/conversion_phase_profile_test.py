@@ -1,13 +1,12 @@
 
-from contextlib import ExitStack
 import json
 from pathlib import Path
-from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 import conversion_phase_profile as phase
 import conversion_trace_build as trace_build
+from conversion_trace_selftest import SourceFixture
 from repo_support import hash_json, sha256_bytes
 from scoped_host_exports_test import source as export_source
 
@@ -68,23 +67,10 @@ def receipt_hooks(kind):
     return hooks
 
 
-class ProfileTests(unittest.TestCase):
+class ProfileTests(SourceFixture):
     def setUp(self):
-        resources = ExitStack()
-        self.addCleanup(resources.close)
-        self.work = Path(resources.enter_context(TemporaryDirectory(prefix="ouro-conversion-phase-test-"))).resolve()
-        self.repo = self.work / "repo"
+        resources = self.setup_sources("ouro-conversion-phase-test-")
         self.out = self.work / "out"
-        self.root = "src/main.ouro"
-        self.sources = {
-            "lib/types.ouro": b"-- Dependency with CRLF\r\n",
-            self.root: b'import r#"../lib\\types.ouro"#;\r\n-- Root with CRLF\r\n',
-        }
-        for name, data in self.sources.items():
-            path = self.repo / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
-        (self.repo / "unused.ouro").write_bytes(b"-- Outside the import closure\n")
         self.baseline = self.work / "baseline"
         self.instrumented = self.work / "instrumented"
         self.baseline.write_bytes(b"baseline")
@@ -120,9 +106,7 @@ class ProfileTests(unittest.TestCase):
 
     def launch(self, argv, cwd, *, timeout_seconds, memory_mib, max_output_bytes, env, capture_bytes):
         self.assertEqual((timeout_seconds, memory_mib, max_output_bytes, capture_bytes), (3.5, 96, 2 * 1024**2, True))
-        self.assertTrue(cwd.is_relative_to(self.out))
-        self.assertEqual({path.relative_to(cwd).as_posix(): path.read_bytes()
-                          for path in cwd.rglob("*") if path.is_file()}, self.sources)
+        self.assert_snapshot(cwd, self.out)
         self.assertEqual(argv[0], str(self.baseline if env is None else self.instrumented))
         label = "baseline"
         stdout = b"" if self.exit_code else b"CHECK_OK\n"
