@@ -845,6 +845,7 @@ coil toolchain tools --source . --out _build/checked --with-tests
 .\_build\checked\ouro-suite-doc.exe --out _build/doc-checks
 .\_build\checked\ouro-suite-pkg.exe --out _build/package-checks
 .\_build\checked\ouro-suite-user.exe --out _build/user-checks
+.\_build\checked\ouro-suite-runtime-io.exe --out-partitioned _build/runtime-checks
 ```
 
 Run `coil toolchain api --check` from the repository root to verify
@@ -982,7 +983,9 @@ client streams. Only the sample and compiler suites accept `--shard`.
 | `fmt-native`, `replace-native` | Formatting and file replacement, including recovery |
 | `fix-native` | Checked edits, rejection cases, repeated edits and quality checks |
 | `pkg-native`, `lsp-native` | Offline packages and editor protocol sessions |
+| `runtime-io-native` | Run all four runtime IO programs, in order, with the 159 interoperability checks split across 54 processes |
 | `user-native`, `imports-native` | User tests and positive and negative import examples |
+| `analyze-contracts-native` | All 63 analyzer contracts with exact exit codes and a case report |
 | `analyze-inputs-native` | Seven file read checks and 50 analyzer input and command-line checks |
 | `retained-native` | 55 retained compiler laws and the process wall-time budget |
 | `repo-controls-native` | Seven repository fixture checks and seven manifest runner checks |

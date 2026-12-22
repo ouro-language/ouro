@@ -617,6 +617,10 @@ ordered source closures to emit Windows PE programs in parallel. The
 Windows runner rechecks the transferred files, then runs the CLI,
 repository, formatter, release and loopback tests. The loopback probes use
 only `127.0.0.1` and verify the application's Winsock imports separately.
+The same producer emits the small Nat and wide multiplication programs.
+Windows compares the exit status and exact output for all nine small Nat
+selectors, nine dynamic products up to 321 bits and malformed arguments.
+The product cases cover both operand orders and partially applied functions.
 This development route makes no claim about native stage equality.
 
 The [Windows tool workflow](../.github/workflows/ouro-native-tools.yml)
@@ -667,6 +671,13 @@ imports, language ergonomics, formatting, lint, syntax, samples and the
 strict release firewall. The acceptance job requires successful assembly
 through the selected producer. For a full or development run, the final
 job fails if assembly or acceptance failed or was skipped.
+The [runtime IO client](../tests/native_runtime_suite.ouro) checks four
+programs and all 255 lines against the independent seed-one expected
+outputs. The IO program starts its own image to exercise child processes
+with an empty search path. The Windows job runs the 159 interoperability
+checks in 54 consecutive groups using one compiled program. Each process
+has the standard runtime limits. The client checks every group's status,
+stdout and stderr before accepting the complete, ordered output.
 The sample job runs both shards concurrently with separate output paths.
 The [shard verifier](../tools/ci_gate/native_shard_summary.ouro) checks the
 61 sample results against their full inventory. The job also requires
@@ -692,6 +703,13 @@ The [analyzer input client](../tests/native_analyze_inputs.ouro) checks
 seven file read outcomes and runs both analyzers directly. It compares
 28 drive cases and 22 base cases, including invalid arguments, Unicode
 paths, overlapping scopes and selection of explicit inputs.
+
+The [analyzer contracts client](../tests/native_analyze_contracts.ouro)
+checks 52 golden outputs and 11 additional cases. Its 63 observations
+cover the `contracts` profile with all families selected. It writes
+`quality-shadow.json` with each case’s status, elapsed time and expected
+and observed exit codes. The Windows job requires the current commit,
+31 acceptances and 32 rejections. Core suites run separately.
 
 The `retained-native` profile launches the [retained compiler tests](../tests/compiler_retained_tests.ouro)
 and requires the 55 result lines in order, the final marker, exit zero

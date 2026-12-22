@@ -71,7 +71,7 @@ Layout, effects and alias analysis
 | §3, §8 phase measurement, cache reuse and indexing | The compiler indexes declaration positions. Conversion traces and resolver profiles measure selected phases. Reusing positivity certificates must preserve remaining fuel and rejection order. | [Source-check results](cold_conversion.md) cover particular workloads. Cross-root reuse needs separate evidence. |
 | §3 source refinement and lowering | [Source refinement](../../compiler/file_refine.ouro) infers the longest application prefix once when its head and arguments are atomic and the scope has no local definitions. [Match lowering](../../compiler/lower_support.ouro) collects the constructor family once to compute arities and reuses the result length for branch order. | An irregular family keeps first-match lookup by index. A failed refinement probe replays the shorter prefixes in order. The final Core check still runs on refined terms. |
 | §5.1 calls and inlining | Named scalar loop callbacks and continuations use direct calls. Win64 can inline a small integer leaf into a direct call site. Managed lowering can use checked U32 workers and bypass closures for selected saturated calls. [Win64 inlining](../../compiler/native/mir_inline.ouro) · [Managed lowering](../../compiler/native/managed_terms_common.ouro) | The Win64 pass substitutes a move or a single supported operation. Partial applications retain closures. |
-| §5.2 specialization | Checked word operations reuse the managed optional result path. Nat multiplication and recognized repeated-subtraction quotient and remainder use guarded machine operations. | Exact-body specializations. General specialization deferred. |
+| §5.2 specialization | Checked word operations reuse the managed optional result path. Nat multiplication and recognized repeated-subtraction quotient and remainder use guarded machine operations. Wide multiplication uses a [base-2^32 product](../../compiler/native/managed_nat_product.ouro). | Exact-body specializations. General specialization deferred. |
 | §5.3, §6 relevance and proof erasure | Checked `apply_erased` sites and [named erased parameters](../../tests/native_managed/source_checked_erased_function.ouro) preserve the logical type. Execution omits marked arguments after relevance and dependency checks. | Closed proof types and witnesses. Calls must supply the marked arguments. General higher-order erasure remains open. |
 | §5.4 compile-time evaluation | A `static def` must normalize to a closed constructor value or String bytes during compilation. The compiler checks the normalized value against its declared or inferred type. [Evaluator](../../compiler/static_eval.ouro) | A residual call or an exhausted evaluation budget rejects the definition. Ordinary definitions can use bounded scalar folding during lowering. |
 | §5.5 tails and loops | Scalar self-tail calls can become backedges with parallel argument assignment. Win64 tail calls also have a bounded ABI path. [Self-tail rewrite](../../compiler/native/mir_tail_loop.ouro) | The optional `--tailrec` check rejects any remaining call cycle reachable from the named function. |
@@ -246,6 +246,11 @@ _build/opt-validation/small-nat.exe native_divrem > _build/opt-validation/small-
 test "$status" -eq 42 || exit 1
 printf 'SMALL_NAT_OK native_divrem\n' > _build/opt-validation/small-nat.expected
 cmp _build/opt-validation/small-nat.expected _build/opt-validation/small-nat.stdout || exit 1
+sh scripts/ouro1.sh build tests/native_managed/nat_wide_multiply.ouro --out _build/opt-validation/product.exe || exit 1
+_build/opt-validation/product.exe > _build/opt-validation/product.stdout 2> _build/opt-validation/product.stderr || exit 1
+test ! -s _build/opt-validation/product.stderr || exit 1
+printf 'NATIVE_NAT_WIDE_MULTIPLY_OK cases=9\n' > _build/opt-validation/product.expected
+cmp _build/opt-validation/product.expected _build/opt-validation/product.stdout || exit 1
 status=0
 sh scripts/ouro1.sh check tests/native_managed/reject/source_immutable_view_constructor.ouro 60000 \
   > _build/opt-validation/immutable-view-reject.log 2>&1 || status=$?

@@ -814,10 +814,22 @@ body that matches its template, an exact checked addition dependency, and the
 registered Nat shape. Both operands and their product must fit `U64` for
 machine multiplication. For a right operand above one, the upper bound on
 the left is `U64_MAX / right`. Otherwise the product always fits if both
-operands fit. On overflow the native backend calls the captured original
-body, which recurses on its first argument. When only the right operand fits
-`U32`, the backend passes it first. Both operands have already been evaluated
-in source order. The checker still reduces the original term.
+operands fit. If an operand or the product exceeds this range, the backend
+emits a [limb product](../compiler/native/managed_nat_product.ouro) for the
+same checked body. Both operands have already been evaluated in source
+order. The checker still reduces the original term.
+
+The helper validates the two managed Nat counts before allocating and
+clearing a fresh result with room for their sum. Each count fits a payload
+of four-byte limbs, so the sum fits the target size type. The allocator
+checks the combined size including the header and alignment. For base
+`B = 2^32`, a digit product plus the previous digit and carry is at most
+`(B-1)^2 + 2(B-1) = 2^64-1`. The low digit goes to position `i+j` and the
+high digit becomes the next carry. For a right operand of length `m`, no
+earlier row touched position `i+m`. The last carry goes there. The helper
+trims high zeros before returning and never mutates an operand. Only the
+recognized body uses these loops. Altered multiplication or addition
+definitions still follow ordinary lowering.
 
 The native quotient and remainder specialization checks exact repeated-
 subtraction Core bodies, their subtraction and comparison dependencies, and

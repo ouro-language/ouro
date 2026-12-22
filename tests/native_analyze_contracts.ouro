@@ -1,0 +1,98 @@
+-- @entry main
+-- All 63 analyzer contracts, equivalent to --profile=contracts --family=all
+-- without --core. The public analyzer controls its own bounded workers.
+import "native_analyze_contracts_cases.ouro", "native_analyze_contracts_support.ouro",
+  "native_analyze_inputs_support.ouro", "../tools/native_release_cli.ouro",
+  "../tools/native_release_model.ouro", "../tools/native_sibling_model.ouro",
+  "../std/fs.ouro", "../std/executable.ouro", "../std/json.ouro",
+  "../std/json_types.ouro", "../std/pathx.ouro", "../std/listx.ouro", "../std/stringx.ouro";
+
+private def nac_images : IO String :=
+    let stop (message : String) : IO String := do nac_fail message; io_pure String "" in
+    match! executable_path_checked with
+    | Left cause => stop (executable_path_error_message cause)
+    | Right path => match native_sibling_path path "" with
+      | Nothing => stop "missing sibling directory"
+      | Just bin => match! native_release_images_snapshot bin
+            ["ouro-analyze.exe", "ouro-analyze-drive.exe", "ouro-analyze-base.exe"] with
+        | Left issue => stop issue
+        | Right body => io_pure String body
+        end
+      end
+    end;
+
+private def nac_environment (key : String) : IO Unit :=
+    match! prim_env_get key with
+    | Just _ => nac_fail (str_concat "refused environment override " key)
+    | Nothing => io_unit
+    end;
+
+private def nac_parent (base name : String) : IO String :=
+    let path := if str_null base then name else fs_child base name in
+    do match! fs_kind_checked path with
+       | Left issue => nac_fail (fs_error_message issue)
+       | Right kind => if let FsDirectory := kind then io_unit else nac_fail (str_concat "unsafe parent " path)
+       end;
+       io_pure String path
+
+private def nac_inventory (rows : List AnalyzeContract) : Bool :=
+    let names := nub String str_eq (map AnalyzeContract String nac_name rows) in
+    let count (f : AnalyzeContract -> Bool) := length AnalyzeContract (filter AnalyzeContract f rows) in
+    all Bool (fun (ok : Bool) => ok)
+      [ eq_nat (length AnalyzeContract rows) 63, eq_nat (length String names) 63
+      , eq_nat (count (fun (row : AnalyzeContract) => eq_nat (nac_code row) 0)) 31
+      , eq_nat (count (fun (row : AnalyzeContract) => eq_nat (nac_code row) 1)) 32
+      , eq_nat (count (fun (row : AnalyzeContract) => if let AnalyzeGolden _ _ _ _ := row then True else False)) 52 ];
+
+private def nac_shadow (out : String) (rows : List (Pair String Json)) : IO Unit :=
+    do let! revision := prim_env_get "GITHUB_SHA";
+       let sha := match revision with | Nothing => JNull | Just value => JStr value end in
+       let report := JObj [nac_field "kind" (JStr "ouro.quality-shadow.v1"),
+           nac_field "suite" (JStr "analyze-precision"), nac_field "profile" (JStr "contracts"),
+           nac_field "github_sha" sha, nac_field "status" (JStr "passed"),
+           nac_field "cases" (JObj (reverse_lin (Pair String Json) rows))] in
+       anip_write (fs_child out "quality-shadow.json") (str_concat (json_print report) "\n")
+
+private def nac_run (out : String) : IO Unit :=
+    let original := "tests/analyze/format_bad/crlf.ouro" in
+    let format := fs_child out "format_bad_crlf" in
+    let destination := fs_child format "crlf.ouro" in
+    let rejected := fs_child out "incomplete.ouro" in
+    let invalid := "def wrong : Type := A@Shared;\n" in
+    let api := "tests/analyze/api_surface.tsv" in
+    let receipt := fs_child out "images.sha256" in
+    let rows := nac_rows in
+    do nac_require (nac_inventory rows) "incomplete or duplicated analyzer inventory";
+       io_foreach String nac_environment ["OURO_ROOT", "OURO_TEST_CHECK", "OURO_TEST_BUILD", "OURO_PKG_CHECK",
+         "OURO_HOSTED_COMPILER_WRAPPER", "OURO_PR_ANALYZER_DRIVE", "OURO1_COMPILER", "OURO_ANALYZE_ALLOW_UNBOUNDED"];
+       let! parent := io_fold String String nac_parent "" (init String (path_split out));
+       nac_require (str_eq parent (path_dirname out)) "output directory parent mismatch";
+       anip_create out;
+       let! folder := prim_fs_realpath out;
+       let! before := nac_images;
+       anip_write receipt before;
+       let! baseline := anip_read api;
+       let! source := anip_read original;
+       let content := str_replace (if str_ends source "\n" then source else str_concat source "\n") "\n" "\r\n" in
+       do anip_create format;
+          anip_write destination content;
+          anip_write rejected invalid;
+          let! results := io_fold AnalyzeContract (List (Pair String Json)) (nac_observe out folder) [] rows;
+          anip_expect rejected invalid;
+          anip_expect destination content;
+          anip_expect original source;
+          anip_expect api baseline;
+          let! after := nac_images;
+          nac_require (prim_string_eq before after) "worker changed";
+          anip_expect receipt before;
+          nac_shadow out results;
+          println "NATIVE_ANALYZE_CONTRACTS: PASS rows=63"
+
+def main : IO Unit :=
+    do let! raw := prim_argv;
+       let args := tail String raw in
+       let out := path_from_host (nth String "" 1 args) in
+       if andb (eq_nat (length String args) 2)
+          (andb (str_eq (head String "" args) "--out")
+            (andb (str_starts out "_build/") (native_release_path_valid out))) then nac_run out
+       else do eprintln "usage: ouro-suite-analyze-contracts --out _build/NEW_DIR"; exit 2
