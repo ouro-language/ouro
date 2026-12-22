@@ -1,0 +1,102 @@
+-- Offline replay of release_admission.py candidate_evidence. Only a trusted
+-- observer can bind the GitHub event and obtain the latest run and its pages.
+-- A successful replay does not attest the origin or freshness of those bytes.
+import "native_release_admission_jobs.ouro", "native_release_model.ouro", "quality/json_report.ouro",
+  "../std/json.ouro", "../std/text.ouro", "../std/char.ouro", "../std/collections.ouro";
+
+def admission_observation_limit : Nat := pow_nat 2 22;
+
+def admission_revision (source : String) : Bool :=
+    if eq_nat (str_len source) 40 then andb (str_char_all is_hex source) (str_eq source (str_lower source))
+    else False;
+
+private def admission_repo : String := "eluvane/ouro";
+
+private def admission_workflow : String := ".github/workflows/ouro-pr.yml";
+
+private def admission_full (sha : String) (full : Json) : Either String Json :=
+    let field := MkPair String Json in
+    let digest := qr_str_or full "manifest_sha256" "" in
+    if notb (andb (str_eq (qr_str_or full "result" "") "success")
+        (str_eq (qr_str_or full "complete" "") "true")) then Left String Json "Full is incomplete"
+    else if notb (str_eq (qr_str_or full "tested_sha" "") sha) then
+      Left String Json "Full tested a different release candidate"
+    else if notb (native_release_digest_valid digest) then Left String Json "Full manifest digest is missing or invalid"
+    else Right String Json (JObj
+      [ field "profile" (JStr "full"), field "tested_sha" (JStr sha), field "manifest_sha256" (JStr digest) ]);
+
+private def admission_run_matches (run : Json) (sha : String) : Bool :=
+    let same_repo (key : String) := str_eq (qr_str_or (qr_obj run key) "full_name" "") admission_repo in
+    let path := qr_str_or run "path" "" in
+    all Bool (fun (item : Bool) => item)
+      [ notb (str_null (admission_id run "id")), notb (str_null (admission_id run "run_attempt"))
+      , str_eq (qr_str_or run "event" "") "push", str_eq (qr_str_or run "head_branch" "") "main"
+      , str_eq (qr_str_or run "head_sha" "") sha, same_repo "repository", same_repo "head_repository"
+      , elem String str_eq path [admission_workflow, str_concat admission_workflow "@main",
+          str_concat admission_workflow "@refs/heads/main"] ];
+
+-- The listing is the result of the filtered, per_page=1 push query.
+-- Never search older rows, even if a newer attempt has failed.
+private def admission_latest (sha : String) (listing pages : Json) : Either String Json :=
+    let runs := qr_arr listing "workflow_runs" in
+    let run := head Json JNull runs in
+    let field := MkPair String Json in
+    if orb (str_null (admission_id listing "total_count")) (neb_nat (length Json runs) 1) then
+      Left String Json "expected the latest push CI run"
+    else if notb (admission_run_matches run sha) then Left String Json "unrelated workflow run"
+    else if notb (admission_success run) then Left String Json "missing successful main push CI"
+    else match admission_job_inventory run pages with
+      | Left cause => Left String Json cause
+      | Right kernel =>
+          Right String Json (JObj
+            [ field "profile" (JStr "ci"), field "tested_sha" (JStr sha), field "workflow" (JStr admission_workflow)
+            , field "run_id" (JNum (admission_id run "id")), field "run_attempt" (JNum (admission_id run "run_attempt"))
+            , field "kernel_job_id" (JNum kernel) ])
+      end;
+
+private def admission_snapshot (sha : String) (env full doc : Json) : Either String Json :=
+    let empty (key : String) := str_null (qr_str_or full key "") in
+    if notb (all Bool (fun (ok : Bool) => ok)
+        [ str_eq (qr_str_or env "GITHUB_REPOSITORY" "") admission_repo
+        , str_eq (qr_str_or env "GITHUB_REF" "") "refs/heads/main"
+        , str_eq (qr_str_or env "GITHUB_SHA" "") sha ]) then
+      Left String Json "snapshot requires the triggering main commit in eluvane/ouro"
+    else if notb (andb (str_eq (qr_str_or full "result" "") "skipped")
+        (all String empty ["tested_sha", "manifest_sha256", "complete"])) then
+      Left String Json "unexpected Full result for snapshot"
+    else admission_latest sha (qr_get_or doc "workflow_listing" JNull) (qr_get_or doc "jobs_pages" JNull);
+
+private def admission_fields (obj : Json) (keys : List String) : Bool :=
+    let present (key : String) := if let JStr _ := qr_get_or obj key JNull then True else False in
+    andb (eq_nat (length (Pair String Json) (qr_pairs obj)) (length String keys)) (all String present keys);
+
+private def admission_candidate (sha : String) (doc : Json) : Either String Json :=
+    let env := qr_obj doc "env" in
+    let full := qr_obj doc "full" in
+    let event := qr_str_or env "GITHUB_EVENT_NAME" "" in
+    let snapshot := orb (str_eq event "schedule")
+      (andb (str_eq event "workflow_dispatch") (str_eq (qr_str_or env "RELEASE_SNAPSHOT" "") "true")) in
+    if notb (andb (admission_revision sha) (str_eq (qr_str_or doc "source_sha" "") sha)) then
+      Left String Json "invalid release candidate commit"
+    else if notb (all Bool (fun (ok : Bool) => ok)
+        [ str_eq (qr_str_or doc "kind" "") "ouro.release-candidate-observation.v1"
+        , eq_nat (length (Pair String Json) (qr_pairs doc)) (if snapshot then 6 else 4)
+        , admission_fields env ["GITHUB_EVENT_NAME", "RELEASE_SNAPSHOT", "GITHUB_REPOSITORY", "GITHUB_REF", "GITHUB_SHA"]
+        , admission_fields full ["result", "tested_sha", "manifest_sha256", "complete"] ]) then
+      Left String Json "invalid release candidate observation"
+    else if snapshot then admission_snapshot sha env full doc
+    else admission_full sha full;
+
+def native_release_admission_decide (source body : String) : Either String String :=
+    let limits := MkJsonCodecLimits admission_observation_limit 32 (pow_nat 2 18)
+        (pow_nat 2 20) 128 (pow_nat 2 12) (pow_nat 2 26) in
+    match parse_json_checked limits body with
+    | Left _ => Left String String "malformed or oversized observation JSON"
+    | Right doc => match admission_candidate source doc with
+      | Left reason => Left String String reason
+      | Right value => match json_print_checked limits value with
+        | Left _ => Left String String "invalid candidate result"
+        | Right bytes => Right String String (str_of_codes bytes)
+        end
+      end
+    end;

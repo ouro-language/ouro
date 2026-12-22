@@ -638,7 +638,7 @@ source collector. Each matrix job runs `coil toolchain tools` with an
 empty PATH and a fresh destination. The workflow retains snapshots and
 streams, checks refusal of unknown tools and occupied output directories,
 and exercises accepted and rejected formatting. The full run assembles
-the compiler and twenty-eight tools in a clean directory, compares the native
+the compiler and twenty-nine tools in a clean directory, compares the native
 manifest with independently computed SHA-256 digests and rejects a mutated
 manifest. The native clients run beside the verified tools. They exercise
 the public CLI, formatter, package manager, 23 framed LSP sessions,
@@ -764,6 +764,12 @@ the expected digest independently and exercises `coil toolchain release archives
 on the complete fixture and on copies with modified inventory, checksums
 and metadata. The placeholder binaries are data for the archive reader.
 They provide no evidence of a platform build or release.
+
+The [admission tests](../tests/native_release_admission_tests.ouro) and
+[Windows checks](../.github/scripts/native-admission.ps1) replay Full and
+snapshot observations through the native command. They exercise stale
+attempts, incomplete job listings and failed Kernel steps with local data.
+The external observer remains responsible for GitHub provenance and freshness.
 
 The [quality laws](../tests/native_quality_suite.ouro)
 run the five checked input, diagnostic and semantic programs.

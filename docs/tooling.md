@@ -1000,6 +1000,7 @@ client streams. Only the sample and compiler suites accept `--shard`.
 | `check-manifest-native` | 59 negative Anvil checker examples, with diagnostic codes and metadata |
 | `platform-native` | Windows rename and invalid path conversion |
 | `shed-laws-native` | Semantic report coverage, diagnostics and SARIF interchange |
+| `admission-native` | Full and snapshot candidate decisions, workflow identity and Kernel attempt |
 | `release-check-laws-native` | Source manifests, Git status, generated files and release reports |
 | `pack-native` | Build and verify control ZIP and TAR packages, including raw Zstandard frames |
 | `package-cli-native` | Archive CLI argument parsing and output markers |
@@ -1061,7 +1062,23 @@ version in a release manifest, writes the report and `SHA256SUMS`, then
 rechecks the files. Add `--expect-tag TAG` to require a matching tag and a
 clean checkout. This command neither creates a tag nor publishes anything.
 
-For an unsigned tool directory, place only the compiler and twenty-eight catalog executables
+To replay a captured candidate decision, obtain the source revision and
+SHA-256 of the observation from a trusted observer. Pass both independently
+of the file in the immutable input directory.
+
+```powershell
+coil toolchain admission verify-candidate --source-sha $revision --observation _build/candidate.json --sha256 $digest
+```
+
+The [admission checker](../tools/native_release_admission.ouro) reads
+`ouro.release-candidate-observation.v1` with `source_sha`, `env` and `full`.
+Snapshot decisions also use `workflow_listing` and `jobs_pages`. The
+[examples](../.github/scripts/native-admission.ps1) show both forms.
+The check retains the existing snapshot owner restriction to
+`eluvane/ouro`. It validates the supplied records offline and cannot certify
+their origin or freshness. It neither contacts GitHub nor publishes a release.
+
+For an unsigned tool directory, place only the compiler and twenty-nine catalog executables
 in `BIN`. Keep source, tool and parent directories immutable during checks.
 Write the checksum file outside `BIN`. Use a byte-preserving shell such as
 PowerShell 7.4 or newer for redirection.
