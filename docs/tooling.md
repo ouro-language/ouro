@@ -1099,12 +1099,14 @@ recounts findings. Each excluded source must match the
 generated input. Only the lexical corpus can declare an expected lexer
 error. The verifier checks the generated files against the stage0 hashes
 and rereads the manifests before accepting a complete, passing report.
-The inventory
+It checks each [lexical corpus source](../tools/structural/corpus.ouro)
+twice, including the declaration count or expected lexical error, and
+requires identical source bytes. Each file has a 1 MiB cap. The inventory
 digest covers path names. Keep `_build` writable and its parent stable.
 The verifier hashes a private temporary inventory file with Windows CNG,
 compares the locked bytes with the names from Git and removes the file.
 The caller must ensure that the files and report
-belong to the same revision. The check does not rerun source analysis.
+belong to the same revision. Full repository analysis runs separately.
 
 To prepare a source-only report, run the following command at the checkout
 root with an absolute path to Git and a new directory below `_build`.

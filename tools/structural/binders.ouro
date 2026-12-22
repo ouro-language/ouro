@@ -1,0 +1,183 @@
+-- Lexical binders for structural fingerprints. Ambiguous names, constructors
+-- and type ascriptions must keep their spellings for clone comparisons.
+import "lex.ouro", "../quality/order.ouro", "../../std/collections.ouro",
+  "../../std/stringx.ouro", "../../std/char.ouro";
+
+def st_ident (word : String) : Bool :=
+    match str_codes word with
+    | Nil => False
+    | Cons first rest => is_ident_start first && all Nat is_ident_cont rest
+    end;
+
+def st_control (word : String) : Bool :=
+    elem String str_eq word ["match", "with", "end", "fix", "if", "then", "else", "elif", "fi",
+      "case", "esac", "for", "while", "try", "except", "return", "raise",
+      "switch", "do", "done", "break", "continue", "catch", "finally"];
+
+def st_binder_name (word : String) : Bool :=
+    st_ident word && notb (st_control word || elem String str_eq word
+      ["let", "in", "fun", "rec", "def", "inductive", "record", "axiom", "import", "as",
+       "Type", "type", "and", "of", "static", "const", "unsigned", "signed", "struct", "void"]);
+
+private def st_link (a b : Nat) : Pair Nat Nat := MkPair Nat Nat a b;
+
+-- Emit both directions for balanced delimiters. In shell mode only brace
+-- regions and empty parameter lists are relevant. Case arms may contain
+-- unpaired closing parentheses, and parameter expansion opens with a dollar.
+-- Add one to keep long cursor chains in the packed arithmetic path.
+private def st_pair_scan (shell : Bool) (tokens : List String) : List (Pair Nat Nat) :=
+    (fix scan (words : List String) (index : Nat) (stack : List (Pair String Nat))
+        (links : List (Pair Nat Nat)) : List (Pair Nat Nat) :=
+      match words with
+      | Nil => if shell || nullb (Pair String Nat) stack then links else []
+      | Cons word rest =>
+        let next := index + 1 in
+        let close :=
+          if str_eq word "{" || (shell && str_eq word "${") then "}"
+          else if shell then "" else if str_eq word "(" then ")" else if str_eq word "[" then "]" else "" in
+        if notb (str_null close) then
+          scan rest next (Cons (Pair String Nat) (MkPair String Nat close index) stack) links
+        else if shell && str_eq word "(" && str_eq (head String "" rest) ")" then
+          scan rest next stack (Cons (Pair Nat Nat) (st_link next index) links)
+        else if str_eq word "}" || (notb shell && elem String str_eq word [")", "]"]) then
+          match stack with
+          | Nil => if shell then scan rest next stack links else []
+          | Cons top tail => let (MkPair expected start) := top in
+            if str_eq word expected then
+              let back := if shell then links else Cons (Pair Nat Nat) (st_link index start) links in
+              scan rest next tail (Cons (Pair Nat Nat) (st_link start index) back)
+            else []
+          end
+        else scan rest next stack links
+      end) tokens 0 [] [];
+
+def st_pairs_mode (shell : Bool) (values : List String) : List (Pair Nat Nat) :=
+    let le (a b : Pair Nat Nat) := leb_nat (fst Nat Nat a) (fst Nat Nat b) in
+    quality_sort (Pair Nat Nat) le (st_pair_scan shell values);
+
+def st_pairs : List String -> List (Pair Nat Nat) := st_pairs_mode False;
+
+def st_links_from (index : Nat) : List (Pair Nat Nat) -> List (Pair Nat Nat) :=
+    drop_while (Pair Nat Nat) (fun (item : Pair Nat Nat) => ltb_nat (fst Nat Nat item) index);
+
+def st_link_at (index : Nat) (links : List (Pair Nat Nat)) : Maybe Nat :=
+    if let Cons link _ := st_links_from index links then
+      if eq_nat (fst Nat Nat link) index then Just Nat (snd Nat Nat link) else Nothing Nat
+    else Nothing Nat;
+
+private def st_group_names (words : List String) : List String :=
+    let (MkPair names rest) := span String st_binder_name words in
+    if str_eq (head String "" rest) ":" then names else [];
+
+-- Each step consumes at least one token. A head group in expression
+-- position counts only if the whole telescope leads to a dependent arrow.
+private def st_telescope (arrow lambda : Bool) (at : Nat) (words : List String)
+    (links : List (Pair Nat Nat)) : List Nat :=
+    (fix walk (fuel : List String) (pos : Nat) (pending : List String)
+        (pairs : List (Pair Nat Nat)) (found : List Nat) : List Nat :=
+      match fuel with
+      | Nil => if arrow then [] else found
+      | Cons _ more => match pending with
+        | Nil => if arrow then [] else found
+        | Cons word rest =>
+          if elem String str_eq word ["(", "{"] then
+            match st_link_at pos pairs with
+            | Nothing => if arrow then [] else found
+            | Just last =>
+              let typed := str_eq word "(" && notb (nullb String (st_group_names rest)) in
+              if arrow && notb typed then [] else
+              walk more (last + 1) (drop String (last - pos) rest) (st_links_from (last + 1) pairs)
+                (if typed then Cons Nat pos found else found)
+            end
+          else if lambda && st_binder_name word then walk more (pos + 1) rest pairs found
+          else if arrow && notb (str_eq word "->") then [] else found
+        end
+      end) words at words links [];
+
+private def st_skip_modifier (words : List String) : Nat :=
+    if elem String str_eq (head String "" words) ["!", "rec"] then 1 else 0;
+
+private def st_parameter_offset (word previous : String) (rest : List String) : Maybe Nat :=
+    if str_eq word "fun" then Just Nat 1
+    else if str_eq word "(" && elem String str_eq previous
+        ["", "(", "[", ",", ";", ":", ":=", "->", "=>", "<-", "?", "!",
+         "if", "then", "else", "in", "match", "do", "handle"] then Just Nat 0
+    else if elem String str_eq word ["def", "inductive", "record", "effect", "let", "fix"] &&
+        notb (str_eq word "let" && str_eq previous "if") then
+      let skip := st_skip_modifier rest in
+      if st_binder_name (nth String "" skip rest) then
+        let extra := str_eq word "effect" && str_eq (nth String "" (S skip) rest) "where" in
+        Just Nat (skip + (if extra then 3 else 2))
+      else Nothing Nat
+    else Nothing Nat;
+
+private def st_typed_groups (tokens : List String) : List Nat :=
+    let pairs := st_pairs tokens in
+    if nullb (Pair Nat Nat) pairs then [] else
+    (fix go (words : List String) (pos : Nat) (previous : String) (links : List (Pair Nat Nat))
+        (found : List Nat) : List Nat := match words with
+      | Nil => found
+      | Cons word rest =>
+        let cursor := st_links_from pos links in
+        let marks := match st_parameter_offset word previous rest with
+          | Nothing => found
+          | Just offset => append Nat
+              (st_telescope (eq_nat offset 0) (str_eq word "fun") (pos + offset)
+                (drop String offset words) cursor) found
+          end in
+        go rest (pos + 1) word cursor marks
+      end) tokens 0 "" pairs [];
+
+private def st_c_type (word : String) : Bool :=
+    elem String str_eq word ["char", "int", "long", "short", "float", "double", "size_t", "ouro_v", "ouro_env"];
+
+private def st_c_bindings (tokens : List String) : List String :=
+    let modifier (word : String) := st_c_type word || elem String str_eq word ["*", "const", "unsigned", "signed"] in
+    (fix scan (words : List String) : List String := match words with
+      | Nil => []
+      | Cons word rest =>
+        let tail := scan rest in
+        if st_c_type word || str_ends word "_t" then
+          let after := drop_while String modifier rest in
+          let name := head String "" after in
+          if st_ident name && elem String str_eq (nth String "" 1 after) ["=", ";", ",", ")", "["] then
+            Cons String name tail else tail
+        else tail
+      end) tokens;
+
+private def st_pattern_names (words : List String) : List String :=
+    let field (word : String) := st_ident word && is_lower (str_head word) in
+    let part (word : String) := notb (elem String str_eq word ["=>", "|", ";", "end"]) in
+    filter String field (take_while String part (drop String 1 words));
+
+def st_binders (tokens : List String) (language : String) : List String :=
+    let ouro := st_lang_eq language "ouro" in
+    let typed := if ouro then st_typed_groups tokens else [] in
+    let locals := if st_is_c language then st_c_bindings tokens else [] in
+    let declarations := (fix scan (words : List String) (pos : Nat) (previous : String) : List String :=
+      match words with
+      | Nil => []
+      | Cons word rest =>
+        let tail := scan rest (pos + 1) word in
+        if ouro && str_eq word "let" && str_eq previous "if" then tail
+        else if elem String str_eq word ["let", "fix", "fun"] then
+          let name := nth String "" (st_skip_modifier rest) rest in
+          if st_binder_name name then Cons String name tail else tail
+        else if ouro && str_eq word "(" && elem Nat eq_nat pos typed then append String (st_group_names rest) tail
+        else if ouro && str_eq word "|" then append String (st_pattern_names rest) tail
+        else tail
+      end) tokens 0 "" in
+    filter String (fun (name : String) => notb (str_eq name "_")) (append String locals declarations);
+
+def st_normalize (tokens : List String) (name : String) (bound : List String) : List String :=
+    let rename (index : Nat) (word : String) := MkPair String String word
+      (str_concat "$local" (prim_string_of_nat index)) in
+    let mapping := if eq_nat (length String (nub String str_eq bound)) (length String bound) then
+      map_indexed String (Pair String String) rename bound else [] in
+    let replace (word : String) := match lookup String String str_eq word mapping with
+      | Just chosen => chosen | Nothing => if str_eq word name then "$self" else word end in
+    map String String replace tokens;
+
+def st_call_names (tokens bound : List String) : List String :=
+    filter String (fun (word : String) => st_binder_name word &&
+      notb (str_eq word "_" || elem String str_eq word bound)) tokens;

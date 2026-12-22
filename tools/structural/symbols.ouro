@@ -1,0 +1,145 @@
+-- Lexical evidence for structural checks. Bindings and references are
+-- computed before duplicate declarations receive their occurrence suffixes.
+import "binders.ouro", "lex.ouro", "symbols_comments.ouro", "symbols_regions.ouro",
+  "../quality/order.ouro", "../../std/assoc.ouro", "../../std/json.ouro",
+  "../../std/pathx.ouro", "../../std/collections.ouro", "../../std/stringx.ouro";
+
+record STSymbol : Type where
+    path : String;
+    name : String;
+    line : Nat;
+    last_line : Nat;
+    language : String;
+    kind : String;
+    tokens : List String;
+    normalized : List String;
+    refs : List String;
+    calls : List String;
+    public : Bool;
+    wrapper : String;
+    controls : List String;
+    classifications : List Json;
+    bindings : List String;
+    token_lines : List Nat;
+    module_private : Bool;
+end;
+
+def st_symbol_key (symbol : STSymbol) : String := str_cat3 (STSymbol_path symbol) "#" (STSymbol_name symbol);
+
+record STLexicalSymbols : Type where
+    symbols : List STSymbol;
+    tokens : List STTok;
+    comments : List (Pair Nat String);
+end;
+
+inductive STSymbolBody : Type :=
+  | STBodyOf : List String -> List String -> String -> STSymbolBody;
+
+private def st_without_terminator (words : List String) : List String :=
+    if str_eq (last String "" words) ";" then init String words else words;
+
+private def st_ouro_body (words : List String) : STSymbolBody :=
+    let (MkPair header rest) := span String (fun (word : String) => notb (str_eq word ":=")) words in
+    match rest with
+    | Nil => STBodyOf words words ""
+    | Cons _ rhs =>
+      let body := st_without_terminator rhs in
+      let args := st_binders header "ouro" in
+      let name := head String "" body in
+      let forwarded := st_ident name && list_eq String str_eq (tail String body) args &&
+        (notb (nullb String args) || elem String str_eq "->" header) in
+      STBodyOf (drop String 2 words) body (if forwarded then name else "")
+    end;
+
+private def st_shell_body (words : List String) : STSymbolBody :=
+    let region := drop_while String (fun (word : String) => notb (str_eq word "{")) words in
+    let command := st_without_terminator (init String (tail String region)) in
+    let body := if str_eq (head String "" command) "exec" then tail String command else command in
+    let name := head String "" body in
+    let forwarded := st_ident name && list_eq String str_eq (tail String body) ["\"$@\""] in
+    STBodyOf words body (if forwarded then name else "");
+
+private def st_c_calls (name : String) : List String -> List String :=
+    fix scan (words : List String) : List String := match words with
+    | Nil => []
+    | Cons word rest =>
+      if str_eq (head String "" rest) "(" && st_binder_name word &&
+          notb (str_eq word name || str_eq word "sizeof") then Cons String word (scan rest)
+      else scan rest
+    end;
+
+private def st_exposed (path language kind name : String) (hidden : Bool) (words : List String) : Bool :=
+    if st_is_c language then
+      notb (elem String str_eq "static" (take_while String (fun (word : String) => notb (str_eq word "{")) words))
+    else st_is_ml language || (notb hidden &&
+      (str_starts path "std/" || str_eq name "main" || elem String str_eq kind ["axiom", "effect"]));
+
+private def st_extract_symbol (path language : String) (notes : STSymbolNotes)
+    (region : STRegion) : Either String STSymbol :=
+    let (STRegionOf name kind hidden raw) := region in
+    let lines := map STTok Nat st_tok_line raw in
+    let start := head Nat 0 lines in
+    match st_classifications notes start with
+    | Left reason => Left String STSymbol reason
+    | Right marks =>
+      let words := map STTok String st_tok_value raw in
+      let bindings := st_binders words language in
+      let (STBodyOf tokens body wrapper) :=
+        if st_lang_eq language "ouro" then st_ouro_body words
+        else if st_is_sh language && str_eq kind "def" then st_shell_body words else STBodyOf words words "" in
+      let free (word : String) := st_ident word &&
+        notb (str_eq word name || elem String str_eq word bindings) in
+      let refs := dedup_adjacent String str_eq (quality_sort String prim_string_le (filter String free tokens)) in
+      let calls := if st_is_c language then st_c_calls name body else st_call_names body bindings in
+      let public := st_exposed path language kind name hidden tokens || st_has_export notes name start in
+      Right String STSymbol (MkSTSymbol path name start (last Nat 0 lines) language kind tokens
+        (st_normalize tokens name bindings) refs calls public wrapper (filter String st_control body)
+        marks bindings lines hidden)
+    end;
+
+private def st_repeated (symbols : List STSymbol) : List String :=
+    let sorted := quality_sort String prim_string_le (map STSymbol String STSymbol_name symbols) in
+    (fix scan (pending : List String) (prior : String) (seen : Bool) : List String := match pending with
+      | Nil => []
+      | Cons name rest => if str_eq name prior then
+          let more := scan rest name True in if seen then more else Cons String name more
+        else scan rest name False
+      end) sorted "" False;
+
+def st_public_symbol (symbol : STSymbol) : STSymbol := { symbol with public := True };
+
+private def st_numbered (symbol : STSymbol) (ordinal : Nat) : STSymbol :=
+    { symbol with name := str_cat3 (STSymbol_name symbol) "@" (prim_string_of_nat ordinal), public := True };
+
+private def st_number_symbols (symbols : List STSymbol) : List STSymbol :=
+    let duplicates := st_repeated symbols in
+    if nullb String duplicates then symbols else
+    let step (counts : List (Pair String Nat)) (symbol : STSymbol) :=
+      let name := STSymbol_name symbol in
+      let emit := MkPair (List (Pair String Nat)) STSymbol in
+      if elem String str_eq name duplicates then
+        let ordinal := S (fromMaybe Nat 0 (lookup String Nat str_eq name counts)) in
+        let updated := st_numbered symbol ordinal in
+        emit (assoc_insert String Nat str_eq name ordinal counts) updated
+      else emit counts symbol in
+    snd (List (Pair String Nat)) (List STSymbol)
+      (list_map_accum STSymbol (List (Pair String Nat)) STSymbol step [] symbols);
+
+def st_lexical_symbols (path source : String) : Either String STLexicalSymbols :=
+    let language := str_drop (path_ext path) 1 in
+    let failed := Left String STLexicalSymbols in
+    match st_lex_byte_offsets source language with
+    | Left cause => failed (st_lex_error_message cause)
+    | Right lexed =>
+      let (MkPair tokens comments) := lexed in
+      match st_declaration_regions source language tokens with
+      | Left cause => failed cause
+      | Right regions =>
+        let extract := st_extract_symbol path language (st_symbol_notes comments) in
+        match list_traverse_result String STRegion STSymbol extract regions with
+        | Left cause => failed cause
+        | Right symbols => Right String STLexicalSymbols (MkSTLexicalSymbols (st_number_symbols symbols)
+            (st_scalar_tokens source tokens) comments)
+        end
+      end
+    end;

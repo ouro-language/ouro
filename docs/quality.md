@@ -267,8 +267,15 @@ until their precision and consolidation contract justify promotion.
 `tools/structural/lex.ouro` has a native stdin JSON driver
 (`tools/structural/lex_driver.ouro`) compared with
 `structural_quality_legacy.lex` by `python3 scripts/structural_lex_parity.py`
-on `quality/fixtures/structural_lex/`. Python still owns symbols, findings,
-and reports. The driver does not replace `structural_quality.py`.
+on `quality/fixtures/structural_lex/`. The
+[native extractor](../tools/structural/symbols.ouro) recognizes declarations
+in Ouro, C, shell and ML sources. It records binders, normalized tokens,
+references, calls, source spans and classifications. The
+[reference pass](../tools/structural/references.ouro) also recognizes encoded
+names, literal references and top-level dispatch tables. The Windows
+[report verifier](../tools/structural/report_check.ouro) checks declaration
+counts and rejection of negative files in that corpus. Python still drives
+repository analysis, Python AST checks, findings and report generation.
 Token positions use Unicode character indices, matching the Python oracle.
 Native region scanners keep byte offsets internally and convert the ordered
 token stream once, including here-document bodies.

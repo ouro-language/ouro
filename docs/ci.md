@@ -796,8 +796,9 @@ the rule inventory, source coverage, classifications and counts. It
 derives fixture ownership from the analyzer, quality, semantic and lexical
 manifests. Generated boundaries require matching stage0 hashes. Development
 builds generate the full report on Linux and recheck it against Git on
-Windows. Structural source analysis and the existing blocking suite still
-run through the hosted implementation.
+Windows. The Windows verifier replays the lexical fixtures with the
+[native extractor](../tools/structural/symbols.ouro). The full repository
+scan and the existing blocking suite still run through the hosted implementation.
 
 The [quality laws](../tests/native_quality_suite.ouro)
 run the five checked input, diagnostic and semantic programs.

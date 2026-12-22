@@ -1,6 +1,7 @@
 -- Read a complete report from a trusted checkout. Recheck the ordered Git
 -- inventory, including non-source files, and preserve the original bytes.
-import "report.ouro", "boundaries.ouro", "boundary_inputs.ouro", "../native_release_digest.ouro", "../native_release_io.ouro", "../../std/fs.ouro",
+import "report.ouro", "boundaries.ouro", "boundary_inputs.ouro", "corpus.ouro",
+   "../native_release_digest.ouro", "../native_release_io.ouro", "../../std/fs.ouro",
   "../native_release_sources.ouro", "../native_release_package_cli.ouro",
   "../native_windows_paths.ouro", "../../std/args.ouro", "../../std/json.ouro",
   "../../std/collections.ouro", "../../std/io.ouro";
@@ -8,12 +9,15 @@ import "report.ouro", "boundaries.ouro", "boundary_inputs.ouro", "../native_rele
 def structural_report_limit : Nat := pow_nat 2 23;
 
 def structural_report_parse (paths : List String) (bounds : List STBoundary)
-    (digest bytes : String) : Either String Unit :=
+    (digest bytes : String) : Either String Json :=
     let limits := MkJsonCodecLimits structural_report_limit 48 (pow_nat 2 19)
         (pow_nat 2 20) 128 (pow_nat 2 12) (pow_nat 2 27) in
     match parse_json_checked limits bytes with
-    | Left _ => Left String Unit "malformed or oversized structural JSON"
-    | Right doc => structural_report_check paths bounds digest doc
+    | Left _ => Left String Json "malformed or oversized structural JSON"
+    | Right doc => match structural_report_check paths bounds digest doc with
+      | Left cause => Left String Json cause
+      | Right _ => Right String Json doc
+      end
     end;
 
 -- Bind the canonical name list to the existing closed-file CNG operation.
@@ -35,7 +39,20 @@ private def sr_digest (names : List String) : IO (Either String String) :=
 
 private def sr_fail (message : String) : IO Unit := do eprintln (str_concat "NATIVE_STRUCTURAL_FAIL " message); exit 1
 
-private def sr_recheck (root git path bytes : String) (paths inputs : List String) : IO Unit :=
+private def sr_confirm (path bytes : String) (rows : List Json) (before : List String) : IO Unit :=
+    match! st_corpus_snapshot st_fixture_limit rows with
+    | Left reason => sr_fail reason
+    | Right after =>
+        if notb (list_eq String prim_string_eq before after) then sr_fail "lexical corpus changed" else
+        match! native_release_archive_read path structural_report_limit with
+        | Left reason => sr_fail reason
+        | Right observed => if prim_string_eq observed bytes then println "NATIVE_STRUCTURAL_REPORT_OK"
+            else sr_fail "structural report changed"
+        end
+    end;
+
+private def sr_recheck (root git path bytes : String) (paths inputs : List String)
+    (rows : List Json) (before : List String) : IO Unit :=
     match! native_checkout_names_checked root git with
     | Left reason => sr_fail reason
     | Right current =>
@@ -44,11 +61,7 @@ private def sr_recheck (root git path bytes : String) (paths inputs : List Strin
         | Left reason => sr_fail reason
         | Right files =>
             if notb (list_eq String prim_string_eq inputs files) then sr_fail "structural manifests changed" else
-            match! native_release_archive_read path structural_report_limit with
-            | Left reason => sr_fail reason
-            | Right observed => if prim_string_eq observed bytes then println "NATIVE_STRUCTURAL_REPORT_OK"
-                else sr_fail "structural report changed"
-            end
+            sr_confirm path bytes rows before
         end
     end;
 
@@ -61,7 +74,12 @@ private def sr_verify (root git path bytes : String) (paths : List String) : IO 
         | Left reason => sr_fail reason
         | Right digest => match structural_report_parse paths bounds digest bytes with
           | Left reason => sr_fail reason
-          | Right _ => sr_recheck root git path bytes paths inputs
+          | Right doc =>
+            let rows := st_corpus_files st_lex_manifest doc in
+            match! st_corpus_snapshot st_fixture_limit rows with
+            | Left cause => sr_fail cause
+            | Right first => sr_recheck root git path bytes paths inputs rows first
+            end
           end
         end
       end

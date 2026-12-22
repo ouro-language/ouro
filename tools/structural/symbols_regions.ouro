@@ -1,0 +1,95 @@
+-- Partition token streams into declarations, preserving original line
+-- numbers. OCaml detects column zero before byte offsets become scalars.
+import "binders.ouro", "lex.ouro", "../../std/collections.ouro", "../../std/string.ouro";
+
+inductive STRegion : Type :=
+  | STRegionOf : String -> String -> Bool -> List STTok -> STRegion;
+
+private def st_declaration_start (ouro : Bool) (source : String) (token : STTok) : Bool :=
+    let word := st_tok_value token in
+    if ouro then elem String str_eq word ["def", "axiom", "inductive", "record", "effect", "import"]
+    else elem String str_eq word ["let", "and", "type", "module", "val"] &&
+      (match st_tok_start token with | Z => True | S prev => eq_nat (prim_string_byte_at source prev) 10 end);
+
+private def st_finish_decl (ouro hidden : Bool) (rev : List STTok) (found : List STRegion) : List STRegion :=
+    let tokens := reverse_lin STTok rev in
+    match tokens with
+    | Nil => found
+    | Cons first rest =>
+      let word := st_tok_value first in
+      let kind := if ouro then word else if elem String str_eq word ["let", "and"] then "def" else "type" in
+      let named := if notb ouro && str_eq (st_tok_value (head STTok first rest)) "rec" then tail STTok rest else rest in
+      if let Cons name _ := named then
+        let text := st_tok_value name in
+        if str_eq word "import" || (notb ouro && notb (st_ident text)) then found
+        else Cons STRegion (STRegionOf text kind hidden tokens) found
+      else found
+    end;
+
+private def st_declarations (ouro : Bool) (source : String) (tokens : List STTok) : List STRegion :=
+    let result := (fix scan (pending : List STTok) (before previous : String) (hidden active : Bool)
+        (rev : List STTok) (found : List STRegion) : List STRegion := match pending with
+      | Nil => st_finish_decl ouro hidden rev found
+      | Cons token rest =>
+        let value := st_tok_value token in
+        if st_declaration_start ouro source token then
+          let restricted := ouro && (str_eq previous "private" ||
+            (str_eq before "private" && str_eq previous "static")) in
+          scan rest previous value restricted True [token] (st_finish_decl ouro hidden rev found)
+        else scan rest previous value hidden active (if active then Cons STTok token rev else rev) found
+      end) tokens "" "" False False [] [] in
+    reverse_lin STRegion result;
+
+-- Look ahead only from a potential name. Region links advance with the
+-- token cursor so later declarations never rescan earlier bodies.
+private def st_function_end (shell : Bool) (index : Nat) (rest : List STTok)
+    (links : List (Pair Nat Nat)) : Maybe Nat :=
+    if let Cons first after := rest then
+      if notb (str_eq (st_tok_value first) "(") then Nothing Nat else
+      let close := if shell then
+          (if str_eq (st_tok_value (head STTok first after)) ")" then Just Nat (index + 2) else Nothing Nat)
+        else st_link_at (index + 1) links in
+      match close with
+      | Nothing => Nothing Nat
+      | Just pos =>
+        if str_eq (st_tok_value (nth STTok first (pos - index) rest)) "{" then st_link_at (pos + 1) links
+        else Nothing Nat
+      end
+    else Nothing Nat;
+
+private def st_functions (shell : Bool) (tokens : List STTok) (pairs : List (Pair Nat Nat)) : List STRegion :=
+    let later : List STRegion := if shell && notb (nullb STTok tokens) then
+      [STRegionOf "<module>" "script" False tokens] else [] in
+    let rev : List STRegion := (fix scan (pending : List STTok) (index limit line : Nat) (prefix : List STTok)
+        (links : List (Pair Nat Nat)) (found : List STRegion) : List STRegion := match pending with
+      | Nil => found
+      | Cons token rest =>
+        let cursor := st_links_from index links in
+        let previous : List STTok := if eq_nat (st_tok_line token) line then prefix else [] in
+        let word := st_tok_value token in
+        let next : List STTok := if elem String str_eq word [";", "}", "{"] then [] else Cons STTok token previous in
+        let finish := if leb_nat limit index && st_binder_name word then
+          st_function_end shell index rest cursor else Nothing Nat in
+        match finish with
+        | Nothing => scan rest (index + 1) limit (st_tok_line token) next cursor found
+        | Just stop =>
+          let region := rev_append STTok previous (take STTok (S (stop - index)) pending) in
+          scan rest (index + 1) (stop + 1) (st_tok_line token) [] cursor
+            (Cons STRegion (STRegionOf word "def" False region) found)
+        end
+      end) tokens 0 0 0 [] pairs [] in
+    rev_append STRegion rev later;
+
+def st_declaration_regions (source language : String) (tokens : List STTok) : Either String (List STRegion) :=
+    let ok := Right String (List STRegion) in
+    let ouro := st_lang_eq language "ouro" in
+    if ouro || st_is_ml language then ok (st_declarations ouro source tokens)
+    else if st_is_c language || st_is_sh language then
+      let values := map STTok String st_tok_value tokens in
+      let shell := st_is_sh language in
+      let links := if shell then st_pairs_mode True values else st_pairs values in
+      if notb shell && nullb (Pair Nat Nat) links &&
+          any String (fun (word : String) => elem String str_eq word ["(", "{", "["]) values then
+        Left String (List STRegion) "unbalanced C delimiter regions"
+      else ok (st_functions shell tokens links)
+    else ok [];

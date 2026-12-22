@@ -1,0 +1,133 @@
+-- Dynamic roots that are invisible to a name-only declaration pass.
+-- A literal can expose a public entry. Only actual runtime lookup sites
+-- can promote the corresponding private runtime definitions.
+import "../../std/data.ouro", "symbols.ouro", "symbols_comments.ouro", "binders.ouro", "lex.ouro",
+  "../quality/order.ouro", "../../std/char.ouro", "../../std/collections.ouro",
+  "../../std/stringx.ouro", "../../std/pathx.ouro", "../../std/json.ouro";
+
+private def st_names (values : List String) : List String :=
+    dedup_adjacent String prim_string_eq (quality_sort String prim_string_le values);
+
+private def st_join_name (rev : List Nat) : Maybe String :=
+    let word := str_of_codes (reverse_lin Nat rev) in
+    if st_ident word then Just String word else Nothing String;
+
+-- Unknown escapes leave a backslash in the spelling, which cannot occur
+-- in an identifier. Reject only this candidate and keep scanning tokens.
+private def st_bytes_name (literal : String) : Maybe String :=
+    let size := str_len literal in
+    let end_pos := size - 1 in
+    (fix scan (fuel pos : Nat) (rev : List Nat) : Maybe String :=
+      match fuel with
+      | Z => Nothing String
+      | S more => if notb (ltb_nat pos end_pos) then st_join_name rev else
+        let byte := prim_string_byte_at literal pos in
+        if notb (eq_nat byte 92) then scan more (S pos) (Cons Nat byte rev)
+        else if notb (ltb_nat (pos + 3) end_pos) then Nothing String else
+        let hi := prim_string_byte_at literal (pos + 2) in
+        let lo := prim_string_byte_at literal (pos + 3) in
+        if eq_nat (prim_string_byte_at literal (S pos)) 120 && is_hex hi && is_hex lo then
+          scan more (pos + 4) (Cons Nat (add (mul 16 (digit_val hi)) (digit_val lo)) rev)
+        else Nothing String
+      end) size 2 [];
+
+private def st_codes_name : List String -> List Nat -> Maybe String :=
+  fix scan (items : List String) (rev : List Nat) : Maybe String :=
+    match items with
+    | Nil => Nothing String
+    | Cons digits rest => if notb (str_is_digits digits) then Nothing String else
+      if let Just code := str_parse_nat digits then
+        if ltb_nat 127 code then Nothing String else
+        if let Cons delimiter tail := rest then
+          let more := Cons Nat code rev in
+          if str_eq delimiter "]" then st_join_name more
+          else if str_eq delimiter "," then scan tail more else Nothing String
+        else Nothing String
+      else Nothing String
+    end;
+
+def st_encoded_names (words : List String) : List String :=
+    (fix scan (items rev : List String) : List String := match items with
+      | Nil => st_names rev
+      | Cons word rest =>
+        let name := if str_eq word "[" then st_codes_name rest []
+          else if str_starts word "b\"" && str_ends word "\"" then st_bytes_name word else Nothing String in
+        if let Just key := name then scan rest (Cons String key rev) else scan rest rev
+      end) words [];
+
+-- Exclude declaration bodies from the search for references in top-level
+-- glue. The maximum endpoint covers nested and overlapping declaration spans.
+def st_top_level_names (symbols : List STSymbol) (tokens : List STTok) : List String :=
+    let names := map STSymbol String STSymbol_name symbols in
+    let le (a b : STSymbol) := leb_nat (STSymbol_line a) (STSymbol_line b) in
+    let sorted := quality_sort STSymbol le symbols in
+    let advance (line : Nat) :=
+      (fix extend (spans : List STSymbol) (covered : Nat) : Pair (List STSymbol) Nat :=
+        match spans with
+        | Nil => MkPair (List STSymbol) Nat spans covered
+        | Cons item more => if leb_nat (STSymbol_line item) line then
+            extend more (maxNat covered (STSymbol_last_line item))
+          else MkPair (List STSymbol) Nat spans covered
+        end) in
+    (fix visit (pending : List STTok) (spans : List STSymbol) (covered : Nat) (rev : List String)
+        : List String :=
+      match pending with
+      | Nil => st_names rev
+      | Cons token tail =>
+        let line := st_tok_line token in
+        if leb_nat line covered then visit tail spans covered rev else
+        let word := st_tok_value token in
+        let (MkPair remaining through) := advance line spans covered in
+        let seen := if ltb_nat through line && elem String prim_string_eq word names then
+            Cons String word rev else rev in
+        visit tail remaining through seen
+      end) tokens sorted 0 [];
+
+private def st_runtime_calls (symbol : STSymbol) : List String :=
+    let target := "managed_runtime_symbol" in
+    if notb (elem String str_eq target (STSymbol_refs symbol)) then [] else
+    (fix scan (items : List String) : List String := match items with
+      | Nil => []
+      | Cons name rest =>
+        let arg := head String "" rest in
+        if str_eq name target && str_starts arg "\"" && str_ends arg "\"" then
+          let key := str_slice arg 1 (str_len arg - 2) in
+          if st_ident key then Cons String key (scan rest) else scan rest
+        else scan rest
+      end) (STSymbol_tokens symbol);
+
+def st_runtime_lookups (path : String) (fixture : Bool) (imports : List String)
+    (symbols : List STSymbol) : List String :=
+    if fixture || notb (str_starts path "compiler/native/" && str_ends path ".ouro") ||
+        notb (elem String str_eq "compiler/native/managed_runtime_symbols.ouro" imports) ||
+        any STSymbol (fun (item : STSymbol) => str_eq (STSymbol_name item) "managed_runtime_symbol") symbols
+    then [] else st_names (concat_map STSymbol String st_runtime_calls symbols);
+
+record STSourceReferences : Type where
+    declarations : List STSymbol;
+    names : List String;
+    runtime : List String;
+end;
+
+def st_source_references (path : String) (fixture : Bool) (imports : List String)
+    (lexed : STLexicalSymbols) : Either String STSourceReferences :=
+    let symbols := STLexicalSymbols_symbols lexed in
+    let tokens := STLexicalSymbols_tokens lexed in
+    let words := map STTok String st_tok_value tokens in
+    let named := filter String st_ident words in
+    let quoted (word : String) := str_starts word "\"" || str_starts word "'" in
+    let literals := st_names (concat_map String String st_symbol_words (filter String quoted words)) in
+    let encoded := if str_eq (path_ext path) ".ouro" then st_encoded_names words else [] in
+    let exposed := st_top_level_names symbols tokens in
+    let promote (symbol : STSymbol) : STSymbol :=
+      let name := STSymbol_name symbol in
+      if elem String prim_string_eq name exposed ||
+          (notb (STSymbol_module_private symbol) && elem String prim_string_eq name literals) then
+        st_public_symbol symbol else symbol in
+    let marked (comment : Pair Nat String) := str_contains (snd Nat String comment) "ouro-structural:" in
+    let announced := filter (Pair Nat String) marked (STLexicalSymbols_comments lexed) in
+    let attached := concat_map STSymbol Json STSymbol_classifications symbols in
+    if notb (eq_nat (length (Pair Nat String) announced) (length Json attached)) then
+      Left String STSourceReferences "every structural classification must attach to exactly one declaration"
+    else Right String STSourceReferences (MkSTSourceReferences (map STSymbol STSymbol promote symbols)
+      (st_names (append String named (append String literals encoded))) (st_runtime_lookups path fixture imports symbols));
