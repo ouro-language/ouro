@@ -1,0 +1,83 @@
+-- Only a checked Nat comparison consumed by a branch enters this path.
+-- A closed Z/S literal needs neither a heap box nor an accessor call.
+-- Named operands still enqueue the original global for full checking.
+import "managed_nat_arithmetic.ouro", "managed_nat_shapes.ouro", "managed_nat_binary.ouro",
+  "managed_nat.ouro", "managed_model.ouro", "mir_model.ouro", "lower_model.ouro", "lower_types.ouro",
+  "../primitive_model.ouro", "../file_check_model.ouro", "../file_check_environment.ouro";
+
+private def managed_order_constant (compiler : ManagedCompiler) (family fuel : Nat)
+    (term : CoreTerm) : Maybe Nat :=
+    let miss := Nothing Nat in
+    let small (value : CoreTerm) : Maybe Nat :=
+      if let Right found := managed_nat_literal family (minNat (fuel - 2) 256) value then found else miss in
+    if compiler_lt_nat fuel 4 then miss else
+    if let CConst id := term then
+      if let Just entry := check_environment_lookup id (managed_compiler_environment compiler) then
+      if let MkEntry _ annotation value := (entry : Entry) then
+      if let CInd number := (annotation : CoreTerm) then
+      if eqNat number family then
+      if let Just _ := managed_compiler_contract compiler id then miss else
+      if let Just literal := (value : Maybe CoreTerm) then small literal else miss
+      else miss else miss else miss else miss
+    else small term;
+
+private def managed_request_constant (term : CoreTerm) (state : ManagedState) : ManagedState :=
+    if let CConst id := term then managed_request_global id state else state;
+
+-- A canonical Nat with more than one limb is greater than every byte,
+-- independently of its low limb. Zero has no payload to load.
+private def managed_order_byte_body (compiler : ManagedCompiler) (state : ManagedState)
+    : Either NativeLowerError ManagedResult :=
+    let value := MirUse 0 in
+    managed_then (managed_nat_count_body compiler value state) (fun count counted =>
+      lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirUSize counted)
+        (fun (local : Pair Nat ManagedState) =>
+          let (MkPair order next) := local in
+          let larger := managed_bits MirUSize 2 in
+          managed_then (managed_compare MirLessEqual count (managed_bits MirUSize 1)
+            (managed_emit (MirMove order larger) next)) (fun narrow ready =>
+              lower_map ManagedState ManagedResult (fun (finish : ManagedState) => ManagedResultOf (MirUse order) finish)
+                (managed_nat_when narrow (fun (selected : ManagedState) =>
+                  lower_bind ManagedResult ManagedState
+                    (managed_nat_padded_limb value count (managed_bits MirUSize 0) selected)
+                    (fun (loaded : ManagedResult) =>
+                      let (ManagedResultOf word after) := loaded in
+                      managed_nat_order_values word (MirUse 1) order
+                        (managed_emit (MirMove order (managed_bits MirUSize 1)) after))) ready))));
+
+private def managed_order_byte_support (compiler : ManagedCompiler) (symbol : Nat) (state : ManagedState)
+    : Either NativeLowerError ManagedState :=
+    let (ManagedStateOf _ functions _ _ _ _ _) := state in
+    if let Just _ := mir_find_function symbol functions then Right NativeLowerError ManagedState state else
+    let entered := managed_with_flow state (lower_empty_state 2) in
+    lower_map ManagedResult ManagedState (fun (result : ManagedResult) =>
+      let (ManagedResultOf value after) := result in
+      let flow := managed_flow after in
+      let (LowerStateOf _ locals _ _) := flow in
+      let worker := MirFunctionDef symbol b"ouro_nat_byte_order"
+        [MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirU64] (reverse_lin MirLocal locals)
+        (Just MirType MirUSize) 0 (lower_finish_blocks (MirReturn (Just MirValue value)) flow) in
+      managed_add_function worker (managed_with_flow after (managed_flow state)))
+      (managed_order_byte_body compiler entered);
+
+private def managed_order_byte_call (compiler : ManagedCompiler) (dynamic : MirValue)
+    (byte : Nat) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    let symbol := managed_descriptor compiler 26 in
+    lower_bind ManagedState ManagedResult (managed_order_byte_support compiler symbol state)
+      (fun (ready : ManagedState) => managed_fresh MirUSize (fun (local : Nat) =>
+        MirCall MirMayGc (Just Nat local) (MirDirect symbol) [dynamic, managed_bits MirU64 byte]) ready);
+
+def managed_order_immediate (compiler : ManagedCompiler) (roles : List Entry)
+    (first second : ManagedStep) (scope : ManagedScope) (fuel : Nat)
+    (left right : CoreTerm) (state : ManagedState)
+    (fallback : Unit -> Either NativeLowerError ManagedResult) : Either NativeLowerError ManagedResult :=
+    if let Just family := managed_nat_registered roles PrimitiveNatRole then
+      if let Just byte := managed_order_constant compiler family fuel right then
+        managed_then (first scope left state) (fun value after =>
+          managed_order_byte_call compiler value byte (managed_request_constant right after))
+      else if let Just byte := managed_order_constant compiler family (fuel - 1) left then
+        managed_then (second scope right (managed_request_constant left state))
+          (fun value after => managed_then (managed_order_byte_call compiler value byte after)
+            (fun order ready => managed_binary MirUSize MirSub (managed_bits MirUSize 2) order ready))
+      else fallback MkUnit
+    else fallback MkUnit;

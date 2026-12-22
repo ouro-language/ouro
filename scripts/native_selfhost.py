@@ -287,6 +287,7 @@ def behavior_plan(suite: str, work: Path) -> tuple[dict, list[str]]:
                 Case("reject-over-cap", (HELLO, "5"), 1, EMPTY, "tests/native_stage/limit.golden"),
             ],
             "tests/native_managed/source_capture_environment.ouro": [Case("closure-captures", (), 42)],
+            "tests/native_managed/source_byte_roundtrip.ouro": [Case("byte-roundtrip", (), 42)],
             "tests/native_gc/index_collisions.ouro": [Case("index-collisions", (), 42)],
             "tests/native_gc/standalone_membership.ouro": [Case("membership", (), 42)],
             "tests/native_gc/reject_index_fabricated_root.ouro": [Case("reject-invalid-root", (), 73)],

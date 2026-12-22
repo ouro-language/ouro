@@ -484,14 +484,23 @@ signatures, rechecked, and passed through ordinary managed closure conversion.
 Partial applications use those closures. Saturated calls keep direct intrinsic
 lowering. The compiler selects operations by registered identity.
 
-Each callable retains one traced environment pointer. A closed callable
-uses null. A single capture goes directly in that slot, including a recursive
-closure's self reference. Larger environments retain their descriptor and
-field order. The decoder counts the same live captures and preserves the
-positions of erased binders.
+Each callable retains one traced environment pointer. When lowering a
+single global in isolation, a source lambda has an explicit environment
+even for zero or one capture. A reference to another data function goes
+through its ordinary getter and unary closure. When the compiler traverses
+the complete set of requested globals, it can emit both ends of a direct
+call and compact the environments. A closed lambda then uses null. A single
+capture goes directly in the slot, including a recursive closure's self
+reference. Larger environments retain their descriptor and field order.
+The decoder counts the same live captures and preserves the positions of
+erased binders.
 
 The [managed call selector](../compiler/native/managed_arity.ouro) recognizes
-one to four literal data parameters, optionally preceded by a type parameter.
+one to four literal data parameters with up to two leading type parameters.
+It preserves each erased slot in the callee and checks both type arguments
+at a saturated call. It can select a constructor with an evaluated field
+and a concrete inductive result, or a three-way selector returning one
+of its two operands. The worker lowers the full field or case expression.
 Saturated applications evaluate operands in source order and call a worker.
 Escaping and partial applications retain their unary closures and enter the
 same worker after receiving the last argument. The global still undergoes
@@ -527,10 +536,31 @@ on the empty list and calls itself on the tail can loop in its second closure.
 The update must be independent of the recursive binding. The first closure,
 self reference and original operand depths are retained.
 
+A [byte list literal](../compiler/native/managed_byte_list.ouro) with 6 to
+64 closed byte values can use a read-only payload. The recognizer checks
+the List and Nat roles, all constructors and the terminating Nil within
+the original traversal budget. The shared loop rebuilds ordinary Cons
+cells and Nat values in order. Partial, open and wider terms keep the
+ordinary constructor path.
+
+For [string-to-list conversion](../compiler/native/managed_string_lists.ouro)
+of at least 1024 bytes, one conversion builds a traced table of the 256
+immutable Nat values. Each slot is stored before the initialized prefix
+grows. The original managed owner stays live through the last lookup.
+Every byte still gets its own Cons cell. Shorter strings continue to box
+each byte as it is read.
+
 A case over a recognized Nat comparison or equality can branch on the
 validated limb comparison result directly. It must match the result family,
-number of branches and nullary constructor arities. Other consumers get
-the boxed result through the original worker.
+number of branches and nullary constructor arities. An
+[order predicate](../compiler/native/managed_order.ouro) also needs the
+original checked comparison, its exact operand order and a nonconstant
+table of three nullary Boolean constructors. A
+[closed byte operand](../compiler/native/managed_immediate.ouro) can stay
+unboxed. Named constants still enter the checked global queue. A dynamic
+operand always undergoes the descriptor, extent and high-limb checks before
+the comparison. Other consumers get the boxed result through the original
+worker.
 
 The registered `Nat` representation stores variable-length unsigned limbs.
 Successor, predecessor, machine-word conversions and decimal rendering retain

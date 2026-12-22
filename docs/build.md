@@ -331,7 +331,8 @@ seed, C comparison inputs, P and their receipts.
 
 A separate Windows worker uses the same verified seed for the hosted
 regressions on syntax, module names, the compiler driver, incremental
-compilation, constructor lookup, lowering, runtime helper identities, managed
+compilation, constructor lookup, compiler indexes, the primitive registry,
+lowering, runtime helper identities, managed phase boundaries and
 calls, arithmetic, string intrinsics, GC, MIR, liveness, code generation
 and PE emission.
 They run in parallel with N1. The final job requires these
@@ -354,9 +355,11 @@ then rechecks the input and producer hashes and inspects the full PE.
 Run the compiler, runtime and tools suites independently for each self-built
 compiler. Each check records which binary it ran and the complete argument list.
 The runtime suite includes a capture test covering collections, recursion,
-erased parameters, argument order and partial applications. Each suite requires both accepted and rejected
-cases. The CLI oracle
-comes from the ordered law labels and the precision runner's output format.
+erased parameters, argument order and partial applications. The
+[byte probe](../tests/native_managed/source_byte_roundtrip.ouro) covers
+literal lists, values above 64 bits, embedded zero bytes and round trips
+through the character-code primitives. Each suite requires both accepted
+and rejected cases. The CLI oracle comes from the ordered law labels and the precision runner's output format.
 Regenerate it from the repository root after reviewing any law changes.
 
 ```sh

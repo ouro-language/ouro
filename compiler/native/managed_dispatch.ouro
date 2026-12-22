@@ -1,6 +1,7 @@
 -- Keep checked Core identities through closure conversion and case lowering.
 -- Only the full driver imports process, HTTP, temporary file and heap services.
-import "managed_arity.ouro", "managed_word.ouro", "managed_string_lists.ouro", "managed_string_replace.ouro",
+import "managed_byte_list.ouro", "managed_immediate.ouro", "managed_order.ouro", "managed_arity.ouro", "managed_word.ouro",
+  "managed_string_lists.ouro", "managed_string_replace.ouro",
   "managed_string_split.ouro", "managed_string_decimal.ouro", "managed_stdio.ouro",
   "managed_stdin.ouro", "managed_startup.ouro", "managed_time.ouro", "managed_fs_copy.ouro",
   "managed_files.ouro", "managed_files_status.ouro", "managed_directories.ouro", "managed_realpath.ouro",
@@ -207,58 +208,24 @@ private def managed_direct_predicate (roles : List Entry) (annotation body : Cor
       else miss
     else miss;
 
-private def managed_direct_operation (env : CheckEnvironment) (roles : List Entry)
-    (fuel id : Nat) (annotation body : CoreTerm) : Maybe ManagedNatOperation :=
-    let miss := Nothing ManagedNatOperation in
-    if let Just parts := managed_nat_type_parts annotation then
-      let (MkPair _ result) := parts in
-      if let Just declaration := check_environment_lookup result env then
-        match managed_nat_recognize (Cons Entry declaration roles) (minNat fuel 32) id annotation body with
-        | Left _ => miss | Right operation => operation end
-      else miss
-    else miss;
-
--- An exact comparison produces an unsigned LT/EQ/GT tag. Only a
--- corresponding nullary case can consume it without constructing a box.
--- Nonliteral calls and arbitrary user functions retain ordinary lowering.
-private def managed_order_case_shape (compiler : ManagedCompiler) (roles : List Entry)
-    (fuel id : Nat) (info : CaseInfo) (branches : List CoreTerm) : Maybe Bool :=
-    let miss := Nothing Bool in
-    let (MkCaseInfo family parameters arities) := info in
-    let env := managed_compiler_environment compiler in
-    if let Just entry := check_environment_lookup id env then
-    if let MkEntry _ annotation value := (entry : Entry) then
-    if let Just body := (value : Maybe CoreTerm) then
-    if let CFix _ _ _ _ _ := (body : CoreTerm) then
-    if let Just op := managed_direct_operation env roles fuel id annotation body then
-      let accept (equal : Bool) (result count : Nat) : Maybe Bool :=
-        if eqNat family result && eqNat parameters 0 && eqNat (length Nat arities) count &&
-          all Nat (eqNat 0) arities && eqNat (length CoreTerm branches) count then
-          if let Just _ := managed_compiler_contract compiler id then miss else Just Bool equal
-        else miss in
-      match op with
-      | ManagedNatEqual result => accept True result 2
-      | ManagedNatCompare result => accept False result 3
-      | ManagedNatAdd | ManagedNatSubtract => miss end
-    else miss else miss else miss else miss else miss;
-
-private def managed_order_choose (step : ManagedStep) (scope : ManagedScope) (equal : Bool)
+private def managed_order_choose (step : ManagedStep) (scope : ManagedScope) (choice : ManagedOrderChoice)
     (branches : List CoreTerm) (order : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     let arm := step scope in
-    if equal then lower_bind (Pair CoreTerm CoreTerm) ManagedResult (lower_pair CoreTerm branches)
+    match choice with
+    | ManagedOrderTest condition tag => lower_bind (Pair CoreTerm CoreTerm) ManagedResult (lower_pair CoreTerm branches)
       (fun (pair : Pair CoreTerm CoreTerm) =>
         let (MkPair yes no) := pair in
-        managed_then (managed_compare MirEqual order (managed_bits MirUSize 1) state) (fun same after =>
+        managed_then (managed_compare condition order (managed_bits MirUSize tag) state) (fun same after =>
           managed_string_choose MirManagedPtr same (arm yes) (arm no) after))
-    else lower_three ManagedResult branches (fun (less_arm : CoreTerm) (same_arm : CoreTerm) (greater_arm : CoreTerm) =>
+    | ManagedOrderArms => lower_three ManagedResult branches (fun (less_arm : CoreTerm) (same_arm : CoreTerm) (greater_arm : CoreTerm) =>
       managed_then (managed_compare MirEqual order (managed_bits MirUSize 0) state) (fun less next =>
         managed_string_choose MirManagedPtr less (arm less_arm) (fun (other : ManagedState) =>
           managed_then (managed_compare MirEqual order (managed_bits MirUSize 1) other) (fun same after =>
-            managed_string_choose MirManagedPtr same (arm same_arm) (arm greater_arm) after)) next));
+            managed_string_choose MirManagedPtr same (arm same_arm) (arm greater_arm) after)) next)) end;
 
 -- The normal scrutinee's lower_spine needs three steps, one for each
 -- application and one for the head. Operands retain their original depths.
-private def managed_order_case (compiler : ManagedCompiler) (roles : List Entry)
+private def managed_order_case (merge : Bool) (compiler : ManagedCompiler) (roles : List Entry)
     (step first second : ManagedStep) (scope : ManagedScope) (fuel : Nat)
     (info : CaseInfo) (subject : CoreTerm) (branches : List CoreTerm) (state : ManagedState)
     (ordinary : Unit -> Either NativeLowerError ManagedResult) : Either NativeLowerError ManagedResult :=
@@ -266,11 +233,14 @@ private def managed_order_case (compiler : ManagedCompiler) (roles : List Entry)
     if let CApp head left := (partial : CoreTerm) then
     if let CConst id := (head : CoreTerm) then
     if leb_nat 3 fuel then
-    if let Just equal := managed_order_case_shape compiler roles fuel id info branches then
+    if let Just choice := managed_order_case_shape compiler roles fuel id info branches then
       if managed_erased_argument compiler scope left || managed_erased_argument compiler scope right then ordinary MkUnit
-      else managed_then (first scope left (managed_request_global id state)) (fun a after =>
-        managed_then (second scope right after) (fun b ready =>
-          managed_then (managed_order_call compiler a b ready) (managed_order_choose step scope equal branches)))
+      else let pending := managed_request_global id state in
+        let regular (_ : Unit) : Either NativeLowerError ManagedResult :=
+          managed_then (first scope left pending) (fun a after =>
+            managed_then (second scope right after) (fun b ready => managed_order_call compiler a b ready)) in
+        managed_then (if merge then managed_order_immediate compiler roles first second scope fuel left right pending regular
+            else regular MkUnit) (managed_order_choose step scope choice branches)
     else ordinary MkUnit else ordinary MkUnit else ordinary MkUnit else ordinary MkUnit else ordinary MkUnit;
 
 -- A probe only predicts the calling convention. The pending global still
@@ -296,7 +266,7 @@ private def managed_direct_target (compiler : ManagedCompiler) (roles : List Ent
       else False
     else False;
 
-def managed_expression_using (merge : Bool) (roles : List Entry)
+private def managed_expression_mode (merge direct : Bool) (roles : List Entry)
     (host : ManagedIntrinsicValue) (invoke : ManagedPrimitiveCall)
     (compiler : ManagedCompiler) : Nat -> ManagedStep :=
   fix expression (fuel : Nat) (scope : ManagedScope) (term : CoreTerm) (state : ManagedState)
@@ -333,7 +303,9 @@ def managed_expression_using (merge : Bool) (roles : List Entry)
                       else if eqNat offset 1 then expression one bindings value before
                       else if eqNat offset 2 then expression two bindings value before
                       else expression three bindings value before in
-                    managed_arity_apply compiler scope next operand spine ordinary state end end end in
+                    if direct then
+                      managed_arity_apply compiler scope next operand spine ordinary state
+                    else ordinary MkUnit end end end in
             if let CApp head left := (function : CoreTerm) then
               if let CConst id := (head : CoreTerm) then
                 if managed_direct_target compiler roles next id then
@@ -347,7 +319,7 @@ def managed_expression_using (merge : Bool) (roles : List Entry)
                           managed_fresh MirManagedPtr (fun (local : Nat) =>
                             MirCall MirMayGc (Just Nat local) (MirDirect id) [first, second]) ready)) end
                 else worker MkUnit
-              else worker MkUnit
+              else if merge then managed_byte_list_application roles compiler next spine worker state else worker MkUnit
             else worker MkUnit)
       | CConst id => managed_global_value_with host compiler step next id state
       | CConstruct family index parameters => managed_constructor_using roles compiler step scope next family index parameters ([] : List CoreTerm) state
@@ -360,7 +332,7 @@ def managed_expression_using (merge : Bool) (roles : List Entry)
                     expression inner bindings operand before) scope inner scrutinee state end) in
           match next with | Z => ordinary MkUnit | S inner =>
             match inner with | Z => ordinary MkUnit | S lhs =>
-              managed_order_case compiler roles step
+              managed_order_case merge compiler roles step
                 (fun (bindings : ManagedScope) (operand : CoreTerm) (before : ManagedState) =>
                   expression lhs bindings operand before)
                 (fun (bindings : ManagedScope) (operand : CoreTerm) (before : ManagedState) =>
@@ -381,9 +353,18 @@ def managed_expression_using (merge : Bool) (roles : List Entry)
       | CStrLit _ _ => Left NativeLowerError ManagedResult (LowerUnsupportedTerm 11)
       | CStrBytes bytes _ => managed_string_literal compiler bytes state end end;
 
+-- Lowering an isolated global must leave calls to its peers usable
+-- through their ordinary accessors. The whole set can use direct workers.
+-- Both paths still emit a selected worker for the callee, so expressions
+-- lowered independently can request it through the same pending queue.
+def managed_expression_using (merge : Bool) (roles : List Entry)
+    (host : ManagedIntrinsicValue) (invoke : ManagedPrimitiveCall)
+    (compiler : ManagedCompiler) : Nat -> ManagedStep :=
+    managed_expression_mode merge (managed_compiler_linked compiler) roles host invoke compiler;
+
 def managed_expression_with (host : ManagedIntrinsicValue) (invoke : ManagedPrimitiveCall)
     (compiler : ManagedCompiler) : Nat -> ManagedStep :=
-    managed_expression_using False (managed_compiler_entries compiler) host invoke compiler;
+    managed_expression_mode False True (managed_compiler_entries compiler) host invoke compiler;
 
 -- The multiplication leaf specializes exact checked bodies. Division and
 -- remainder use ordinary lowering in this path.

@@ -1,6 +1,7 @@
 -- Inspect the caller and callee independently. The executable capture
 -- fixture exercises the same ABI across several collections.
-import "../compiler/native/managed_arity.ouro", "compiler_wide_nat_fixtures.ouro", "native_list_length_tests.ouro", "native_list_append_tests.ouro", "native_list_member_tests.ouro",
+import "native_byte_list_laws.ouro", "../compiler/native/managed_order.ouro",
+  "../compiler/native/managed_arity.ouro", "compiler_wide_nat_fixtures.ouro", "native_list_length_tests.ouro", "native_list_append_tests.ouro", "native_list_member_tests.ouro",
   "native_direct_tests.ouro", "native_word_checked_fixtures.ouro", "compiler_startup_test_support.ouro";
 
 private def capture_slot (expected : Nat) (instruction : MirInstruction) : Bool :=
@@ -133,6 +134,74 @@ private def table_test_symbols (_ : Unit) : List StartupTest :=
 
 -- The shape probe does not replace checking. Test its binding depth on
 -- both sides of a let and keep ambiguous signatures away from the worker.
+private def table_test_choice (_ : Unit) : List StartupTest :=
+    let arm (index : Nat) : CoreTerm := CConstruct 13 index 0 in
+    let choose (code : Nat) (test_equal : Bool) (a b c : Nat) : Bool :=
+      if let Just choice := managed_order_table 13 [arm a, arm b, arm c] then
+        if let ManagedOrderTest comparison tag := (choice : ManagedOrderChoice) then
+          let operation : Bool :=
+            if test_equal then if let MirEqual := (comparison : MirComparison) then True else False
+            else if let MirNotEqual := (comparison : MirComparison) then True else False in
+          operation && eqNat tag code
+        else False
+      else False in
+    let reject (arms : List CoreTerm) : Bool :=
+      if let Just _ := managed_order_table 13 arms then False else True in
+    [startup_test_assert "Scalar order tests preserve all three one-hot tables"
+       (choose 0 True 0 1 1 && choose 1 True 1 0 1 && choose 2 True 1 1 0),
+     startup_test_assert "Scalar order tests preserve all three complementary tables"
+       (choose 0 False 1 0 0 && choose 1 False 0 1 0 && choose 2 False 0 0 1),
+     startup_test_assert "Constant tables and missing or extra branches use ordinary lowering"
+       (reject [arm 0, arm 0, arm 0] && reject [arm 1, arm 1, arm 1] &&
+        reject [arm 1, arm 0] && reject [arm 1, arm 1, arm 0, arm 1]),
+     startup_test_assert "Only the exact nullary constructors can project a tag"
+       (reject [CConstruct 14 0 0, arm 1, arm 1] && reject [arm 0, CConstruct 13 1 1, arm 1] &&
+        reject [arm 2, arm 1, arm 1] && reject [arm 1, arm 0, CRel 0])];
+
+private def table_test_polymorphic (_ : Unit) : List StartupTest :=
+    let sort := CSort 0 in
+    let make (head : CoreTerm) := CApp (CApp head (CRel 1)) (CRel 0) in
+    let fields := make (CInd 7) in
+    let typed (domain : CoreTerm) := CPi sort (CPi sort (CPi domain (CRel 1))) in
+    let term (domain : CoreTerm) :=
+      CLam sort (CLam sort (CLam domain (CLetIn (CRel 0) domain (CRel 0)))) in
+    let accepts (annotation value : CoreTerm) : Bool :=
+      if let Just plan := managed_arity annotation value then
+        let (ManagedArityOf erased arity _) := plan in erased && eqNat arity 1
+      else False in
+    let opaque := make (CConst 7) in
+    [startup_test_assert "Two erased slots precede an applied data binder"
+       (accepts (typed fields) (term fields)),
+     startup_test_assert "An opaque type head cannot certify a data binder"
+       (notb (accepts (typed opaque) (term opaque))),
+     startup_test_assert "The checked telescope still controls the second parameter"
+       (notb (accepts (typed fields) (term (make (CInd 8))))),
+     startup_test_assert "A third erased slot uses the ordinary path"
+       (notb (accepts (CPi sort (typed fields)) (CLam sort (term fields))))];
+
+private def table_test_fields (_ : Unit) : List StartupTest :=
+    let number : CoreTerm := CInd 42 in
+    let choose (fields : List Nat) (arms : List CoreTerm) : Bool :=
+      let signature := CPi number (CPi number number) in
+      let comparison := CApp (CApp (CConst 71) (CRel 1)) (CRel 0) in
+      let inner := CCase (MkCaseInfo 9 0 fields) (CLam (CInd 9) number) comparison arms in
+      if let Just _ := managed_arity signature (CLam number (CLam number inner)) then True else False in
+    let worker (result item : CoreTerm) : Bool :=
+      let body := CLam number (CApp (CConstruct 5 0 0) item) in
+      if let Just _ := managed_arity (CPi number result) body then True else False in
+    let computed := CApp (CConst 7) (CRel 0) in
+    let selectors : List CoreTerm := [CRel 1, CRel 1, CRel 0] in
+    [startup_test_assert "An inductive result with an evaluated field can use a worker"
+       (worker (CInd 5) computed),
+     startup_test_assert "Forwarding, an open result and a remaining binder do not select construction"
+       (notb (worker (CInd 5) (CRel 0)) && notb (worker (CRel 0) computed) &&
+        notb (worker (CPi number (CInd 5)) computed)),
+     startup_test_assert "Three-way homogeneous selectors preserve ordinary branch lowering"
+       (choose [0,0,0] selectors),
+     startup_test_assert "Selectors cannot hide payloads, computations or missing cases"
+       (notb (choose [0,0,1] selectors) && notb (choose [0,0,0] [CRel 1, computed, CRel 0]) &&
+        notb (choose [0,0] [CRel 1, CRel 0]))];
+
 private def table_test_recursive (_ : Unit) : List StartupTest :=
     let number : CoreTerm := CInd 42 in
     let signature : CoreTerm := CPi number (CPi number (CPi number number)) in
@@ -155,8 +224,12 @@ def main : IO Unit :=
     let pair (law : Pair String Bool) : StartupTest :=
       let (MkPair label passed) := law in startup_test_assert label passed in
     let combine : List StartupTest -> List StartupTest -> List StartupTest := append StartupTest in
-    let indexed := combine (table_test_symbols MkUnit) (table_test_laws compiler_test_wide_nat_base) in
-    startup_test_run (combine (table_test_recursive MkUnit) (combine indexed (combine
+    let scalar := combine (native_byte_list_laws MkUnit)
+      (combine (table_test_fields MkUnit) (table_test_choice MkUnit)) in
+    let indexed := combine scalar
+      (combine (table_test_symbols MkUnit) (table_test_laws compiler_test_wide_nat_base)) in
+    let plans := combine (table_test_polymorphic MkUnit) (table_test_recursive MkUnit) in
+    startup_test_run (combine plans (combine indexed (combine
       [startup_test_assert "Closed callable has one allocation and a null environment"
          (capture_emission 3 False [] 3),
        startup_test_assert "Single action capture is stored in the traced slot"

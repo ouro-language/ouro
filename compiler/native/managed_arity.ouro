@@ -5,17 +5,26 @@ import "managed_static_array.ouro", "managed_model.ouro", "lower_model.ouro", "m
   "../file_check_model.ouro", "../file_check_environment.ouro", "../file_elab_core.ouro",
   "../file_elab_lookup.ouro", "../erasure.ouro", "managed_nat_shapes.ouro", "../../std/listx.ouro";
 
--- An entry may have one erased type parameter followed by up to four
+-- An entry may have up to two erased type parameters followed by up to four
 -- literal data binders. Never treat a primitive word signature or a
 -- callable returned by a computation as a sequence of data arguments.
 inductive ManagedArity : Type :=
   | ManagedArityOf : Bool -> Nat -> CoreTerm -> ManagedArity;
 
 private def managed_data_result (domain : CoreTerm) : Bool :=
-    if let CInd _ := domain then True else
-    if let CApp head _ := domain then
-      if let CInd _ := (head : CoreTerm) then True else False
-    else if let CRel _ := domain then True else False;
+    -- Each if-let fallback is expanded once for every other constructor.
+    -- Dispatch once on wide families, keeping the same literal tests.
+    match domain with
+    | CInd _ | CRel _ => True
+    | CApp head _ => match head with
+        | CInd _ => True
+        | CApp outer _ => if let CInd _ := outer then True else False
+        | CRel _ | CSort _ | CPi _ _ | CLam _ _ | CLetIn _ _ _ | CConst _ | CConstruct _ _ _
+        | CCase _ _ _ _ | CFix _ _ _ _ _ | CStrLit _ _ | CStrBytes _ _ => False
+        end
+    | CSort _ | CPi _ _ | CLam _ _ | CLetIn _ _ _ | CConst _ | CConstruct _ _ _
+    | CCase _ _ _ _ | CFix _ _ _ _ _ | CStrLit _ _ | CStrBytes _ _ => False
+    end;
 
 -- A function returning a sort or an alias of a sort can disappear during
 -- execution erasure. Only predict a worker for a visible data codomain.
@@ -25,32 +34,51 @@ private def managed_data_parameter (domain : CoreTerm) : Bool :=
       else managed_data_result codomain
     else managed_data_result domain;
 
--- Only plain cases, lets and another literal lambda use a worker.
--- Leave pure forwarding and constructor bodies to the leaf pass.
-private def managed_arity_end (erased : Bool) (arity : Nat) (term : CoreTerm) : Maybe ManagedArity :=
+-- A constructor with an application in its fields cannot be a forwarded
+-- leaf. Limit the probe to a short spine and a concrete inductive result.
+-- Leave pure forwarding, projections and incomplete constructors alone.
+private def managed_computed_fields : Nat -> CoreTerm -> Bool -> Bool :=
+  fix fields (fuel : Nat) (term : CoreTerm) (computed : Bool) : Bool :=
+    match fuel with | Z => False | S next =>
+      match term with
+      | CApp head argument =>
+        let found := if let CApp _ _ := argument then True else computed in
+        fields next head found
+      | CConstruct _ _ _ => computed
+      | CRel _ | CSort _ | CPi _ _ | CLam _ _ | CLetIn _ _ _ | CConst _ | CInd _
+      | CCase _ _ _ _ | CFix _ _ _ _ _ | CStrLit _ _ | CStrBytes _ _ => False
+      end
+    end;
+
+private def managed_arity_end (erased : Bool) (arity : Nat) (signature term : CoreTerm) : Maybe ManagedArity :=
     let miss := Nothing ManagedArity in
     if compiler_le_nat 1 arity then
       let yes := Just ManagedArity (ManagedArityOf erased arity term) in
-      if let CCase _ _ _ _ := term then yes else
-      if let CLetIn _ _ _ := term then yes else
-      if let CLam _ _ := term then yes else miss
+      match term with
+      | CCase _ _ _ _ | CLetIn _ _ _ | CLam _ _ => yes
+      | CApp _ _ =>
+        if let CRel _ := signature then miss else
+        if managed_data_result signature && managed_computed_fields 9 term False then yes else miss
+      | CRel _ | CSort _ | CPi _ _ | CConst _ | CInd _ | CConstruct _ _ _
+      | CFix _ _ _ _ _ | CStrLit _ _ | CStrBytes _ _ => miss
+      end
     else miss;
 
 private def managed_arity_scan : Nat -> Bool -> Nat -> CoreTerm -> CoreTerm -> Maybe ManagedArity :=
   fix scan (limit : Nat) (erased : Bool) (arity : Nat) (signature term : CoreTerm)
       : Maybe ManagedArity :=
     let miss := Nothing ManagedArity in
-    match limit with | Z => managed_arity_end erased arity term
-    | S next => if eqNat arity 4 then managed_arity_end erased arity term else
+    match limit with | Z => managed_arity_end erased arity signature term
+    | S next => if eqNat arity 4 then managed_arity_end erased arity signature term else
       if let CLam binder inner := term then
         if let CPi domain result := signature then
           if eqTerm 5 binder domain then
             if managed_data_parameter domain then scan next erased (S arity) result inner
-            else if is_sort_ann domain && eqNat arity 0 && notb erased then scan next True 0 result inner
+            else if is_sort_ann domain && eqNat arity 0 && compiler_le_nat 5 limit then scan next True 0 result inner
             else miss
           else miss
         else miss
-      else managed_arity_end erased arity term end;
+      else managed_arity_end erased arity signature term end;
 
 -- A closed recursive definition has one extra binding under its lambdas.
 -- Keep arithmetic, erased prefixes and partial telescopes on their own path.
@@ -68,6 +96,19 @@ private def managed_recursive_arity (annotation : CoreTerm) (arity : Nat)
       else miss
     else miss;
 
+-- A selector which returns only bound variables cannot be a guarded
+-- Nat operation. Lower its complete case with the ordinary expression pass.
+private def managed_selects_operand (term : CoreTerm) : Bool :=
+    if let CLam _ rest := term then
+    if let CLam _ inner := (rest : CoreTerm) then
+    if let CCase info _ _ branches := (inner : CoreTerm) then
+      let (MkCaseInfo _ parameters fields) := info in
+      let operand (value : CoreTerm) : Bool :=
+        if let CRel i := value then compiler_le_nat i 1 else False in
+      eqNat parameters 0 && eqNat (length Nat fields) 3 && all Nat (eqNat 0) fields &&
+        eqNat (length CoreTerm branches) 3 && all CoreTerm operand branches
+    else False else False else False;
+
 def managed_arity (annotation body : CoreTerm) : Maybe ManagedArity :=
     -- Homogeneous Nat binary functions can be guarded small operations.
     -- Their own recognizer must keep control of both entry and call sites.
@@ -75,8 +116,9 @@ def managed_arity (annotation body : CoreTerm) : Maybe ManagedArity :=
       managed_recursive_arity annotation arity signature inner
     else if let Just families := managed_nat_type_parts annotation then
       let (MkPair first result) := families in
-      if eqNat first result then Nothing ManagedArity else managed_arity_scan 5 False 0 annotation body
-    else managed_arity_scan 5 False 0 annotation body;
+      if eqNat first result && notb (managed_selects_operand body) then Nothing ManagedArity
+      else managed_arity_scan 6 False 0 annotation body
+    else managed_arity_scan 6 False 0 annotation body;
 
 -- Only the already replayed, closed emission body is rebound. Substitution
 -- follows nested binders and fixpoints. Referencing the same global keeps
@@ -105,6 +147,15 @@ private def managed_arity_value (compiler : ManagedCompiler) (id : Nat)
         (fun (captures : List MirValue) (entered : ManagedState) =>
           partial next (append MirValue captures [MirUse 1]) entered) state end;
 
+-- managed_arity_scan has matched every lambda against the checked
+-- telescope. Recover the second erased slot identically in both paths.
+private def managed_two_types (annotation : CoreTerm) : Bool :=
+    if let CPi first rest := annotation then
+      if let CPi second _ := (rest : CoreTerm) then
+        is_sort_ann first && is_sort_ann second
+      else False
+    else False;
+
 def managed_arity_worker (compiler : ManagedCompiler) (id fuel : Nat)
     (expression : Nat -> ManagedStep) (plan : ManagedArity) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
@@ -112,11 +163,16 @@ def managed_arity_worker (compiler : ManagedCompiler) (id fuel : Nat)
     let caller := managed_flow state in
     let indices : List Nat := take Nat arity ([0, 1, 2, 3] : List Nat) in
     let parameters : List MirLocal := map Nat MirLocal (fun (i : Nat) => MirLocalDef i MirManagedPtr) indices in
-    let initial : List (Maybe MirValue) := if erased then [Nothing MirValue] else [] in
+    let missing := Nothing MirValue in
+    let initial : List (Maybe MirValue) := if erased then
+      if let Just typ := check_environment_type id (managed_compiler_environment compiler) then
+        if managed_two_types typ then [missing, missing] else [missing]
+      else [missing]
+    else [] in
     let scope : List (Maybe MirValue) := foldl Nat (List (Maybe MirValue))
       (fun (bindings : List (Maybe MirValue)) (i : Nat) => Cons (Maybe MirValue) (Just MirValue (MirUse i)) bindings)
       initial indices in
-    let depth : Nat := if erased then S arity else arity in
+    let depth : Nat := add arity (length (Maybe MirValue) initial) in
     managed_then (expression (fuel - depth) scope inner (managed_with_flow state (lower_empty_state arity)))
       (fun value after =>
         let worker := managed_finish_function id b"ouro_arity" parameters value after in
@@ -155,6 +211,12 @@ def managed_arity_apply (compiler : ManagedCompiler) (scope : ManagedScope) (fue
                 (managed_request_global id state)) state
         else ordinary MkUnit in
       if erased then match args with | Nil => ordinary MkUnit
-        | Cons first rest => if managed_erased_argument compiler scope first then actual rest else ordinary MkUnit end
+        | Cons first rest => if managed_erased_argument compiler scope first then
+            if managed_two_types annotation then match rest with
+              | Nil => ordinary MkUnit
+              | Cons second terms => if managed_erased_argument compiler scope second then actual terms else ordinary MkUnit
+              end
+            else actual rest
+          else ordinary MkUnit end
       else actual args
     else ordinary MkUnit else ordinary MkUnit else ordinary MkUnit else ordinary MkUnit else ordinary MkUnit;

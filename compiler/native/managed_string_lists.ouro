@@ -37,38 +37,111 @@ def managed_string_list_tag (compiler : ManagedCompiler) (family : Nat) (value :
                                                       lower_bind ManagedState ManagedResult (managed_guard fits after_fit)
                                                         (fun (finished : ManagedState) => managed_convert MirU8 MirNarrow tag finished))))))))))))))));
 
-def managed_string_codes_step (compiler : ManagedCompiler) (family : Nat) (value : MirValue)
+private def managed_codes_step_with (compiler : ManagedCompiler) (family : Nat)
+    (box : MirValue -> ManagedState -> Either NativeLowerError ManagedResult)
+    (load : MirValue -> ManagedState -> Either NativeLowerError ManagedResult)
     (index : Nat) (result : Nat) (state : ManagedState) : Either NativeLowerError ManagedState :=
-    lower_bind ManagedResult ManagedState (managed_string_load_byte value (MirUse index)
+    lower_bind ManagedResult ManagedState (load (MirUse index)
       (managed_emit(MirBinaryOp(index, MirSub, MirUse index, managed_bits MirUSize 1), state)))
       (fun (loaded : ManagedResult) => match loaded with | ManagedResultOf byte next =>
-        lower_bind ManagedResult ManagedState (managed_nat_from_word compiler PrimitiveWordU8 byte next)
+        lower_bind ManagedResult ManagedState (box byte next)
           (fun (boxed : ManagedResult) => match boxed with | ManagedResultOf natural after =>
             lower_map ManagedResult ManagedState (fun (cons : ManagedResult) => match cons with
               | ManagedResultOf node finish => managed_emit(MirMove result node, finish) end)
               (managed_constructor compiler family (managed_bits MirUSize 1) ([natural, MirUse result] : List MirValue) after) end) end);
 
+def managed_codes_step (compiler : ManagedCompiler) (family : Nat)
+    : (MirValue -> ManagedState -> Either NativeLowerError ManagedResult) ->
+        Nat -> Nat -> ManagedState -> Either NativeLowerError ManagedState :=
+    managed_codes_step_with compiler family (managed_nat_from_word compiler PrimitiveWordU8);
+
+def managed_string_codes_step (compiler : ManagedCompiler) (family : Nat) (value : MirValue)
+    : Nat -> Nat -> ManagedState -> Either NativeLowerError ManagedState :=
+    managed_codes_step compiler family (managed_string_load_byte value);
+
+-- Both byte sources supply a checked count. Each advance decrements the
+-- remaining length before reading a byte and prepending its ordinary Nat.
+def managed_codes_loop (compiler : ManagedCompiler) (family : Nat) (count : MirValue)
+    (advance : Nat -> Nat -> ManagedState -> Either NativeLowerError ManagedState) (next : ManagedState)
+    : Either NativeLowerError ManagedResult :=
+    managed_then (managed_constructor compiler family (managed_bits MirUSize 0) ([] : List MirValue) next)
+      (fun nil after_nil =>
+        lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirUSize after_nil)
+          (fun (cell : Pair Nat ManagedState) => match cell with | MkPair index after_index =>
+            lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirManagedPtr after_index)
+              (fun (list : Pair Nat ManagedState) => match list with | MkPair result after_list =>
+                let initialized : ManagedState := managed_emit_all
+                  ([MirMove index count, MirMove result nil] : List MirInstruction) after_list in
+                lower_bind LowerLoopBlocks ManagedResult (lower_loop_blocks (managed_flow initialized))
+                  (fun (labels : LowerLoopBlocks) => match labels with | LowerLoopAt header body finish flow =>
+                    managed_then (managed_compare MirNotEqual (MirUse index) (managed_bits MirUSize 0)
+                      (managed_with_flow(initialized, lower_switch_block header (MirJump header) flow)))
+                      (fun running after_test =>
+                        lower_map ManagedState ManagedResult (fun (after_body : ManagedState) => ManagedResultOf (MirUse result)
+                          (managed_switch_block finish (MirJump header) after_body))
+                          (advance index result
+                            (managed_switch_block body (MirBranch running body finish) after_test))) end) end) end));
+
+-- Each table is owned by a single conversion. The existing kind-2 layout
+-- traces a counted prefix of managed pointers. Its count is zero before
+-- the first allocation and grows only after storing each canonical Nat.
+private def managed_code_offset (index : MirValue) (state : ManagedState)
+    : Either NativeLowerError ManagedResult :=
+    managed_then (managed_binary MirUSize MirShl index (managed_bits MirU32 3) state)
+      (fun bytes next => managed_binary MirUSize MirAdd bytes (managed_bits MirUSize 40) next);
+
+private def managed_code_table_step (compiler : ManagedCompiler) (table : MirValue) (index : Nat)
+    (state : ManagedState) : Either NativeLowerError ManagedState :=
+    lower_bind ManagedResult ManagedState (managed_code_offset (MirUse index) state)
+      (fun (item : ManagedResult) =>
+        let (ManagedResultOf offset next) := item in
+        lower_map ManagedResult ManagedState (fun (boxed : ManagedResult) =>
+          let (ManagedResultOf value after) := boxed in
+          managed_emit_all [MirStoreAt table offset value,
+            MirBinaryOp index MirAdd (MirUse index) (managed_bits MirUSize 1),
+            MirStore table (codegen_disp 32) (MirUse index)] after)
+          (managed_nat_from_word compiler PrimitiveWordUSize (MirUse index) next));
+
+private def managed_code_table (compiler : ManagedCompiler) (state : ManagedState)
+    : Either NativeLowerError ManagedResult :=
+    managed_then (managed_allocate_value compiler 2 (40 + 8 * 256) state)
+      (fun table allocated =>
+        lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirUSize allocated)
+          (fun (cursor : Pair Nat ManagedState) =>
+            let (MkPair index next) := cursor in
+            let zero := managed_bits MirUSize 0 in
+            let start := managed_emit_all [MirStore table (codegen_disp 32) zero, MirMove index zero] next in
+            lower_bind LowerLoopBlocks ManagedResult (lower_loop_blocks (managed_flow start))
+              (fun (labels : LowerLoopBlocks) =>
+                let (LowerLoopAt header body finish flow) := labels in
+                managed_then (managed_compare MirLess (MirUse index) (managed_bits MirUSize 256)
+                    (managed_with_flow start (lower_switch_block header (MirJump header) flow)))
+                  (fun running ready =>
+                    lower_map ManagedState ManagedResult (fun (filled : ManagedState) =>
+                      ManagedResultOf table (managed_switch_block finish (MirJump header) filled))
+                      (managed_code_table_step compiler table index
+                        (managed_switch_block body (MirBranch running body finish) ready))))));
+
+-- The input is an unsigned byte. Its zero extension selects exactly one
+-- of the completed slots at offsets 40 through 2080. No raw alias escapes.
+private def managed_code_lookup (table byte : MirValue) (state : ManagedState)
+    : Either NativeLowerError ManagedResult :=
+    managed_then (managed_convert MirUSize MirZeroExtend byte state) (fun index next =>
+      managed_then (managed_code_offset index next) (fun offset after =>
+        managed_fresh MirManagedPtr (fun (local : Nat) => MirLoadAt local table offset) after));
+
 def managed_string_to_codes_value (compiler : ManagedCompiler) (value : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
     lower_bind Nat ManagedResult (lower_role_identity(managed_compiler_entries compiler, PrimitiveListRole))
       (fun (family : Nat) => managed_then (managed_string_size compiler value state) (fun count next =>
-        managed_then (managed_constructor compiler family (managed_bits MirUSize 0) ([] : List MirValue) next)
-          (fun nil after_nil =>
-            lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirUSize after_nil)
-              (fun (cell : Pair Nat ManagedState) => match cell with | MkPair index after_index =>
-                lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirManagedPtr after_index)
-                  (fun (list : Pair Nat ManagedState) => match list with | MkPair result after_list =>
-                    let initialized : ManagedState := managed_emit_all
-                      ([MirMove index count, MirMove result nil] : List MirInstruction) after_list in
-                    lower_bind LowerLoopBlocks ManagedResult (lower_loop_blocks (managed_flow initialized))
-                      (fun (labels : LowerLoopBlocks) => match labels with | LowerLoopAt header body finish flow =>
-                        managed_then (managed_compare MirNotEqual (MirUse index) (managed_bits MirUSize 0)
-                          (managed_with_flow(initialized, lower_switch_block header (MirJump header) flow)))
-                          (fun running after_test =>
-                            lower_map ManagedState ManagedResult (fun (after_body : ManagedState) => ManagedResultOf (MirUse result)
-                              (managed_switch_block finish (MirJump header) after_body))
-                              (managed_string_codes_step compiler family value index result
-                                (managed_switch_block body (MirBranch running body finish) after_test))) end) end) end))));
+        managed_then (managed_compare MirGreaterEqual count (managed_bits MirUSize (mul 4 256)) next)
+          (fun large ready => managed_string_choose MirManagedPtr large
+            (fun (start : ManagedState) => managed_then (managed_code_table compiler start) (fun table filled =>
+              managed_codes_loop compiler family count
+                (managed_codes_step_with compiler family (managed_code_lookup table) (managed_string_load_byte value))
+                filled))
+            (managed_codes_loop compiler family count (managed_string_codes_step compiler family value))
+            ready)));
 
 def managed_string_list_count (compiler : ManagedCompiler) (family : Nat) (value : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
