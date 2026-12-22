@@ -274,8 +274,13 @@ references, calls, source spans and classifications. The
 [reference pass](../tools/structural/references.ouro) also recognizes encoded
 names, literal references and top-level dispatch tables. The Windows
 [report verifier](../tools/structural/report_check.ouro) checks declaration
-counts and rejection of negative files in that corpus. Python still drives
-repository analysis, Python AST checks, findings and report generation.
+counts and rejection of negative files in that corpus. It also checks
+each reported exception against the source declaration carrying the
+[local classification](../tools/structural/classify.ouro). The verifier
+uses the checked Git inventory to locate these files and rereads them
+before accepting a report. A change to the reason, member set or owner
+invalidates the exception. Python still drives repository analysis,
+Python AST checks, findings and report generation.
 Token positions use Unicode character indices, matching the Python oracle.
 Native region scanners keep byte offsets internally and convert the ordered
 token stream once, including here-document bodies.
