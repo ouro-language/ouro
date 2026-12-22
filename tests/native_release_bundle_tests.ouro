@@ -1,0 +1,146 @@
+-- @entry main
+-- A disposable, explicitly synthetic assembly. The images are signature
+-- vectors padded with zeroes, never executable compilers. Probe values
+-- exercise the report schema and do not attest a release or a CI run.
+import "native_release_package_fixtures.ouro", "../tools/native_build_args.ouro",
+  "../tools/native_release_io.ouro", "../tools/native_release_hash_windows.ouro",
+  "../tools/native_release_pack_io.ouro", "../tools/native_release_pack_writer.ouro",
+  "../tools/native_release_package.ouro", "../tools/native_release_package_tar.ouro",
+  "../std/json.ouro", "../std/fs.ouro", "../std/pathx.ouro",
+  "../std/stringx.ouro", "../std/listx.ouro", "../std/io.ouro";
+
+-- The independent observer hashes the archived image in every ZIP.
+private def bundle_test_hosts : List (Pair String String) :=
+    let host := MkPair String String in
+    [ host "darwin" "112acfd3ee20065fe2fc140af29cdb4f69da819b11760ec4b675d55323064c8e"
+    , host "darwin_aarch64" "9fc5a9526a1b8ed5c1ae08433ccefecbf75d22d180072802cc39a84cfb381a0a"
+    , host "linux" "756b8f76da177f62a2388af5c66ad6dc7e9b14918c95d5cd8936474901193a5f"
+    , host "linux_aarch64" "6eb0914e0d23c6820a5ec30663c51e2b60ccb106e45826a23cefa496a554a767"
+    , host "windows" "7efa3b1e0afd03a7553280494714931da5680871d0de1f10c272599b2138cbad" ];
+
+private def bundle_test_name (suffix : String) : String :=
+    str_cat4 "ouro-" native_build_compiled_version "-" suffix;
+
+private def bundle_test_pack (host : String) : Either String (Pair String String) :=
+    let bad := Left String (Pair String String) in
+    let magic := if str_eq host "windows" then "MZ"
+      else if str_starts host "linux" then str_of_codes [127,69,76,70]
+      else str_of_codes [207,250,237,254] in
+    let header := str_concat magic host in
+    let image := str_concat header (package_fixture_zeros (sub (pow_nat 2 15) (str_len header))) in
+    let sources : List NativeReleaseArchiveMember := [package_fixture_file "README.md" "Test fixture only. No compiler.\n"] in
+    let prefix := bundle_test_name host in
+    match native_release_package_toolchain host image sources with
+    | Left reason => bad reason
+    | Right files => match native_release_pack_tar ReleaseTarZstdRaw prefix files with
+      | Left reason => bad reason
+      | Right tar => match native_release_pack_zip prefix files with
+        | Left reason => bad reason
+        | Right zip => match native_release_package_pair_checked host image sources tar zip with
+          | Left reason => bad reason
+          | Right _ => Right String (Pair String String) (MkPair String String tar zip)
+          end
+        end
+      end
+    end;
+
+private def bundle_test_write (root name content : String) : IO (Either String String) :=
+    match! native_release_pack_write root name content with
+    | Left cause => release_fail String cause
+    | Right _ => native_release_hash_file_windows (fs_child root name) (str_len content)
+        (fun (size : Nat) => if eq_nat size (str_len content) then release_ok Unit MkUnit
+          else release_fail Unit "file size changed")
+    end;
+
+private def bundle_test_archives (root : String) : List String -> IO (Either String (List (Pair String String))) :=
+  fix write (hosts : List String) : IO (Either String (List (Pair String String))) :=
+    let fail := release_fail (List (Pair String String)) in
+    match hosts with
+    | Nil => release_ok (List (Pair String String)) []
+    | Cons host more =>
+      let tar := bundle_test_name (str_concat host ".tar.zst") in
+      let zip := bundle_test_name (str_concat host ".zip") in
+      match bundle_test_pack host with
+      | Left cause => fail (str_cat3 host ": " cause)
+      | Right files => let (MkPair first second) := files in
+        match! bundle_test_write root tar first with
+        | Left cause => fail cause
+        | Right one => match! bundle_test_write root zip second with
+          | Left cause => fail cause
+          | Right two => match! write more with
+            | Left cause => fail cause
+            | Right rest => release_ok (List (Pair String String)) (append (Pair String String)
+                [MkPair String String tar one,MkPair String String zip two] rest)
+            end
+          end
+        end
+      end
+    end;
+
+private def bundle_test_manifest (rows : List (Pair String String)) : Either String String :=
+    let revision := JStr (str_repeat "a" 40) in
+    let key := JStr (str_repeat "b" 64) in
+    let field := MkPair String Json in
+    let probes := JObj [field "compiler_accept" (JNum "0"), field "compiler_reject" (JNum "1"),
+      field "cli_accept" (JNum "0"), field "cli_reject" (JNum "1"), field "cli_emit" (JNum "0"),
+      field "runtime_link" (JNum "0"), field "runtime_run" (JNum "0")] in
+    let report (row : Pair String String) :=
+      let (MkPair host compiler) := row in
+      let archive (suffix : String) :=
+        let name := bundle_test_name (str_concat host suffix) in
+        field name (JStr (fromMaybe String "" (lookup String String str_eq name rows))) in
+      field host (JObj [field "kind" (JStr "ouro.release-platform.v1"),field "platform" (JStr host),
+        field "source_sha" revision,field "bootstrap_key" key,field "compiler_sha256" (JStr compiler),
+        field "archives" (JObj [archive ".tar.zst",archive ".zip"]),field "probe_exit_codes" probes]) in
+    let version := native_build_compiled_version in
+    let validation := JObj [field "profile" (JStr "full"),field "tested_sha" revision,
+      field "manifest_sha256" (JStr (str_repeat "c" 64))] in
+    let names := map (Pair String String) Json (fun (row : Pair String String) => JStr (fst String String row)) rows in
+    let doc := JObj [field "fixture" (JStr "test-only"),field "kind" (JStr "ouro.release-package.v1"),
+      field "package" (JStr "ouro"), field "dirty" (JBool False), field "git_commit" revision,
+      field "tag" (JStr (str_concat "v" version)),field "version" (JStr version),field "validation" validation,
+      field "published_artifacts" (JArr names),field "toolchains" (JObj (map (Pair String String)
+        (Pair String Json) report bundle_test_hosts))] in
+    let limits := MkJsonCodecLimits (pow_nat 2 14) 16 256 128 64 128 (pow_nat 2 21) in
+    match json_print_checked limits doc with
+    | Left _ => Left String String "invalid bundle manifest"
+    | Right bytes => Right String String (str_snoc (str_of_codes bytes) 10)
+    end;
+
+private def bundle_test_fail (reason : String) : IO Unit :=
+    do eprintln (str_concat "release bundle: " reason); exit 1
+
+private def bundle_test_sums (root : String) (rows : List (Pair String String)) : IO Unit :=
+    let ordered := sort_insert (Pair String String) (fun (x y : Pair String String) =>
+      prim_string_le (fst String String x) (fst String String y)) rows in
+    let line (row : Pair String String) := let (MkPair name digest) := row in str_cat4 digest "  " name "\n" in
+    let sums := str_join "" (map (Pair String String) String line ordered) in
+    match! native_release_pack_write root "SHA256SUMS" sums with
+    | Left reason => bundle_test_fail reason
+    | Right _ => println "NATIVE_RELEASE_BUNDLE_FIXTURE_OK"
+    end;
+
+private def bundle_test_run (root : String) : IO Unit :=
+    let names := map (Pair String String) String (fst String String) bundle_test_hosts in
+    let manifest := bundle_test_name "release-manifest.json" in
+    match! native_release_pack_prepare root with
+    | Left cause => bundle_test_fail cause
+    | Right _ => match! bundle_test_archives root names with
+      | Left cause => bundle_test_fail cause
+      | Right rows => match bundle_test_manifest rows with
+        | Left cause => bundle_test_fail cause
+        | Right json => match! bundle_test_write root manifest json with
+          | Left cause => bundle_test_fail cause
+          | Right digest => bundle_test_sums root (Cons (Pair String String) (MkPair String String manifest digest) rows)
+          end
+        end
+      end
+    end;
+
+def main : IO Unit :=
+    do let! raw := argv;
+       let args := tail String raw in
+       let root := path_from_host (nth String "" 1 args) in
+       if andb (andb (eq_nat (length String args) 2) (str_eq (head String "" args) "--fixture"))
+           (native_release_pack_output_valid root) then bundle_test_run root
+       else do eprintln "usage: native-release-bundle-tests --fixture _build/NEW_DIR"; exit 2

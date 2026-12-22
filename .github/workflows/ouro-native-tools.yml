@@ -133,6 +133,7 @@ jobs:
               ouro-suite-pack=tests/native_release_pack_tests.ouro
               ouro-suite-package-cli=tests/native_release_package_cli_tests.ouro
               ouro-suite-hygiene=tests/native_hygiene_tests.ouro
+              ouro-suite-release-bundle=tests/native_release_bundle_tests.ouro
               ouro-suite-release-check=tests/native_release_check_tests.ouro
               ouro-suite-release-sources=tests/native_release_sources_tests.ouro
           - group: quality-tests
@@ -611,6 +612,7 @@ jobs:
             "ouro-suite-pack" = "native_release_pack_tests"
             "ouro-suite-package-cli" = "native_release_package_cli_tests"
             "ouro-suite-hygiene" = "native_hygiene_tests"
+            "ouro-suite-release-bundle" = "native_release_bundle_tests"
             "ouro-suite-release-check" = "native_release_check_tests"
             "ouro-suite-release-sources" = "native_release_sources_tests"
             "ouro-fix-laws" = "fix_laws"
@@ -827,12 +829,12 @@ jobs:
           $actual = & $coil toolchain release --snapshot-due
           $days = @($today, [datetime]::UtcNow.Date) | ForEach-Object { (($_ - $epoch).Days % 3 -eq 0).ToString().ToLowerInvariant() }
           if ($LASTEXITCODE -ne 0 -or $actual -cnotin $days) { throw "Wrong UTC snapshot day" }
+          $caseIndex = 0
           foreach ($invalid in "", "2026-02-29", "2026-13-01", "2026-1-1", "20260924", "2026-W39-4", "2026-09-24T00:00:00") {
-            & $coil toolchain release --snapshot-due --date $invalid 1> _build/results/bad-date.log 2> _build/results/bad-date.err
-            if ($LASTEXITCODE -ne 1 -or (Get-Item _build/results/bad-date.log).Length -or
-                (Get-Content _build/results/bad-date.err -Raw) -cne "release: invalid snapshot date`n") {
-              throw "Expected invalid date refusal for '$invalid'"
-            }
+            $caseIndex++
+            ./.github/scripts/native-rejection.ps1 -Program $coil -Log "_build/results/bad-date-$caseIndex" `
+              -Words @("toolchain", "release", "--snapshot-due", "--date", $invalid) `
+              -Expected "release: invalid snapshot date`n"
           }
           & $coil toolchain release check --root . --git $git 1> _build/results/tracked.log 2> _build/results/tracked.err
           if ($LASTEXITCODE -ne 0 -or (Get-Content _build/results/tracked.log -Raw) -cne "NATIVE_RELEASE_CHECK_OK`n" -or
@@ -982,6 +984,165 @@ jobs:
           & $coil shed --validate-rules
           if ($LASTEXITCODE -ne 1) { throw "Invalid Shed worker count accepted" }
           exit 0
+      - name: Verify the five-platform archive inventory and reject incomplete bundles
+        if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'quality' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = ''
+          $fixture = "_build/bundle-fixture"
+          $prepare = "_build/results/bundle-fixture"
+          $suite = '_build/bin/ouro-suite-release-bundle.exe'
+          & $suite --fixture $fixture 1> "$prepare.log" 2> "$prepare.err"
+          if ($LASTEXITCODE -ne 0 -or (Get-Item "$prepare.err").Length -or
+              (Get-Content "$prepare.log" -Raw) -cne "NATIVE_RELEASE_BUNDLE_FIXTURE_OK`n") {
+            throw 'Cannot prepare release bundle'
+          }
+          & $suite --fixture $fixture 1> "$prepare.repeat" 2> "$prepare.repeat.err"
+          if ($LASTEXITCODE -ne 1 -or (Get-Item "$prepare.repeat").Length -or
+              (Get-Content "$prepare.repeat.err" -Raw) -cnotmatch '^release bundle: .+') { throw 'Reused bundle output' }
+          $version = (Get-Content editors/vscode/package.json -Raw | ConvertFrom-Json).version
+          $prefix = "ouro-$version-"
+          $manifest = "${prefix}release-manifest.json"
+          $platforms = 'darwin','darwin_aarch64','linux','linux_aarch64','windows'
+          $published = @(foreach ($platform in $platforms) {
+            "$prefix$platform.tar.zst"
+            "$prefix$platform.zip"
+          })
+          $names = [string[]]($published + $manifest)
+          [Array]::Sort($names, [StringComparer]::Ordinal)
+          function Get-BundleHash([string]$path) {
+            (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+          }
+          function Get-BundleRows([string]$dir) {
+            $rows = foreach ($name in $names) { (Get-BundleHash "$dir/$name") + "  $name`n" }
+            $rows -join ''
+          }
+          $metadata = Get-Content "$fixture/$manifest" -Raw | ConvertFrom-Json -AsHashtable
+          if (@(Get-ChildItem -LiteralPath $fixture -Force).Count -ne 12 -or
+              (Get-BundleRows $fixture) -cne [IO.File]::ReadAllText("$fixture/SHA256SUMS") -or
+              $metadata.fixture -cne 'test-only' -or ($metadata.published_artifacts -join '|') -cne ($published -join '|')) {
+            throw 'Incomplete bundle or incorrect checksum rows'
+          }
+          foreach ($platform in $platforms) {
+            $report = $metadata.toolchains[$platform]
+            $base = "$prefix$platform"
+            foreach ($name in "$base.tar.zst","$base.zip") {
+              if ((Get-BundleHash "$fixture/$name") -cne $report.archives[$name]) { throw "Stale package hash for $name" }
+            }
+            $image = if ($platform -ceq 'windows') { 'bin/ouro1.exe' } else { 'bin/ouro1' }
+            $files = @("$base/README.md","$base/$image","$base/bin/ouro")
+            if ($platform -ceq 'windows') { $files += "$base/bin/ouro.cmd" }
+            $zip = [IO.Compression.ZipFile]::OpenRead("$fixture/$base.zip")
+            try {
+              if (($zip.Entries.FullName -join '|') -cne ($files -join '|')) { throw "Wrong members for $platform" }
+              $entry = $zip.GetEntry("$base/$image")
+              if ($entry.Length -ne 32768) { throw "Wrong image size for $platform" }
+              $stream = $entry.Open()
+              try { $actual = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant() }
+              finally { $stream.Dispose() }
+              if ($actual -cne $report.compiler_sha256) { throw "Wrong compiler hash for $platform" }
+            } finally { $zip.Dispose() }
+          }
+          function Test-Bundle([string]$case, [string]$dir, [string]$digest, [string]$errorText = '') {
+            $log = "_build/results/bundle-$case"
+            & _build/bin/coil.exe toolchain release archives --root $dir --sha256 $digest 1> "$log.out" 2> "$log.err"
+            if ($errorText) {
+              if ($LASTEXITCODE -ne 1 -or (Get-Item "$log.out").Length -or
+                  (Get-Content "$log.err" -Raw).TrimEnd("`r","`n") -cne "release: $errorText") {
+                throw "Wrong refusal for bundle $case"
+              }
+            } elseif ($LASTEXITCODE -ne 0 -or (Get-Item "$log.err").Length -or
+                      (Get-Content "$log.out" -Raw) -cne "NATIVE_RELEASE_ARCHIVES_OK`n") { throw "Rejected bundle $case" }
+            Write-Host "NATIVE_RELEASE_BUNDLE_OK $case"
+          }
+          function New-BundleCase([string]$case, [string]$omit = '') {
+            $dir = "_build/bundle-$case"
+            New-Item -ItemType Directory -Path $dir | Out-Null
+            foreach ($name in ($names + 'SHA256SUMS')) {
+              if ($name -cne $omit) { [IO.File]::Copy("$fixture/$name", "$dir/$name") }
+            }
+            $dir
+          }
+          $trusted = Get-BundleHash "$fixture/SHA256SUMS"
+          Test-Bundle valid $fixture $trusted
+          Test-Bundle wrong-trust $fixture ('0' * 64) 'SHA256SUMS digest mismatch'
+          $zipName = $published[-1]
+          $badInventory = 'unexpected tool inventory'
+          Test-Bundle missing (New-BundleCase missing $zipName) $trusted $badInventory
+          $dir = New-BundleCase extra
+          [IO.File]::Copy("$dir/$zipName", "$dir/${prefix}source.zip")
+          Test-Bundle extra $dir $trusted $badInventory
+          $dir = New-BundleCase renamed $manifest
+          [IO.File]::Copy("$fixture/$manifest", "$dir/ouro-0.0.0-invalid-release-manifest.json")
+          Test-Bundle renamed $dir $trusted $badInventory
+          $dir = New-BundleCase drift
+          [IO.File]::AppendAllText("$dir/$zipName", 'drift')
+          Test-Bundle drift $dir $trusted 'bundle SHA-256 mismatch'
+          function Test-BundleZip([string]$case, [byte[]]$bytes, [string]$reason) {
+            $dir = New-BundleCase $case
+            [IO.File]::WriteAllBytes("$dir/$zipName", $bytes)
+            $doc = Get-Content "$dir/$manifest" -Raw | ConvertFrom-Json -AsHashtable
+            $doc.toolchains.windows.archives[$zipName] = Get-BundleHash "$dir/$zipName"
+            [IO.File]::WriteAllText("$dir/$manifest", (ConvertTo-Json $doc -Depth 20 -Compress) + "`n")
+            [IO.File]::WriteAllText("$dir/SHA256SUMS", (Get-BundleRows $dir))
+            Test-Bundle $case $dir (Get-BundleHash "$dir/SHA256SUMS") "$zipName`: SHA-256 $reason"
+          }
+          Test-BundleZip truncated ([byte[]](80,75,3,4)) 'invalid bundle file size'
+          $corrupt = [IO.File]::ReadAllBytes("$fixture/$zipName")
+          $corrupt[0] = 0
+          Test-BundleZip corrupt $corrupt 'invalid archive header or release manifest'
+          $dir = New-BundleCase rows
+          [IO.File]::AppendAllText("$dir/SHA256SUMS", "extra`n")
+          Test-Bundle rows $dir (Get-BundleHash "$dir/SHA256SUMS") 'trailing checksum data'
+          # Recompute both levels of external checksums so these cases reach the
+          # metadata validator. Mutate a fresh copy for each individual check.
+          function Test-BundleMetadata([string]$case, [scriptblock]$change, [bool]$valid = $false) {
+            $dir = New-BundleCase $case
+            $doc = Get-Content "$dir/$manifest" -Raw | ConvertFrom-Json -AsHashtable
+            & $change $doc
+            [IO.File]::WriteAllText("$dir/$manifest", (ConvertTo-Json $doc -Depth 20 -Compress) + "`n")
+            [IO.File]::WriteAllText("$dir/SHA256SUMS", (Get-BundleRows $dir))
+            $expected = if ($valid) { '' } else { "$manifest`: SHA-256 invalid archive header or release manifest" }
+            Test-Bundle $case $dir (Get-BundleHash "$dir/SHA256SUMS") $expected
+          }
+          Test-BundleMetadata rewritten {} $true
+          Test-BundleMetadata version { param($doc) $doc.version = 'invalid' }
+          Test-BundleMetadata tag { param($doc) $doc.tag = 'v0.0.0-invalid' }
+          Test-BundleMetadata dirty { param($doc) $doc.dirty = $true }
+          Test-BundleMetadata revision { param($doc) $doc.validation.tested_sha = 'd' * 40 }
+          Test-BundleMetadata published { param($doc) [Array]::Reverse($doc.published_artifacts) }
+          Test-BundleMetadata report { param($doc) $doc.toolchains.windows.source_sha = 'e' * 40 }
+          Test-BundleMetadata digest { param($doc) $doc.toolchains.windows.archives[$zipName] = 'f' * 64 }
+          Test-BundleMetadata full-missing { param($doc) $doc.validation.Remove('manifest_sha256') }
+          Test-BundleMetadata full-digest { param($doc) $doc.validation.manifest_sha256 = 'g' * 64 }
+          Test-BundleMetadata bootstrap { param($doc) $doc.toolchains.linux.bootstrap_key = '' }
+          Test-BundleMetadata compiler { param($doc) $doc.toolchains.linux.compiler_sha256 = $null }
+          Test-BundleMetadata platform-label { param($doc) $doc.toolchains.darwin.platform = 'darwin_aarch64' }
+          Test-BundleMetadata platform-kind { param($doc) $doc.toolchains.linux.kind = 'kernel' }
+          Test-BundleMetadata platform-missing { param($doc) $doc.toolchains.Remove('darwin_aarch64') }
+          Test-BundleMetadata platform-extra { param($doc) $doc.toolchains.other = $doc.toolchains.linux }
+          Test-BundleMetadata archive-extra { param($doc) $doc.toolchains.windows.archives.extra = 'a' * 64 }
+          Test-BundleMetadata probes-missing { param($doc) $doc.toolchains.windows.Remove('probe_exit_codes') }
+          Test-BundleMetadata probes-extra { param($doc) $doc.toolchains.windows.probe_exit_codes.extra = 0 }
+          Test-BundleMetadata probes-partial { param($doc) $doc.toolchains.linux.probe_exit_codes.Remove('runtime_link') }
+          Test-BundleMetadata probes-status { param($doc) $doc.toolchains.linux.probe_exit_codes.compiler_reject = 0 }
+          Test-BundleMetadata probes-bool { param($doc) $doc.toolchains.linux.probe_exit_codes.runtime_run = $false }
+          Test-BundleMetadata probes-text { param($doc) $doc.toolchains.darwin.probe_exit_codes.cli_emit = '0' }
+          function Set-BundleCI($doc) {
+            $doc.validation = @{ profile = 'ci'; tested_sha = $doc.git_commit; workflow = '.github/workflows/ouro-pr.yml'
+                                  run_id = 9007199254740993L; run_attempt = 2; kernel_job_id = 70000000001L }
+          }
+          Test-BundleMetadata ci-valid { param($doc) Set-BundleCI $doc } $true
+          Test-BundleMetadata ci-missing { param($doc) Set-BundleCI $doc; $doc.validation.Remove('run_attempt') }
+          Test-BundleMetadata ci-workflow { param($doc) Set-BundleCI $doc; $doc.validation.workflow = 'other.yml' }
+          Test-BundleMetadata ci-run { param($doc) Set-BundleCI $doc; $doc.validation.run_id = '9' }
+          Test-BundleMetadata ci-attempt { param($doc) Set-BundleCI $doc; $doc.validation.run_attempt = 0 }
+          Test-BundleMetadata ci-job { param($doc) Set-BundleCI $doc; $doc.validation.kernel_job_id = $true }
+          Test-BundleMetadata ci-negative { param($doc) Set-BundleCI $doc; $doc.validation.run_id = -1 }
+          Test-BundleMetadata ci-fraction { param($doc) Set-BundleCI $doc; $doc.validation.run_attempt = 1.5 }
+          Test-BundleMetadata ci-mixed { param($doc) Set-BundleCI $doc; $doc.validation.manifest_sha256 = 'b' * 64 }
+          Test-Bundle unchanged $fixture $trusted
+          exit 0
       - name: Exercise archive CLI comparisons and reject changed release files
         if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'quality' }}
         run: |
@@ -1101,11 +1262,9 @@ jobs:
           foreach ($key in "OURO_LINT_STYLE_EXE","OURO_LINT_SEMANTIC_EXE","OURO_CI_LINT_STAGE","OURO_CI_LINT_SUBSHARD") {
             Set-Item "Env:$key" "worker"
             try {
-              $err = "_build/results/$key.err"
-              & _build/bin/coil.exe lint --deny tests/native_cli/no_main.ouro 2> $err
-              if ($LASTEXITCODE -ne 1 -or (Get-Content $err -Raw) -cne "coil: native lint refuses override: $key`n") {
-                throw "Unexpected override handling: $key"
-              }
+              ./.github/scripts/native-rejection.ps1 -Program _build/bin/coil.exe -Log "_build/results/$key" `
+                -Words @("lint", "--deny", "tests/native_cli/no_main.ouro") `
+                -Expected "coil: native lint refuses override: $key`n"
             } finally { Remove-Item "Env:$key" }
           }
           exit 0
@@ -1263,12 +1422,18 @@ jobs:
         if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'repository' }}
         run: |
           $coil = "_build/bin/coil.exe"
-          $env:PATH = Split-Path (Get-Command git.exe).Source
+          $git = (Get-Command git.exe -CommandType Application).Source
+          $env:PATH = ""
+          $env:OURO_REPO_GIT = "git.exe"
+          ./.github/scripts/native-rejection.ps1 -Program _build/bin/ouro-repo-gate.exe -Log _build/results/relative-git `
+            -Words @("--profile", "project-native", "--root", ".", "--out", "_build/results/relative-git") `
+            -Expected "repository: OURO_REPO_GIT requires an absolute git.exe file`n"
+          $env:OURO_REPO_GIT = $git
           foreach ($profile in "pr-native", "host-bound") {
-            & $coil toolchain check --profile $profile --root . --out "_build/results/$profile"
+            & $coil toolchain check --profile $profile --root . --out "_build/results/$profile" --echo-output
             if ($LASTEXITCODE -ne 0) { throw "Failed $profile" }
           }
-          $env:PATH = ""
+          Remove-Item Env:OURO_REPO_GIT
           & $coil toolchain check --profile samples --list --shard=2/2
           if ($LASTEXITCODE -ne 0) { throw "Sample selection failed" }
           & $coil toolchain check --profile samples --out _build/results/missing --verify-shards

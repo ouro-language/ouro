@@ -638,8 +638,9 @@ the compiler and twenty-eight tools in a clean directory, compares the native
 manifest with independently computed SHA-256 digests and rejects a mutated
 manifest. The native clients run beside the verified tools. They exercise
 the public CLI, formatter, package manager, 23 framed LSP sessions,
-repository checks and one compiler test shard. Only repository inventory
-checks get a Git search path.
+repository checks and one compiler test shard. Repository inventory checks
+receive the absolute path of Git through `OURO_REPO_GIT`. The Windows
+job clears PATH before running these checks.
 
 For the [editor suite](../tests/native_lsp_suite.ouro), pass a fresh
 directory to `--out` and set `OURO_ROOT` to its absolute `workspace` child.
@@ -730,6 +731,13 @@ The public archive checker compares the contents against a separate
 source tree and compiler fixtures. The job repeats the build in another
 directory, compares all bytes and rejects reuse of an existing directory.
 The small compiler fixtures contain test data only.
+
+The [bundle tests](../tests/native_release_bundle_tests.ouro) create
+synthetic archive pairs for all five release platforms. The job computes
+the expected digest independently and exercises `coil toolchain release archives`
+on the complete fixture and on copies with modified inventory, checksums
+and metadata. The placeholder binaries are data for the archive reader.
+They provide no evidence of a platform build or release.
 
 The [quality laws](../tests/native_quality_suite.ouro)
 run the five checked input, diagnostic and semantic programs.

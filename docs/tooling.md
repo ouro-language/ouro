@@ -906,10 +906,17 @@ to run the project, documentation, workflow and compiler boundary checks.
 The runner uses `ouro-repo-gate.exe` beside its own image. It rejects
 stale, malformed, incomplete and failing reports. The separate
 `pr-native-full` profile runs the combined repository check. These
-profiles cover only part of the full pull request workflow. The
-`host-bound` inventory requires Git.
+profiles cover only part of the full pull request workflow.
+
+In a Git checkout, set `OURO_REPO_GIT` to an absolute path to a trusted
+`git.exe` before starting the repository checks. The native worker uses
+that executable for the tracked and untracked file lists and the Markdown
+baseline. It refuses a relative path, a missing file or a directory.
+Hosted runs retain their usual `git` command when this variable is unset.
+The `host-bound` inventory requires Git.
 
 ```powershell
+$env:OURO_REPO_GIT = (Get-Command git.exe -CommandType Application).Source
 coil toolchain check --profile pr-native --root . --out _build/repo
 coil toolchain check --profile host-bound --root . --out _build/inventory
 coil toolchain check --profile samples --list --shard=2/2
