@@ -1,0 +1,126 @@
+-- Validate a complete native run using the three files published by
+-- native_check_suite_finish per shard. The caller supplies the same trusted
+-- runner, logical output root and log renderer used to launch those checks.
+-- These bytes do not establish freshness, executable hashes or checkout identity.
+import "native_check_model.ouro", "report.ouro", "../native_cli_args.ouro",
+  "../quality/order.ouro", "../quality/json_surface.ouro", "../../std/fs.ouro",
+  "../../std/pathx.ouro", "../../std/process.ouro", "../../std/processx.ouro",
+  "../../std/json_types.ouro", "../../std/text.ouro";
+
+-- One-based index, <profile>.json, ci-summary.json, <profile>.log.
+inductive NativeShardFiles : Type :=
+  | NativeShardFilesOf : Nat -> String -> String -> String -> NativeShardFiles;
+
+-- Verified results in numeric shard order and successful test rows in
+-- inventory order. No synthetic process, duration or scheduling metadata.
+inductive NativeShardSummary : Type :=
+  | NativeShardSummaryOf : List CiResult -> List String -> NativeShardSummary;
+
+def native_shard_results (summary : NativeShardSummary) : List CiResult :=
+    let (NativeShardSummaryOf results _) := summary in results;
+
+def native_shard_rows (summary : NativeShardSummary) : List String :=
+    let (NativeShardSummaryOf _ rows) := summary in rows;
+
+def native_shard_count (profile : String) : Nat :=
+    if str_eq profile "compiler-checking" then 16 else if str_eq profile "samples" then 2 else 0;
+
+def native_shard_selector (profile : String) (index : Nat) : String :=
+    str_cat3 (str_of_nat index) "/" (str_of_nat (native_shard_count profile));
+
+def native_shard_dir (root : String) (index : Nat) : String := fs_child root (str_of_nat index);
+
+def native_shard_index (files : NativeShardFiles) : Nat :=
+    let (NativeShardFilesOf index _ _ _) := files in index;
+
+private def native_shard_before (a : NativeShardFiles) (b : NativeShardFiles) : Bool :=
+    leb_nat (native_shard_index a) (native_shard_index b);
+
+private def native_shard_argument (text : String) : Bool :=
+    notb (orb (str_null text) (any String (str_contains text) ["\r", "\n", str_of_codes [0]]));
+
+-- path_is_abs also accepts drive-relative names such as D:tool.exe.
+-- A trusted Windows image path must include its drive root or UNC prefix.
+private def native_shard_runner (runner : String) : Bool :=
+    let path : String := path_from_host runner in
+    let drive : Bool := andb (str_is_alpha_text (str_slice path 0 1)) (str_eq (str_slice path 1 2) ":/") in
+    let unc : Bool := andb (str_starts path "//") (leb_nat 3 (length String (path_split path))) in
+    andb (orb drive unc) (str_ends path (str_concat "/" native_cli_test_sibling));
+
+-- Time is the only value that cannot be reconstructed from the plan.
+-- Read it once, then compare both serialized reports in full. A null,
+-- negative or fractional duration, duplicate field or extra key cannot pass.
+private def native_shard_elapsed (receipt : String) : Maybe Nat :=
+    match gate_parse_json receipt with
+    | Nothing => Nothing Nat
+    | Just doc => match gate_jsonx_path doc ["gate", "elapsed_ms"] with
+      | Nothing => Nothing Nat
+      | Just item => if let JNum digits := item then str_parse_nat digits else Nothing Nat
+      end
+    end;
+
+private def native_shard_validate (render_log : CommandSpec -> ProcResult -> String)
+    (profile : String) (runner : String) (dir : String) (plan : NativeCheckSuite)
+    (files : NativeShardFiles) : Either String CiResult :=
+    let (NativeShardFilesOf index receipt summary log) := files in
+    let selector : String := native_shard_selector profile index in
+    let issue (what : String) : Either String CiResult := Left String CiResult (str_cat3 selector ": " what) in
+    match native_shard_elapsed receipt with
+    | Nothing => issue "missing or malformed elapsed_ms"
+    | Just elapsed =>
+        let cases : String := fs_child dir "cases" in
+        let command : CommandSpec := command_spec runner (native_check_suite_args profile selector cases False) in
+        let result : CiResult := MkCiResult profile "pass" (command_argv command) True True elapsed (Just Nat 0)
+          (fs_child dir (str_concat profile ".log")) (fs_child dir (str_concat profile ".json")) [] in
+        if notb (prim_string_eq receipt (ci_result_report_string profile result)) then issue "gate receipt mismatch"
+        else if notb (prim_string_eq summary (ci_report_string profile [result])) then issue "CI summary mismatch"
+        else let child : ProcResult := MkProcResult 0 (native_check_expected plan cases) "" in
+          if prim_string_eq log (render_log command child) then Right String CiResult result
+          else issue "command or complete process output mismatch"
+    end;
+
+private def native_shard_complete (profile : String) (results : List CiResult) (rows : List String)
+    : Either String NativeShardSummary :=
+    match native_check_suite profile "all" with
+    | Nothing => Left String NativeShardSummary "invalid full suite plan"
+    | Just plan =>
+        let (NativeCheckSuiteOf _ _ expected) := plan in
+        let size : Nat := if str_eq profile "compiler-checking" then 174 else 61 in
+        let sorted : List String := quality_sort String str_le expected in
+        if andb (eq_nat (length String expected) size)
+            (andb (eq_nat (length String (nub String str_eq sorted)) size)
+              (list_eq String str_eq sorted (quality_sort String str_le rows))) then
+          Right String NativeShardSummary (NativeShardSummaryOf (reverse_lin CiResult results) expected)
+        else Left String NativeShardSummary "incomplete or duplicated suite coverage"
+    end;
+
+def native_shard_summary (render_log : CommandSpec -> ProcResult -> String)
+    (profile : String) (runner : String) (root : String) (bundles : List NativeShardFiles)
+    : Either String NativeShardSummary :=
+    let count : Nat := native_shard_count profile in
+    let fail : String -> Either String NativeShardSummary := Left String NativeShardSummary in
+    if notb (andb (ltb_nat 0 count) (eq_nat (length NativeShardFiles bundles) count)) then
+      fail "unknown suite or wrong number of shards"
+    else if notb (andb (andb (native_shard_argument root) (native_shard_argument runner))
+        (native_shard_runner runner)) then
+      fail "invalid runner or output root"
+    else
+      (fix go (pending : List NativeShardFiles) (index : Nat) (results : List CiResult) (rows : List String)
+          : Either String NativeShardSummary :=
+        match pending with
+        | Nil => native_shard_complete profile results rows
+        | Cons files rest =>
+            if notb (eq_nat index (native_shard_index files)) then fail "missing, repeated or out-of-range shard"
+            else let shard : String := native_shard_selector profile index in
+            match native_check_suite profile shard with
+            | Nothing => fail (str_concat "invalid shard plan: " shard)
+            | Just plan =>
+                let dir : String := native_shard_dir root index in
+                match native_shard_validate render_log profile runner dir plan files with
+                | Left reason => fail reason
+                | Right result =>
+                    let (NativeCheckSuiteOf _ _ selected) := plan in
+                    go rest (S index) (Cons CiResult result results) (append String selected rows)
+                end
+            end
+        end) (quality_sort NativeShardFiles native_shard_before bundles) 1 [] [];

@@ -859,7 +859,10 @@ and style checks. With no family filter, lint includes semantic analysis.
 The native launcher rejects `OURO_LINT_STYLE_EXE`, `OURO_LINT_SEMANTIC_EXE`,
 `OURO_CI_LINT_STAGE` and `OURO_CI_LINT_SUBSHARD` to keep companion selection
 and the requested scope under the toolchain's control. Keep the lint, style,
-Clippy grade and Clippy structural images together.
+Clippy grade and Clippy structural images together. The native style
+worker loads the diagnostic registry once per group of up to 16 files.
+A malformed file produces an error and later paths are still checked.
+The launcher preserves input order and repeated diagnostics.
 
 Use `coil fix --check PATH` to detect pending edits or `coil fix --write PATH`
 to apply them. Keep `ouro-fix-check.exe` beside `ouro-fix.exe`.
@@ -913,11 +916,37 @@ coil toolchain check --profile samples --list --shard=2/2
 coil toolchain check --profile compiler-checking --shard=16/16 --out _build/shard
 ```
 
+Run `coil config show` from the project root to inspect build settings
+as JSON. For example, `coil config show --profile release --jobs 2` shows
+the selected values and their sources. The native launcher reads a regular
+`Ouro.seal` up to 1 MiB, or the file named by `--config FILE`. A missing
+file leaves the defaults in place. It accepts the build and cache options
+in the configuration guide. It does not emit shell commands. Reporting a
+C compiler or cache setting neither runs a compiler nor changes how the
+native backend emits programs.
+
 The sample and compiler suites use the repository root as the working
 directory and require a fresh `cases` subdirectory under the chosen output.
+For samples, the runner first compares the default listing and both
+shards with the expected partition. It requires the worker to reject
+six invalid selectors with the exact usage diagnostic and exit code 2.
 The runner compares the selected list and all result rows with the built-in
 inventory, checks the child exit and error stream and compares the runner,
 launcher and compiler images before and after execution.
+
+For a split run, give each shard a separate numbered subdirectory of a
+trusted output root. Use the same checkout, runner and path spelling for
+all shards. The read-only verifier requires both sample shards or all
+16 compiler shards, checks the tool hashes against each receipt directory
+and compares each command, log and result with the full selection. It
+prints the verified rows in inventory order. The reports alone cannot
+authenticate the checkout or establish when a suite ran.
+
+```powershell
+coil toolchain check --profile samples --shard=1/2 --out _build/samples/1
+coil toolchain check --profile samples --shard=2/2 --out _build/samples/2
+coil toolchain check --profile samples --out _build/samples --verify-shards
+```
 
 For the following profiles, build the test clients with `--with-tests`
 and run from the checkout root. Give each run its own output directory.
@@ -932,6 +961,7 @@ client streams. Only the sample and compiler suites accept `--shard`.
 | `fix-native` | Checked edits, rejection cases, repeated edits and quality checks |
 | `pkg-native`, `lsp-native` | Offline packages and editor protocol sessions |
 | `user-native`, `imports-native` | User tests and positive and negative import examples |
+| `check-manifest-native` | 59 negative Anvil checker examples, with diagnostic codes and metadata |
 | `platform-native` | Windows rename and invalid path conversion |
 | `lint-native`, `syntax-native` | Lint diagnostics, semantic sessions, syntax, file selection and edits |
 | `hygiene-sources-native`, `generated-native` | Compiler wiring, then generated file hashes, shape and versions |
@@ -946,6 +976,7 @@ resolve to the new `cases/workspace` inside the chosen output directory.
 
 ```powershell
 coil toolchain check --profile imports-native --out _build/import-check --echo-output
+coil toolchain check --profile check-manifest-native --out _build/checker-regressions --echo-output
 $env:OURO_ROOT = Join-Path $PWD "_build/editor-check/cases/workspace"
 try {
   coil toolchain check --profile lsp-native --out _build/editor-check
@@ -970,8 +1001,12 @@ $git = (Get-Command git.exe -CommandType Application).Source
 coil toolchain release check --root . --git $git
 ```
 
-For an unsigned
-tool directory, place only the compiler and twenty-six catalog executables
+`coil toolchain release --snapshot-due` prints `true` every third UTC day
+starting with 1970-01-01 and `false` on other days. Supply
+`--date YYYY-MM-DD` after the switch to check a specific date. An invalid
+date exits with status 1. This query does not publish a release.
+
+For an unsigned tool directory, place only the compiler and twenty-six catalog executables
 in `BIN`. Keep source, tool and parent directories immutable during checks.
 Write the checksum file outside `BIN`. Use a byte-preserving shell such as
 PowerShell 7.4 or newer for redirection.

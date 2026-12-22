@@ -662,12 +662,29 @@ root. The [fix suite](../tests/native_fix_suite.ouro) checks the
 47 generated examples, compiler refusals and repeated edits. The workflow
 binds all the executable hashes before the Windows matrix starts. Separate
 jobs exercise clients, quality checks, repository checks, user tests,
-imports, formatting, lint, syntax and the strict release firewall.
+imports, formatting, lint, syntax, samples and the strict release firewall.
+The sample job runs both shards concurrently with separate output paths.
+The [shard verifier](../tools/ci_gate/native_shard_summary.ouro) checks the
+61 sample results against their full inventory. The job also requires
+rejection of a changed image manifest and rechecks the restored inputs.
+
+The Windows repository job checks the 13 build settings through
+`coil config show`. It applies environment and command-line overrides, gives
+the compiler a nonexistent name, and requires rejection of zero jobs and
+the retired Dune option.
 
 The [import suite](../tests/native_imports_suite.ouro) checks all 37 Anvil
 cases and preserves the hosted expectations separately. The six cases with
 a different native diagnostic format check the corresponding source code,
-position and metadata. The [quality laws](../tests/native_quality_suite.ouro)
+position and metadata. The [checker suite](../tests/native_check_manifest.ouro)
+requires failure for all 59 negative cases. It checks 52 source diagnostics,
+six metadata errors and one malformed import caught during source collection.
+Both suites write the seed 1 inputs, the hosted and native manifests and the
+per-batch reports. They select up to 29 cases per batch, check the selected
+IDs, logs and exit codes, then recheck the inputs and executable hashes.
+Each batch has one CPU slot, 3072 MiB and 300 seconds.
+
+The [quality laws](../tests/native_quality_suite.ouro)
 run the five checked input, diagnostic and semantic programs.
 The [strict suite](../tests/native_strict_suite.ouro) compares the selected
 files before and after the release scan and checks the reported counts,

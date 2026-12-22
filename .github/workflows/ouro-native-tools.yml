@@ -122,6 +122,7 @@ jobs:
               ouro-suite-platform=tests/native_platform_suite.ouro ouro-suite-doc=tests/native_doc_suite.ouro
               ouro-suite-user=tests/native_user_suite.ouro
               ouro-suite-imports=tests/native_imports_suite.ouro
+              ouro-suite-check-manifest=tests/native_check_manifest.ouro
               ouro-suite-hygiene=tests/native_hygiene_tests.ouro
               ouro-suite-release-sources=tests/native_release_sources_tests.ouro
           - group: quality-tests
@@ -133,6 +134,8 @@ jobs:
             entries: >-
               native_tools=tests/native_tools_tests.ouro native_check=tests/native_check_tests.ouro
               native_toolchain_model=tests/native_toolchain_model_tests.ouro
+              native_shard_summary=tests/native_shard_summary_tests.ouro
+              native_config=tests/native_config_tests.ouro
               native_release_cli=tests/native_release_cli_tests.ouro
               native_analyze_executor=tests/native_analyze_executor_tests.ouro
     steps:
@@ -376,7 +379,7 @@ jobs:
       fail-fast: false
       max-parallel: 3
       matrix:
-        suite: [native-tools, native-check, native-release-cli, native-toolchain-model, native-analyze-executor, sleep, http]
+        suite: [native-tools, native-check, native-config, native-shard-summary, native-release-cli, native-toolchain-model, native-analyze-executor, sleep, http]
     steps:
       - name: Checkout the tool sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -398,7 +401,7 @@ jobs:
           if ($env:SUITE -in "http", "sleep") {
             ./.github/scripts/native-platform.ps1 -Compiler $seed -Out _build/probes -Suite $env:SUITE
           } else {
-            $count = @{"native-tools"=9; "native-check"=56; "native-release-cli"=30; "native-toolchain-model"=69; "native-analyze-executor"=40}[$env:SUITE]
+            $count = @{"native-tools"=9; "native-check"=59; "native-config"=16; "native-shard-summary"=39; "native-release-cli"=30; "native-toolchain-model"=69; "native-analyze-executor"=40}[$env:SUITE]
             if (!$count) { throw "Unknown test suite" }
             $label = $env:SUITE -replace "-model$", ""
             $name = $env:SUITE.Replace("-", "_")
@@ -588,6 +591,7 @@ jobs:
             "ouro-suite-syntax" = "native_syntax_suite"
             "ouro-suite-lint" = "native_lint_suite"
             "ouro-suite-imports" = "native_imports_suite"
+            "ouro-suite-check-manifest" = "native_check_manifest"
             "ouro-suite-hygiene" = "native_hygiene_tests"
             "ouro-suite-release-sources" = "native_release_sources_tests"
             "ouro-fix-laws" = "fix_laws"
@@ -642,12 +646,15 @@ jobs:
   acceptance:
     name: Exercise Windows tools / ${{ matrix.suite }}
     needs: assembly
+    # Assembly joins two mutually exclusive producers. The skipped ancestor
+    # would otherwise skip acceptance even after successful assembly.
+    if: ${{ !cancelled() && needs.assembly.result == 'success' }}
     runs-on: blacksmith-4vcpu-windows-2025
     timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
-        suite: [clients, quality, repository, users, imports, formatting, firewall, lint, syntax]
+        suite: [clients, quality, repository, users, imports, formatting, firewall, lint, syntax, samples]
     steps:
       - name: Checkout the matching test sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -672,17 +679,64 @@ jobs:
               throw "Image changed before acceptance: $($item.path)"
             }
           }
+      - name: Resolve build settings without invoking the configured compiler
+        if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'repository' }}
+        run: |
+          $env:PATH = ""
+          $coil = "_build/bin/coil.exe"
+          & $coil config show 1> _build/results/config.json 2> _build/results/config.err
+          if ($LASTEXITCODE -ne 0 -or (Get-Item _build/results/config.err).Length) { throw "Cannot resolve Ouro.seal" }
+          $settings = Get-Content _build/results/config.json -Raw | ConvertFrom-Json -AsHashtable
+          if ($settings.Count -ne 13 -or $settings.Contains('dune') -or $settings.Contains('dune_cache')) {
+            throw "Unexpected configuration keys"
+          }
+          $env:OURO_PROFILE = "dev"
+          $env:OURO_JOBS = "10"
+          $env:OURO_CACHE_DIR = "env-cache"
+          & $coil config show --profile release --cc nonexistent-compiler 1> _build/results/override.json 2> _build/results/override.err
+          if ($LASTEXITCODE -ne 0 -or (Get-Item _build/results/override.err).Length) { throw "Cannot override defaults" }
+          $settings = Get-Content _build/results/override.json -Raw | ConvertFrom-Json -AsHashtable
+          if ($settings.profile.value -cne "release" -or $settings.profile.source -cne "CLI" -or
+              $settings.cc.value -cne "nonexistent-compiler" -or $settings.cc.source -cne "CLI" -or
+              $settings.jobs.value -is [string] -or $settings.jobs.value -ne 10 -or
+              $settings.jobs.source -cne "environment:OURO_JOBS" -or $settings.cache_dir.value -cne "env-cache" -or
+              $settings.cache_dir.source -cne "environment:OURO_CACHE_DIR") { throw "Wrong build setting precedence" }
+          & $coil config show --jobs 0
+          if ($LASTEXITCODE -ne 1) { throw "Zero jobs accepted" }
+          & $coil config show --dune disabled
+          if ($LASTEXITCODE -ne 2) { throw "Retired setting accepted" }
+          exit 0
       - name: Check the release source tree and native bootstrap wiring
         if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'repository' }}
         run: |
           $git = (Get-Command git.exe -CommandType Application).Source
           $env:PATH = ""
           & _build/bin/ouro-suite-release-sources.exe | Tee-Object _build/results/sources.log
-          if ($LASTEXITCODE -ne 0 -or (Get-Content _build/results/sources.log -Tail 1) -cne "PRECISION_SUITE native-release-sources rows=17" -or
-              @(Select-String -Path _build/results/sources.log -CaseSensitive -Pattern '^PRECISION_OK release-sources/').Count -ne 17) {
+          if ($LASTEXITCODE -ne 0 -or (Get-Content _build/results/sources.log -Tail 1) -cne "PRECISION_SUITE native-release-sources rows=20" -or
+              @(Select-String -Path _build/results/sources.log -CaseSensitive -Pattern '^PRECISION_OK release-sources/').Count -ne 20) {
             throw "Release source tests failed"
           }
           $coil = "_build/bin/coil.exe"
+          foreach ($day in "1970-01-01","1970-01-02","1970-01-03","1970-01-31","1970-02-01","1970-02-03",
+                           "1970-12-30","1971-01-01","1971-01-02","1972-02-29","1972-03-01","1972-03-03") {
+            $offset = ([DateTime]::ParseExact($day, "yyyy-MM-dd", [Globalization.CultureInfo]::InvariantCulture) - [datetime]"1970-01-01").Days
+            $expected = if ($offset % 3 -eq 0) { "true" } else { "false" }
+            & $coil toolchain release --snapshot-due --date $day 1> _build/results/snapshot.log 2> _build/results/snapshot.err
+            if ($LASTEXITCODE -ne 0 -or (Get-Item _build/results/snapshot.err).Length -or
+                (Get-Content _build/results/snapshot.log -Raw) -cne "$expected`n") { throw "Wrong snapshot day: $day" }
+          }
+          $epoch = [datetime]"1970-01-01"
+          $today = [datetime]::UtcNow.Date
+          $actual = & $coil toolchain release --snapshot-due
+          $days = @($today, [datetime]::UtcNow.Date) | ForEach-Object { (($_ - $epoch).Days % 3 -eq 0).ToString().ToLowerInvariant() }
+          if ($LASTEXITCODE -ne 0 -or $actual -cnotin $days) { throw "Wrong UTC snapshot day" }
+          foreach ($invalid in "", "2026-02-29", "2026-13-01", "2026-1-1", "20260924", "2026-W39-4", "2026-09-24T00:00:00") {
+            & $coil toolchain release --snapshot-due --date $invalid 1> _build/results/bad-date.log 2> _build/results/bad-date.err
+            if ($LASTEXITCODE -ne 1 -or (Get-Item _build/results/bad-date.log).Length -or
+                (Get-Content _build/results/bad-date.err -Raw) -cne "release: invalid snapshot date`n") {
+              throw "Expected invalid date refusal for '$invalid'"
+            }
+          }
           & $coil toolchain release check --root . --git $git 1> _build/results/tracked.log 2> _build/results/tracked.err
           if ($LASTEXITCODE -ne 0 -or (Get-Content _build/results/tracked.log -Raw) -cne "NATIVE_RELEASE_CHECK_OK`n" -or
               (Get-Item _build/results/tracked.err).Length) { throw "Git source check failed" }
@@ -709,6 +763,16 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or (Get-Content _build/results/imports.log -Tail 1) -cne "NATIVE_IMPORT_SUITE: PASS rows=37 out=_build/results/imports/cases" -or
               @(Select-String -Path _build/results/imports.log -CaseSensitive -Pattern '^NATIVE_IMPORT_OK IMP\.').Count -ne 37) {
             throw "Incomplete import run"
+          }
+      - name: Check negative checker diagnostics from the Anvil inventory
+        if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'imports' }}
+        run: |
+          $env:PATH = ""
+          & _build/bin/coil.exe toolchain check --profile check-manifest-native --out _build/results/checks --quiet --echo-output |
+            Tee-Object _build/results/checks.log
+          if ($LASTEXITCODE -ne 0 -or (Get-Content _build/results/checks.log -Tail 1) -cne "NATIVE_CHECK_MANIFEST: PASS rows=59 out=_build/results/checks/cases" -or
+              @(Select-String -Path _build/results/checks.log -CaseSensitive -Pattern '^NATIVE_CHECK_OK CHECK\.').Count -ne 59) {
+            throw "Incomplete checker regression run"
           }
       - name: Verify the lint corpus, diagnostics, sessions and import closure
         if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'lint' }}
@@ -879,7 +943,7 @@ jobs:
           $env:PATH = ""
           if (Test-Path _build/dev-pe) {
             $probes = "_build/dev-pe/dev-pe-probes"
-            $counts = @{native_tools=9; native_check=56; native_toolchain_model=69; native_release_cli=30; native_analyze_executor=40}
+            $counts = @{native_tools=9; native_check=59; native_config=16; native_shard_summary=39; native_toolchain_model=69; native_release_cli=30; native_analyze_executor=40}
             foreach ($suite in $counts.Keys) {
               $log = "_build/results/$suite.log"
               $err = "_build/results/$suite.err"
@@ -907,6 +971,48 @@ jobs:
             & _build/bin/coil.exe toolchain check --profile $profile --out "_build/results/$profile" --echo-output
             if ($LASTEXITCODE -ne 0) { throw "Profile failed: $profile" }
           }
+      - name: Check both sample shards and verify the complete inventory
+        if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'samples' }}
+        run: |
+          $env:PATH = ""
+          $coil = (Get-Item _build/bin/coil.exe).FullName
+          $out = "_build/results/samples"
+          New-Item -ItemType Directory -Path $out | Out-Null
+          $children = foreach ($index in 1, 2) {
+            $words = "toolchain", "check", "--profile", "samples", "--shard=$index/2", "--out", "$out/$index"
+            Start-Process -FilePath $coil -ArgumentList $words -NoNewWindow -PassThru `
+              -RedirectStandardOutput "$out/$index.stdout" -RedirectStandardError "$out/$index.stderr"
+          }
+          foreach ($child in $children) { $child.WaitForExit() }
+          foreach ($index in 1, 2) {
+            Get-Content "$out/$index.stdout"
+            Get-Content "$out/$index.stderr"
+            if ($children[$index - 1].ExitCode -ne 0 -or (Get-Item "$out/$index.stderr").Length) {
+              throw "Native sample shard $index failed"
+            }
+          }
+          $verify = "toolchain", "check", "--profile", "samples", "--out", $out, "--verify-shards"
+          & $coil @verify 1> "$out/verify.txt" 2> "$out/verify.err"
+          $rows = @(Get-Content "$out/verify.txt")
+          if ($LASTEXITCODE -ne 0 -or (Get-Item "$out/verify.err").Length -or $rows.Count -ne 62 -or
+              $rows[-1] -cne "NATIVE_SHARDS_OK samples shards=2 rows=61" -or
+              @($rows | Where-Object { $_ -clike "SAMPLES_OK *" } | Sort-Object -Unique).Count -ne 61) {
+            throw "Incomplete sample coverage"
+          }
+          $manifest = "$out/2/images.sha256"
+          $original = [IO.File]::ReadAllBytes($manifest)
+          try {
+            [IO.File]::WriteAllText($manifest, "extra")
+            & $coil @verify 1> "$out/refusal.txt" 2> "$out/refusal.err"
+            if ($LASTEXITCODE -ne 1 -or (Get-Item "$out/refusal.txt").Length -or
+                !(Select-String -Quiet -SimpleMatch "missing or different image manifest" "$out/refusal.err")) {
+              throw "Altered shard manifest accepted or unrelated failure"
+            }
+          } finally {
+            [IO.File]::WriteAllBytes($manifest, $original)
+          }
+          & $coil @verify
+          if ($LASTEXITCODE -ne 0) { throw "Original shard receipts no longer verify" }
       - name: Exercise repository profiles and test selection
         if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'repository' }}
         run: |
@@ -919,6 +1025,10 @@ jobs:
           $env:PATH = ""
           & $coil toolchain check --profile samples --list --shard=2/2
           if ($LASTEXITCODE -ne 0) { throw "Sample selection failed" }
+          & $coil toolchain check --profile samples --out _build/results/missing --verify-shards
+          if ($LASTEXITCODE -ne 1) { throw "Incomplete sample run accepted" }
+          & $coil toolchain check --profile samples --verify-shards --out _build/results/missing --shard=all
+          if ($LASTEXITCODE -ne 2) { throw "Ambiguous sample verification accepted" }
           & $coil toolchain check --profile compiler-checking --shard=16/16 --out _build/results/compiler
           if ($LASTEXITCODE -ne 0) { throw "Compiler test failed" }
           & $coil toolchain check --profile compiler-checking --shard=17/16 --list
@@ -944,3 +1054,24 @@ jobs:
             _build/user-suite.log
           if-no-files-found: error
           retention-days: 7
+
+  acceptance-result:
+    name: Require completed Windows tool acceptance
+    needs: [assembly, acceptance]
+    if: >-
+      ${{ !cancelled() && (github.event_name == 'workflow_dispatch' ||
+           contains(github.event.head_commit.message, '[p8-dev]') ||
+           contains(github.event.head_commit.message, '[p8]')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require both the assembly and the acceptance matrix to pass
+        shell: bash
+        env:
+          ASSEMBLY: ${{ needs.assembly.result }}
+          ACCEPTANCE: ${{ needs.acceptance.result }}
+        run: |
+          set -euo pipefail
+          echo "assembly=$ASSEMBLY acceptance=$ACCEPTANCE"
+          test "$ASSEMBLY" = success
+          test "$ACCEPTANCE" = success

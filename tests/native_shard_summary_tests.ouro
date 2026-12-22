@@ -1,0 +1,153 @@
+-- Construct worker output using the production suite inventory, reports and
+-- child argv. Independent changes to any one file must invalidate the set.
+import "../tools/test/sample_cases.ouro", "../std/listx.ouro",
+  "../tools/ci_gate/native_shard_summary.ouro", "../tools/ci_gate/native_check_model.ouro",
+  "../tools/ci_gate/report.ouro", "../std/process.ouro", "../std/processx.ouro",
+  "../std/fs.ouro", "analyze/precision/assertions.ouro";
+
+def shard_test_root : String := "_build/ci fixtures";
+def shard_test_runner : String := "C:\\test kit\\ouro-test.exe";
+
+def shard_test_log (command : CommandSpec) (child : ProcResult) : String :=
+    str_join "" ["command=", command_render command, "\nreturncode=", str_of_nat (proc_code child),
+      "\nstdout:\n", proc_stdout child, "\nstderr:\n", proc_stderr child];
+
+def shard_test_fixture (profile : String) (index : Nat) : NativeShardFiles :=
+    let selector : String := native_shard_selector profile index in
+    let dir : String := native_shard_dir shard_test_root index in
+    let cases : String := fs_child dir "cases" in
+    let command : CommandSpec := command_spec shard_test_runner (native_check_suite_args profile selector cases False) in
+    let elapsed : Nat := sub index 1 in
+    let result : CiResult := MkCiResult profile "pass" (command_argv command) True True elapsed (Just Nat 0)
+      (fs_child dir (str_concat profile ".log")) (fs_child dir (str_concat profile ".json")) [] in
+    match native_check_suite profile selector with
+    | Nothing => NativeShardFilesOf 0 "" "" ""
+    | Just plan =>
+        let success : ProcResult := MkProcResult 0 (native_check_expected plan cases) "" in
+        NativeShardFilesOf index (ci_result_report_string profile result)
+          (ci_report_string profile [result]) (shard_test_log command success)
+    end;
+
+def shard_test_reverse (profile : String) : Nat -> List NativeShardFiles :=
+  fix go (count : Nat) : List NativeShardFiles := match count with
+    | Z => []
+    | S next => Cons NativeShardFiles (shard_test_fixture profile count) (go next)
+    end;
+
+def shard_test_restored (profile : String) (count : Nat) (size : Nat) (last_row : String)
+    (bundles : List NativeShardFiles) : Bool :=
+    match native_shard_summary shard_test_log profile shard_test_runner shard_test_root bundles with
+    | Left _ => False
+    | Right summary => match native_check_suite profile "all" with
+      | Nothing => False
+      | Just plan =>
+          let (NativeCheckSuiteOf _ _ expected) := plan in
+          let rows : List String := native_shard_rows summary in
+          let ordered : List CiResult -> Nat -> Bool :=
+            fix verify (pending : List CiResult) (n : Nat) : Bool := match pending with
+              | Nil => eq_nat count n
+              | Cons result rest =>
+                  let dir : String := native_shard_dir shard_test_root (S n) in
+                  andb (andb (eq_nat (ci_result_elapsed result) n)
+                    (str_eq (ci_result_log result) (fs_child dir (str_concat profile ".log"))))
+                    (verify rest (S n))
+              end in
+          andb (ordered (native_shard_results summary) 0)
+            (andb (andb (eq_nat (length String rows) size) (precision_strings rows expected))
+              (str_eq (last String "" rows) last_row))
+      end
+    end;
+
+def shard_test_rejected (profile : String) (runner : String) (root : String)
+    (files : List NativeShardFiles) : Bool :=
+    match native_shard_summary shard_test_log profile runner root files with
+    | Left reason => notb (str_null reason)
+    | Right _ => False
+    end;
+
+def shard_test_compiler : List (Pair String Bool) :=
+    let files : List NativeShardFiles := shard_test_reverse "compiler-checking" 16 in
+    let reject : List NativeShardFiles -> Bool := shard_test_rejected "compiler-checking" shard_test_runner shard_test_root in
+    match files with
+    | Nil => [MkPair String Bool "shards/compiler-empty" False]
+    | Cons isolated rest =>
+        let (NativeShardFilesOf _ receipt summary log) := isolated in
+        let missing : String := str_replace log "COMPILER_CHECK_OK source_spans-run\n" "" in
+        [ MkPair String Bool "shards/compiler-order"
+            (shard_test_restored "compiler-checking" 16 174 "COMPILER_CHECK_OK source_spans-run" files)
+        , MkPair String Bool "shards/compiler-cardinality" (reject rest)
+        , MkPair String Bool "shards/compiler-isolated"
+            (reject (Cons NativeShardFiles (NativeShardFilesOf 16 receipt summary missing) rest))
+        , MkPair String Bool "shards/compiler-index"
+            (reject (Cons NativeShardFiles (NativeShardFilesOf 17 receipt summary log) rest))
+        ]
+    end;
+
+-- Mutate actual result rows by case ID. These tests read the inventory,
+-- not the example programs or their companion files.
+private def shard_test_sample (slug : String) : String :=
+    match find SampleCase (fun (item : SampleCase) => str_eq (sample_case_slug item) slug) sample_suite_cases with
+    | Nothing => ""
+    | Just item => str_concat "SAMPLES_OK " (sample_case_path item)
+    end;
+
+def shard_test_samples (one : NativeShardFiles) (two : NativeShardFiles) : List (Pair String Bool) :=
+    let reject : List NativeShardFiles -> Bool := shard_test_rejected "samples" shard_test_runner shard_test_root in
+    let files : List NativeShardFiles := [two, one] in
+    let (NativeShardFilesOf _ receipt summary log) := one in
+    let (NativeShardFilesOf _ receipt2 summary2 log2) := two in
+    let wrong (r : String) (s : String) (l : String) : Bool := reject [NativeShardFilesOf 1 r s l, two] in
+    let rewrite (find : String) (replacement : String) : Bool :=
+        wrong (str_replace receipt find replacement) (str_replace summary find replacement) log in
+    let output (find : String) (replacement : String) : Bool :=
+        wrong receipt summary (str_replace log find replacement) in
+    let elapsed : String := "\"elapsed_ms\":0" in
+    let hello : String := shard_test_sample "samples_demo_01_hello" in
+    let echo : String := shard_test_sample "samples_demo_02_io_echo" in
+    let reflection : String := shard_test_sample "samples_examples_reflection" in
+    let row : String := str_concat hello "\n" in
+    [ MkPair String Bool "shards/sample-order"
+        (andb (notb (any String str_null [hello, echo, reflection]))
+          (shard_test_restored "samples" 2 61 reflection files))
+    , MkPair String Bool "shards/unknown" (shard_test_rejected "other" shard_test_runner shard_test_root [])
+    , MkPair String Bool "shards/missing" (reject [one])
+    , MkPair String Bool "shards/extra" (reject [one, two, two])
+    , MkPair String Bool "shards/duplicate" (reject [one, one])
+    , MkPair String Bool "shards/zero" (reject [NativeShardFilesOf 0 receipt summary log, two])
+    , MkPair String Bool "shards/renumbered" (wrong receipt2 summary2 log2)
+    , MkPair String Bool "shards/runner"
+        (shard_test_rejected "samples" "D:/other/ouro-test.exe" shard_test_root files)
+    , MkPair String Bool "shards/root" (shard_test_rejected "samples" shard_test_runner "other" files)
+    , MkPair String Bool "shards/malformed" (wrong "{" summary log)
+    , MkPair String Bool "shards/swapped-receipt" (wrong receipt2 summary log)
+    , MkPair String Bool "shards/swapped-summary" (wrong receipt summary2 log)
+    , MkPair String Bool "shards/swapped-log" (wrong receipt summary log2)
+    , MkPair String Bool "shards/whitespace" (wrong receipt (str_concat summary " ") log)
+    , MkPair String Bool "shards/duplicate-key" (rewrite elapsed (str_cat3 elapsed "," elapsed))
+    , MkPair String Bool "shards/extra-key" (rewrite elapsed "\"elapsed_ms\":0,\"unchecked\":false")
+    , MkPair String Bool "shards/elapsed-mismatch"
+        (wrong (str_replace receipt elapsed "\"elapsed_ms\":1") summary log)
+    , MkPair String Bool "shards/elapsed-negative" (rewrite elapsed "\"elapsed_ms\":-1")
+    , MkPair String Bool "shards/elapsed-fraction" (rewrite elapsed "\"elapsed_ms\":0.0")
+    , MkPair String Bool "shards/elapsed-null" (rewrite elapsed "\"elapsed_ms\":null")
+    , MkPair String Bool "shards/nonblocking" (rewrite "\"blocking\":true" "\"blocking\":false")
+    , MkPair String Bool "shards/optional" (rewrite "\"required\":true" "\"required\":false")
+    , MkPair String Bool "shards/failed" (rewrite "\"pass\"" "\"fail\"")
+    , MkPair String Bool "shards/returncode" (rewrite "\"returncode\":0" "\"returncode\":1")
+    , MkPair String Bool "shards/issues" (rewrite "\"issues\":[]" "\"issues\":[\"changed\"]")
+    , MkPair String Bool "shards/argv" (rewrite "--shard=1/2" "--shard=all")
+    , MkPair String Bool "shards/listing" (output "--out=" "--list=")
+    , MkPair String Bool "shards/process" (output "returncode=0" "returncode=1")
+    , MkPair String Bool "shards/missing-row" (output row "")
+    , MkPair String Bool "shards/extra-row" (output row (str_concat row row))
+    , MkPair String Bool "shards/incorrect-row" (output row (str_concat echo "\n"))
+    , MkPair String Bool "shards/missing-suffix" (output ".ouro rejected" ".ouro")
+    , MkPair String Bool "shards/count" (output "PASS rows=31" "PASS rows=30")
+    , MkPair String Bool "shards/stderr" (wrong receipt summary (str_concat log "error"))
+    , MkPair String Bool "shards/crlf" (output "\n" "\r\n")
+    ];
+
+-- @entry main
+def main : IO Unit := precision_run "native-shard-summary"
+    (append (Pair String Bool) shard_test_compiler
+      (shard_test_samples (shard_test_fixture "samples" 1) (shard_test_fixture "samples" 2)));

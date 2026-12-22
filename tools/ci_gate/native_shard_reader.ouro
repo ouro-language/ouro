@@ -1,0 +1,73 @@
+-- Read receipts from the same trusted workspace and test kit that produced
+-- them. A replay check establishes coverage and consistency. It cannot prove
+-- who ran the tests or which checkout produced the workspaces.
+import "native_shard_summary.ouro", "../native_cli_args.ouro",
+  "../../std/process.ouro", "../../std/processx.ouro", "../native_sibling_model.ouro",
+  "../native_release_cli.ouro", "../native_release_io.ouro", "../native_toolchain_model.ouro",
+  "../../std/fs_bounded.ouro", "../../std/fs.ouro", "../../std/stringx.ouro";
+
+def native_shard_images : List String := [native_cli_test_sibling, "coil.exe", native_toolchain_seed];
+
+def native_shard_snapshot (program : String) : IO (Either String String) :=
+    match native_sibling_path program "" with
+    | Nothing => release_fail String "missing native test directory"
+    | Just bin => native_release_images_snapshot bin native_shard_images
+    end;
+
+private def shard_read_file (dir leaf : String) : IO (Either String String) :=
+    let path := fs_child dir leaf in
+    match! fs_read_bounded_checked (pow_nat 2 17) path with
+    | Left cause => release_fail String (str_cat3 path ": " (fs_bounded_read_error_message cause))
+    | Right body => release_ok String body
+    end;
+
+def native_shard_images_match (dir expected : String) : IO Bool :=
+    match! shard_read_file dir "images.sha256" with
+    | Left _ => io_pure Bool False
+    | Right body => io_pure Bool (prim_string_eq body expected)
+    end;
+
+private def shard_read_result (profile root images : String) (index : Nat)
+    : IO (Either String NativeShardFiles) :=
+    let dir := native_shard_dir root index in
+    let bad := release_fail NativeShardFiles in
+    match! fs_kind_checked dir with
+    | Left cause => bad (str_cat3 dir ": " (fs_error_message cause))
+    | Right kind => if let FsDirectory := kind then
+      do let! stable := native_shard_images_match dir images;
+         if notb stable then bad (str_concat "missing or different image manifest: " dir)
+         else match! shard_read_file dir (str_concat profile ".json") with
+           | Left reason => bad reason
+           | Right receipt => match! shard_read_file dir "ci-summary.json" with
+             | Left reason => bad reason
+             | Right summary => match! shard_read_file dir (str_concat profile ".log") with
+               | Left reason => bad reason
+               | Right log => release_ok NativeShardFiles (NativeShardFilesOf index receipt summary log)
+               end
+             end
+           end
+      else bad (str_concat "missing or unsafe shard directory: " dir)
+    end;
+
+def native_shard_verify (render_log : CommandSpec -> ProcResult -> String) (profile runner root : String)
+    : IO (Either String NativeShardSummary) :=
+    let fail := release_fail NativeShardSummary in
+    match! native_shard_snapshot runner with
+    | Left reason => fail reason
+    | Right images =>
+      (fix collect (left : Nat) (bundles : List NativeShardFiles) : IO (Either String NativeShardSummary) :=
+        match left with
+        | Z => match native_shard_summary render_log profile runner root bundles with
+          | Left reason => fail reason
+          | Right result => match! native_shard_snapshot runner with
+            | Left reason => fail reason
+            | Right after => if prim_string_eq images after then release_ok NativeShardSummary result
+                else fail "native suite images changed while reading reports"
+            end
+          end
+        | S rest => match! shard_read_result profile root images left with
+          | Left reason => fail reason
+          | Right bundle => collect rest (Cons NativeShardFiles bundle bundles)
+          end
+        end) (native_shard_count profile) []
+    end;
