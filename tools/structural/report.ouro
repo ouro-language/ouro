@@ -1,0 +1,114 @@
+-- Validate structural-quality evidence against the complete, independently
+-- collected Git inventory. This checks coverage and the decision. It does
+-- not establish the findings themselves or replace the source analysis.
+import "../quality/json_report.ouro", "../quality/order.ouro", "../quality/text.ouro",
+  "../../std/collections.ouro", "../../std/pathx.ouro",
+  "../../std/json.ouro", "../../std/jsonx.ouro", "../../std/text.ouro";
+
+def structural_report_rules : List String :=
+    [ "STRUCT_DUPLICATE_IMPLEMENTATION", "STRUCT_PARALLEL_SEMANTICS", "STRUCT_PASS_THROUGH_WRAPPER",
+      "STRUCT_WRAPPER_CHAIN", "STRUCT_REDUNDANT_ALIAS", "STRUCT_UNUSED_DEF", "STRUCT_UNUSED_TYPE",
+      "STRUCT_UNUSED_MODULE", "STRUCT_UNUSED_SCRIPT", "STRUCT_UNUSED_MODE", "STRUCT_UNUSED_CONFIG",
+      "STRUCT_UNREACHABLE_BRANCH", "STRUCT_LEGACY_FALLBACK", "STRUCT_SILENT_FALLBACK",
+      "STRUCT_PARALLEL_BACKEND_FALLBACK", "STRUCT_COMPAT_RESIDUE", "STRUCT_CONFIG_ALIAS_CHAIN",
+      "STRUCT_PARSER_DRIFT", "STRUCT_DUPLICATE_DIAGNOSTIC_FORMAT", "STRUCT_STDLIB_OVERLAP",
+      "STRUCT_STDLIB_ALIAS", "STRUCT_UNUSED_RUNTIME_PRIMITIVE", "STRUCT_REDUNDANT_RUNTIME_PRIMITIVE",
+      "STRUCT_POLICY_IN_RUNTIME", "STRUCT_HOST_POLICY_DUPLICATION", "STRUCT_SCRIPT_WRAPPER_CHAIN",
+      "STRUCT_SCRIPT_DUPLICATE_HELPER", "STRUCT_CROSS_LANGUAGE_DUPLICATION", "STRUCT_INVALID_CLASSIFICATION",
+      "STRUCT_SCAN_INCOMPLETE", "STRUCT_DUPLICATE_PATH_POLICY", "STRUCT_DUPLICATE_FS_WALK",
+      "STRUCT_DUPLICATE_PARSER", "STRUCT_DUPLICATE_GRAPH_ALGORITHM", "STRUCT_DUPLICATE_PROCESS_POLICY",
+      "STRUCT_DUPLICATE_CONFIG", "STRUCT_DUPLICATE_REPORT_MODEL", "STRUCT_PY_LOOP_INVARIANT_SCAN",
+      "STRUCT_PY_PREFIX_RESCAN", "STRUCT_PY_LOOP_CONTAINER_BUILD", "STRUCT_PY_LITERAL_CONCAT" ];
+
+def structural_inventory_bytes (paths : List String) : String :=
+    str_cat3 "[" (str_join "," (map String String qt_py_escape paths)) "]";
+
+private def sr_source (path : String) : Bool :=
+    elem String str_eq (path_ext path) [".ouro", ".py", ".sh", ".c", ".h", ".ml", ".mli"];
+
+private def sr_count (doc : Json) (name : String) : Maybe Nat :=
+    if let JNum digits := qr_get_or doc name JNull then
+      if str_is_digits digits then str_parse_nat digits else Nothing Nat
+    else Nothing Nat;
+
+private def sr_expected (doc : Json) (name : String) (expected : Nat) : Bool :=
+    if let Just actual := sr_count doc name then eq_nat actual expected else False;
+
+private def sr_coverage (doc : Json) (sources : List String) : Bool :=
+    let sum (row : Json) (total : Nat) : Maybe Nat :=
+      if let Just symbols := sr_count row "symbols" then
+        if let Just boundary := qr_get row "boundary" then
+          if let JNull := boundary then Just Nat (add total symbols)
+          else if qr_is_obj boundary then Just Nat total else Nothing Nat
+        else Nothing Nat
+      else Nothing Nat in
+    (fix scan (paths : List String) (rows : List Json) (total : Nat) : Bool :=
+      match paths, rows with
+      | Nil, Nil => sr_expected doc "symbols_scanned" total
+      | Cons path more, Cons row tail =>
+        if str_eq path (qr_str_or row "path" "") &&
+            str_eq (path_ext path) (str_concat "." (qr_str_or row "language" "")) then
+          if let Just next := sum row total then scan more tail next else False
+        else False
+      | Nil, Cons _ _ => False | Cons _ _, Nil => False end) sources (qr_arr doc "files") 0;
+
+private def sr_texts (finding : Json) (name : String) : Bool :=
+    if let Just rows := jsonx_get_array finding name then
+      all Json (fun (item : Json) => if let JStr _ := item then True else False) rows
+    else False;
+
+private def sr_class (finding : Json) (value : Json) : Bool :=
+    let categories : List String := ["independent-oracle", "trust-boundary", "bootstrap-seed",
+        "public-compatibility", "platform-adapter", "generated-artifact", "performance-specialization"] in
+    if let JNull := value then True else
+    if let Just at := jsonx_get_string value "at" then
+      if let Just _ := jsonx_get_string value "reason" then
+        elem String str_eq (qr_str_or value "category" "") categories &&
+          any Json (fun (item : Json) => if let JStr s := item then str_eq s at else False) (qr_arr finding "members")
+      else False
+    else False;
+
+private def sr_finding (paths : List String) (row : Json) : Bool :=
+    let field (name : String) := qr_str_or row name "" in
+    all Bool (fun (x : Bool) => x)
+      [ elem String str_eq (field "rule_id") structural_report_rules
+      , elem String str_eq (field "severity") ["error", "info"]
+      , elem String str_eq (field "confidence") ["high", "medium", "candidate"]
+      , qr_is_obj (qr_get_or row "evidence" JNull)
+      , elem String prim_string_eq (field "path") paths
+      , if let Just line := sr_count row "line" then ltb_nat 0 line else False
+      , all String (fun (key : String) => notb (str_null (field key))) ["id", "symbol", "reason", "suggestion"]
+      , all String (sr_texts row) ["related_paths", "related_symbols", "members"]
+      , if let Just value := qr_get row "classification" then sr_class row value else False ];
+
+private def sr_findings (doc : Json) (sources : List String) (rows : List Json) : Bool :=
+    let ids := map Json String (fun (row : Json) => qr_str_or row "id" "") rows in
+    let unique := (fix distinct (pending : List String) (prior : String) : Bool :=
+      match pending with | Nil => True
+      | Cons name rest => if str_eq prior name then False else distinct rest name
+      end) (quality_sort String prim_string_le ids) "" in
+    let count (f : Json -> Bool) := length Json (filter Json f rows) in
+    let raw (item : Json) := if let JNull := qr_get_or item "classification" JNull then True else False in
+    let errors := count (fun (item : Json) => raw item && str_eq (qr_str_or item "severity" "") "error") in
+    let clones := count (fun (item : Json) => str_eq (qr_str_or item "rule_id" "") "STRUCT_DUPLICATE_IMPLEMENTATION") in
+    let unclassified := count raw in
+    unique && all Json (sr_finding sources) rows && sr_expected doc "actionable_findings" errors &&
+      sr_expected doc "intentional_cases" (length Json rows - unclassified) &&
+      sr_expected doc "informational_candidates" (unclassified - errors) &&
+      sr_expected doc "clone_groups" clones && eq_nat errors 0;
+
+def structural_report_check (paths : List String) (digest : String) (doc : Json) : Either String Unit :=
+    let bad := Left String Unit in
+    let sources := filter String sr_source paths in
+    let collection (key : String) := if let JArr _ := qr_get_or doc key JNull then True else False in
+    if notb (str_eq (qr_str_or doc "kind" "") "ouro.structural-quality.v1" &&
+        all String collection ["files", "issues", "findings"]) then bad "malformed structural report"
+    else if notb (qr_bool_or doc "complete" False && qr_bool_or doc "pass" False &&
+        nullb Json (qr_arr doc "issues")) then bad "incomplete or failed structural gate"
+    else if nullb String sources then bad "empty source inventory"
+    else if notb (sr_expected doc "files_scanned" (length String sources) && sr_coverage doc sources) then
+      bad "structural source coverage mismatch"
+    else if notb (sr_findings doc sources (qr_arr doc "findings")) then bad "invalid or blocking structural findings"
+    else if str_eq (qr_str_or doc "inventory_digest" "") digest then
+      Right String Unit MkUnit
+    else bad "structural inventory digest mismatch";

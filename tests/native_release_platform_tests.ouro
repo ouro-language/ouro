@@ -1,0 +1,112 @@
+-- @entry main
+-- A fixture is only serialized test input for the independent observer.
+import "analyze/precision/assertions.ouro", "../tools/native_build_args.ouro", "native_release_platform_fixtures.ouro",
+  "../tools/native_release_platform.ouro", "../tools/native_release_platform_model.ouro",
+  "../tools/native_release_platform_members.ouro", "../tools/native_release_platform_smoke.ouro",
+  "../tools/native_release_policy.ouro", "../tools/quality/json_report.ouro",
+  "../std/collections.ouro", "../std/listx.ouro", "../std/stringx.ouro", "../std/io.ouro";
+
+private def platform_law (name : String) : Bool -> Pair String Bool := MkPair String Bool (str_concat "platform/" name);
+
+private def platform_change (obj : Json) (key : String) (replacement : Json) : Json :=
+    let alter := fun (item : Pair String Json) => if str_eq (fst String Json item) key then
+        MkPair String Json key replacement else item in
+    JObj (map (Pair String Json) (Pair String Json) alter (qr_pairs obj));
+
+private def platform_nested (obj : Json) (parent key : String) (replacement : Json) : Json :=
+    platform_change obj parent (platform_change (qr_obj obj parent) key replacement);
+
+private def platform_law_hosts : List (Pair String Bool) :=
+    let run (host : String) :=
+      let body := json_print (platform_fixture_doc host) in
+      let valid := match native_release_platform_decide host platform_fixture_sha body with
+        | Left _ => False
+        | Right text => str_eq text (platform_fixture_expected host)
+        end in
+      platform_law host valid in
+    map String (Pair String Bool) run ["darwin","darwin_aarch64","linux","linux_aarch64","windows"];
+
+private def platform_law_identity (doc : Json) : List (Pair String Bool) :=
+    let reject (body : String) := if let Left _ := native_release_platform_decide "windows" platform_fixture_sha body
+      then True else False in
+    let stale (key : String) (value : Json) := reject (json_print (platform_change doc key value)) in
+    let image := qr_obj doc "compiler" in
+    let toolchain := qr_obj (qr_obj doc "manifest") "toolchain" in
+    let wrong (key : String) (value : Json) :=
+      notb (platform_compiler_matches "windows" (platform_change image key value) toolchain) in
+    let arm := platform_change doc "machine" (JStr "arm64") in
+    [ platform_law "malformed" (andb (reject "{") (reject "{\"kind\":1,\"kind\":2}"))
+    , platform_law "host" (andb (notb (platform_host_matches "linux" doc)) (notb (platform_host_matches "windows_aarch64" arm)))
+    , platform_law "checkout" (stale "git_commit" (JStr (str_repeat "b" 40)))
+    , platform_law "dirty" (stale "dirty" (JNum "0"))
+    , platform_law "published" (reject (json_print (platform_nested doc "manifest" "published_artifacts" (JArr []))))
+    , platform_law "image" (andb (wrong "head_hex" (JStr "7f454c46")) (wrong "regular" (JBool False)))
+    , platform_law "size" (andb (wrong "bytes" (JNum "4096")) (wrong "bytes" (JNum "32768.0")))
+    , platform_law "toolchain" (notb (platform_compiler_matches "windows" image
+        (platform_change toolchain "compiler" (JStr "bin/ouro1")))) ];
+
+private def platform_law_bootstrap (doc : Json) : List (Pair String Bool) :=
+    let evidence := qr_obj doc "bootstrap" in
+    let digest := platform_text (qr_obj doc "compiler") "sha256" in
+    let reject (changed : Json) := notb (platform_bootstrap_matches changed digest) in
+    let bad (key : String) := reject (platform_change evidence key (JStr (str_repeat "f" 64))) in
+    let nested (parent key : String) (value : Json) := reject (platform_nested evidence parent key value) in
+    [ platform_law "compact" (bad "source_form")
+    , platform_law "selected" (andb (bad "current_key") (bad "receipt_selected_key"))
+    , platform_law "receipt" (nested "receipt" "binary_sha256" (JStr ""))
+    , platform_law "report" (andb (bad "report_sha256") (nested "report" "pass" (JNum "1")))
+    , platform_law "inputs" (bad "inputs_sha256")
+    , platform_law "comparison" (nested "report" "complete_generated_c_comparison" (JObj []))
+    , platform_law "generated" (andb (nested "p1" "driver_u.c" JNull) (nested "p2" "backend_u.c" JNull))
+    , platform_law "exports" (andb (nested "exports" "status" (JNum "1")) (nested "exports" "backend_sha256" JNull)) ];
+
+private def platform_law_archives (doc : Json) : List (Pair String Bool) :=
+    let archives := qr_obj doc "archives" in
+    let zip := str_cat3 "ouro-" native_build_compiled_version "-windows.zip" in
+    let members := qr_arr (qr_obj archives zip) "members" in
+    let first := head Json JNull members in
+    let invalid (changed : Json) := if let Left _ := platform_archives_checked "windows" changed then True else False in
+    let malformed (items : List Json) := invalid (platform_change doc "archives"
+      (platform_nested archives zip "members" (JArr items))) in
+    let changed (key : String) (value : Json) :=
+      malformed (Cons Json (platform_change first key value) (tail Json members)) in
+    [ platform_law "inventory" (invalid (platform_nested doc "manifest" "file_count" (JNum "2")))
+    , platform_law "sums" (invalid (platform_change doc "sums" (JStr "")))
+    , platform_law "missing" (malformed (tail Json members))
+    , platform_law "duplicate" (malformed (Cons Json first members))
+    , platform_law "path" (changed "name" (JStr "../bin/ouro.cmd"))
+    , platform_law "kind" (changed "regular" (JBool False))
+    , platform_law "mode" (changed "mode" (JNum "420"))
+    , platform_law "length" (changed "size" (JNum "5"))
+    , platform_law "content" (changed "sha256" (JStr (str_repeat "a" 64))) ];
+
+private def platform_law_smoke (doc : Json) : List (Pair String Bool) :=
+    let smoke := qr_obj doc "smoke" in
+    let probes := qr_obj smoke "probes" in
+    let files := qr_arr doc "sources" in
+    let reject (key : String) (value : Json) :=
+      if let Left _ := platform_smoke_checked "windows" (platform_change smoke key value) files then True else False in
+    let failure (name key : String) (value : Json) := reject "probes" (platform_nested probes name key value) in
+    [ platform_law "bridge" (reject "candidate_manifest_sha256" (JStr (str_repeat "b" 64)))
+    , platform_law "environment" (reject "ouro_env" (JObj []))
+    , platform_law "rebuilt" (reject "local_compilers" (JArr [JStr "_build/c/ouro1.exe"]))
+    , platform_law "collector" (reject "collector_log" (JStr "BOOTSTRAP_BUILD_REQUIRED"))
+    , platform_law "accept" (failure "compiler_accept" "stdout" (JStr "CHECK_OK"))
+    , platform_law "reject" (failure "compiler_reject" "stderr" (JStr "CErr code=41 det=0"))
+    , platform_law "wrapper" (failure "cli_accept" "argv" (JArr []))
+    , platform_law "diagnostic" (failure "cli_reject" "returncode" (JBool True))
+    , platform_law "emit" (failure "cli_emit" "stdout" (JStr ""))
+    , platform_law "link" (failure "runtime_link" "returncode" (JNum "1"))
+    , platform_law "runtime" (failure "runtime_run" "stderr" (JStr "failure")) ];
+
+def main : IO Unit := do let! raw := argv;
+    let args := tail String raw in
+    let host := nth String "" 1 args in
+    if nullb String args then
+      let doc := platform_fixture_doc "windows" in
+      precision_run "native-release-platform" (flatten (Pair String Bool)
+        [platform_law_hosts,platform_law_identity doc,platform_law_bootstrap doc,platform_law_archives doc,platform_law_smoke doc])
+    else if andb (eq_nat (length String args) 2)
+      (andb (str_eq (head String "" args) "--fixture") (elem String str_eq host native_release_host_platforms))
+      then println (json_print (platform_fixture_doc host))
+      else do eprintln "usage: native-release-platform-tests [--fixture PLATFORM]"; exit 2

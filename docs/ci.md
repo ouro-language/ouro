@@ -770,9 +770,23 @@ The [admission tests](../tests/native_release_admission_tests.ouro) and
 snapshot observations through the native command. They exercise stale
 attempts, incomplete job listings and failed Kernel steps with local data.
 The external observer remains responsible for GitHub provenance and freshness.
+The [platform checks](../.github/scripts/native-release-platform.ps1)
+exercise the five supported release host records and reject mismatched
+hosts, dirty checkouts and changed observations. These synthetic fixtures
+do not establish package behavior on the five hosts.
 The [assembly checks](../.github/scripts/native-assembly.ps1) build local
 directories from five synthetic platform records. They compare repeated
 Full results and reject changed inputs before accepting a staged bundle.
+
+The [quickstart client](../tests/native_quickstart.ouro) checks IO and
+effects, evaluates the natural-number example against its own declarations,
+and runs the demo tests. Nine in-memory variants exercise the evaluator.
+
+The [structural report verifier](../tools/structural/report.ouro) checks
+the rule inventory, source coverage, classifications and counts. Development
+builds generate the full report on Linux and recheck it against Git on
+Windows. Structural source analysis and the existing blocking suite still
+run through the hosted implementation.
 
 The [quality laws](../tests/native_quality_suite.ouro)
 run the five checked input, diagnostic and semantic programs.

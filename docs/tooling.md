@@ -306,7 +306,11 @@ See [output publication and host limits](build.md#host-bound-build-boundary)
 and the [native target contract](design.md#native-toolchain-contract).
 
 The [native CLI](../tools/coil.ouro) checks library modules without requiring
-an executable entry point. Native `coil check` defaults to 16000 fuel.
+an executable entry point. Native `coil collect FILE.ouro` uses the same
+bounded import traversal as the native builder. It prints one normalized
+path per line in dependency order, ending with the requested file. An
+unreadable dependency or a cycle produces no partial list.
+Native `coil check` defaults to 16000 fuel.
 Program builds and runs use 200000. Unknown, repeated, or incomplete
 check/build options return nonzero before compilation.
 
@@ -434,6 +438,7 @@ on stderr and exit 1.
 
 | Command | Executable | Additional requirements |
 | --- | --- | --- |
+| [`coil collect`](#check-and-evaluate) | `ouro-tools.exe` | Read access to the full import closure |
 | [`coil fmt`](#formatter) | `ouro-fmt.exe` | [Compiler worker for writes](#standalone-native-tools) |
 | [`coil analyze`](../tools/analyze/README.md#native-bounded-entry) | `ouro-analyze.exe` | Separate base and drive workers |
 | [`coil lsp`](#language-server) | `ouro-lsp.exe` | Native checker, formatter and an authorized workspace root |
@@ -1000,6 +1005,9 @@ client streams. Only the sample and compiler suites accept `--shard`.
 | `check-manifest-native` | 59 negative Anvil checker examples, with diagnostic codes and metadata |
 | `platform-native` | Windows rename and invalid path conversion |
 | `shed-laws-native` | Semantic report coverage, diagnostics and SARIF interchange |
+| `structural-report-native` | Structural report acceptance and mutation tests |
+| `quickstart-native` | Two checks, evaluation of `add four two` and the demo tests |
+| `release-platform-native` | Platform observation decisions, archive membership and smoke results |
 | `assemble-native` | Local assembly arguments, input separation and metadata binding |
 | `admission-native` | Full and snapshot candidate decisions, workflow identity and Kernel attempt |
 | `release-check-laws-native` | Source manifests, Git status, generated files and release reports |
@@ -1049,6 +1057,23 @@ starting with 1970-01-01 and `false` on other days. Supply
 `--date YYYY-MM-DD` after the switch to check a specific date. An invalid
 date exits with status 1. This query does not publish a release.
 
+To verify a completed structural report from the same immutable checkout,
+run the following command at the repository root.
+
+```powershell
+$git = (Get-Command git.exe -CommandType Application).Source
+coil toolchain check --verify-structural --report _build/quality/structural-quality.json --git $git
+```
+
+The [verifier](../tools/structural/report_check.ouro) binds the report to
+the sorted tracked and untracked inventory, checks every source row and
+recounts findings. It requires a complete, passing report. The inventory
+digest covers path names. Keep `_build` writable and its parent stable.
+The verifier hashes a private temporary inventory file with Windows CNG,
+compares the locked bytes with the names from Git and removes the file.
+The caller must ensure that the files and report
+belong to the same revision. The check does not rerun source analysis.
+
 To prepare a source-only report, run the following command at the checkout
 root with an absolute path to Git and a new directory below `_build`.
 
@@ -1078,6 +1103,23 @@ Snapshot decisions also use `workflow_listing` and `jobs_pages`. The
 The check retains the existing snapshot owner restriction to
 `eluvane/ouro`. It validates the supplied records offline and cannot certify
 their origin or freshness. It neither contacts GitHub nor publishes a release.
+
+For a retained platform observation, supply the platform name, the checked
+revision and an independent file digest. For example, on a Windows checkout
+run the following command.
+
+```powershell
+coil toolchain admission verify-platform --platform windows --source-sha $revision --observation _build/platform.json --sha256 $digest
+```
+
+The [platform checker](../tools/native_release_platform.ouro) accepts
+`ouro.release-platform-observation.v1` and prints the platform admission
+record. The [fixtures](../tests/native_release_platform_fixtures.ouro)
+illustrate the runner, checkout, compact compiler receipt, archive
+members and seven process results. The observer remains responsible for
+measuring these inputs, checking backend exports, decoding the archives
+and running the relocated commands. The checker cannot establish where
+a record came from or run the probes on other hosts.
 
 To [assemble](../tools/native_release_assemble.ouro) a local candidate, keep
 all inputs in separate immutable paths below `_build/`. Supply the digest

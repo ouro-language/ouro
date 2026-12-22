@@ -1,0 +1,70 @@
+-- Replay only completed package_smoke probes from the relocated root.
+-- The observer enforces cwd, deadlines and environment, turns absolute
+-- package paths into root-relative argv and uses subprocess text newlines.
+import "native_release_platform_model.ouro", "native_release_model.ouro", "quality/json_report.ouro",
+  "../std/stringx.ouro", "../std/listx.ouro", "../std/collections.ouro";
+
+private def platform_bridge_matches (smoke : Json) (files : List Json) : Bool :=
+    let same (path key : String) :=
+      let digest := platform_text smoke key in
+      let matches (item : Json) :=
+        andb (str_eq (platform_text item "name") path) (str_eq (platform_text item "sha256") digest) in
+      andb (native_release_digest_valid digest) (any Json matches files) in
+    andb (same "compiler/bootstrap/c-bootstrap-v1.tar.gz" "candidate_archive_sha256")
+      (same "compiler/bootstrap/c-bootstrap-v1.json" "candidate_manifest_sha256");
+
+private def platform_relocation (smoke : Json) (files : List Json) : Bool :=
+    let env := qr_obj smoke "ouro_env" in
+    let fresh := if let JArr paths := qr_get_or smoke "local_compilers" JNull then nullb Json paths else False in
+    let collector := qr_str_or smoke "collector_log" "BOOTSTRAP_BUILD_REQUIRED" in
+    all Bool (fun (item : Bool) => item)
+      [ platform_count smoke 7, platform_bridge_matches smoke files, fresh
+      , notb (str_contains collector "BOOTSTRAP_BUILD_REQUIRED"), notb (str_null (platform_text smoke "cc"))
+      , platform_count env 1, str_eq (platform_text env "OURO_EMIT_IO_SHIMS") "1" ];
+
+private def platform_probe (probes : Json) (name : String) (args : List String) (code : Nat)
+    (streams : String -> String -> Bool) : Bool :=
+    let row := qr_obj probes name in
+    let text (item : Json) := if let JStr value := item then value else "" in
+    let words := map Json String text (qr_arr row "argv") in
+    if all Bool (fun (ok : Bool) => ok)
+        [ platform_count row 4, list_eq String str_eq args words, eq_nat (platform_nat row "returncode") code ] then
+      if let JStr output := qr_get_or row "stdout" JNull then
+        if let JStr errors := qr_get_or row "stderr" JNull then streams output errors else False
+      else False
+    else False;
+
+private def platform_probe_commands (host cc : String) (probes : Json) : Bool :=
+    let windows := str_eq host "windows" in
+    let binary := platform_binary_path host in
+    let sample := "samples/examples/nat.ouro" in
+    let invalid := "release-invalid.ouro" in
+    let program := if windows then "release-smoke.exe" else "release-smoke" in
+    let wrapper : List String := if windows then ["cmd.exe", "/d", "/c", "bin\\ouro.cmd"] else ["bin/ouro"] in
+    let cli (args : List String) := append String wrapper args in
+    let check : List String := ["check", sample, "16000"] in
+    let positive (out err : String) := andb (str_eq out "CHECK_OK\n") (str_null err) in
+    let negative (out err : String) := andb (str_null out)
+      (andb (str_contains err "CErr code=41 ") (str_contains err "type mismatch in wrong_result")) in
+    let probe := platform_probe probes in
+    all Bool (fun (ok : Bool) => ok)
+      [ platform_count probes 7
+      , probe "compiler_accept" (Cons String binary check) 0 positive
+      , probe "compiler_reject" [binary,"check",invalid,"16000","--unit",invalid] 1 negative
+      , probe "cli_accept" (cli check) 0 positive
+      , probe "cli_reject" (cli ["check","release-import.ouro","16000"]) 1 negative
+      , probe "cli_emit" (cli [sample,"16000"]) 0 (fun (out : String) (_ : String) => notb (str_null out))
+      , probe "runtime_link" [cc,"-std=c99","-O1","-Werror=implicit-function-declaration","-Iruntime",
+          "release-smoke.c","runtime/ouro_rt.c","runtime/ouro_io.c","runtime/ouro_eval_main.c","-o",program]
+          0 (fun (_ : String) (_ : String) => True)
+      , probe "runtime_run" [program] 0 (fun (out err : String) =>
+          andb (str_null err) (str_eq out "S (S (S (S Z))) : Nat\n")) ];
+
+def platform_smoke_checked (host : String) (smoke : Json) (files : List Json) : Either String Json :=
+    let probes := qr_obj smoke "probes" in
+    let code (pair : Pair String Json) :=
+      let (MkPair name row) := pair in qr_jnum name (platform_nat row "returncode") in
+    if notb (platform_relocation smoke files) then Left String Json "lower bridge, environment or local bootstrap mismatch"
+    else if platform_probe_commands host (platform_text smoke "cc") probes then
+      Right String Json (JObj (map (Pair String Json) (Pair String Json) code (qr_pairs probes)))
+    else Left String Json "invalid package smoke command, exit code or stream";

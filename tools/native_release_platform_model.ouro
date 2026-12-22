@@ -1,0 +1,80 @@
+-- Replay only. The observer supplies the checkout, platform and byte
+-- measurements. It computes hash_json on the complete current_inputs and
+-- receipt.selected independently. Their environment need not be disclosed.
+import "native_release_model.ouro", "native_release_policy.ouro", "native_build_args.ouro",
+  "quality/json_report.ouro", "../std/bytes.ouro", "../std/jsonx.ouro",
+  "../std/stringx.ouro", "../std/collections.ouro";
+
+def platform_text (obj : Json) (name : String) : String := qr_str_or obj name "";
+
+def platform_count (obj : Json) (count : Nat) : Bool :=
+    andb (qr_is_obj obj) (eq_nat (length (Pair String Json) (qr_pairs obj)) count);
+
+-- A rejecting sentinel strictly above every supported count and size.
+def platform_invalid_size : Nat := pow_nat 2 31;
+
+def platform_nat (obj : Json) (name : String) : Nat :=
+    if let JNum digits := qr_get_or obj name JNull then
+      if andb (leb_nat (str_len digits) 9) (str_is_digits digits) then
+        fromMaybe Nat platform_invalid_size (str_parse_nat digits)
+      else platform_invalid_size
+    else platform_invalid_size;
+
+def platform_binary_path (host : String) : String :=
+    if str_eq host "windows" then "bin/ouro1.exe" else "bin/ouro1";
+
+def platform_host_matches (host : String) (doc : Json) : Bool :=
+    let machine := str_lower (platform_text doc "machine") in
+    let system := platform_text doc "system" in
+    let os_name := if str_eq system "Linux" then "linux" else if str_eq system "Darwin" then "darwin"
+      else if str_eq system "Windows" then "windows" else "" in
+    if elem String str_eq host native_release_host_platforms then
+      if elem String str_eq machine ["arm64", "aarch64"] then str_eq host (str_concat os_name "_aarch64")
+      else andb (elem String str_eq machine ["x86_64", "amd64"]) (str_eq host os_name)
+    else False;
+
+def platform_compiler_matches (host : String) (image toolchain : Json) : Bool :=
+    let size := platform_nat image "bytes" in
+    let digest := platform_text image "sha256" in
+    let magic := platform_text image "head_hex" in
+    let header := if eq_nat (str_len magic) 8 then fromMaybe String "" (hex_decode_str magic) else "" in
+    all Bool (fun (item : Bool) => item)
+      [ platform_count image 4, qr_bool_or image "regular" False, ltb_nat size native_release_sha256_limit
+      , native_release_host_image host size header, native_release_digest_valid digest
+      , platform_count toolchain 4, str_eq (platform_text toolchain "platform") host
+      , str_eq (platform_text toolchain "compiler") (platform_binary_path host)
+      , str_eq (platform_text toolchain "compiler_sha256") digest, eq_nat (platform_nat toolchain "compiler_bytes") size ];
+
+private def platform_generated_matches (bootstrap report : Json) : Bool :=
+    let comparison := qr_obj report "complete_generated_c_comparison" in
+    let p1 := qr_obj bootstrap "p1" in
+    let p2 := qr_obj bootstrap "p2" in
+    let row (name : String) :=
+      let digest := platform_text p1 name in
+      let row_data := qr_obj comparison name in
+      all Bool (fun (item : Bool) => item)
+        [ native_release_digest_valid digest, str_eq digest (platform_text p2 name)
+        , str_eq digest (platform_text row_data "p1_sha256"), str_eq digest (platform_text row_data "p2_sha256") ] in
+    all Bool (fun (item : Bool) => item)
+      [ platform_count comparison 2, platform_count p1 2, platform_count p2 2, row "driver_u.c", row "backend_u.c" ];
+
+-- The producer-side backend export check requires the actual C and the
+-- checked source graph. The observer binds its result to these inputs.
+def platform_bootstrap_matches (bootstrap : Json) (compiler : String) : Bool :=
+    let key := platform_text bootstrap "current_key" in
+    let receipt := qr_obj bootstrap "receipt" in
+    let report := qr_obj bootstrap "report" in
+    let exports := qr_obj bootstrap "exports" in
+    let same (obj : Json) := all Bool (fun (item : Bool) => item)
+      [ str_eq (platform_text obj "kind") "ouro.current-c-bootstrap.v1"
+      , str_eq (platform_text obj "key") key, str_eq (platform_text obj "binary_sha256") compiler ] in
+    let measured (obj : Json) (name : String) :=
+      let digest := platform_text bootstrap name in
+      andb (native_release_digest_valid digest) (str_eq (platform_text obj name) digest) in
+    all Bool (fun (item : Bool) => item)
+      [ platform_count bootstrap 10, str_eq (platform_text bootstrap "source_form") "ouro.compact-source.v1"
+      , native_release_digest_valid key, str_eq key (platform_text bootstrap "receipt_selected_key")
+      , same receipt, same report, qr_bool_or report "pass" False
+      , measured receipt "report_sha256", measured report "inputs_sha256", platform_generated_matches bootstrap report
+      , platform_count exports 3, eq_nat (platform_nat exports "status") 0, str_eq (platform_text exports "key") key
+      , str_eq (platform_text exports "backend_sha256") (platform_text (qr_obj bootstrap "p2") "backend_u.c") ];

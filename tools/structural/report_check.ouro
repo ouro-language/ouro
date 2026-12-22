@@ -1,0 +1,75 @@
+-- Read a complete report from a trusted checkout. Recheck the ordered Git
+-- inventory, including non-source files, and preserve the original bytes.
+import "report.ouro", "../native_release_assemble_inputs.ouro", "../native_release_io.ouro", "../../std/fs.ouro",
+  "../native_release_sources.ouro", "../native_release_package_cli.ouro",
+  "../native_windows_paths.ouro", "../../std/args.ouro", "../../std/json.ouro",
+  "../../std/collections.ouro", "../../std/io.ouro";
+
+def structural_report_limit : Nat := pow_nat 2 23;
+
+def structural_report_parse (paths : List String) (digest bytes : String) : Either String Unit :=
+    let limits := MkJsonCodecLimits structural_report_limit 48 (pow_nat 2 19)
+        (pow_nat 2 20) 128 (pow_nat 2 12) (pow_nat 2 27) in
+    match parse_json_checked limits bytes with
+    | Left _ => Left String Unit "malformed or oversized structural JSON"
+    | Right doc => structural_report_check paths digest doc
+    end;
+
+-- Bind the canonical name list to the existing closed-file CNG operation.
+-- Use a fresh private file under the trusted checkout. A changed file or
+-- failed cleanup must fail verification.
+private def sr_digest (names : List String) : IO (Either String String) :=
+    let bytes := structural_inventory_bytes names in
+    do let! kind := prim_fs_kind "_build";
+       if notb (eq_nat kind 2) then release_fail String "unsafe scratch directory" else
+       do let! temp := prim_fs_temp_file_in "_build";
+          let! result := match! fs_write_checked temp bytes with
+            | Left error => release_fail String (fs_error_message error)
+            | Right _ => assemble_text_digest temp bytes
+            end;
+          fs_remove temp;
+          let! remaining := prim_fs_kind temp;
+          if eq_nat remaining 0 then io_pure (Either String String) result
+          else release_fail String "inventory cleanup failed";
+
+private def sr_fail (message : String) : IO Unit := do eprintln (str_concat "NATIVE_STRUCTURAL_FAIL " message); exit 1
+
+private def sr_recheck (root git path bytes : String) (paths : List String) : IO Unit :=
+    match! native_checkout_names_checked root git with
+    | Left reason => sr_fail reason
+    | Right current =>
+        if notb (list_eq String prim_string_eq paths current) then sr_fail "Git inventory changed" else
+        match! native_release_archive_read path structural_report_limit with
+        | Left reason => sr_fail reason
+        | Right observed => if prim_string_eq observed bytes then println "NATIVE_STRUCTURAL_REPORT_OK"
+            else sr_fail "structural report changed"
+        end
+    end;
+
+def structural_report_options (words : List String) : Bool :=
+    let word (n : Nat) := nth String "" n words in
+    let path := word 2 in
+    eq_nat (length String words) 5 && str_eq (word 0) "--verify-structural" &&
+      str_eq (word 1) "--report" && str_starts path "_build/" && str_ends path ".json" &&
+      native_release_path_valid path && str_eq (word 3) "--git" && native_release_git_valid (word 4);
+
+def structural_report_run (words : List String) : IO Unit :=
+    let git := nth String "" 4 words in
+    let path := nth String "" 2 words in
+    if notb (structural_report_options words) then
+      do eprintln "usage: ouro-ci-check --verify-structural --report _build/REPORT.json --git ABSOLUTE_GIT_EXE"; exit 2
+    else do let! root := prim_fs_realpath ".";
+            if notb (process_directory_valid root) then sr_fail "could not resolve checkout" else
+            match! native_release_archive_read path structural_report_limit with
+            | Left reason => sr_fail reason
+            | Right bytes => match! native_checkout_names_checked root git with
+              | Left reason => sr_fail reason
+              | Right paths => match! sr_digest paths with
+                | Left reason => sr_fail reason
+                | Right digest => match structural_report_parse paths digest bytes with
+                  | Left reason => sr_fail reason
+                  | Right _ => sr_recheck root git path bytes paths
+                  end
+                end
+              end
+            end;
