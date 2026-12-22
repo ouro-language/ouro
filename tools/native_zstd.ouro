@@ -1,0 +1,110 @@
+-- Read-only RFC 8878 comparator for the release packer's one standard
+-- frame. No dictionary, checksum, skippable frame, concatenation or
+-- trailing bytes. A stream-size frame is bounded by the independent TAR.
+import "native_zstd_bits.ouro", "native_zstd_huffman.ouro", "native_zstd_literals.ouro",
+  "native_zstd_sequences.ouro", "native_zstd_tables.ouro",
+  "../std/string.ouro", "../std/listx.ouro", "../std/collections.ouro";
+
+def native_zstd_limit : Nat := pow_nat 2 29;
+
+private def zstd_block_limit : Nat := pow_nat 2 17;
+
+private inductive ZstdHistory : Type :=
+  | ZstdHistoryOf : Nat -> ZstdOffsets -> Maybe ZstdTables -> Maybe ZstdHuffman -> ZstdHistory;
+
+private def zstd_size_field (s : String) (start width expected : Nat) : Bool :=
+    if eq_nat width 0 then True
+    else if eq_nat width 1 then eq_nat (zstd_byte s start) expected
+    else if eq_nat width 2 then eq_nat (add 256 (zstd_u16 s start)) expected
+    else
+      let low := add (zstd_u16 s start) (mul (mul 256 256) (zstd_u16 s (add start 2))) in
+      andb (eq_nat low expected) (orb (eq_nat width 4)
+        (andb (eq_nat (zstd_u16 s (add start 4)) 0) (eq_nat (zstd_u16 s (add start 6)) 0)));
+
+private def zstd_header (s : String) (expected : Nat) : Maybe (Pair Nat Nat) :=
+    let bad := Nothing (Pair Nat Nat) in
+    let descriptor := zstd_byte s 4 in
+    if notb (andb (eq_nat (mod_nat descriptor 32) 0)
+        (prim_string_eq (str_slice s 0 4) (str_of_codes [40,181,47,253]))) then bad else
+      let single := eq_nat (zstd_bits s 37 1) 1 in
+      let start := if single then 5 else 6 in
+      let tag := div_nat descriptor 64 in
+      let width := if andb (eq_nat tag 0) (notb single) then 0 else pow_nat 2 tag in
+      let stop := add start width in
+      let exponent := zstd_bits s 43 5 in
+      if orb (ltb_nat (str_len s) (add stop 3)) (andb (notb single) (ltb_nat 19 exponent)) then bad else
+        let window := if single then expected else
+          mul (add 8 (zstd_bits s 40 3)) (pow_nat 2 (add 7 exponent)) in
+        if andb (leb_nat window native_zstd_limit) (zstd_size_field s start width expected)
+          then Just (Pair Nat Nat) (MkPair Nat Nat stop window) else bad;
+
+private def zstd_compressed (s expected : String) (window cap : Nat) (history : ZstdHistory) : Maybe ZstdHistory :=
+    let (ZstdHistoryOf out recent saved previous) := history in
+    let bad := Nothing ZstdHistory in
+    match zstd_literals s cap previous with
+    | Nothing => bad
+    | Just found =>
+      let (ZstdLiteralsOf literals at tree) := found in
+      let size := str_len literals in
+      let section := str_slice s at (sub (str_len s) at) in
+      if eq_nat (zstd_byte section 0) 0 then
+        if andb (eq_nat (str_len section) 1) (prim_string_eq literals (str_slice expected out size)) then
+          Just ZstdHistory (ZstdHistoryOf (add out size) recent saved tree)
+        else bad
+      else match zstd_section section (sub cap size) saved with
+        | Nothing => bad
+        | Just parsed =>
+          let (ZstdSectionOf _ tables _) := parsed in
+          match zstd_sequences parsed expected literals window out cap recent with
+          | Nothing => bad
+          | Just result =>
+            let (MkPair next offsets) := result in
+            Just ZstdHistory (ZstdHistoryOf next offsets (Just ZstdTables tables) tree)
+          end
+        end
+    end;
+
+private def zstd_block (s expected : String) (at kind size window limit : Nat)
+    (history : ZstdHistory) : Maybe ZstdHistory :=
+    let (ZstdHistoryOf out recent saved tree) := history in
+    let cap := minNat limit (sub (str_len expected) out) in
+    if eq_nat kind 2 then zstd_compressed (str_slice s at size) expected window cap history
+    else if leb_nat size cap then
+      let bytes := if eq_nat kind 0 then str_slice s at size else zstd_repeat_byte (zstd_byte s at) size in
+      if prim_string_eq bytes (str_slice expected out size)
+        then Just ZstdHistory (ZstdHistoryOf (add out size) recent saved tree)
+        else Nothing ZstdHistory
+    else Nothing ZstdHistory;
+
+-- Block overhead is bounded even when an adversary emits zero-byte
+-- blocks. A match requires the final flag and exact ends on both sides.
+def native_zstd_matches (frame expected : String) : Bool :=
+    let packed := str_len frame in
+    let size := str_len expected in
+    if orb (ltb_nat native_zstd_limit packed) (ltb_nat native_zstd_limit size) then False else
+      match zstd_header frame size with
+      | Nothing => False
+      | Just parsed =>
+        let (MkPair start window) := parsed in
+        let limit := minNat zstd_block_limit window in
+        let initial := ZstdHistoryOf 0 (ZstdOffsetsOf 1 4 8) (Nothing ZstdTables) (Nothing ZstdHuffman) in
+        (fix blocks (fuel pos : Nat) (history : ZstdHistory) : Bool := match fuel with
+          | Z => False
+          | S rest =>
+            let header := zstd_u24 frame pos in
+            let last := eq_nat (mod_nat header 2) 1 in
+            let kind := mod_nat (div_nat header 2) 4 in
+            let count := div_nat header 8 in
+            let at := add pos 3 in
+            let stop := add at (if eq_nat kind 1 then 1 else count) in
+            if andb (ltb_nat kind 3) (andb (leb_nat count limit) (leb_nat stop packed)) then
+              match zstd_block frame expected at kind count window limit history with
+              | Nothing => False
+              | Just next =>
+                if last then
+                  let (ZstdHistoryOf out _ _ _) := next in andb (eq_nat size out) (eq_nat stop packed)
+                else blocks rest stop next
+              end
+            else False
+          end) (add 64 (div_nat size 256)) start initial
+      end;

@@ -638,7 +638,7 @@ source collector. Each matrix job runs `coil toolchain tools` with an
 empty PATH and a fresh destination. The workflow retains snapshots and
 streams, checks refusal of unknown tools and occupied output directories,
 and exercises accepted and rejected formatting. The full run assembles
-the compiler and twenty-nine tools in a clean directory, compares the native
+the compiler and thirty tools in a clean directory, compares the native
 manifest with independently computed SHA-256 digests and rejects a mutated
 manifest. The native clients run beside the verified tools. They exercise
 the public CLI, formatter, package manager, 23 framed LSP sessions,
@@ -753,6 +753,10 @@ commands and rejects mismatched platforms, formats and report contents.
 The [packaging tests](../tests/native_release_pack_tests.ouro)
 build eight small archives from fixed inputs. They use stored DEFLATE
 blocks for ZIP and gzip, plain TAR and raw blocks for Zstandard.
+[Zstandard tests](../tests/native_zstd_tests.ouro) also cover compressed
+package comparisons, table reuse and rejections. Windows acceptance
+cross-checks the compressed Linux and Windows fixtures against the ZIP
+files and checks that raw-only commands still reject compressed blocks.
 The public archive checker compares the contents against a separate
 source tree and compiler fixtures. The job repeats the build in another
 directory, compares all bytes and rejects reuse of an existing directory.
@@ -779,8 +783,10 @@ directories from five synthetic platform records. They compare repeated
 Full results and reject changed inputs before accepting a staged bundle.
 
 The [quickstart client](../tests/native_quickstart.ouro) checks IO and
-effects, evaluates the natural-number example against its own declarations,
-and runs the demo tests. Nine in-memory variants exercise the evaluator.
+effects, evaluates the natural-number example through `coil eval` and runs
+the demo tests. Nine variants exercise the sample's own definitions.
+The [evaluation tests](../tests/native_eval_laws.ouro) cover argument
+handling, imported terms, result printing and rejection of invalid input.
 
 The [structural report verifier](../tools/structural/report.ouro) checks
 the rule inventory, source coverage, classifications and counts. Development

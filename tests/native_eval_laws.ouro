@@ -1,0 +1,79 @@
+-- A closed in-memory source tree exercises exactly the collector, checker,
+-- normalizer and printer used by the command. No host eval is available.
+import "../tools/native_eval.ouro", "../std/test.ouro";
+
+private def ne_args (words : List String) : String := match native_eval_parse words with
+    | Left issue => issue
+    | Right request => let (NativeEvalOf file body typ budget) := request in
+        str_join "|" [file, body, typ, str_of_nat budget]
+    end;
+
+private def ne_leaf : String :=
+    str_join "\n" ["inductive Nat : Type := | Z : Nat | S : Nat -> Nat;",
+      "representation Nat := \"ouro.nat\";",
+      "intrinsic String : Type := \"ouro.string\";",
+      "intrinsic size : String -> Nat := \"ouro.string.length\";",
+      "def two : Nat := 2;",
+      "private def hidden : Nat := S two;"];
+
+private def ne_reader (source path : String) : IO (Either CollectReadError String) :=
+    let found (text : String) := Right CollectReadError String text in
+    io_pure (Either CollectReadError String)
+      (if str_eq path "root/main.ouro" then found source
+       else if str_eq path "root/leaf.ouro" then found ne_leaf
+       else if str_eq path "root/middle.ouro" then
+         found "import \"leaf.ouro\" exposing (Nat as Number, S, two as chosen);"
+       else if str_eq path "root/cycle.ouro" then found "import \"main.ouro\";"
+       else if str_eq path "root/bad.ouro" then found "def unused (A : Type) : A := Type;"
+       else Left CollectReadError String CollectMissing);
+
+private def ne_result (source body typ : String) : IO String :=
+    do let! result := native_eval_with_reader (ne_reader source) "root/main.ouro" body typ 2000;
+       io_pure String (match result with
+         | NativeEvalRejected _ => "rejected"
+         | NativeEvalStuck _ => "stuck"
+         | NativeEvalValue text => text
+         end)
+
+def native_eval_test (label source body typ want : String) : IO Test :=
+    do let! observed := ne_result source body typ;
+       io_pure Test (assert_eq label observed want)
+
+private def ne_syntax : List Test :=
+    [ assert_eq "default" (ne_args ["a.ouro", "--print", "two"]) "a.ouro|two|Nat|2000"
+    , assert_eq "options first" (ne_args ["--fuel", "999999", "--eval", "L.S L.two", "--type", "L.Nat", "a.ouro"])
+        "a.ouro|L.S L.two|L.Nat|999999"
+    , assert_eq "missing file" (ne_args ["--print", "n"]) native_eval_usage
+    , assert_eq "missing mode" (ne_args ["a.ouro"]) native_eval_mode_error
+    , assert_eq "both modes" (ne_args ["a.ouro", "--print", "n", "--eval", "n"]) native_eval_mode_error
+    , assert_eq "duplicate mode" (ne_args ["a.ouro", "--eval", "one", "--eval", "two"]) native_eval_mode_error
+    , assert_eq "extra file" (ne_args ["a.ouro", "--print", "n", "b.ouro"]) "EVAL_FAIL: extra argument"
+    , assert_eq "bad fuel" (ne_args ["a.ouro", "--print", "n", "--fuel", "-2"]) "EVAL_FAIL: invalid fuel"
+    , assert_eq "missing type" (ne_args ["a.ouro", "--print", "n", "--type"]) "EVAL_FAIL: --type requires a type"
+    ];
+
+def native_eval_laws : IO Unit :=
+    let switch := "inductive Switch : Type := | Off : Switch | On : Switch -> Switch;\ndef off : Switch := Off;" in
+    let local := "inductive Nat : Type := | Z : Nat | S : Nat -> Nat;\nprivate def two : Nat := 2;" in
+    let leaf := "import \"leaf.ouro\" as L;" in
+    do let! own := native_eval_test "local private" local "two" "Nat" "S (S Z) : Nat";
+       let! zero := native_eval_test "local zero" local "Z" "Nat" "Z : Nat";
+       let! nullary := native_eval_test "nullary" switch "off" "Switch" "{t:0,a:[]}";
+       let! nested := native_eval_test "nested" switch "On off" "Switch" "{t:1,a:[{t:0,a:[]}]}";
+       let! fake := native_eval_test "homonym" "inductive Nat : Type := | Off : Nat | On : Nat;" "Off" "Nat" "{t:0,a:[]}";
+       let! partial := native_eval_test "function" switch "fun (x : Switch) => x" "Switch -> Switch" "<fun>";
+       let! qualified := native_eval_test "qualified" leaf "L.S L.two" "L.Nat" "S (S (S Z)) : Nat";
+       let! transitive := native_eval_test "transitive" "import \"middle.ouro\";" "S chosen" "Number" "S (S (S Z)) : Nat";
+       let! size := native_eval_test "checked string operation" leaf "L.size \"ab\"" "L.Nat" "S (S Z) : Nat";
+       let! quoted := native_eval_test "string" leaf "\"abc\"" "L.String" "\"abc\"";
+       let! hidden := native_eval_test "inaccessible private" leaf "L.hidden" "L.Nat" "rejected";
+       let! missing := native_eval_test "missing import" "import \"absent.ouro\";" "two" "Nat" "rejected";
+       let! cycle := native_eval_test "cycle" "import \"cycle.ouro\";" "two" "Nat" "rejected";
+       let! unused := native_eval_test "invalid unused import" (str_concat "import \"bad.ouro\";\n" local) "two" "Nat" "rejected";
+       let! unknown := native_eval_test "unknown" local "missing_symbol" "Nat" "rejected";
+       let! injection := native_eval_test "extra declaration" switch "Off; def extra : Switch := Off" "Switch" "rejected";
+       let! duplicate := native_eval_test "occupied wrapper name" (str_concat local "\ndef __ouro_eval : Nat := Z;")
+           "two" "Nat" "rejected";
+       test_run (append Test ne_syntax
+         [own, zero, nullary, nested, fake, partial, qualified, transitive, size, quoted,
+          hidden, missing, cycle, unused, unknown, injection, duplicate])

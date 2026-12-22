@@ -1,0 +1,125 @@
+-- Huffman descriptions and reverse literal streams, RFC 8878 section 4.
+-- Every table fits at most 2^11 slots with a two-byte decoding entry.
+import "native_zstd_fse.ouro", "native_zstd_bits.ouro",
+  "../std/listx.ouro", "../std/string.ouro", "../std/collections.ouro";
+
+inductive ZstdHuffman : Type :=
+  | ZstdHuffmanOf : Nat -> String -> ZstdHuffman;
+
+-- Two interleaved FSE states encode at most 255 explicit weights. The
+-- second terminal symbol is implicit in the state that would act next.
+private def zstd_unpack_weights (s : String) (table : ZstdTable) : Maybe (List Nat) :=
+    let width := zstd_table_log table in
+    let bad := Nothing (List Nat) in
+    match zstd_payload_bits s with
+    | Nothing => bad
+    | Just total =>
+      if ltb_nat total (mul 2 width) then bad else
+        (fix walk (fuel bits a b : Nat) (rev : List Nat) : Maybe (List Nat) := match fuel with
+          | Z => bad
+          | S rest =>
+            let (ZstdCellOf symbol used base) := zstd_cell table a in
+            let acc := Cons Nat symbol rev in
+            if ltb_nat bits used then
+              let (ZstdCellOf last _ _) := zstd_cell table b in
+              if eq_nat bits 0 then Just (List Nat) (reverse_lin Nat (Cons Nat last acc)) else bad
+            else walk rest (sub bits used) b (add base (zstd_back s bits used)) acc
+          end) 254 (sub total (mul 2 width)) (zstd_back s total width) (zstd_back s (sub total width) width) []
+    end;
+
+private def zstd_weights (s : String) (first : Nat) : Maybe (Pair (List Nat) Nat) :=
+    let bad := Nothing (Pair (List Nat) Nat) in
+    if ltb_nat first 128 then
+      if ltb_nat (str_len s) (S first) then bad else
+        let payload := str_slice s 1 first in
+        match zstd_parse_table payload 6 12 with
+        | Nothing => bad
+        | Just parsed =>
+          let (MkPair table pos) := parsed in
+          match zstd_unpack_weights (str_slice payload pos (sub first pos)) table with
+          | Nothing => bad
+          | Just values => Just (Pair (List Nat) Nat) (MkPair (List Nat) Nat values (S first))
+          end
+        end
+    else
+      let count := sub first 127 in
+      let stop := S (div_nat (S count) 2) in
+      let values := (fix unpack (n index : Nat) : List Nat := match n with
+        | Z => Nil Nat
+        | S rest =>
+          let size := zstd_byte s (S (div_nat index 2)) in
+          let code := if eq_nat (mod_nat index 2) 0 then div_nat size 16 else mod_nat size 16 in
+          Cons Nat code (unpack rest (S index))
+        end) count 0 in
+      if leb_nat stop (str_len s) then Just (Pair (List Nat) Nat) (MkPair (List Nat) Nat values stop) else bad;
+
+private def zstd_weight_width (weight : Nat) : Nat :=
+    if eq_nat weight 0 then 0 else pow_nat 2 (pred weight);
+
+private def zstd_huffman_slots (weights : List Nat) (width : Nat) : String :=
+    (fix levels (left rank : Nat) (table : String) : String := match left with
+      | Z => table
+      | S rest =>
+        let used := sub (S width) rank in
+        let packed := (fix scan (pending : List Nat) (symbol : Nat) (acc : String) : String := match pending with
+          | Nil => acc
+          | Cons item more =>
+            let next := if eq_nat rank item then
+                let repeated := (fix double (n : Nat) (data : String) : String := match n with
+                  | Z => data
+                  | S k => double k (str_concat data data)
+                  end) (pred rank) (str_of_codes [symbol,used]) in
+                str_concat acc repeated
+              else acc in
+            scan more (S symbol) next
+          end) weights 0 table in
+        levels rest (S rank) packed
+      end) width 1 "";
+
+private def zstd_complete_tree (weights : List Nat) : Maybe ZstdHuffman :=
+    let total := foldl Nat Nat (fun (n w : Nat) => add n (zstd_weight_width w)) 0 weights in
+    let width := S (zstd_log total) in
+    let slots := pow_nat 2 width in
+    let gap := sub slots total in
+    let last := S (zstd_log gap) in
+    let full := append Nat weights [last] in
+    let ones := length Nat (filter Nat (eq_nat 1) full) in
+    if all Bool (fun (item : Bool) => item)
+        [ ltb_nat 0 total, leb_nat width 11, eq_nat (zstd_weight_width last) gap
+        , leb_nat 2 ones, eq_nat (mod_nat ones 2) 0 ] then
+      let packed := zstd_huffman_slots full width in
+      if eq_nat (str_len packed) (mul 2 slots) then Just ZstdHuffman (ZstdHuffmanOf width packed)
+      else Nothing ZstdHuffman
+    else Nothing ZstdHuffman;
+
+def zstd_huffman_read (s : String) : Maybe (Pair ZstdHuffman Nat) :=
+    let bad := Nothing (Pair ZstdHuffman Nat) in
+    match zstd_weights s (zstd_byte s 0) with
+    | Nothing => bad
+    | Just result =>
+      let (MkPair weights count) := result in
+      match zstd_complete_tree weights with
+      | Nothing => bad
+      | Just tree => Just (Pair ZstdHuffman Nat) (MkPair ZstdHuffman Nat tree count)
+      end
+    end;
+
+-- For the final symbol a table lookup may need zero lookahead. Its
+-- actual code must still fit, and no bits may follow the last literal.
+def zstd_huffman_decode (tree : ZstdHuffman) (s : String) (count : Nat) : Maybe String :=
+    let (ZstdHuffmanOf width slots) := tree in
+    match zstd_payload_bits s with
+    | Nothing => Nothing String
+    | Just total =>
+      (fix decode (n bits : Nat) (rev : List Nat) : Maybe String := match n with
+        | Z => if eq_nat bits 0 then Just String (str_of_codes (reverse_lin Nat rev)) else Nothing String
+        | S rest =>
+          let key := if ltb_nat bits width then mul (zstd_bits s 0 bits) (pow_nat 2 (sub width bits))
+            else zstd_bits s (sub bits width) width in
+          let offset := mul 2 key in
+          let used := zstd_byte slots (S offset) in
+          if andb (ltb_nat 0 used) (leb_nat used bits) then
+            decode rest (sub bits used) (Cons Nat (zstd_byte slots offset) rev)
+          else Nothing String
+        end) count total []
+    end;

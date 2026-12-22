@@ -60,6 +60,21 @@ examples print four and six as `Nat` constructors. The default result type
 is `Nat`. Use `--type TYPE` for another type and `--fuel N` to override the
 evaluation command's default compiler budget of `2000`.
 The printer uses the checked result type to select the `Nat` format.
+
+The native [evaluation command](../tools/native_eval.ouro) accepts the same
+two examples from the checkout root.
+
+```powershell
+coil eval samples/examples/nat.ouro --print four
+coil eval samples/examples/nat.ouro --eval "add four two" --type Nat --fuel 2000
+```
+
+The evaluator adds one declaration to the root in memory, checks the
+entire import closure and normalizes the expression with the kernel. It
+prints the result on stdout and describes the backend on stderr. Use it
+for closed pure expressions. It does not execute effects. A malformed
+request exits with status 2. A rejected module, a stuck expression or
+exhausted fuel exits with status 1.
 Other constructors use the runtime tag and field list, without a type label.
 
 For transformation tests, write a
@@ -438,6 +453,7 @@ on stderr and exit 1.
 
 | Command | Executable | Additional requirements |
 | --- | --- | --- |
+| [`coil eval`](#check-and-evaluate) | `ouro-eval.exe` | Read access to the full import closure |
 | [`coil collect`](#check-and-evaluate) | `ouro-tools.exe` | Read access to the full import closure |
 | [`coil fmt`](#formatter) | `ouro-fmt.exe` | [Compiler worker for writes](#standalone-native-tools) |
 | [`coil analyze`](../tools/analyze/README.md#native-bounded-entry) | `ouro-analyze.exe` | Separate base and drive workers |
@@ -1006,12 +1022,14 @@ client streams. Only the sample and compiler suites accept `--shard`.
 | `platform-native` | Windows rename and invalid path conversion |
 | `shed-laws-native` | Semantic report coverage, diagnostics and SARIF interchange |
 | `structural-report-native` | Structural report acceptance and mutation tests |
+| `eval-native` | Expression checking, imported declarations and result printing |
 | `quickstart-native` | Two checks, evaluation of `add four two` and the demo tests |
 | `release-platform-native` | Platform observation decisions, archive membership and smoke results |
 | `assemble-native` | Local assembly arguments, input separation and metadata binding |
 | `admission-native` | Full and snapshot candidate decisions, workflow identity and Kernel attempt |
 | `release-check-laws-native` | Source manifests, Git status, generated files and release reports |
 | `pack-native` | Build and verify control ZIP and TAR packages, including raw Zstandard frames |
+| `zstd-native` | Zstandard frame boundaries, compressed blocks, tables and sequences |
 | `package-cli-native` | Archive CLI argument parsing and output markers |
 | `package-laws-native` | Release archive contents, platform wrappers and report digests |
 | `lint-native`, `syntax-native` | Lint diagnostics, semantic sessions, syntax, file selection and edits |
@@ -1136,7 +1154,7 @@ before renaming the directory. Use a fresh output directory and keep
 its parent stable. A failed operation can leave a staging directory for
 inspection. This command makes no upload or tag.
 
-For an unsigned tool directory, place only the compiler and twenty-nine catalog executables
+For an unsigned tool directory, place only the compiler and thirty catalog executables
 in `BIN`. Keep source, tool and parent directories immutable during checks.
 Write the checksum file outside `BIN`. Use a byte-preserving shell such as
 PowerShell 7.4 or newer for redirection.
@@ -1180,13 +1198,22 @@ in the archive.
 
 The same manifest can check a TAR or a gzip-compressed TAR. For Zstandard,
 `verify-tar-zst-raw` accepts the release packer's raw-block fallback. It
-rejects compressed blocks. A pair check compares both release archives to
+rejects compressed blocks. The corresponding pair command is `verify-pair`.
+Use `verify-tar-zst` or `verify-pair-zst` for the release packer's
+compressed Zstandard frames. The [comparator](../tools/native_zstd.ouro)
+checks one frame against the independently reconstructed TAR bytes.
+It rejects dictionaries, frame checksums, concatenation and trailing bytes.
+Use the `.tar.zst` and `.zip` suffixes on the new commands.
+
+A pair check compares both release archives to
 one trusted source tree and compiler. Its source manifest excludes the
 compiler and the platform wrappers. The checker adds these in packaging
 order and uses the tool's compiled version for the package prefix.
 
 ```powershell
 coil toolchain archive verify-tar-gz --root TREE --manifest MEMBERS --prefix NAME --archive FILE.tar.gz
+coil toolchain archive verify-tar-zst --root TREE --manifest MEMBERS --prefix NAME --archive FILE.tar.zst
+coil toolchain archive verify-pair-zst --root TREE --manifest SOURCES --platform windows --compiler COMPILER --tar-zst BUNDLE.tar.zst --zip BUNDLE.zip
 coil toolchain archive verify-pair --root TREE --manifest SOURCES --platform windows --compiler COMPILER --tar-zst BUNDLE.tar.zst --zip BUNDLE.zip
 coil toolchain archive verify-report --root DIR --sha256 DIGEST
 ```

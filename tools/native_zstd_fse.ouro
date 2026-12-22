@@ -1,0 +1,131 @@
+-- RFC 8878 finite-state entropy tables. The low-probability symbol
+-- frequency -1 is represented by a sentinel above the largest table.
+import "native_zstd_bits.ouro", "quality/order.ouro",
+  "../std/listx.ouro", "../std/string.ouro", "../std/collections.ouro";
+
+inductive ZstdTable : Type :=
+  | ZstdTableOf : Nat -> String -> ZstdTable;
+
+inductive ZstdCell : Type :=
+  | ZstdCellOf : Nat -> Nat -> Nat -> ZstdCell;
+
+def zstd_low_frequency : Nat := mul 4 256;
+
+def zstd_table_log (table : ZstdTable) : Nat := let (ZstdTableOf bits _) := table in bits;
+
+def zstd_cell (table : ZstdTable) (state : Nat) : ZstdCell :=
+    let (ZstdTableOf _ data) := table in
+    let at := mul 4 state in
+    ZstdCellOf (zstd_byte data at) (zstd_byte data (S at)) (zstd_u16 data (add at 2));
+
+def zstd_singleton (symbol : Nat) : ZstdTable :=
+    ZstdTableOf 0 (str_of_codes [symbol,0,0,0]);
+
+private def ZstdRows : Type := List (Pair Nat (List Nat));
+
+private def zstd_row (pos symbol bits base : Nat) : Pair Nat (List Nat) :=
+    MkPair Nat (List Nat) pos [symbol,bits,mod_nat base 256,div_nat base 256];
+
+private def zstd_order_rows (rows : ZstdRows) : String :=
+    let le (a b : Pair Nat (List Nat)) := leb_nat (fst Nat (List Nat) a) (fst Nat (List Nat) b) in
+    let ordered := quality_sort (Pair Nat (List Nat)) le rows in
+    str_of_codes (concat_map (Pair Nat (List Nat)) Nat (snd Nat (List Nat)) ordered);
+
+-- A stepping permutation covers a power-of-two table. Skip the high
+-- slots occupied by the low-probability symbols. Count transitions in
+-- ascending slot order within each symbol, regardless of spread order.
+private def zstd_slots (size ceiling step pos count : Nat) : Pair Nat (List Nat) :=
+    let next (at : Nat) :=
+      (fix seek (left index : Nat) : Nat := match left with
+        | Z => index
+        | S rest =>
+          let sum := add index step in
+          let target := if ltb_nat sum size then sum else sub sum size in
+          if ltb_nat target ceiling then target else seek rest target
+        end) size at in
+    (fix gather (n index : Nat) (rev : List Nat) : Pair Nat (List Nat) := match n with
+      | Z => MkPair Nat (List Nat) index (quality_sort Nat leb_nat rev)
+      | S rest => gather rest (next index) (Cons Nat index rev)
+      end) count pos [];
+
+private def zstd_spread (width size symbol : Nat) (slots : List Nat) (count : Nat) (rows : ZstdRows) : ZstdRows :=
+    (fix place (pending : List Nat) (index : Nat) (acc : ZstdRows) : ZstdRows := match pending with
+      | Nil => acc
+      | Cons pos rest =>
+        let used := sub width (zstd_log index) in
+        let base := sub (mul index (pow_nat 2 used)) size in
+        place rest (S index) (Cons (Pair Nat (List Nat)) (zstd_row pos symbol used base) acc)
+      end) slots count rows;
+
+def zstd_table (width : Nat) (freq : List Nat) : Maybe ZstdTable :=
+    let low := eq_nat zstd_low_frequency in
+    let size := pow_nat 2 width in
+    let ceiling := sub size (length Nat (filter Nat low freq)) in
+    let step := add 3 (add (div_nat size 2) (div_nat size 8)) in
+    let weight (count : Nat) := if low count then 1 else count in
+    let total := foldl Nat Nat (fun (n count : Nat) => add n (weight count)) 0 freq in
+    if andb (andb (leb_nat 5 width) (leb_nat width 9)) (eq_nat size total) then
+      (fix build (pending : List Nat) (symbol pos high : Nat) (rows : ZstdRows) : Maybe ZstdTable :=
+        match pending with
+        | Nil => if andb (eq_nat pos 0) (eq_nat high ceiling) then
+            Just ZstdTable (ZstdTableOf width (zstd_order_rows rows))
+          else Nothing ZstdTable
+        | Cons count rest =>
+          if low count then build rest (S symbol) pos (pred high)
+            (Cons (Pair Nat (List Nat)) (zstd_row (pred high) symbol width 0) rows)
+          else if eq_nat count 0 then build rest (S symbol) pos high rows
+          else let (MkPair next slots) := zstd_slots size ceiling step pos count in
+            build rest (S symbol) next high (zstd_spread width size symbol slots count rows)
+        end) freq 0 0 size (Nil (Pair Nat (List Nat)))
+    else Nothing ZstdTable;
+
+private def zstd_skipped (s : String) (at limit : Nat) : Maybe (Pair Nat Nat) :=
+    (fix run (fuel pos count : Nat) : Maybe (Pair Nat Nat) := match fuel with
+      | Z => Nothing (Pair Nat Nat)
+      | S rest =>
+        let value := zstd_bits s pos 2 in
+        let more := add count value in
+        let next := add pos 2 in
+        if ltb_nat limit more then Nothing (Pair Nat Nat)
+        else if eq_nat value 3 then run rest next more else Just (Pair Nat Nat) (MkPair Nat Nat next more)
+      end) (S limit) at 0;
+
+private def zstd_frequency (s : String) (at left : Nat) : Pair Nat Nat :=
+    let width := zstd_log left in
+    let boundary := pow_nat 2 width in
+    let split := sub (pred (add boundary boundary)) left in
+    let short := zstd_bits s at width in
+    let narrow := ltb_nat short split in
+    let bits := if narrow then width else S width in
+    let wide := if narrow then short else zstd_bits s at bits in
+    let code := if ltb_nat wide boundary then wide else sub wide split in
+    MkPair Nat Nat (add at bits) (if eq_nat code 0 then zstd_low_frequency else pred code);
+
+def zstd_parse_table (s : String) (max_log alphabet : Nat) : Maybe (Pair ZstdTable Nat) :=
+    let no := Nothing (Pair ZstdTable Nat) in
+    let width := add 5 (zstd_bits s 0 4) in
+    let end_bit := mul 8 (str_len s) in
+    if orb (ltb_nat max_log width) (ltb_nat end_bit 4) then no else
+      (fix read (fuel pos left room : Nat) (skip : Bool) (rev : List Nat) : Maybe (Pair ZstdTable Nat) :=
+        if ltb_nat end_bit pos then no
+        else if eq_nat left 1 then
+          match zstd_table width (reverse_lin Nat rev) with
+          | Nothing => no
+          | Just table => Just (Pair ZstdTable Nat) (MkPair ZstdTable Nat table (div_nat (add pos 7) 8))
+          end
+        else match fuel with
+        | Z => no
+        | S rest =>
+          let skipped := if skip then zstd_skipped s pos room else Just (Pair Nat Nat) (MkPair Nat Nat pos 0) in
+          match skipped with
+          | Nothing => no
+          | Just gap =>
+            let (MkPair start zeros) := gap in
+            let (MkPair next frequency) := zstd_frequency s start left in
+            let cost := if eq_nat frequency zstd_low_frequency then 1 else frequency in
+            if andb (ltb_nat zeros room) (ltb_nat cost left) then
+              read rest next (sub left cost) (sub room (S zeros)) (eq_nat frequency 0)
+                (Cons Nat frequency (append Nat (replicate Nat 0 zeros) rev))
+            else no
+          end
+        end) alphabet 4 (S (pow_nat 2 width)) alphabet False [];
