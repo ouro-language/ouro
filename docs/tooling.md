@@ -906,8 +906,16 @@ coil toolchain release verify --root BIN --manifest SHA256SUMS
 Verification requires the exact file set, order, lowercase digests,
 two spaces before each file name, and LF line endings. Use an independently
 authenticated manifest to verify provenance. A locally generated checksum
-file establishes consistency only. The [release procedure](releasing.md)
-still governs archive validation and publication.
+file establishes consistency only.
+
+For a proposed release, append `--tag vVERSION` to `check` to compare
+the tag with the compiled version. For an assembled release directory,
+use `coil toolchain release archives --root DIR --sha256 DIGEST` with
+the trusted lowercase SHA-256 digest of its `SHA256SUMS`. This checks
+the artifact set, archive headers, package and platform metadata and
+every checksum twice. It does not extract archives, inspect their
+members or attest the build. Follow the [release procedure](releasing.md)
+for those checks and publication.
 
 ### Hosted package and test wrappers
 

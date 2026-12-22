@@ -66,7 +66,7 @@ name and exits with status 70.
 | Inspect the host | `argv`, `env_get`, and `now` in the same module | [Clock, arguments, and environment](#clock-arguments-and-environment) |
 | Access files and directories | [`std/fs.ouro`](../std/fs.ouro) provides checked reads, writes, copies, and renames | [File IO](#file-reads-and-writes) · [Listing](#directory-queries-and-listing) · [Mutations](#filesystem-mutations-and-path-resolution) |
 | Launch a command | `proc_exec` in `std/io.ouro` or the bounded runners in [`std/process.ouro`](../std/process.ouro) | [Child processes](#child-processes) · [Bounded capture](#bounded-capture) |
-| Exchange HTTP messages | [`std/http.ouro`](../std/http.ouro) and [`std/http_server.ouro`](../std/http_server.ouro) | [Native POST](#networking) · [C loopback service](#inbound-loopback-service) |
+| Exchange HTTP messages | [`std/http.ouro`](../std/http.ouro) and [`std/http_server.ouro`](../std/http_server.ouro) | [Native POST](#networking) · [Loopback service](#inbound-loopback-service) |
 
 [`std/string_prims.ouro`](../std/string_prims.ouro) declares `String` and
 its checked intrinsics. `std/runtime.ouro` imports those declarations and
@@ -557,7 +557,7 @@ does not establish native execution, portability, or isolated-host bootstrap.
 
 `std/http_server.ouro` exposes
 `http_serve_loopback port connections bound handler` for executables built
-by `scripts/build_tool.sh` on the C path. The pure handler maps `HttpReq`
+on the C path and by the native Windows x64 compiler. The pure handler maps `HttpReq`
 to `HttpResp`. The action returns `IO (Either HttpServeError Unit)`, with
 distinct errors for invalid configuration, accept timeout, and transport
 failure.

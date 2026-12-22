@@ -71,10 +71,10 @@ function Read-Post($Stream, [int]$Port, [byte[]]$Body, [bool]$RequireHeader) {
 }
 
 function Observe-Http($Child, $Listener, [string]$Scenario) {
-    $count = switch ($Scenario) { 'roundtrip' { 3 } 'status' { 1 } 'timeout' { 1 } default { 0 } }
+    $count = switch ($Scenario) { 'roundtrip' { 3 } 'status' { 1 } 'timeout' { 1 } 'timeout-delayed' { 1 } default { 0 } }
     $body = [byte[]]@(65, 0, 255, 128, 10, 13, 90)
     if ($Scenario -eq 'roundtrip') { $body = [byte[]]($body * 4096) }
-    if ($Scenario -eq 'timeout') { $body = $utf8.GetBytes('body') }
+    if ($Scenario -in 'timeout','timeout-delayed') { $body = $utf8.GetBytes('body') }
     for ($index = 1; $index -le $count; $index++) {
         $accept = $Listener.AcceptTcpClientAsync()
         if (-not $accept.Wait(12000)) { throw "Missing $Scenario request $index" }
@@ -84,13 +84,23 @@ function Observe-Http($Child, $Listener, [string]$Scenario) {
             $data = Read-Post $stream $Listener.LocalEndpoint.Port $body ($Scenario -eq 'roundtrip')
             [IO.File]::WriteAllBytes("$outputDir/$Scenario-$index.post", $data)
             if ($Scenario -eq 'timeout') {
-                # Keep the connection open. No peer close can fake a WinHTTP timeout.
                 if (-not $Child.WaitForExit(20000)) { throw 'WinHTTP deadline not enforced' }
+            } elseif ($Scenario -eq 'timeout-delayed') {
+                # A valid response arriving after the five-second deadline must
+                # yield error 12002. Some OS versions finish the blocking phase
+                # before they check the deadline, so neither fake a peer close
+                # nor assume hard wall-clock cancellation.
+                if (-not $Child.WaitForExit(6000)) {
+                    $late = $utf8.GetBytes("HTTP/1.1 200 OK`r`nContent-Length: 4`r`nConnection: close`r`n`r`nbody")
+                    $stream.Write($late, 0, $late.Length)
+                    if (-not $Child.WaitForExit(10000)) { throw 'WinHTTP deadline not enforced' }
+                }
             } else {
                 $status = if ($Scenario -eq 'roundtrip') { '207 Multi-Status' } else { '418 Error' }
                 $reply = "HTTP/1.1 $status`r`nContent-Length: $($data.Length)`r`nConnection: close`r`n`r`n"
-                $stream.Write($utf8.GetBytes($reply))
-                $stream.Write($data)
+                $header = $utf8.GetBytes($reply)
+                $stream.Write($header, 0, $header.Length)
+                $stream.Write($data, 0, $data.Length)
             }
         } finally {
             $connection.Dispose()
@@ -146,7 +156,7 @@ function Invoke-Probe {
         Assert-Bytes $actualOut $utf8.GetBytes($Stdout) "$Name stdout"
         Assert-Bytes $actualErr $utf8.GetBytes($Stderr) "$Name stderr"
         if ($null -ne $Listener -and $Listener.Pending()) { throw "$Name sent an extra request" }
-        if ($Name -eq 'timeout' -and $clock.Elapsed.TotalSeconds -lt 4.2) { throw 'Premature HTTP timeout' }
+        if ($Name -in 'timeout','timeout-delayed' -and $clock.Elapsed.TotalSeconds -lt 4.2) { throw 'Premature HTTP timeout' }
         if ($Markers.Length -gt 0) {
             if ($times.ASYNC_CONSTRUCTED - $times.ASYNC_BEFORE -gt 0.80) { throw "$Name construction waited" }
             if ($Name -eq 'zero' -and $times.ASYNC_AFTER - $times.ASYNC_CONSTRUCTED -gt 0.80) {
@@ -239,6 +249,10 @@ function Invoke-HttpSuite {
             $port = $listener.LocalEndpoint.Port
             Invoke-Probe -Name $scenario -Image $image -ExitCode 42 -Words "http://127.0.0.1:$port/echo" `
                 -Listener $listener -TimeoutMs 30000
+            if ($scenario -eq 'timeout') {
+                Invoke-Probe -Name 'timeout-delayed' -Image $image -ExitCode 42 -Words "http://127.0.0.1:$port/echo" `
+                    -Listener $listener -TimeoutMs 30000
+            }
         } finally {
             $listener.Stop()
         }

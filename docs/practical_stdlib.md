@@ -906,10 +906,12 @@ a scheduler or streaming pipeline.
 The [runtime contract](effects_design.md#networking) defines Windows transport,
 response/error fields, and C-host behavior.
 
-On the C path, [validate-http](../samples/examples/validate_http.ouro) serves
+[validate-http](../samples/examples/validate_http.ouro) serves
 `POST /validate` on `127.0.0.1`. It validates the JSON field `port` as an integer
-from 1 to 65535. Build and run it from the repository root with a current C
-compiler. If the compiler predates the loopback intrinsic, rebuild it first
+from 1 to 65535. From the repository root with the native Windows tools,
+run `coil run samples/examples/validate_http.ouro 8080 1`.
+
+For the C path, use a current C compiler. If the compiler predates the loopback intrinsic, rebuild it first
 with `sh scripts/bootstrap.sh`.
 
 ```sh

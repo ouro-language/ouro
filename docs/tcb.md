@@ -1100,6 +1100,23 @@ words only where eight complete bytes remain in its owned range. Prefix
 and suffix bytes use one-byte reads. This relies on Win64 alignment and
 the adapter's live-buffer and checked-length invariants.
 
+The inbound Windows adapter uses Winsock 2.2 through `ws2_32.dll`.
+Only the checked `ouro.loopback.serve` identity selects the closure. The
+backend resolves a unique ordinary `windows_loopback_serve` definition
+and checks its body is present and its normalized type matches the
+replayed annotation, including both callback types. A matching type
+does not authenticate the transport implementation. The adapter source
+and Windows API behavior belong to the execution trust boundary.
+
+The adapter owns the scratch allocation, noninheritable sockets and
+Winsock startup lifetime. It binds exclusively to IPv4 `127.0.0.1` and
+checks the bound address before announcing the port. Nonblocking calls
+and polls use elapsed ticks from the start of the operation. Read and
+write share one deadline per connection. The scoped read action may
+only be used by the synchronous exchange. Its result exposes status and
+bytes, with no socket or pointer. The compiler's own import policy remains
+unchanged.
+
 ### Executable path and timed actions
 
 The checked current-executable path API calls `GetModuleFileNameW` through

@@ -610,8 +610,17 @@ sh scripts/samples_suite.sh --shard=2/2
 
 ### Native tool acceptance
 
+Use `[p8-dev]` in the head commit on `native-selfhost` for changes to
+the compiler or tools. A standard GitHub Linux runner verifies the C
+bootstrap and builds P. Linux jobs use the same producer digest and
+ordered source closures to emit Windows PE programs in parallel. The
+Windows runner rechecks the transferred files, then runs the CLI,
+repository, formatter, release and loopback tests. The loopback probes use
+only `127.0.0.1` and verify the application's Winsock imports separately.
+This development route makes no claim about native stage equality.
+
 The [Windows tool workflow](../.github/workflows/ouro-native-tools.yml)
-accepts a push to `native-selfhost` with `[p8-smoke]` for a formatter build,
+also accepts a push to `native-selfhost` with `[p8-smoke]` for a formatter build,
 `[p8-probes]` for the platform and tool tests alone, or `[p8]` for the
 whole tool matrix. It retrieves N3 and its accepted
 report from the same P7 run. A GitHub Linux runner verifies the pinned

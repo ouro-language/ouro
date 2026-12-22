@@ -13,6 +13,163 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  dev-producer:
+    name: Build the development producer with the Linux C bootstrap
+    if: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[p8-dev]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    outputs:
+      digest: ${{ steps.producer.outputs.digest }}
+    steps:
+      - name: Checkout the requested revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and verify the C-hosted producer
+        id: producer
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -s unlimited
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -B scripts/bootstrap_inputs.py verify
+          python3 -B scripts/bootstrap_inputs.py --bridge2 verify
+          python3 -B scripts/ouro_build.py build --no-cache --bootstrap-report _build/bootstrap/build-timing.json
+          build=(python3 -B scripts/native_tool_build.py tools/native_build.ouro _build/dev/P --compiler _build/c/ouro1 --fuel 60000 --no-cache)
+          "${build[@]}"
+          "${build[@]}" --verify-published
+          echo "digest=$(sha256sum _build/dev/P | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Transfer the development compiler and receipts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: dev-producer
+          path: |
+            _build/dev/P
+            _build/dev/P.build.json
+            _build/c/ouro1.bootstrap.json
+            _build/bootstrap/build-timing.json
+          if-no-files-found: error
+          retention-days: 7
+
+  dev-images:
+    name: Cross-compile Windows programs with P / ${{ matrix.group }}
+    needs: dev-producer
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: compiler
+            entries: ouro-native-build=tools/native_build.ouro
+          - group: checks
+            entries: >-
+              ouro-ci-check=tools/ci_gate/native_check_main.ouro
+              ouro-ci-host-bound=tools/ci_gate/native_host_bound_main.ouro
+              ouro-repo-gate=tools/repo_gate/main.ouro
+              ouro-release=tools/native_release_main.ouro
+          - group: cli
+            entries: >-
+              coil=tools/coil.ouro ouro-fmt=tools/fmt.ouro ouro-lsp=tools/lsp.ouro
+              ouro-pkg=tools/pkg/main.ouro ouro-test=tools/test/main.ouro
+              ouro-tools=tools/native_tools.ouro ouro-toolchain=tools/native_toolchain.ouro
+          - group: analysis
+            entries: >-
+              ouro-analyze=tools/analyze/native_main.ouro ouro-analyze-drive=tools/analyze/drive_main.ouro
+              ouro-analyze-base=tools/analyze/main.ouro ouro-fix-check=tools/fix/check_main.ouro
+          - group: loopback
+            entries: >-
+              loopback=tests/native_loopback_tests.ouro
+              loopback_value=tests/native_managed/loopback_value.ouro
+              validate_http=samples/examples/validate_http.ouro
+          - group: probes
+            entries: >-
+              acceptance=tests/native_tools_acceptance.ouro native_format=tests/native_format_suite.ouro
+              native_replace=tests/native_format_replace_tests.ouro
+              native_tools=tests/native_tools_tests.ouro native_check=tests/native_check_tests.ouro
+              native_toolchain_model=tests/native_toolchain_model_tests.ouro
+              native_release_cli=tests/native_release_cli_tests.ouro
+    steps:
+      - name: Checkout the matching tool sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore P
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: dev-producer
+          path: _build
+      - name: Check both input snapshots and inspect each complete PE
+        env:
+          GROUP: ${{ matrix.group }}
+          ENTRIES: ${{ matrix.entries }}
+          PRODUCER_SHA: ${{ needs.dev-producer.outputs.digest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -s unlimited
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          chmod +x _build/dev/P
+          PYTHONPATH=scripts python3 -B - <<'PY'
+          import json, os, re, subprocess, time
+          from frontend_native_process import inspect_image
+          from pathlib import Path
+          from native_selfhost import emission_argv, inputs, inspect, require, sha256_file
+
+          producer = Path("_build/dev/P")
+          dest = Path("_build/images")
+          dest.mkdir()
+          group = os.environ["GROUP"]
+          reports = {}
+          for pair in os.environ["ENTRIES"].split():
+              name, entry = pair.split("=")
+              image = dest / (name + ".exe")
+              graph = inputs(entry)
+              command = emission_argv(producer, image, graph)
+              digest = os.environ["PRODUCER_SHA"]
+              require(not image.exists() and sha256_file(producer) == digest, "stale output or wrong producer")
+              start = time.monotonic()
+              print("Compiling", entry, flush=True)
+              result = subprocess.run(command, capture_output=True, timeout=3600)
+              require(result.returncode == 0 and result.stdout == (image.as_posix()+"\n").encode()
+                      and not result.stderr, f"unexpected producer result {result.returncode} {result.stdout!r} {result.stderr!r}")
+              require(inputs(entry) == graph and sha256_file(producer) == digest, "changed build inputs")
+              if group == "loopback":
+                  winsock = {"WSAStartup", "WSACleanup", "WSAGetLastError", "WSASocketW", "closesocket",
+                             "ioctlsocket", "setsockopt", "bind", "listen", "getsockname", "WSAAccept",
+                             "WSAPoll", "recv", "send"}
+                  dlls = ["kernel32.dll", "ws2_32.dll"]
+                  if name != "loopback_value":
+                      dlls.append("shell32.dll")
+                  info = inspect_image(image, dlls, {"kernel32.dll": {"SetHandleInformation"}, "ws2_32.dll": winsock})
+                  require(set(info["import_symbols"]["ws2_32.dll"]) == winsock, "unexpected Winsock import")
+              else:
+                  info = inspect(image, compiler=(name == "ouro-native-build"))
+              reports[name] = dict(source_revision=os.environ["GITHUB_SHA"], producer_sha256=digest, argv=command,
+                                   graph=graph, image=info, seconds=time.monotonic()-start)
+              print(name, info["sha256"], info["imports"], flush=True)
+          if group == "loopback":
+              for case, reason in (("no", "global:0"), ("bad", "metadata:[0-9]+")):
+                  entry = f"tests/native_managed/reject/loopback_{case}_adapter.ouro"
+                  graph = inputs(entry)
+                  image = dest / f"rejected-{case}.exe"
+                  command = emission_argv(producer, image, graph)
+                  result = subprocess.run(command, capture_output=True, timeout=600)
+                  require(result.returncode == 1 and not result.stdout and not image.exists()
+                          and re.fullmatch(f"native-build: lower:{reason}\\n".encode(), result.stderr),
+                          f"wrong adapter refusal {entry} {result.stderr!r}")
+                  require(inputs(entry) == graph and sha256_file(producer) == digest, "changed rejection inputs")
+                  print(entry, result.stderr, flush=True)
+          (dest / (group + ".json")).write_text(json.dumps(reports, indent=2))
+          PY
+      - name: Transfer the unsigned programs and input records
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: dev-pe-${{ matrix.group }}
+          path: _build/images/
+          if-no-files-found: error
+          retention-days: 7
+
   seed:
     name: Bind the Windows compiler to its accepted P7 report
     if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[p8]') || contains(github.event.head_commit.message, '[p8-smoke]') || contains(github.event.head_commit.message, '[p8-probes]') }}
@@ -193,7 +350,7 @@ jobs:
           if ($env:SUITE -in "http", "sleep") {
             ./.github/scripts/native-platform.ps1 -Compiler $seed -Out _build/probes -Suite $env:SUITE
           } else {
-            $count = @{"native-tools"=7; "native-check"=48; "native-release-cli"=24; "native-toolchain-model"=69}[$env:SUITE]
+            $count = @{"native-tools"=7; "native-check"=48; "native-release-cli"=27; "native-toolchain-model"=69}[$env:SUITE]
             if (!$count) { throw "Unknown test suite" }
             $label = $env:SUITE -replace "-model$", ""
             $name = $env:SUITE.Replace("-", "_")
@@ -224,8 +381,11 @@ jobs:
 
   acceptance:
     name: Exercise the assembled Windows tool directory
-    needs: tools
-    if: ${{ !contains(github.event.head_commit.message, '[p8-smoke]') }}
+    needs: [tools, dev-images]
+    if: >-
+      ${{ !cancelled() && !failure() &&
+          (needs.dev-images.result == 'success' ||
+           (needs.tools.result == 'success' && !contains(github.event.head_commit.message, '[p8-smoke]'))) }}
     runs-on: blacksmith-4vcpu-windows-2025
     timeout-minutes: 360
     steps:
@@ -233,13 +393,43 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Restore programs compiled by the Linux development producer
+        if: ${{ needs.dev-images.result == 'success' }}
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: 'dev-pe-*'
+          path: _build/dev-pe
+      - name: Match each Windows program to the producer inventory
+        if: ${{ needs.dev-images.result == 'success' }}
+        run: |
+          New-Item -ItemType Directory _build/bin | Out-Null
+          $digests = @()
+          foreach ($group in 'compiler','checks','cli','analysis','probes','loopback') {
+            $folder = "_build/dev-pe/dev-pe-$group"
+            $inventory = Get-Content "$folder/$group.json" -Raw | ConvertFrom-Json -AsHashtable
+            foreach ($name in $inventory.Keys) {
+              $row = $inventory[$name]
+              $file = "$folder/$name.exe"
+              if ($row.source_revision -cne $env:GITHUB_SHA -or (Get-FileHash $file).Hash -ne $row.image.sha256) {
+                throw "Image differs from the development producer record for $name"
+              }
+              $digests += $row.producer_sha256
+              if ($group -notin "probes","loopback") {
+                if (Test-Path "_build/bin/$name.exe") { throw "Duplicate tool" }
+                Copy-Item -LiteralPath $file -Destination _build/bin
+              }
+            }
+          }
+          if (@($digests | Sort-Object -Unique).Count -ne 1) { throw "Inconsistent producer" }
       - name: Restore the compiler and native drivers
+        if: ${{ needs.tools.result == 'success' }}
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: 'p8-*'
           merge-multiple: true
           path: _build/bin
       - name: Restore the tool snapshots separately
+        if: ${{ needs.tools.result == 'success' }}
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: 'tool-*'
@@ -249,13 +439,15 @@ jobs:
           $dir = "_build/bin"
           $coil = "$dir/coil.exe"
           $env:PATH = ""
-          $tools = @(Get-ChildItem _build/tools -Directory)
-          if ($tools.Count -ne 13) { throw "Missing tool snapshot" }
-          foreach ($item in $tools) {
-            $name = $item.Name.Substring(5)
-            $path = Join-Path $item.FullName "ouro-$name.exe"
-            if (Test-Path "$dir/ouro-$name.exe") { throw "Duplicate tool" }
-            Copy-Item -LiteralPath $path -Destination $dir
+          if (Test-Path _build/tools) {
+            $tools = @(Get-ChildItem _build/tools -Directory)
+            if ($tools.Count -ne 13) { throw "Missing tool snapshot" }
+            foreach ($item in $tools) {
+              $name = $item.Name.Substring(5)
+              $path = Join-Path $item.FullName "ouro-$name.exe"
+              if (Test-Path "$dir/ouro-$name.exe") { throw "Duplicate tool" }
+              Copy-Item -LiteralPath $path -Destination $dir
+            }
           }
           New-Item -ItemType Directory _build/results | Out-Null
           $manifest = "_build/results/SHA256SUMS"
@@ -278,12 +470,42 @@ jobs:
           & $coil toolchain release verify --root $dir --manifest _build/results/changed
           if ($LASTEXITCODE -ne 1) { throw "Altered manifest accepted" }
           exit 0
+      - name: Check the development backend on loopback only
+        if: ${{ needs.dev-images.result == 'success' }}
+        run: |
+          $bin = "_build/dev-pe/dev-pe-loopback"
+          $observer = (Get-Command python.exe).Source
+          $env:PATH = ""
+          & "$bin/loopback_value.exe"
+          if ($LASTEXITCODE -ne 42) { throw "Loopback action reuse failed" }
+          ./.github/scripts/native-loopback.ps1 -Image "$bin/loopback.exe" -Out _build/results/loopback
+          & $observer -B scripts/http_loopback_suite.py "$bin/validate_http.exe"
+          if ($LASTEXITCODE -ne 0) { throw "Public HTTP protocol failed" }
       - name: Check CLI streams, package resolution, formatting, analysis, LSP and native execution
         run: |
           $env:PATH = ""
           $test = "_build/bin/acceptance.exe"
-          & _build/bin/ouro-native-build.exe tests/native_tools_acceptance.ouro $test
-          if ($LASTEXITCODE -ne 0) { throw "Could not compile tool tests" }
+          if (Test-Path _build/dev-pe) {
+            $probes = "_build/dev-pe/dev-pe-probes"
+            foreach ($suite in "native_tools","native_check","native_toolchain_model","native_release_cli") {
+              & "$probes/$suite.exe"
+              if ($LASTEXITCODE -ne 0) { throw "Development suite failed for $suite" }
+            }
+            Copy-Item "$probes/acceptance.exe" $test
+            Copy-Item "$probes/native_format.exe" _build/bin/native_format.exe
+            Copy-Item "$probes/native_replace.exe" _build/bin/native_replace.exe
+          } else {
+            & _build/bin/ouro-native-build.exe tests/native_tools_acceptance.ouro $test
+            if ($LASTEXITCODE -ne 0) { throw "Could not compile tool tests" }
+            & _build/bin/ouro-native-build.exe tests/native_format_suite.ouro _build/bin/native_format.exe
+            if ($LASTEXITCODE -ne 0) { throw "Could not compile format tests" }
+            & _build/bin/ouro-native-build.exe tests/native_format_replace_tests.ouro _build/bin/native_replace.exe
+            if ($LASTEXITCODE -ne 0) { throw "Could not compile replacement tests" }
+          }
+          & _build/bin/native_replace.exe --out _build/results/replace
+          if ($LASTEXITCODE -ne 0) { throw "File replacement tests failed" }
+          & _build/bin/native_format.exe --out _build/results/format
+          if ($LASTEXITCODE -ne 0) { throw "Formatter suite failed" }
           & $test | Tee-Object _build/results/acceptance.log
           if ($LASTEXITCODE -ne 0 -or (Get-Content _build/results/acceptance.log -Tail 1) -cne "NATIVE_TOOLS_ACCEPTANCE_OK") {
             throw "Native tool acceptance failed"

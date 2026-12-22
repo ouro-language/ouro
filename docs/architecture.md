@@ -664,8 +664,10 @@ inherited streams, capture and bounded capture. Support depends on the
 target. For example, [HTTP POST](effects_design.md#networking) uses WinHTTP
 on Windows and reports transport unavailability on the C host. The
 [inbound loopback service](effects_design.md#inbound-loopback-service)
-requires a C host built with `OURO_ENABLE_LOOPBACK`. Managed Windows lowering
-rejects it with `LowerUnsupportedPrimitive`.
+uses `OURO_ENABLE_LOOPBACK` on the C host and a
+[Winsock adapter](../runtime/platform/windows_loopback.ouro) on native
+Windows x64. Managed lowering requires the ordinary adapter body and its
+full checked type before routing the primitive through a managed closure.
 
 The raw Windows adapters provide page ownership, UTF-8/UTF-16 conversion,
 files, directory enumeration, command-line arguments, environment, current

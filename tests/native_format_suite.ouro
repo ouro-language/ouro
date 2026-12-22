@@ -1,0 +1,233 @@
+-- Native Windows formatter acceptance. Run beside ouro-fmt.exe and
+-- ouro-fix-check.exe from the repository root with a fresh --out directory.
+-- @entry main
+import "../tools/native_sibling.ouro", "../tools/selftest_fs.ouro",
+  "../std/args.ouro", "../std/fs_create.ouro", "../std/fs_walk.ouro", "../std/fs_bounded.ouro";
+
+def nfmt_prefix : String := "NATIVE_FMT: FAIL ";
+
+def nfmt_fail (issue : String) : IO Unit := do eprintln (str_concat nfmt_prefix issue); exit 1
+
+def nfmt_assert (condition : Bool) (issue : String) : IO Unit :=
+    if condition then io_unit else nfmt_fail issue;
+
+def nfmt_mkdir (path : String) : IO Unit :=
+    selftest_fs_require nfmt_prefix (fs_mkdir_p_checked path);
+
+def nfmt_expect (path : String) (expected : String) : IO Unit :=
+    do let! actual := selftest_fs_read nfmt_prefix path;
+       nfmt_assert (prim_string_eq actual expected) (str_concat "unexpected bytes: " path)
+
+def nfmt_write (path : String) (value : String) : IO Unit :=
+    do selftest_fs_require nfmt_prefix (fs_write_checked path value);
+       nfmt_expect path value
+
+def nfmt_run (out : String) (name : String) (arguments : List String) (code : Nat) : IO ProcResult :=
+    let budget : Nat := if str_eq name "selftest" then 60 * (60 * 1000) else 300 * 1000 in
+    match! native_sibling_capture (native_sibling_limits budget) "ouro-fmt.exe" arguments "" with
+    | Left cause => do nfmt_fail (native_sibling_error_message cause); io_pure ProcResult (MkProcResult 127 "" "")
+    | Right result =>
+        let target : String := fs_child out name in
+        do nfmt_write (str_concat target ".stdout") (proc_stdout result);
+           nfmt_write (str_concat target ".stderr") (proc_stderr result);
+           nfmt_assert (eq_nat code (proc_code result))
+             (str_cat3 name " unexpected status=" (str_of_nat (proc_code result)));
+           io_pure ProcResult result
+    end
+
+def nfmt_exact (out : String) (name : String) (args : List String) (code : Nat)
+    (output : String) (errors : String) : IO Unit :=
+    do let! child := nfmt_run out name args code;
+       nfmt_assert (str_eq (proc_stdout child) output) (str_concat name " stdout");
+       nfmt_assert (str_eq (proc_stderr child) errors) (str_concat name " stderr")
+
+-- Keep the fifteen invalid public and internal argument cases in fmt_suite.sh.
+def nfmt_invalid_args (out : String) : IO Unit :=
+    let dirty : String := fs_child out "arguments.ouro" in
+    let clean : String := fs_child out "arguments-clean.ouro" in
+    let original : String := "def argument_value : Nat :=0;\n" in
+    let expected : String := "def argument_value : Nat := 0;\n" in
+    let reject (name : String) (args : List String) : IO Unit :=
+      do nfmt_exact out name args 2 ""
+           "fmt: invalid arguments\nusage: ouro-fmt [--check | --write] PATH...\n";
+         nfmt_expect dirty original;
+         nfmt_expect clean expected in
+    do nfmt_write dirty original;
+       nfmt_write clean expected;
+       reject "unknown-value" ["--write", "--unknown=1", dirty];
+       reject "unknown-flag" ["--write", dirty, "--unknown"];
+       reject "unknown-short" ["--write", "-x", dirty];
+       reject "bool-value" ["--write=true", dirty];
+       reject "conflicting" ["--check", "--write", dirty];
+       reject "conflicting-clean" ["--check", "--write", clean];
+       reject "selftest-write" ["--selftest", "--write", dirty];
+       reject "selftest-positional" ["--selftest", dirty];
+       reject "selftest-missing" ["--selftest", "--out"];
+       reject "selftest-empty" ["--selftest", "--out="];
+       reject "selftest-unknown" ["--selftest", "--unknown=1"];
+       reject "worker-write" ["--selftest-worker=clean", "--write"];
+       reject "mixed-workers" ["--selftest-worker=clean", "--selftest-plan"];
+       reject "orphan-tree-flag" ["--tree-failed", dirty];
+       reject "orphan-probe-flag" ["--selftest-probe-failure", dirty];
+       println "NATIVE_FMT_OK argument-refusals=15"
+
+def nfmt_changed (path : String) : String := str_cat3 "formatted " path "\n";
+
+def nfmt_dirty (path : String) : String := str_concat path ": needs formatting\n";
+
+def nfmt_public_write (out : String) : IO Unit :=
+    let folder : String := fs_child out "каталог с пробелами" in
+    let file : String := fs_child folder "漢字 file.ouro" in
+    let original : String := "def unicode_value : Nat :=0;\n" in
+    let expected : String := "def unicode_value : Nat := 0;\n" in
+    let missing : String := fs_child folder "compiler rejected source.ouro" in
+    let rejected : String := "import \"absent.ouro\";\naxiom Value : Type;  \n" in
+    let snippet : String := fs_child folder "snippet.ouro" in
+    do nfmt_mkdir folder;
+       nfmt_write missing rejected;
+       let! failure := nfmt_run out "missing-import" ["--write", missing] 1;
+       nfmt_assert (andb (str_null (proc_stdout failure))
+         (str_contains (proc_stderr failure) "collect_units: missing")) "missing import diagnostic";
+       nfmt_expect missing rejected;
+       nfmt_write snippet "def snippet : Type :=unbound_value;\n";
+       nfmt_exact out "snippet" ["--write", snippet] 0 (nfmt_changed snippet) "";
+       nfmt_expect snippet "def snippet : Type := unbound_value;\n";
+       nfmt_write file original;
+       nfmt_exact out "unicode-dirty" ["--check", file] 1 "" (nfmt_dirty file);
+       nfmt_expect file original;
+       nfmt_exact out "unicode-write" ["--write", file] 0 (nfmt_changed file) "";
+       nfmt_expect file expected;
+       nfmt_exact out "unicode-clean" ["--check", file] 0 "" "";
+       nfmt_exact out "unicode-repeat" ["--write", file] 0 "" "";
+       nfmt_expect file expected;
+       println "NATIVE_FMT_OK checked-writes"
+
+def nfmt_directories (out : String) : IO Unit :=
+    let root : String := fs_child out "dir-case" in
+    let dirty : String := fs_child root "dirty.ouro" in
+    let clean : String := fs_child root "clean.ouro" in
+    let nested : String := fs_child root "sub/nested.ouro" in
+    let ignored : String := fs_child root "_build/ignored.ouro" in
+    let note : String := fs_child root "note.txt" in
+    let empty : String := fs_child out "empty-dir" in
+    let notes : String := fs_child out "notes-only" in
+    let missing : String := fs_child out "missing-dir.ouro" in
+    let verify (formatted : Bool) : IO Unit :=
+      let space : String := if formatted then " " else "" in
+      do nfmt_expect dirty (str_cat3 "def dirty_value : Nat :=" space "0;\n");
+         nfmt_expect nested (str_cat3 "def nested_value : Nat :=" space "0;\n");
+         nfmt_expect clean "def clean_value : Nat := 0;\n";
+         nfmt_expect ignored "def ignored_value : Nat :=0;\n";
+         nfmt_expect note "def note_value : Nat :=0;\n" in
+    do nfmt_mkdir (fs_child root "sub");
+       nfmt_mkdir (fs_child root "_build");
+       nfmt_mkdir empty;
+       nfmt_mkdir notes;
+       nfmt_write dirty "def dirty_value : Nat :=0;\n";
+       nfmt_write clean "def clean_value : Nat := 0;\n";
+       nfmt_write nested "def nested_value : Nat :=0;\n";
+       nfmt_write ignored "def ignored_value : Nat :=0;\n";
+       nfmt_write note "def note_value : Nat :=0;\n";
+       nfmt_write (fs_child notes "readme.txt") "def notes_only : Nat :=0;\n";
+       nfmt_exact out "dir-dirty" ["--check", root] 1 "" (str_concat (nfmt_dirty dirty) (nfmt_dirty nested));
+       verify False;
+       nfmt_exact out "dir-write" ["--write", root] 0 (str_concat (nfmt_changed dirty) (nfmt_changed nested)) "";
+       verify True;
+       nfmt_exact out "dir-clean" ["--check", root] 0 "" "";
+       nfmt_exact out "dir-repeat" ["--write", root] 0 "" "";
+       nfmt_exact out "dir-explicit" ["--check", ignored] 1 "" (nfmt_dirty ignored);
+       nfmt_exact out "empty-dir" ["--write", empty] 1 "" (str_concat empty ": no .ouro files\n");
+       nfmt_exact out "notes-only" ["--check", notes] 1 "" (str_concat notes ": no .ouro files\n");
+       nfmt_exact out "mixed-missing" ["--check", missing, clean] 1 "" (str_concat missing ": no such file\n");
+       verify True;
+       println "NATIVE_FMT_OK directory-selection"
+
+-- Reproduce the default seed 1 text_contracts cases without invoking Anvil.
+-- Expected bytes are independent of the formatter, including tabs and CRLF.
+def nfmt_clean : String := str_join ""
+    ["def value1 : Nat :=\n  match Z with\n| Z => Z\n| S n => n\nend;\n-- comment 1\n",
+     "def text1 : String := \"keep  --  spacing := inside 1\";\n"];
+
+def nfmt_messy : String := str_join ""
+    ["def value1 : Nat :=\n\tmatch Z with\n|Z=>Z\n|S n=>n   \nend;\n--comment 1\n",
+     "def text1 : String := \"keep  --  spacing := inside 1\";\r\n\r\n\r\n"];
+
+def nfmt_syntax : String := str_join ""
+    ["record Point1 : Type where\n  x : Nat;\n  y : Nat;\nend;\n",
+     "def value1 : Point1 := { x := 1, y := Z };\ndef items1 : List Nat := [ S Z, Z ];\n",
+     "def piped1 : Nat := x |> f;\ndef echo1 : IO Unit :=\n  do let! line := readLine;\n    println line\n"];
+
+def nfmt_inputs (dir : String) : IO Unit :=
+    do nfmt_write (fs_child dir "clean.in") nfmt_clean;
+       nfmt_write (fs_child dir "clean.golden") nfmt_clean;
+       nfmt_write (fs_child dir "messy.in") nfmt_messy;
+       nfmt_write (fs_child dir "messy.golden") nfmt_clean;
+       nfmt_write (fs_child dir "syntax_keep.in")
+         (str_replace (str_replace nfmt_syntax "  x" "\tx") "x |> f;" "x |> f;   ");
+       nfmt_write (fs_child dir "syntax_keep.golden") nfmt_syntax
+
+def nfmt_inventory (root : String) : IO (List String) :=
+    match! fs_walk_ouro_checked root with
+    | FsWalkComplete paths =>
+        do nfmt_assert (notb (nullb String paths)) (str_concat "empty inventory: " root);
+           io_pure (List String) paths
+    | FsWalkTruncated path => do nfmt_fail path; io_pure (List String) []
+    | FsWalkUnreadable path => do nfmt_fail path; io_pure (List String) []
+    | FsWalkUnsafe path => do nfmt_fail path; io_pure (List String) []
+    end
+
+def nfmt_selftest (out : String) : IO Unit :=
+    let fixtures : String := fs_child out "fixtures" in
+    let probe : String := fs_child out "probe" in
+    let target : String := fs_child out "formatter" in
+    let fixtures_arg : String := str_concat "--fixtures=" fixtures in
+    do nfmt_mkdir fixtures;
+       nfmt_mkdir probe;
+       nfmt_inputs fixtures;
+       nfmt_exact out "negative-worker" ["--selftest-worker=messy", "--selftest-probe-failure",
+         str_concat "--out=" probe, fixtures_arg] 1 "" "FMT_FAIL messy output\n";
+       nfmt_expect (fs_child probe ".selftest-messy.result") "messy\tfalse\toutput\n";
+       let! std_paths := nfmt_inventory "std";
+       let! samples := nfmt_inventory "samples";
+       let! tools := nfmt_inventory "tools";
+       let paths : List String := str_sort (append String std_paths (append String samples tools)) in
+       let expected : String := str_unlines ["FMT_OK clean", "FMT_OK messy", "FMT_OK syntax_keep",
+           "FMT_OK multiline_calls", nfmt_changed (fs_child target "write.in")] in
+       let tree : String := str_cat3 "FMT_OK tree files=" (str_of_nat (length String paths)) "\n" in
+       let summary : String := str_cat3 "FMT_SUITE: PASS rows=6 out=" target "\n" in
+       let error : String := str_concat (fs_child target "token-refusal.in")
+           ": formatting refused: normalization would change a source token\n" in
+       do nfmt_exact out "selftest" ["--selftest", str_concat "--out=" target, fixtures_arg] 0
+            (str_cat4 expected "FMT_OK write\n" tree summary) error;
+          nfmt_expect (fs_child target "tree.list") (str_concat (str_unlines paths) "\n");
+          nfmt_expect (fs_child target "tree.log") "";
+          nfmt_expect (fs_child target "selftest-report.tsv")
+            (str_concat "name\tpass\tissue\nclean\ttrue\t\nmessy\ttrue\t\nsyntax_keep\ttrue\t\n"
+              "multiline_calls\ttrue\t\nwrite\ttrue\t\ntree\ttrue\t\n");
+          print summary
+
+def nfmt_run_suite (out : String) : IO Unit :=
+    match! fs_create_dir_exclusive_checked out with
+    | Left cause => nfmt_fail (fs_create_dir_error_message cause)
+    | Right _ => match! prim_env_get "FMT_SUITE_DISPLAY_OUT" with
+      | Just _ => nfmt_fail "refused FMT_SUITE_DISPLAY_OUT"
+      | Nothing =>
+          do nfmt_invalid_args out;
+             nfmt_public_write out;
+             nfmt_directories out;
+             nfmt_selftest out
+      end
+    end
+
+def main : IO Unit :=
+    do let! raw := argv;
+       let error : IO Unit := do eprintln "usage: native-format-suite --out NEW_DIR"; exit 2 in
+       match tail String raw with
+       | Cons flag values => match values with
+         | Cons out rest =>
+             if andb (str_eq flag "--out") (andb (nullb String rest)
+                 (notb (orb (str_null out) (is_dashed out)))) then nfmt_run_suite out else error
+         | Nil => error
+         end
+       | Nil => error
+       end
