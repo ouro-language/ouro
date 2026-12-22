@@ -809,18 +809,30 @@ Use `--executable` to select an installed Chromium binary.
 
 ## Standalone native tools
 
-On Windows x86-64, place `coil.exe` and its `ouro-native-build.exe` worker
-in `_build/native`. Run these PowerShell commands from the repository root
-to build the native tools and the compiler worker required for formatter writes.
+From the repository root on Windows x86-64, start with an accepted native
+compiler at `_build/seed/ouro-native-build.exe`. Build the provisioning
+driver once. It uses that same compiler to produce the tools in a fresh
+directory. The parent of the output must already exist.
 
 ```powershell
-.\_build\native\coil.exe build tools/fmt.ouro --out _build/native/ouro-fmt.exe
-.\_build\native\coil.exe build tools/fix/check_main.ouro --out _build/native/ouro-fix-check.exe
-.\_build\native\coil.exe build tools/lsp.ouro --out _build/native/ouro-lsp.exe
-.\_build\native\coil.exe build tools/pkg/main.ouro --out _build/native/ouro-pkg.exe
-.\_build\native\coil.exe build tools/test/main.ouro --out _build/native/ouro-test.exe
-.\_build\native\coil.exe build tools/native_toolchain.ouro --out _build/native/ouro-toolchain.exe
+.\_build\seed\ouro-native-build.exe tools/native_tools.ouro _build/seed/ouro-tools.exe
+.\_build\seed\ouro-tools.exe --source . --out _build/native
 ```
+
+The [catalog](../tools/native_tools_model.ouro) fixes the entry and output
+name of each tool. The driver snapshots each ordered import closure with
+`Ouro.seal`, invokes the compiler beside its loaded image and rechecks the
+original and copied sources, producer, raw streams and output PE. The
+`_work` subdirectory keeps the snapshot, source order, NUL-separated
+arguments and logs for each build. A failure returns nonzero and leaves the
+directory for diagnosis. A complete run also copies and checks the compiler
+and prints `NATIVE_TOOLS_OK`. Keep the original seed evidence separately.
+
+To build a single tool in another fresh directory, use
+`coil toolchain tools --source . --out _build/one --only fmt`.
+A single-tool build omits the compiler and other siblings. The same
+`--source`, `--out` and optional `--only` arguments work with `ouro-tools.exe`
+in that order. The tool name must match the catalog exactly.
 
 Invoke the formatter through `coil fmt` or `ouro-fmt.exe`. Formatter writes that
 change source require the `ouro-fix-check.exe` compiler worker beside the
@@ -846,8 +858,8 @@ Large deadlines use small Nat factors so C-host builds avoid deeply nested
 constant constructors without changing those limits.
 
 Native `coil` currently exposes `doctor`, `check`, `build`, `run`, `fmt`, `test`,
-`lsp`, `pkg`, `analyze`, and `toolchain rebuild`.
-Other tool dispatch and automatic tool builds are separate work. The retained
+`lsp`, `pkg`, `analyze`, and the `toolchain` subcommands `rebuild`, `tools`,
+`check` and `release`. The retained
 shell suites still prepare fixtures and check results. Native acceptance
 must provision direct-PE candidates and their siblings before running those
 assertions. A C-host candidate cannot exercise the bounded native process API.
@@ -876,7 +888,8 @@ command's snapshot, output, or parent paths while it runs.
 .\_build\native\coil.exe toolchain rebuild --source . --out _build/native-rebuild-next --stages 3 --no-cache
 ```
 
-The command accepts exactly these options. It copies the complete ordered
+Add `--selfhost` immediately after `rebuild` for the full compiler workload.
+Both profiles require `--stages 3 --no-cache`. The command copies the complete ordered
 import closure of `tools/native_build.ouro`, including that root and
 `Ouro.seal`, into an owned snapshot. It refuses imports outside the declared
 source root. Native handle-based resolution checks each source parent against
@@ -897,9 +910,12 @@ that owned directory for inspection and return nonzero.
 The accepted snapshot is limited to 256 MiB in total. Discovery separately
 limits each source file to 256 MiB. The file limits do not guarantee a
 bound on total allocation.
-Each complete image is limited to 512 MiB. Each child tree has its own
-900-second deadline, 3072 MiB, one CPU and 16 MiB per captured stream, with empty
-stdin. The pair therefore does not have a single 900-second deadline.
+Each complete image is limited to 512 MiB. The default per-stage limits are
+900 seconds and 3072 MiB. The explicit `--selfhost` profile and tool
+provisioning allow six hours and 12288 MiB per compiler invocation. The
+[measured P7 run](https://github.com/ouro-language/ouro/actions/runs/50931255180)
+used up to 16122 seconds and 8.79 GiB of committed memory per stage.
+Both profiles use one CPU, 16 MiB per captured stream and empty stdin.
 Malformed native path encoding and raw allocation or cleanup can still exit 73.
 The four hosted overrides refused by native `coil test` are also refused here.
 Provisioning and native N1 behavior remain prerequisites. Image inspection

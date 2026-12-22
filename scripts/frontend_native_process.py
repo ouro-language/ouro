@@ -156,7 +156,7 @@ CLI_WORDS = ("", "space name", "雪😀", 'quote"here', "trailing\\", 'many\\\\"
              "--", "--out", "elsewhere.exe", "&|<>", "lsp", "pkg", "test", "fmt")
 CLI_INPUT = bytes((65, 0, 255, 128, 10, 13, 90))
 CLI_OUT, CLI_ERR = bytes((65, 0, 255, 13, 10)), bytes((69, 0, 255, 13, 10))
-TOOLCHAIN_LAWS = (("tests/native_toolchain_model_tests.ouro", "native-toolchain", 60),
+TOOLCHAIN_LAWS = (("tests/native_toolchain_model_tests.ouro", "native-toolchain", 69),
                   ("tests/native_toolchain_reader_tests.ouro", "native-toolchain-reader", 18),
                   ("tests/native_toolchain_io_tests.ouro", "native-toolchain-io", 19))
 TOOLCHAIN_CHILD = "tests/native_managed/toolchain_protocol_child.ouro"
