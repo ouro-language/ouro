@@ -760,7 +760,10 @@ files and checks that raw-only commands still reject compressed blocks.
 The public archive checker compares the contents against a separate
 source tree and compiler fixtures. The job repeats the build in another
 directory, compares all bytes and rejects reuse of an existing directory.
-The small compiler fixtures contain test data only.
+The job also creates both platform pairs through `coil toolchain archive
+pack-pair` and compares each file with the fixture writer before running
+`verify-pair` on the results. The small compiler fixtures contain test data
+only.
 
 The [bundle tests](../tests/native_release_bundle_tests.ouro) create
 synthetic archive pairs for all five release platforms. The job computes

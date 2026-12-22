@@ -893,6 +893,15 @@ worker loads the diagnostic registry once per group of up to 16 files.
 A malformed file produces an error and later paths are still checked.
 The launcher preserves input order and repeated diagnostics.
 
+From the checkout root, use `coil lint --changed --list -- PATH ...` to
+select production sources from a list of changed Git paths. Supply repository
+paths with forward slashes. The command sorts and deduplicates the live files,
+omits deleted files and fixtures, skips `samples/pkg/` and includes the explicit
+`samples/bench/core_suite.ouro` exception. Give it a stable checkout. It
+rejects malformed paths and unsafe entries in selected paths. The listing
+can be empty. Use `coil lint --changed -- PATH ...` to run all three families
+on that selection. Execution rejects an empty selection with status 2.
+
 Use `coil fix --check PATH` to detect pending edits or `coil fix --write PATH`
 to apply them. Keep `ouro-fix-check.exe` beside `ouro-fix.exe`.
 
@@ -1205,6 +1214,14 @@ checks one frame against the independently reconstructed TAR bytes.
 It rejects dictionaries, frame checksums, concatenation and trailing bytes.
 Use the `.tar.zst` and `.zip` suffixes on the new commands.
 
+Use [`pack-pair`](../tools/native_release_pack_cli.ouro) with a trusted source
+tree, manifest and compiler to create a local ZIP and a TAR with raw
+Zstandard blocks. Choose a new relative directory below `_build/`. Keep
+the inputs and the parent directories immutable. The tool rechecks the
+input bytes and digests, verifies the staged pair and renames the directory.
+It rejects reuse and can leave a sibling `.staging` directory after a
+failure. Treat output as complete only on success.
+
 A pair check compares both release archives to
 one trusted source tree and compiler. Its source manifest excludes the
 compiler and the platform wrappers. The checker adds these in packaging
@@ -1213,6 +1230,7 @@ order and uses the tool's compiled version for the package prefix.
 ```powershell
 coil toolchain archive verify-tar-gz --root TREE --manifest MEMBERS --prefix NAME --archive FILE.tar.gz
 coil toolchain archive verify-tar-zst --root TREE --manifest MEMBERS --prefix NAME --archive FILE.tar.zst
+coil toolchain archive pack-pair --root TREE --manifest SOURCES --platform windows --compiler COMPILER --out _build/local-pair
 coil toolchain archive verify-pair-zst --root TREE --manifest SOURCES --platform windows --compiler COMPILER --tar-zst BUNDLE.tar.zst --zip BUNDLE.zip
 coil toolchain archive verify-pair --root TREE --manifest SOURCES --platform windows --compiler COMPILER --tar-zst BUNDLE.tar.zst --zip BUNDLE.zip
 coil toolchain archive verify-report --root DIR --sha256 DIGEST
