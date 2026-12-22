@@ -1,0 +1,126 @@
+-- Metadata for the source-only preflight of scripts/release_package.py.
+-- The file list and seed rows come from the checked checkout. The policy
+-- describes the release contracts, without asserting a built toolchain.
+import "native_build_args.ouro", "native_release_cli.ouro", "native_release_policy.ouro",
+  "native_release_sources.ouro", "native_release_pack_io.ouro", "../std/args.ouro",
+  "../std/json.ouro", "../std/pathx.ouro", "../std/listx.ouro", "../std/stringx.ouro";
+
+inductive NativePackageCheckOptions : Type :=
+  | NativePackageCheckOf : String -> String -> Maybe String -> NativePackageCheckOptions;
+
+def native_release_check_usage : String :=
+    "usage: ouro-release-check --git ABSOLUTE_GIT_EXE --out _build/NEW_DIR [--expect-tag TAG]";
+
+def native_release_check_parse (args : List String) : Maybe NativePackageCheckOptions :=
+    let word (n : Nat) := nth String "" n args in
+    let invalid := Nothing NativePackageCheckOptions in
+    let git := word 1 in
+    let output := path_from_host (word 3) in
+    let count := length String args in
+    let parsed (tag : Maybe String) := Just NativePackageCheckOptions (NativePackageCheckOf git output tag) in
+    if andb (andb (str_eq (word 0) "--git") (str_eq (word 2) "--out"))
+        (andb (native_release_git_valid git) (native_release_pack_output_valid output)) then
+      if eq_nat count 4 then parsed (Nothing String)
+      else
+        let tag := word 5 in
+        if andb (andb (eq_nat count 6) (str_eq (word 4) "--expect-tag"))
+            (notb (orb (str_null tag) (is_dashed tag)))
+          then parsed (Just String tag) else invalid
+    else invalid;
+
+def native_release_check_revision (raw : String) : Maybe String :=
+    let ending := if str_ends raw "\r\n" then 2 else 1 in
+    let size := sub (str_len raw) ending in
+    let digit (n : Nat) := orb (andb (leb_nat 48 n) (leb_nat n 57)) (andb (leb_nat 97 n) (leb_nat n 102)) in
+    if andb (str_ends raw "\n") (orb (eq_nat size 40) (eq_nat size 64)) then
+      let revision := str_take raw size in
+      if all Nat digit (str_codes revision) then Just String revision else Nothing String
+    else Nothing String;
+
+-- --porcelain=v1 -z uses two status bytes, a space and a nonempty path.
+-- Any nonempty status is dirty. A short or truncated result is an error.
+def native_release_check_dirty (raw : String) : Maybe Bool :=
+    if str_null raw then Just Bool False
+    else if andb (leb_nat 5 (str_len raw)) (str_ends raw (str_of_codes [0])) then
+      if andb (eq_nat (prim_string_byte_at raw 2) 32) (notb (eq_nat (prim_string_byte_at raw 3) 0))
+        then Just Bool True else Nothing Bool
+    else Nothing Bool;
+
+def native_release_check_manifest_name : String :=
+    str_cat3 "ouro-" native_build_compiled_version "-release-manifest.json";
+
+def native_release_check_report_name : String := "release-package-report.json";
+
+private def check_policy : Json :=
+    let field := MkPair String Json in
+    JObj
+      [ field "artifacts" (JStr (str_concat "host toolchain archives ouro-<version>-<platform>.{tar.zst,zip} "
+          "plus checksums; no binary signing or SLSA claim"))
+      , field "generated_artifacts" (JStr (str_concat "committed stage0 seeds must match "
+          "docs/generated_artifact_hashes.sha256 before packaging"))
+      , field "host_compiler" (JStr (str_concat "C-hosted ouro1 built on the named runner; "
+          "program output remains Windows x86-64 PE"))
+      , field "platforms" (JArr (map String Json JStr native_release_host_platforms))
+      , field "reproducibility" (JStr (str_concat "archive member metadata is normalized; "
+          "package bytes are stable for the same source tree and compression implementation")) ];
+
+private def check_kind : Json := JStr "ouro.release-package.v1";
+
+private def check_serialize (cap : Nat) (doc : Json) : Either String String :=
+    let limits := MkJsonCodecLimits (pred cap) 16 (pow_nat 2 15) (pow_nat 2 12) 64 128 (pow_nat 2 26) in
+    match json_print_checked limits doc with
+    | Left _ => Left String String "release metadata JSON validation or size limit"
+    | Right bytes => Right String String (str_snoc (str_of_codes bytes) 10)
+    end;
+
+def native_release_check_manifest (revision : String) (dirty : Bool)
+    (names : List String) (seed_manifest : String) : Either String String :=
+    let field := MkPair String Json in
+    let version := native_build_compiled_version in
+    let evidence (owner : String) := JStr (str_cat3 owner "=" version) in
+    let generated (path digest : String) :=
+      JObj [field "path" (JStr path),field "sha256" (JStr digest)] in
+    match native_release_sums_checked native_release_generated_paths seed_manifest with
+    | Left reason => Left String String (str_concat "invalid stage0 hashes: " reason)
+    | Right digests =>
+      let rows := zip_with String String Json generated native_release_generated_paths digests in
+      let doc := JObj
+        [ field "dirty" (JBool dirty)
+        , field "file_count" (JNum (str_of_nat (length String names)))
+        , field "files" (JArr (map String Json JStr names))
+        , field "generated_artifacts" (JArr rows)
+        , field "git_commit" (JStr revision)
+        , field "kind" check_kind
+        , field "package" (JStr "ouro")
+        , field "policy" check_policy
+        , field "published_artifacts" (JArr (map String Json JStr native_release_published))
+        , field "source_epoch" (JNum "0")
+        , field "tag" (JStr (str_concat "v" version))
+        , field "version" (JStr version)
+        , field "version_evidence" (JArr (map String Json evidence
+            ["Ouro.seal","editors/vscode/package-lock.json","editors/vscode/package.json"])) ] in
+      check_serialize (pow_nat 2 23) doc
+    end;
+
+def native_release_check_report (out : String) (dirty : Bool) (count : Nat) : Either String String :=
+    let field := MkPair String Json in
+    let version := native_build_compiled_version in
+    let doc := JObj
+      [ field "artifacts" (JArr [JStr native_release_check_manifest_name,JStr native_release_check_report_name])
+      , field "check_only" (JBool True)
+      , field "dirty" (JBool dirty)
+      , field "file_count" (JNum (str_of_nat count))
+      , field "kind" check_kind
+      , field "out" (JStr out)
+      , field "pass" (JBool True)
+      , field "platform" JNull
+      , field "tag" (JStr (str_concat "v" version))
+      , field "version" (JStr version) ] in
+    check_serialize (pow_nat 2 12) doc;
+
+def native_release_check_output (out : String) (count : Nat) (manifest_hash report_hash : String) : String :=
+    str_join ""
+      [ "RELEASE_PACKAGE: PASS version=",native_build_compiled_version," files=",str_of_nat count
+      , " out=",out," check_only=1 platform=-\n"
+      , "RELEASE_SHA256 ",native_release_sum_row native_release_check_manifest_name manifest_hash
+      , "RELEASE_SHA256 ",native_release_sum_row native_release_check_report_name report_hash ];

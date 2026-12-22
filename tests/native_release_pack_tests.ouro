@@ -1,0 +1,146 @@
+-- @entry main
+-- Assemble, verify and optionally persist the control packages with Ouro
+-- only. Output files are test data and contain no executable compiler.
+import "../std/result.ouro",
+  "analyze/precision/assertions.ouro", "native_release_package_fixtures.ouro",
+  "../tools/native_release_io.ouro", "../tools/native_release_pack_writer.ouro",
+  "../tools/native_release_pack_io.ouro", "../tools/native_release_archive_zip.ouro",
+  "../tools/native_release_package_tar.ouro", "../tools/native_release_package.ouro",
+  "../std/bytes.ouro", "../std/pathx.ouro", "../std/stringx.ouro", "../std/listx.ouro", "../std/io.ouro";
+
+private def pack_test_control : List NativeReleaseArchiveMember :=
+    [package_fixture_file "tracked.txt" "tracked\n",package_fixture_file "untracked.txt" "untracked\n"];
+
+private def pack_test_readme : List NativeReleaseArchiveMember :=
+    [package_fixture_file "README.md" "readme\n"];
+
+private def pack_test_image (magic : String) : String :=
+    str_concat magic (package_fixture_zeros (sub (pow_nat 2 15) (str_len magic)));
+
+private def pack_test_elf : String := pack_test_image (str_of_codes [127,69,76,70]);
+
+private def pack_test_pe : String := pack_test_image "MZ";
+
+private def pack_test_outputs : List (Pair String (Either String String)) :=
+    let artifact := MkPair String (Either String String) in
+    let tar (format : NativeReleaseTarFormat) := native_release_pack_tar format "control" pack_test_control in
+    let host (platform image : String) := match native_release_package_toolchain platform image pack_test_readme with
+      | Left cause => [artifact platform (Left String String cause)]
+      | Right files =>
+        let prefix := str_concat "ouro-0.1.0-" platform in
+        [artifact (str_concat prefix ".tar.zst") (native_release_pack_tar ReleaseTarZstdRaw prefix files),
+         artifact (str_concat prefix ".zip") (native_release_pack_zip prefix files)]
+      end in
+    flatten (Pair String (Either String String))
+      [ [artifact "control.tar" (tar ReleaseTarPlain),artifact "control.tar.gz" (tar ReleaseTarGzip),
+         artifact "control.tar.zst" (tar ReleaseTarZstdRaw),
+         artifact "control.zip" (native_release_pack_zip "control" pack_test_control)]
+      , host "linux" pack_test_elf,host "windows" pack_test_pe ];
+
+private def pack_test_collect : List (Pair String (Either String String)) ->
+    Either String (List (Pair String String)) :=
+  fix collect (rows : List (Pair String (Either String String))) : Either String (List (Pair String String)) :=
+    match rows with
+    | Nil => Right String (List (Pair String String)) []
+    | Cons row rest => let (MkPair name result) := row in
+      match result with
+      | Left reason => Left String (List (Pair String String)) (str_cat3 name ": " reason)
+      | Right bytes => match collect rest with
+        | Left reason => Left String (List (Pair String String)) reason
+        | Right tail => Right String (List (Pair String String))
+            (Cons (Pair String String) (MkPair String String name bytes) tail)
+        end
+      end
+    end;
+
+-- CPython zipfile, UNIX creator and compresslevel=0, with the packer's
+-- epoch, permissions, source names and payloads. Compare the entire ZIP.
+private def pack_test_reference : String :=
+    let hex := str_join ""
+      [ "504b030414000000080000002100176e8a680d0000000800000013000000636f6e74726f6c2f747261636b65642e747874"
+      , "010800f7ff747261636b65640a504b030414000000080000002100e2cde36a0f0000000a00000015000000636f6e74726f6c"
+      , "2f756e747261636b65642e747874010a00f5ff756e747261636b65640a504b0102140314000000080000002100176e8a680d"
+      , "00000008000000130000000000000000000000a40100000000636f6e74726f6c2f747261636b65642e747874504b01021403"
+      , "14000000080000002100e2cde36a0f0000000a000000150000000000000000000000a4013e000000636f6e74726f6c2f756e"
+      , "747261636b65642e747874504b0506000000000200020084000000800000000000" ] in
+    match hex_decode_str hex with | Nothing => "" | Just bytes => bytes end;
+
+private def pack_test_roundtrip (files : List NativeReleaseArchiveMember) : Bool :=
+    match native_release_pack_zip "control" files with
+    | Left _ => False
+    | Right bytes => result_is_ok String Unit (native_release_archive_zip_checked "control" files bytes)
+    end;
+
+private def pack_test_laws (outputs : List (Pair String String)) : List (Pair String Bool) :=
+    let file (name : String) := fromMaybe String "" (lookup String String str_eq name outputs) in
+    let source (format : NativeReleaseTarFormat) (suffix : String) := result_is_ok String Unit
+      (native_release_package_tar_checked format "control" pack_test_control (file (str_concat "control." suffix))) in
+    let host (platform compiler reference : String) :=
+      let prefix := str_concat "ouro-0.1.0-" platform in
+      let zstd := file (str_concat prefix ".tar.zst") in
+      andb (str_eq reference zstd) (result_is_ok String Unit (native_release_package_pair_checked platform compiler
+        pack_test_readme zstd (file (str_concat prefix ".zip")))) in
+    let rejected (result : Either String String) := match result with | Left _ => True | Right _ => False end in
+    let refused (prefix : String) (files : List NativeReleaseArchiveMember) :=
+      andb (rejected (native_release_pack_zip prefix files))
+        (rejected (native_release_pack_tar ReleaseTarZstdRaw prefix files)) in
+    let zip := file "control.zip" in
+    [ MkPair String Bool "pack/control-zip" (result_is_ok String Unit (native_release_archive_zip_checked "control" pack_test_control zip))
+    , MkPair String Bool "pack/control-zip-bytes" (str_eq zip pack_test_reference)
+    , MkPair String Bool "pack/control-tar" (source ReleaseTarPlain "tar")
+    , MkPair String Bool "pack/control-gzip" (source ReleaseTarGzip "tar.gz")
+    , MkPair String Bool "pack/control-zstd" (source ReleaseTarZstdRaw "tar.zst")
+    , MkPair String Bool "pack/linux" (host "linux" pack_test_elf package_fixture_linux_tar)
+    , MkPair String Bool "pack/windows" (host "windows" pack_test_pe package_fixture_windows_tar)
+    , MkPair String Bool "pack/zero-and-split" (pack_test_roundtrip
+        [package_fixture_file "empty" "",package_fixture_file "lib/雪" (package_fixture_zeros (pow_nat 2 16))])
+    , MkPair String Bool "pack/empty-inventory" (refused "control" [])
+    , MkPair String Bool "pack/unsafe-prefix" (refused "../x" pack_test_control)
+    , MkPair String Bool "pack/unsafe-members"
+        (all (List NativeReleaseArchiveMember) (refused "control")
+          [[package_fixture_file "../x" ""],[package_fixture_file "x" "",package_fixture_file "X" ""],
+           [package_fixture_file "x" "",package_fixture_file "x/y" ""],[NativeReleaseArchiveMemberOf "x" 0 ""]])
+    , MkPair String Bool "pack/output-validation"
+        (andb (native_release_pack_output_valid "_build/session")
+          (all String (fun (bad : String) => notb (native_release_pack_output_valid bad))
+            ["_build","_build/../x","_build/NUL","_build/x:a","_build//x","outside","C:/tmp"]))
+    ];
+
+private def pack_test_fail (message : String) : IO Unit :=
+    do eprintln (str_concat "release pack: " message); exit 1
+
+private def pack_test_write (root : String) : List (Pair String String) -> IO Unit :=
+  fix write (rows : List (Pair String String)) : IO Unit := match rows with
+    | Nil => println "NATIVE_RELEASE_PACK_OK"
+    | Cons row rest => let (MkPair name content) := row in
+      match! native_release_pack_write root name content with
+      | Left reason => pack_test_fail reason
+      | Right _ => write rest
+      end
+    end;
+
+private def pack_test_run (output : Maybe String) : IO Unit :=
+    match pack_test_collect pack_test_outputs with
+    | Left cause => pack_test_fail cause
+    | Right files =>
+      let laws := pack_test_laws files in
+      match output with
+      | Nothing => precision_run "native-release-pack" laws
+      | Just root => match find (Pair String Bool) (fun (row : Pair String Bool) => notb (snd String Bool row)) laws with
+        | Just failed => pack_test_fail (fst String Bool failed)
+        | Nothing => match! native_release_pack_prepare root with
+          | Left cause => pack_test_fail cause
+          | Right _ => pack_test_write root files
+          end
+        end
+      end
+    end;
+
+def main : IO Unit :=
+    do let! raw := argv;
+       let args := tail String raw in
+       let out := path_from_host (nth String "" 1 args) in
+       if nullb String args then pack_test_run (Nothing String)
+       else if andb (andb (eq_nat (length String args) 2) (str_eq (head String "" args) "--out"))
+           (native_release_pack_output_valid out) then pack_test_run (Just String out)
+       else do eprintln "usage: native-release-pack-tests [--out _build/NEW_DIR]"; exit 2

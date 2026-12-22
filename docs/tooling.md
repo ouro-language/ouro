@@ -976,11 +976,15 @@ client streams. Only the sample and compiler suites accept `--shard`.
 | `fix-native` | Checked edits, rejection cases, repeated edits and quality checks |
 | `pkg-native`, `lsp-native` | Offline packages and editor protocol sessions |
 | `user-native`, `imports-native` | User tests and positive and negative import examples |
+| `analyze-inputs-native` | Seven file read checks and 50 analyzer input and command-line checks |
+| `retained-native` | 55 retained compiler laws and the process wall-time budget |
 | `repo-controls-native` | Seven repository fixture checks and seven manifest runner checks |
 | `ergonomics-native` | 482 Anvil language and record cases in 35 batches |
 | `check-manifest-native` | 59 negative Anvil checker examples, with diagnostic codes and metadata |
 | `platform-native` | Windows rename and invalid path conversion |
 | `shed-laws-native` | Semantic report coverage, diagnostics and SARIF interchange |
+| `release-check-laws-native` | Source manifests, Git status, generated files and release reports |
+| `pack-native` | Build and verify control ZIP and TAR packages, including raw Zstandard frames |
 | `package-cli-native` | Archive CLI argument parsing and output markers |
 | `package-laws-native` | Release archive contents, platform wrappers and report digests |
 | `lint-native`, `syntax-native` | Lint diagnostics, semantic sessions, syntax, file selection and edits |
@@ -1026,7 +1030,21 @@ starting with 1970-01-01 and `false` on other days. Supply
 `--date YYYY-MM-DD` after the switch to check a specific date. An invalid
 date exits with status 1. This query does not publish a release.
 
-For an unsigned tool directory, place only the compiler and twenty-seven catalog executables
+To prepare a source-only report, run the following command at the checkout
+root with an absolute path to Git and a new directory below `_build`.
+
+```powershell
+$git = (Get-Command git.exe -CommandType Application).Source
+coil toolchain release-check --git $git --out _build/source-check
+```
+
+The [release check](../tools/native_release_check.ouro) checks the source
+list and bootstrap hashes. It records the revision, working tree status and
+version in a release manifest, writes the report and `SHA256SUMS`, then
+rechecks the files. Add `--expect-tag TAG` to require a matching tag and a
+clean checkout. This command neither creates a tag nor publishes anything.
+
+For an unsigned tool directory, place only the compiler and twenty-eight catalog executables
 in `BIN`. Keep source, tool and parent directories immutable during checks.
 Write the checksum file outside `BIN`. Use a byte-preserving shell such as
 PowerShell 7.4 or newer for redirection.

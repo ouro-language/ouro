@@ -1,0 +1,83 @@
+-- Launch only the two installed workers in a private fixture directory.
+-- Use their production policy, with the shorter fs_read_suite deadlines
+-- for the family query and read probes.
+import "../tools/analyze/native_composition.ouro", "../tools/analyze/native_policy.ouro",
+  "../tools/native_sibling_model.ouro", "../tools/selftest_fs.ouro",
+  "../std/fs_create.ouro", "../std/executable.ouro", "../std/pathx.ouro",
+  "../std/process.ouro", "../std/stringx.ouro";
+
+def anip_prefix : String := "NATIVE_ANALYZE_INPUTS: FAIL ";
+
+def anip_fail (message : String) : IO Unit := do eprintln (str_concat anip_prefix message); exit 1
+
+def anip_require (ok : Bool) (message : String) : IO Unit := if ok then io_unit else anip_fail message;
+
+def anip_create (path : String) : IO Unit :=
+    match! fs_create_dir_exclusive_checked path with
+    | Left cause => anip_fail (str_cat3 path " " (fs_create_dir_error_message cause))
+    | Right _ => io_unit
+    end;
+
+def anip_read : String -> IO String := selftest_fs_read anip_prefix;
+
+def anip_expect (path bytes : String) : IO Unit :=
+    do let! actual := anip_read path;
+       anip_require (prim_string_eq bytes actual) (str_concat "wrong bytes: " path)
+
+def anip_write (path content : String) : IO Unit :=
+    do selftest_fs_require anip_prefix (fs_write_checked path content);
+       anip_expect path content
+
+def anip_folder (out name : String) : IO String :=
+    let path := fs_child out name in
+    do anip_create path;
+       let! full := prim_fs_realpath path;
+       anip_require (process_directory_valid full) (str_concat "cannot resolve " path);
+       io_pure String (path_from_host full)
+
+def anip_capture (directory : String) (worker : NativeAnalyzeWorker) (seconds : Nat)
+    (words : List String) : IO (Either NativeAnalyzeProcessError ProcResult) :=
+    let (ProcessCaptureLimitsOf deadline memory workers output errors) :=
+        native_analyze_policy_limits native_analyze_entry_policy worker in
+    let timeout := minNat deadline (mul seconds 1000) in
+    let limits := ProcessCaptureLimitsOf timeout memory workers output errors in
+    do let! image := executable_path_checked;
+       native_analyze_capture_at image limits directory worker words
+
+def anip_record (out name : String) (code : Nat) (stdout stderr : String)
+    (captured : Either NativeAnalyzeProcessError ProcResult) : IO Unit :=
+    let log := fs_child out name in
+    match captured with
+    | Left cause => anip_fail (str_cat3 name " " (match cause with
+        | NativeAnalyzeSiblingFailure error => native_sibling_error_message error
+        | NativeAnalyzeDirectoryFailure error => process_directory_error_message error
+        end))
+    | Right child =>
+        do anip_write (str_concat log ".out") (proc_stdout child);
+           anip_write (str_concat log ".err") (proc_stderr child);
+           anip_write (str_concat log ".code") (str_concat (str_of_nat (proc_code child)) "\n");
+           anip_require (eq_nat code (proc_code child)) (str_cat3 name " exit=" (str_of_nat (proc_code child)));
+           anip_require (prim_string_eq stdout (proc_stdout child)) (str_concat name " stdout");
+           anip_require (prim_string_eq stderr (proc_stderr child)) (str_concat name " stderr")
+    end;
+
+def anip_case (out directory : String) (worker : NativeAnalyzeWorker) (name : String)
+    (words : List String) (code : Nat) (stdout stderr : String) : IO Unit :=
+    do let! result := anip_capture directory worker 120 words;
+       anip_record out name code stdout stderr result;
+       println (str_concat "NATIVE_ANALYZE_OK " name)
+
+def anip_empty_error : String := "ANALYZE_FAIL: quality scope contains no selected source files\n";
+
+def anip_missing (path : String) : String :=
+    str_cat3 "ANALYZE_FAIL: missing or unsafe quality input: " path "\n";
+
+def anip_all : String :=
+    str_concat "effects,capability,extract,match,cfg,dataflow,semantic,property,absint,symexec,taint,"
+      "contracts,metrics,duplication,trust,simplify,perf,naming,errors";
+
+def anip_families (names : String) : String := str_cat3 "ANALYZE_FAMILIES families=" names "\n";
+
+def anip_banner (files findings : Nat) (families : String) : String :=
+    str_join "" ["ANALYZE_DRIVE files=", str_of_nat files, " findings=", str_of_nat findings,
+      " rejected=0 families=", families, "\n"];

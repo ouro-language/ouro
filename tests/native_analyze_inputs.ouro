@@ -1,0 +1,82 @@
+-- @entry main
+-- Run at the checkout root beside ouro-analyze-drive.exe and
+-- ouro-analyze-base.exe. The parent of the fresh output must exist.
+import "native_analyze_inputs_support.ouro", "native_analyze_inputs_read.ouro",
+  "native_analyze_inputs_drive.ouro", "native_analyze_inputs_base.ouro",
+  "../tools/native_release_cli.ouro", "../tools/native_release_model.ouro",
+  "../tools/native_sibling_model.ouro", "../tools/analyze/native_composition.ouro",
+  "../tools/analyze/native_policy.ouro", "../std/executable.ouro", "../std/pathx.ouro",
+  "../std/fs.ouro", "../std/collections.ouro", "../std/stringx.ouro";
+
+private def anip_workers : List String := ["ouro-analyze-drive.exe", "ouro-analyze-base.exe"];
+
+private def anip_snapshot : IO String :=
+    let problem (message : String) : IO String := do anip_fail message; io_pure String "" in
+    match! executable_path_checked with
+    | Left error => problem (executable_path_error_message error)
+    | Right path => match native_sibling_path path "" with
+      | Nothing => problem "missing sibling directory"
+      | Just bin => match! native_release_images_snapshot bin anip_workers with
+        | Left reason => problem reason
+        | Right body => io_pure String body
+        end
+      end
+    end;
+
+private def anip_check_env (key : String) : IO Unit :=
+    match! prim_env_get key with
+    | Just _ => anip_fail (str_concat "refused environment override " key)
+    | Nothing => io_unit
+    end;
+
+private def anip_parent : List String -> String -> IO Unit :=
+  fix check (names : List String) (parent : String) : IO Unit :=
+    match names with
+    | Nil => anip_fail "missing output name"
+    | Cons name rest =>
+      let path := if str_null parent then name else fs_child parent name in
+      match rest with
+      | Nil => anip_create path
+      | Cons _ _ => match! fs_kind_checked path with
+        | Left cause => anip_fail (fs_error_message cause)
+        | Right kind => if let FsDirectory := kind then check rest path
+            else anip_fail (str_concat "missing or unsafe parent: " path)
+        end
+      end
+    end;
+
+private def anip_run (out : String) : IO Unit :=
+    let receipt := fs_child out "images.sha256" in
+    let names := map NativeAnalyzeWorker String native_analyze_worker_name [NativeAnalyzeDriveWorker, NativeAnalyzeBaseWorker] in
+    do anip_require (list_eq String str_eq names anip_workers) "worker names changed";
+       io_foreach String anip_check_env ["OURO_ROOT", "OURO_TEST_CHECK", "OURO_TEST_BUILD", "OURO_PKG_CHECK",
+         "OURO_HOSTED_COMPILER_WRAPPER", "OURO_PR_ANALYZER_DRIVE", "OURO1_COMPILER"];
+       anip_parent (path_split out) "";
+       let! before := anip_snapshot;
+       anip_write receipt before;
+       let verify (_ : Unit) : IO Unit :=
+           do let! after := anip_snapshot;
+              anip_require (prim_string_eq before after) "worker changed";
+              anip_expect receipt before in
+       match native_release_sums_checked anip_workers before with
+       | Left error => anip_fail error
+       | Right digests =>
+           do anip_read_checks out (head String "" digests) verify;
+              anip_drive out;
+              anip_base out;
+              verify MkUnit;
+              println "NATIVE_ANALYZE_INPUTS: PASS rows=57"
+       end
+
+def main : IO Unit :=
+    do let! raw := prim_argv;
+       let args := tail String raw in
+       let out := path_from_host (nth String "" 1 args) in
+       if andb (eq_nat (length String args) 2)
+          (andb (str_eq (head String "" args) "--out")
+            (andb (str_starts out "_build/") (native_release_path_valid out))) then
+            match native_analyze_policy_checked native_analyze_entry_policy with
+            | Left error => anip_fail (native_analyze_policy_message error)
+            | Right _ => anip_run out
+            end
+       else do eprintln "usage: ouro-suite-analyze-inputs --out _build/NEW_DIR"; exit 2

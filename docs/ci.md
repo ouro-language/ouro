@@ -634,7 +634,7 @@ source collector. Each matrix job runs `coil toolchain tools` with an
 empty PATH and a fresh destination. The workflow retains snapshots and
 streams, checks refusal of unknown tools and occupied output directories,
 and exercises accepted and rejected formatting. The full run assembles
-the compiler and twenty-seven tools in a clean directory, compares the native
+the compiler and twenty-eight tools in a clean directory, compares the native
 manifest with independently computed SHA-256 digests and rejects a mutated
 manifest. The native clients run beside the verified tools. They exercise
 the public CLI, formatter, package manager, 23 framed LSP sessions,
@@ -687,6 +687,19 @@ per-batch reports. They select up to 29 cases per batch, check the selected
 IDs, logs and exit codes, then recheck the inputs and executable hashes.
 Each batch has one CPU slot, 3072 MiB and 300 seconds.
 
+The [analyzer input client](../tests/native_analyze_inputs.ouro) checks
+seven file read outcomes and runs both analyzers directly. It compares
+28 drive cases and 22 base cases, including invalid arguments, Unicode
+paths, overlapping scopes and selection of explicit inputs.
+
+The `retained-native` profile launches the [retained compiler tests](../tests/compiler_retained_tests.ouro)
+and requires the 55 result lines in order, the final marker, exit zero
+and an empty error stream. It verifies the [kernel budgets](../quality/kernel_budgets.json)
+before and after execution. The supervised child must finish within
+500 ms. This direct PE run leaves the separate hosted cache checks in
+force. Repository gate profiles also require the expected report path,
+profile and ordered checks on stdout and reject unexpected stderr.
+
 The [repository controls](../tests/native_repo_controls.ouro) exercise
 seven small checkouts and seven test manifest cases using the native
 repository gate and test runner directly. They check report contents,
@@ -709,6 +722,14 @@ checksums and changed contents. The
 check ten command forms and produce matching archives for source, Windows
 and Linux inputs. The Windows job tests those archives through the public
 commands and rejects mismatched platforms, formats and report contents.
+
+The [packaging tests](../tests/native_release_pack_tests.ouro)
+build eight small archives from fixed inputs. They use stored DEFLATE
+blocks for ZIP and gzip, plain TAR and raw blocks for Zstandard.
+The public archive checker compares the contents against a separate
+source tree and compiler fixtures. The job repeats the build in another
+directory, compares all bytes and rejects reuse of an existing directory.
+The small compiler fixtures contain test data only.
 
 The [quality laws](../tests/native_quality_suite.ouro)
 run the five checked input, diagnostic and semantic programs.

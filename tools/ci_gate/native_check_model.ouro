@@ -1,9 +1,9 @@
 -- Direct PE execution of the repository profiles in the CI registry.
 import "gates.ouro", "native_host_bound_model.ouro", "host_bound.ouro",
-  "../test/suites.ouro", "../test/sample_cases.ouro",
+  "../native_sibling_model.ouro", "../test/suites.ouro", "../test/sample_cases.ouro",
   "../repo_gate/policy_names.ouro", "../repo_gate/selftest_parity.ouro",
   "../repo_gate/hardening.ouro", "../quality/json_surface.ouro",
-  "../../std/args.ouro", "../../std/json_types.ouro";
+  "../../std/process.ouro", "../../std/args.ouro", "../../std/json_types.ouro";
 
 def native_check_profile (a : Args) : String := args_opt_or a "profile" "pr-native";
 
@@ -212,6 +212,63 @@ def native_check_expected (suite : NativeCheckSuite) (out : String) : String :=
 
 def native_check_suite_ok (child : ProcResult) (expected : String) : Bool :=
     andb (proc_ok child) (andb (str_null (proc_stderr child)) (str_eq (proc_stdout child) expected));
+
+-- Bind the process streams to the requested report as well as validating
+-- that report. A successful child has no issues and writes no stderr.
+def native_check_stream_ok (profile path : String) (child : ProcResult) : Bool :=
+    let names : List String := native_check_names profile in
+    let row (name : String) : String := str_cat3 "REPO_GATE_CHECK " name " status=pass issues=0\n" in
+    let header : String := str_join "" ["REPO_GATE_SUMMARY profile=", profile,
+        " pass=true issues=0 report=", path, "\n"] in
+    andb (notb (nullb String names)) (native_check_suite_ok child
+      (str_concat header (str_join "" (map String String row names))));
+
+-- Only the reviewed execution budget is supported. A change to this
+-- contract must be reconciled with the independent kernel profile first.
+def native_retained_budget_path : String := "quality/kernel_budgets.json";
+def native_retained_limit_ms : Nat := 500;
+def native_retained_timeout_s : Nat := 120;
+def native_retained_memory : Nat := 3 * (32 * 32);
+
+def native_check_client_limits (profile : String) : ProcessCaptureLimits :=
+    let retained : Bool := str_eq profile "retained-native" in
+    let timeout : Nat := if retained then native_retained_timeout_s * 1000 else (6 * 60) * (60 * 1000) in
+    let memory : Nat := if retained then native_retained_memory else 4 * (32 * 32) in
+    ProcessCaptureLimitsOf timeout memory 1 native_sibling_capture_bytes native_sibling_capture_bytes;
+
+def native_retained_time_ok (profile : String) (ms : Nat) : Bool :=
+    if str_eq profile "retained-native" then andb (ltb_nat 0 ms) (leb_nat ms native_retained_limit_ms) else True;
+
+private def native_retained_number (doc : Json) (key : String) (expected : Nat) : Bool :=
+    match gate_jsonx_path doc [key] with
+    | Nothing => False
+    | Just item => if let JNum digits := item then
+        let integer : String := str_of_nat expected in
+        orb (str_eq digits integer)
+          (andb (str_eq key "max_elapsed_ms") (str_eq digits (str_concat integer ".0")))
+      else False
+    end;
+
+def native_retained_budget_ok (body : String) : Bool :=
+    match gate_parse_json body with
+    | Nothing => False
+    | Just doc => match gate_jsonx_path doc ["retained_execution"], gate_jsonx_path doc ["orchestration"] with
+      | Just run, Just limits => all Bool (fun (ok : Bool) => ok)
+          [ host_bound_json_unique_object doc, host_bound_json_unique_object run, host_bound_json_unique_object limits
+          , json_string_field_eq doc "kind" "ouro.kernel-budgets.v2"
+          , json_string_field_eq doc "timing_domain" "canonical-retained-executable-process-wall.v1"
+          , native_retained_number run "min_fixtures" 17
+          , native_retained_number run "max_unexpected_fixtures" 0
+          , native_retained_number run "max_elapsed_ms" native_retained_limit_ms
+          , native_retained_number limits "workers" 1
+          , native_retained_number limits "memory_limit_mib" native_retained_memory
+          , native_retained_number limits "run_timeout_s" native_retained_timeout_s
+          ]
+      | Nothing, Nothing => False
+      | Just _, Nothing => False
+      | Nothing, Just _ => False
+      end
+    end;
 
 -- Observe all selectors, including the default form without --shard. These
 -- probes run against the loaded worker, independently of CLI parsing here.
