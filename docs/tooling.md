@@ -852,6 +852,13 @@ Run `coil toolchain api --check` from the repository root to verify
 the public baseline and its fragments. The check compares the exported
 signatures and record projections in `std` and reports changed, added or
 removed entries. It leaves the baseline and maintainer metadata unchanged.
+Add `--report _build/api_baseline/api-baseline.json` for the
+`ouro.api-baseline.v1` report. The output must be a relative JSON path
+below `_build/` in a trusted checkout. The command stages and verifies the
+report beside the destination, then renames it and rechecks the bytes.
+It also records drift before returning status 1. The `api-native` profile
+writes this file as `cases/api-baseline.json` under its output directory.
+Use a new directory below `_build/` for this profile.
 
 Use `coil doc --check --files-from LIST` to compare API pages with a list
 of source files. The documentation tool also accepts explicit file names.

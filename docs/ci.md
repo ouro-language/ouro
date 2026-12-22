@@ -683,6 +683,14 @@ The [shard verifier](../tools/ci_gate/native_shard_summary.ouro) checks the
 61 sample results against their full inventory. The job also requires
 rejection of a changed image manifest and rechecks the restored inputs.
 
+The Windows API job checks all exported members and verifies the full
+report digest against the reviewed inventory. To review a baseline change,
+run `python3 -B scripts/api_baseline_regen.py --check --report _build/api.json`
+on Linux and compare that report with the output of the native
+`coil toolchain api --check --report _build/native-api.json` command.
+The report includes the fragment paths and the added, changed and removed
+member lists. The public check leaves all source inputs intact.
+
 The Windows repository job checks the 13 build settings through
 `coil config show`. It applies environment and command-line overrides, gives
 the compiler a nonexistent name, and requires rejection of zero jobs and
@@ -759,6 +767,8 @@ They provide no evidence of a platform build or release.
 
 The [quality laws](../tests/native_quality_suite.ouro)
 run the five checked input, diagnostic and semantic programs.
+The [session reader](../tests/native_quality_session.ouro) checks all seven
+frames before the ordered list of semantic test results.
 The [strict suite](../tests/native_strict_suite.ouro) compares the selected
 files before and after the release scan and checks the reported counts,
 findings, SARIF results and migration text. The
