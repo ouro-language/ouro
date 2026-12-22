@@ -82,10 +82,13 @@ jobs:
               loopback=tests/native_loopback_tests.ouro
               loopback_value=tests/native_managed/loopback_value.ouro
               validate_http=samples/examples/validate_http.ouro
-          - group: probes
+          - group: clients
             entries: >-
               acceptance=tests/native_tools_acceptance.ouro native_format=tests/native_format_suite.ouro
               native_replace=tests/native_format_replace_tests.ouro
+              native_lsp=tests/native_lsp_suite.ouro native_pkg=tests/native_pkg_suite.ouro
+          - group: probes
+            entries: >-
               native_tools=tests/native_tools_tests.ouro native_check=tests/native_check_tests.ouro
               native_toolchain_model=tests/native_toolchain_model_tests.ouro
               native_release_cli=tests/native_release_cli_tests.ouro
@@ -381,9 +384,49 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  dev-platform:
+    name: Exercise Windows services with the development compiler / ${{ matrix.suite }}
+    needs: [dev-producer, dev-images]
+    runs-on: blacksmith-4vcpu-windows-2025
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [sleep, http]
+    steps:
+      - name: Checkout the matching platform sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore only the development compiler and its receipt
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: dev-pe-compiler
+          path: _build/dev-platform
+      - name: Check the producer and observe native platform calls
+        env:
+          SUITE: ${{ matrix.suite }}
+          PRODUCER_SHA: ${{ needs.dev-producer.outputs.digest }}
+        run: |
+          $bin = "_build/dev-platform"
+          $image = "$bin/ouro-native-build.exe"
+          $row = (Get-Content "$bin/compiler.json" -Raw | ConvertFrom-Json -AsHashtable)["ouro-native-build"]
+          if ($row.source_revision -cne $env:GITHUB_SHA -or $row.producer_sha256 -cne $env:PRODUCER_SHA -or
+              (Get-FileHash $image).Hash -ne $row.image.sha256) { throw "Development compiler mismatch" }
+          $env:PATH = ""
+          ./.github/scripts/native-platform.ps1 -Compiler $image -Out _build/observed -Suite $env:SUITE
+      - name: Retain Windows service observations
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: dev-observed-${{ matrix.suite }}
+          path: _build/observed/
+          if-no-files-found: error
+          retention-days: 7
+
   acceptance:
     name: Exercise the assembled Windows tool directory
-    needs: [tools, dev-images]
+    needs: [tools, dev-images, dev-producer]
     if: >-
       ${{ !cancelled() && !failure() &&
           (needs.dev-images.result == 'success' ||
@@ -403,20 +446,23 @@ jobs:
           path: _build/dev-pe
       - name: Match each Windows program to the producer inventory
         if: ${{ needs.dev-images.result == 'success' }}
+        env:
+          PRODUCER_SHA: ${{ needs.dev-producer.outputs.digest }}
         run: |
           New-Item -ItemType Directory _build/bin | Out-Null
           $digests = @()
-          foreach ($group in 'compiler','checks','cli','analysis','probes','loopback') {
+          foreach ($group in 'compiler','checks','cli','analysis','clients','probes','loopback') {
             $folder = "_build/dev-pe/dev-pe-$group"
             $inventory = Get-Content "$folder/$group.json" -Raw | ConvertFrom-Json -AsHashtable
             foreach ($name in $inventory.Keys) {
               $row = $inventory[$name]
               $file = "$folder/$name.exe"
-              if ($row.source_revision -cne $env:GITHUB_SHA -or (Get-FileHash $file).Hash -ne $row.image.sha256) {
+              if ($row.source_revision -cne $env:GITHUB_SHA -or $row.producer_sha256 -cne $env:PRODUCER_SHA -or
+                  (Get-FileHash $file).Hash -ne $row.image.sha256) {
                 throw "Image differs from the development producer record for $name"
               }
               $digests += $row.producer_sha256
-              if ($group -notin "probes","loopback") {
+              if ($group -notin "probes","loopback","clients") {
                 if (Test-Path "_build/bin/$name.exe") { throw "Duplicate tool" }
                 Copy-Item -LiteralPath $file -Destination _build/bin
               }
@@ -437,6 +483,7 @@ jobs:
           pattern: 'tool-*'
           path: _build/tools
       - name: Verify the exact inventory and compare independent SHA-256 results
+        id: integrity
         run: |
           $dir = "_build/bin"
           $coil = "$dir/coil.exe"
@@ -472,8 +519,52 @@ jobs:
           & $coil toolchain release verify --root $dir --manifest _build/results/changed
           if ($LASTEXITCODE -ne 1) { throw "Altered manifest accepted" }
           exit 0
+      - name: Prepare the native test clients beside their tools
+        id: clients
+        run: |
+          $env:PATH = ""
+          $clients = [ordered]@{
+            acceptance = "native_tools_acceptance"
+            native_format = "native_format_suite"
+            native_replace = "native_format_replace_tests"
+            native_lsp = "native_lsp_suite"
+            native_pkg = "native_pkg_suite"
+          }
+          foreach ($name in $clients.Keys) {
+            $test = "_build/bin/$name.exe"
+            if (Test-Path _build/dev-pe) {
+              Copy-Item "_build/dev-pe/dev-pe-clients/$name.exe" $test
+            } else {
+              & _build/bin/ouro-native-build.exe "tests/$($clients[$name]).ouro" $test
+              if ($LASTEXITCODE -ne 0) { throw "Could not compile $name" }
+            }
+          }
+      - name: Exercise framed sessions and unsaved editor changes
+        if: ${{ !cancelled() && steps.clients.outcome == 'success' }}
+        run: |
+          $env:PATH = ""
+          $out = Join-Path $PWD "_build/results/lsp"
+          $env:OURO_ROOT = Join-Path $out "workspace"
+          try {
+            & _build/bin/native_lsp.exe --out $out | Tee-Object _build/results/lsp.log
+            if ($LASTEXITCODE -ne 0 -or (Get-Content _build/results/lsp.log -Tail 1) -cne "NATIVE_LSP_SUITE_OK" -or
+                @(Select-String -Path _build/results/lsp.log -CaseSensitive -Pattern '^NATIVE_LSP_OK ').Count -ne 23) {
+              throw "Native LSP sessions failed"
+            }
+          } finally {
+            Remove-Item Env:OURO_ROOT
+          }
+      - name: Verify offline package resolution, locked sources and binary checksums
+        if: ${{ !cancelled() && steps.clients.outcome == 'success' }}
+        run: |
+          $env:PATH = ""
+          & _build/bin/native_pkg.exe --out _build/results/pkg | Tee-Object _build/results/pkg.log
+          if ($LASTEXITCODE -ne 0 -or (Get-Content _build/results/pkg.log -Tail 1) -cne "NATIVE_PKG_SUITE: PASS" -or
+              @(Select-String -Path _build/results/pkg.log -CaseSensitive -Pattern '^NATIVE_PKG_OK ').Count -ne 57) {
+            throw "Native package scenarios failed"
+          }
       - name: Check the development backend on loopback only
-        if: ${{ needs.dev-images.result == 'success' }}
+        if: ${{ !cancelled() && steps.integrity.outcome == 'success' && needs.dev-images.result == 'success' }}
         run: |
           $bin = "_build/dev-pe/dev-pe-loopback"
           $observer = (Get-Command python.exe).Source
@@ -484,25 +575,27 @@ jobs:
           & $observer -B scripts/http_loopback_suite.py "$bin/validate_http.exe"
           if ($LASTEXITCODE -ne 0) { throw "Public HTTP protocol failed" }
       - name: Check CLI streams, package resolution, formatting, analysis, LSP and native execution
+        if: ${{ !cancelled() && steps.clients.outcome == 'success' }}
         run: |
           $env:PATH = ""
           $test = "_build/bin/acceptance.exe"
           if (Test-Path _build/dev-pe) {
             $probes = "_build/dev-pe/dev-pe-probes"
-            foreach ($suite in "native_tools","native_check","native_toolchain_model","native_release_cli") {
-              & "$probes/$suite.exe"
-              if ($LASTEXITCODE -ne 0) { throw "Development suite failed for $suite" }
+            $counts = @{native_tools=7; native_check=48; native_toolchain_model=69; native_release_cli=30}
+            foreach ($suite in $counts.Keys) {
+              $log = "_build/results/$suite.log"
+              $err = "_build/results/$suite.err"
+              $before = (Get-FileHash "$probes/$suite.exe").Hash
+              & "$probes/$suite.exe" 1> $log 2> $err
+              if ($LASTEXITCODE -ne 0 -or (Get-Item $err).Length) { throw "Failed $suite" }
+              $label = $suite.Replace('_','-') -replace '-model$', ''
+              $count = $counts[$suite]
+              $lines = @(Get-Content $log)
+              $rows = @($lines | Where-Object { $_ -cmatch '^PRECISION_OK [^ ]+$' } | Sort-Object -Unique)
+              if ($rows.Count -ne $count -or $lines.Count -ne ($count + 1) -or
+                  $lines[-1] -cne "PRECISION_SUITE $label rows=$count") { throw "Incomplete suite $suite" }
+              if ((Get-FileHash "$probes/$suite.exe").Hash -ne $before) { throw "Test changed" }
             }
-            Copy-Item "$probes/acceptance.exe" $test
-            Copy-Item "$probes/native_format.exe" _build/bin/native_format.exe
-            Copy-Item "$probes/native_replace.exe" _build/bin/native_replace.exe
-          } else {
-            & _build/bin/ouro-native-build.exe tests/native_tools_acceptance.ouro $test
-            if ($LASTEXITCODE -ne 0) { throw "Could not compile tool tests" }
-            & _build/bin/ouro-native-build.exe tests/native_format_suite.ouro _build/bin/native_format.exe
-            if ($LASTEXITCODE -ne 0) { throw "Could not compile format tests" }
-            & _build/bin/ouro-native-build.exe tests/native_format_replace_tests.ouro _build/bin/native_replace.exe
-            if ($LASTEXITCODE -ne 0) { throw "Could not compile replacement tests" }
           }
           & _build/bin/native_replace.exe --out _build/results/replace
           if ($LASTEXITCODE -ne 0) { throw "File replacement tests failed" }
@@ -513,6 +606,7 @@ jobs:
             throw "Native tool acceptance failed"
           }
       - name: Exercise repository profiles and test selection
+        if: ${{ !cancelled() && steps.clients.outcome == 'success' }}
         run: |
           $coil = "_build/bin/coil.exe"
           $env:PATH = Split-Path (Get-Command git.exe).Source

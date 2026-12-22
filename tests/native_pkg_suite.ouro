@@ -1,0 +1,292 @@
+-- @entry main
+-- Offline Windows package regression driver. Run from the repository root
+-- beside ouro-pkg.exe, coil.exe and ouro-native-build.exe. The output parent
+-- must exist in the repository. No compiler wrapper is permitted.
+import "../tools/native_sibling.ouro", "../tools/selftest_fs.ouro",
+  "../std/args.ouro", "../std/fs_create.ouro", "../std/pathx.ouro",
+  "../std/executable.ouro", "../std/processx.ouro";
+
+private def npkg_prefix : String := "NATIVE_PKG: FAIL ";
+
+private def npkg_fail (issue : String) : IO Unit := do eprintln (str_concat npkg_prefix issue); exit 1
+
+private def npkg_assert (ok : Bool) (issue : String) : IO Unit :=
+    if ok then io_unit else npkg_fail issue;
+
+private def npkg_read (path : String) : IO String := selftest_fs_read npkg_prefix path;
+
+private def npkg_expect (path expected : String) : IO Unit :=
+    do let! actual := npkg_read path;
+       npkg_assert (prim_string_eq actual expected) (str_concat "unexpected bytes: " path)
+
+private def npkg_write (path content : String) : IO Unit :=
+    do selftest_fs_require npkg_prefix (fs_write_checked path content);
+       npkg_expect path content
+
+private def npkg_absent (path : String) : IO Unit :=
+    match! fs_kind_checked path with
+    | Left error => npkg_fail (fs_error_message error)
+    | Right kind => if let FsPathUnavailable := kind then io_unit else npkg_fail (str_concat "unexpected " path)
+    end;
+
+private def npkg_create (path : String) : IO Unit :=
+    match! fs_create_dir_exclusive_checked path with
+    | Left error => npkg_fail (fs_create_dir_error_message error)
+    | Right _ => io_unit
+    end;
+
+private def npkg_result (label : String) (error : String) : IO ProcResult :=
+    do npkg_fail (str_cat3 label ": " error);
+       io_pure ProcResult (MkProcResult 127 "" "")
+
+private def npkg_child (project label image : String) (words : List String) (status : Nat) : IO ProcResult :=
+    let limits := native_sibling_limits (mul 300 1000) in
+    do let! location := executable_path_checked;
+       match native_sibling_command_checked location image words with
+       | Left error => npkg_result label (native_sibling_error_message error)
+       | Right command => match! process_run_spec_captured_bounded_at limits project command with
+         | Left error => npkg_result label (process_directory_error_message error)
+         | Right capture =>
+           let result := process_capture_proc_result capture in
+           let log := fs_child (path_dirname project) label in
+           do npkg_write (str_concat log ".stdout") (proc_stdout result);
+              npkg_write (str_concat log ".stderr") (proc_stderr result);
+              npkg_assert (eq_nat status (proc_code result))
+                (str_cat4 label " exit=" (str_of_nat (proc_code result)) (str_concat " " (proc_stderr result)));
+              io_pure ProcResult result
+         end
+       end
+
+private def npkg_exact (project label : String) (words : List String)
+    (code : Nat) (out err : String) : IO Unit :=
+    do let! child := npkg_child project label "ouro-pkg.exe" words code;
+       npkg_assert (prim_string_eq (proc_stdout child) out) (str_concat label " stdout");
+       npkg_assert (prim_string_eq (proc_stderr child) err) (str_concat label " stderr");
+       println (str_concat "NATIVE_PKG_OK " label)
+
+private def npkg_usage : String :=
+    str_concat "usage: ouro-pkg [--help] (init [--name N] [--registry D] | add NAME [--range R] | "
+      "install [--sha256] | lock [--sha256] | remove NAME | update [--sha256] | list | verify [--sha256])\n";
+
+private def npkg_arguments (project : String) : IO Unit :=
+    let seal := fs_child project "Ouro.seal" in
+    let cmd := npkg_exact project in
+    do cmd "no-manifest" ["list"] 1 "" "no Ouro.seal\n";
+       cmd "help" ["--help"] 0 npkg_usage "";
+       cmd "init" ["init", "--name", "demo", "--registry", "../registry"] 0 "wrote Ouro.seal\n" "";
+       cmd "init-twice" ["init"] 1 "" "Ouro.seal already exists\n";
+       cmd "verify-missing" ["verify"] 1 "" "verify: missing Ouro.lock\n";
+       cmd "add" ["add", "greet", "--range", "^0.1.0"] 0 "added greet ^0.1.0\n" "";
+       cmd "revise" ["add", "greet", "--range=>=0.1.0"] 0 "updated greet >=0.1.0\n" "";
+       let! before := npkg_read seal;
+       npkg_assert (str_contains before "name = \"demo\"") "project name";
+       npkg_assert (str_contains before "greet = \">=0.1.0\"") "revised range";
+       let reject (label : String) (words : List String) (message : String) : IO Unit :=
+         do cmd label words 2 "" message;
+            npkg_expect seal before;
+            npkg_absent (fs_child project "Ouro.lock");
+            npkg_absent (fs_child project "_ouro_pkgs") in
+       do reject "missing-value" ["add", "hello", "--range"] (str_concat "pkg: missing option value\n" npkg_usage);
+          reject "empty" ["add", "hello", "--range", ""] "add: missing option value: --range\n";
+          reject "typo" ["add", "hello", "--rang", "*"] "add: unknown option: --rang\n";
+          reject "short-flag" ["add", "hello", "-r", "*"] "add: unsupported flag: r\n";
+          reject "dash-name" ["add", "--", "-hello"] "add: expected a valid package name\n";
+          reject "path-escape" ["add", "--", "..\\пакет\\例"] "add: expected a valid package name\n";
+          reject "surplus" ["add", "hello", "--", "extra"] "add: unexpected argument: extra\n";
+          reject "duplicate" ["add", "hello", "--range", "*", "--range=^1.0.0"] "add: duplicate option: --range\n";
+          reject "invalid-range" ["add", "greet", "--range", "latest"] "add: invalid version range: latest\n";
+          reject "install-value" ["install", "--sha256=true"] "install: flag takes no value: --sha256\n";
+          reject "verify-value" ["verify", "--sha256=false"] "verify: flag takes no value: --sha256\n";
+          reject "verify-typo" ["verify", "--typo=true"] "verify: unknown option: --typo\n";
+          reject "lock-duplicate" ["lock", "--sha256", "--sha256"] "lock: duplicate option: --sha256\n";
+          reject "extra" ["list", "ignored"] "list: unexpected argument: ignored\n";
+          cmd "wildcard" ["add", "--", "hello"] 0 "added hello *\n" "";
+          cmd "remove-direct" ["remove", "hello"] 0 "removed hello\n" "";
+          npkg_expect seal before
+
+private def npkg_samples : List String :=
+    ["greet/Ouro.seal", "greet/src/lib.ouro", "hello/Ouro.seal", "hello/src/lib.ouro"];
+
+private def npkg_sample (name : String) : IO String :=
+    npkg_read (fs_child "samples/pkg/registry" name);
+
+private def npkg_copy_registry (registry : String) : IO Unit :=
+    io_foreach String (fun (name : String) =>
+      do let! original := npkg_sample name;
+         npkg_write (fs_child registry name) original) npkg_samples;
+
+private def npkg_vendor (project : String) : IO Unit :=
+    io_foreach String (fun (name : String) =>
+      do let! original := npkg_sample name;
+         npkg_expect (fs_child (fs_child project "_ouro_pkgs") name) original) npkg_samples;
+
+private def npkg_install_text : String := "installed greet 0.1.0\ninstalled hello 0.1.0\nwrote Ouro.lock\n";
+
+private def npkg_list_text : String :=
+    str_concat "demo 0.1.0\ndeps:\n  greet >=0.1.0\nlocked:\n  greet 0.1.0 files=2,bytes=500,mix=608087\n"
+      "  hello 0.1.0 files=2,bytes=281,mix=5777677\n";
+
+private def npkg_rolling (project : String) : IO Unit :=
+    let cmd := npkg_exact project in
+    let path := fs_child project "Ouro.lock" in
+    let edited := fs_child project "_ouro_pkgs/hello/src/lib.ouro" in
+    do cmd "install" ["install"] 0 npkg_install_text "";
+       npkg_vendor project;
+       let! lock := npkg_read path;
+       npkg_assert (andb (str_contains lock "\"digest\":\"files=2,bytes=281,mix=5777677\"")
+         (notb (str_contains lock "\"lockVersion\""))) "rolling lock";
+       cmd "list" ["list"] 0 npkg_list_text "";
+       cmd "verify" ["verify"] 0 "verify: ok\n" "";
+       cmd "need-sha" ["verify", "--sha256"] 1 "" "verify: expected Ouro.lock version 2\n";
+       npkg_expect path lock;
+       cmd "lock" ["lock"] 0 npkg_install_text "";
+       npkg_expect path lock;
+       cmd "update" ["update"] 0 npkg_install_text "";
+       npkg_expect path lock;
+       let! original := npkg_sample "hello/src/lib.ouro";
+       npkg_write edited (str_concat original "-- tampered\n");
+       cmd "tampered" ["verify"] 1 ""
+         "digest mismatch for hello: locked files=2,bytes=281,mix=5777677, found files=2,bytes=293,mix=2454608\nverify: failed\n";
+       npkg_expect path lock;
+       cmd "repair" ["install"] 0 npkg_install_text "";
+       npkg_vendor project;
+       npkg_expect path lock;
+       cmd "repaired" ["verify"] 0 "verify: ok\n" ""
+
+private def npkg_resolve (project : String) : IO Unit :=
+    let cmd := npkg_exact project in
+    let path := fs_child project "Ouro.lock" in
+    do let! lock := npkg_read path;
+       cmd "want-nine" ["add", "greet", "--range=^9.0.0"] 0 "updated greet ^9.0.0\n" "";
+       cmd "incompatible" ["install"] 1 "" "version mismatch for greet: want ^9.0.0, found 0.1.0\n";
+       npkg_expect path lock;
+       npkg_vendor project;
+       cmd "restore-range" ["add", "greet", "--range=^0.1.0"] 0 "updated greet ^0.1.0\n" "";
+       cmd "add-missing" ["add", "nosuch", "--range=^1.0.0"] 0 "added nosuch ^1.0.0\n" "";
+       cmd "missing" ["install"] 1 "" "missing package nosuch\n";
+       npkg_expect path lock;
+       npkg_vendor project;
+       cmd "unrequest" ["remove", "nosuch"] 0 "removed nosuch\n" "";
+       cmd "remove-missing" ["remove", "nosuch"] 1 "" "remove: not a dependency: nosuch\n";
+       npkg_write path "{\"lockVersion\":42,\"packages\":[]}";
+       cmd "unknown-lock" ["verify"] 1 "" "verify: invalid Ouro.lock\n";
+       npkg_write path lock;
+       cmd "restored-lock" ["verify"] 0 "verify: ok\n" ""
+
+-- Install bad source from the registry so its digest agrees with the lock.
+-- Compare the package's verifier output to an independent native coil check.
+private def npkg_bad_source (project registry : String) : IO Unit :=
+    let cmd := npkg_exact project in
+    let item := "greet/src/lib.ouro" in
+    let source := fs_child registry item in
+    let vendor := fs_child "_ouro_pkgs" item in
+    let broken := "def broken : Type := unknown_value;\n" in
+    do npkg_write source broken;
+       cmd "install-broken" ["install"] 0 npkg_install_text "";
+       npkg_expect (fs_child project vendor) broken;
+       let! rejection := npkg_child project "reject-source" "coil.exe" ["check", vendor] 1;
+       let reason := proc_stderr rejection in
+       do npkg_assert (andb (str_null (proc_stdout rejection))
+            (andb (str_starts reason "coil: source:") (str_contains reason "unknown_value"))) "checker diagnostic";
+          cmd "reject-locked-source" ["verify"] 1 ""
+            (str_cat4 "check failed: " vendor "\n  exit=1 out="
+              (str_concat (str_replace reason "\r" "") "\nverify: failed\n"));
+          let! original := npkg_sample item;
+          npkg_write source original;
+          cmd "restore-source" ["update"] 0 npkg_install_text "";
+          cmd "remove" ["remove", "greet"] 0 "removed greet\n" "";
+          cmd "retire" ["install"] 0 "retiring greet\nretiring hello\nwrote Ouro.lock\n" "";
+          npkg_absent (fs_child project "_ouro_pkgs/greet");
+          npkg_absent (fs_child project "_ouro_pkgs/hello");
+          npkg_expect (fs_child project "Ouro.lock") "{\"packages\":[]}\n";
+          cmd "verify-empty" ["verify"] 0 "verify: ok\n" ""
+
+-- These tree transcripts and goldens are the same as in pkg_suite.sh.
+private def npkg_sha_lock (digest : String) : String :=
+    str_cat3 "{\"lockVersion\":2,\"packages\":[{\"name\":\"asset\",\"version\":\"0.1.0\",\"source\":\"asset\",\"digest\":\"sha256:"
+      digest "\"}]}\n";
+
+private def npkg_sha (project registry : String) : IO Unit :=
+    let cmd := npkg_exact project in
+    let path := fs_child project "Ouro.lock" in
+    let message := "installed asset 0.1.0\nwrote Ouro.lock\n" in
+    let installed := fs_child project "_ouro_pkgs/asset/a/payload.bin" in
+    let binary := str_of_codes [0, 255, 1] in
+    let expected := "a21bdf2b83252d7be1177d001bba0b19f36224e2b09c29ffbc28fbcc958414a5" in
+    let changed := "4a721cc9c03152269a0aa11b8569f406511719a7e3453999c37bd4284942f161" in
+    do npkg_write (fs_child registry "asset/Ouro.seal")
+         "seal 1\n\nproject {\n  name = \"asset\"\n  version = \"0.1.0\"\n}\n\ndeps {\n}\n";
+       cmd "sha-init" ["init", "--name", "sha-app", "--registry", "../registry"] 0 "wrote Ouro.seal\n" "";
+       cmd "sha-add" ["add", "asset", "--range", "^0.1.0"] 0 "added asset ^0.1.0\n" "";
+       cmd "sha-legacy" ["install"] 0 message "";
+       cmd "sha-upgrade" ["lock", "--sha256"] 0 message "";
+       npkg_expect path (npkg_sha_lock "3ebfeb080939d3bc21318859823acab5398ecf55d115d00fcae317fb3bd1b2d1");
+       cmd "sha-verify" ["verify", "--sha256"] 0 "verify: ok\n" "";
+       npkg_write (fs_child registry "asset/a-note.txt") "note\n";
+       npkg_write (fs_child registry "asset/a/payload.bin") binary;
+       cmd "sha-order" ["update"] 0 message "";
+       npkg_expect installed binary;
+       npkg_expect path (npkg_sha_lock expected);
+       npkg_write installed (str_of_codes [0, 254, 1]);
+       cmd "sha-tamper" ["verify"] 1 ""
+         (str_cat4 "digest mismatch for asset: locked sha256:" expected ", found sha256:"
+            (str_concat changed "\nverify: failed\n"));
+       npkg_write installed binary;
+       cmd "sha-recover" ["verify"] 0 "verify: ok\n" "";
+       npkg_expect path (npkg_sha_lock expected);
+       npkg_write path (str_replace (npkg_sha_lock expected) "sha256:" "");
+       cmd "sha-untagged" ["verify"] 1 "" "verify: invalid Ouro.lock\n";
+       npkg_write path (str_replace (npkg_sha_lock expected) "\"lockVersion\":2," "");
+       cmd "sha-unversioned" ["verify"] 1 "" "verify: invalid Ouro.lock\n";
+       npkg_write path (npkg_sha_lock expected)
+
+private def npkg_out_spelling (raw : String) : Bool :=
+    let path := path_from_host raw in
+    let parts := path_split path in
+    andb (notb (orb (str_null path) (is_dashed path)))
+      (andb (notb (orb (str_starts path "/") (str_ends path "/")))
+        (andb (notb (elem String str_eq ".." parts))
+          (andb (notb (str_eq (path_basename path) "."))
+            (if path_has_drive path then process_directory_valid path else notb (str_contains path ":")))));
+
+private def npkg_run (out : String) : IO Unit :=
+    let registry := fs_child out "registry" in
+    let project := fs_child out "проект 例" in
+    let asset := fs_child out "binary" in
+    do npkg_assert (all String (fun (bad : String) => notb (npkg_out_spelling bad))
+         ["..\\проект", "проект\\..\\пример", "C:проект", "C:\\проект\\..\\例", "\\\\host\\share", "--out"])
+         "output confinement";
+       npkg_create out;
+       npkg_create project;
+       npkg_create asset;
+       npkg_copy_registry registry;
+       npkg_arguments project;
+       npkg_rolling project;
+       npkg_resolve project;
+       npkg_bad_source project registry;
+       npkg_sha asset registry;
+       println "NATIVE_PKG_SUITE: PASS"
+
+private def npkg_start (out : String) : IO Unit :=
+    do let! root := prim_fs_realpath ".";
+       let! parent := prim_fs_realpath (path_dirname out);
+       if andb (process_directory_valid root)
+           (andb (process_directory_valid parent) (path_under root parent)) then
+         match! native_hosted_compiler_wrapper with
+         | Just _ => npkg_fail "hosted compiler wrapper is forbidden"
+         | Nothing => npkg_run (fs_child parent (path_basename out))
+         end
+       else npkg_fail "output parent must be an existing directory in the repository"
+
+def main : IO Unit :=
+    do let! raw := argv;
+       let usage : IO Unit := do eprintln "usage: native-pkg-suite --out NEW_DIR"; exit 2 in
+       match tail String raw with
+       | Cons flag values => match values with
+         | Cons out rest =>
+             if andb (str_eq flag "--out") (andb (nullb String rest) (npkg_out_spelling out)) then
+               npkg_start out else usage
+         | Nil => usage
+         end
+       | Nil => usage
+       end

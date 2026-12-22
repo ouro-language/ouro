@@ -636,9 +636,19 @@ streams, checks refusal of unknown tools and occupied output directories,
 and exercises accepted and rejected formatting. The full run assembles
 the compiler and fifteen tools in a clean directory, compares the native
 manifest with independently computed SHA-256 digests and rejects a mutated
-manifest. It exercises the public CLI including a framed LSP session, runs
-the native repository checks and checks one compiler test shard. Only
-repository inventory checks get a Git search path.
+manifest. The native clients run beside the verified tools. They exercise
+the public CLI, formatter, package manager, 23 framed LSP sessions,
+repository checks and one compiler test shard. Only repository inventory
+checks get a Git search path.
+
+For the [editor suite](../tests/native_lsp_suite.ouro), pass a fresh
+directory to `--out` and set `OURO_ROOT` to its absolute `workspace` child.
+The client creates the workspace, checks unsaved documents, formatting,
+paths, completion limits and protocol errors, and records the raw streams.
+The [package suite](../tests/native_pkg_suite.ouro) takes `--out` with
+a fresh directory under the checkout. It tests an offline registry,
+lock migration, invalid dependencies, binary data and digest failures.
+Each parent directory must already exist.
 
 The separate probes compile and run the tool policy suites with N3. The
 [external observer](../.github/scripts/native-platform.ps1) measures
