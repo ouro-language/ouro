@@ -1,0 +1,188 @@
+-- Common bounded I/O for native package and archive checks. Never open
+-- a path taken from a package or report. Input trees must stay immutable.
+import "native_release_archive_zip.ouro", "native_release_package_tar.ouro",
+  "native_release_package.ouro", "native_release_package_report.ouro",
+  "native_release_io.ouro", "native_release_model.ouro", "native_release_hash_windows.ouro",
+  "../std/fs_bounded.ouro", "../std/pathx.ouro",
+  "quality/order.ouro", "../std/fs.ouro", "../std/collections.ouro", "../std/stringx.ouro";
+
+def native_release_archive_drive (path : String) : Bool :=
+    if andb (path_has_drive path) (str_eq (str_slice path 2 1) "/") then
+      let code := prim_string_byte_at path 0 in
+      orb (andb (leb_nat 65 code) (leb_nat code 90)) (andb (leb_nat 97 code) (leb_nat code 122))
+    else False;
+
+-- For an absolute path, begin immediately below the trusted drive root.
+-- For a relative path, begin at the immutable current working directory.
+-- Classify the last component without following it too. The bounded reader
+-- independently checks the opened handle using OPEN_REPARSE_POINT.
+private def archive_parents (path : String) : IO (Either String Unit) :=
+    let absolute := native_release_archive_drive path in
+    let parts := path_split (if absolute then str_drop path 3 else path) in
+    (fix walk (rest : List String) (base : String) : IO (Either String Unit) := match rest with
+      | Nil => release_fail Unit "missing file name"
+      | Cons part tail => match tail with
+        | Nil => match! fs_kind_checked path with
+          | Left error => release_fail Unit (fs_error_message error)
+          | Right kind => if let FsRegularFile := kind then release_ok Unit MkUnit
+              else release_fail Unit (str_concat "missing or unsafe file: " path)
+          end
+        | Cons _ _ =>
+          let parent := if str_null base then part else fs_child base part in
+          match! fs_kind_checked parent with
+          | Left error => release_fail Unit (fs_error_message error)
+          | Right kind => if let FsDirectory := kind then walk tail parent
+              else release_fail Unit (str_concat "missing or unsafe parent: " parent)
+          end
+        end
+      end) parts (if absolute then str_take path 2 else "");
+
+def native_release_archive_read (path : String) (limit : Nat) : IO (Either String String) :=
+    match! archive_parents path with
+    | Left error => release_fail String error
+    | Right _ => match! fs_read_bounded_checked limit path with
+      | Left cause => release_fail String (str_cat3 path ": " (fs_bounded_read_error_message cause))
+      | Right bytes => release_ok String bytes
+      end
+    end;
+
+-- Only the release packer's explicit-size uncompressed fallback has the
+-- required single-segment header and raw initial block. The independent
+-- comparator subsequently checks all blocks and their exact byte extents.
+private def package_read_tar
+    (format : NativeReleaseTarFormat) (path : String) : IO (Either String String) :=
+    match! native_release_archive_read path archive_zip_size_cap with
+    | Left reason => release_fail String reason
+    | Right bytes => match format with
+      | ReleaseTarPlain => release_ok String bytes
+      | ReleaseTarGzip =>
+        if str_starts bytes (str_of_codes [31,139,8,0]) then release_ok String bytes
+        else release_fail String "unsupported gzip header (expected release tar.gz)"
+      | ReleaseTarZstdRaw =>
+        if andb (leb_nat 16 (str_len bytes)) (str_starts bytes (str_of_codes [40,181,47,253,224])) then
+          if leb_nat (mod_nat (prim_string_byte_at bytes 13) 8) 1 then release_ok String bytes
+          else release_fail String "unsupported zstd block (expected raw blocks)"
+        else release_fail String "unsupported zstd frame (expected raw release fallback)"
+      end
+    end;
+
+def native_release_package_verify_tar
+    (format : NativeReleaseTarFormat) (prefix path : String) (files : List NativeReleaseArchiveMember)
+    : IO (Either String Unit) :=
+    match! package_read_tar format path with
+    | Left reason => release_fail Unit reason
+    | Right image => io_pure (Either String Unit) (native_release_package_tar_checked format prefix files image)
+    end;
+
+def native_release_package_verify_pair
+    (host compiler tar_path zip_path : String) (files : List NativeReleaseArchiveMember)
+    : IO (Either String Unit) :=
+    match! native_release_archive_read compiler archive_zip_file_cap with
+    | Left reason => release_fail Unit reason
+    | Right binary => match! package_read_tar ReleaseTarZstdRaw tar_path with
+      | Left reason => release_fail Unit reason
+      | Right tar_zst => match! native_release_archive_read zip_path archive_zip_size_cap with
+        | Left reason => release_fail Unit reason
+        | Right zip => io_pure (Either String Unit)
+            (native_release_package_pair_checked host binary files tar_zst zip)
+        end
+      end
+    end;
+
+private def package_child (root name : String) : String :=
+    if str_eq root "." then name else fs_child root name;
+
+private def package_report_file : String := "release-package-report.json";
+
+-- Verify the independently supplied SHA-256 against the no-follow handle.
+-- Match the managed bytes used for parsing while that handle denies writes
+-- and deletes. The caller must keep the entire directory immutable.
+private def package_sums (root digest : String) : IO (Either String String) :=
+    let path := package_child root "SHA256SUMS" in
+    let cap := pow_nat 2 14 in
+    match! native_release_archive_read path cap with
+    | Left reason => release_fail String reason
+    | Right expected =>
+      let validate (size : Nat) := match! native_release_archive_read path cap with
+        | Left reason => release_fail Unit reason
+        | Right actual => if andb (eq_nat size (str_len actual)) (str_eq actual expected)
+            then release_ok Unit MkUnit else release_fail Unit "SHA256SUMS changed"
+        end in
+      match! native_release_hash_file_windows path cap validate with
+      | Left reason => release_fail String reason
+      | Right value => if str_eq digest value then release_ok String expected
+          else release_fail String "SHA256SUMS digest mismatch"
+      end
+    end;
+
+private def package_files (root : String) : List String -> IO (Either String (List (Pair String String))) :=
+  fix collect (entries : List String) : IO (Either String (List (Pair String String))) := match entries with
+    | Nil => release_ok (List (Pair String String)) (Nil (Pair String String))
+    | Cons name rest =>
+      if elem String str_eq name ["SHA256SUMS",package_report_file] then collect rest
+      else if andb (native_release_segment_valid name) (native_release_path_valid name) then
+        let path := package_child root name in
+        match! fs_kind_checked path with
+        | Left error => release_fail (List (Pair String String)) (fs_error_message error)
+        | Right kind => if let FsDirectory := kind then collect rest
+          else if let FsRegularFile := kind then
+            match! native_release_hash_file_windows path archive_zip_size_cap
+                (fun (_size : Nat) => release_ok Unit MkUnit) with
+            | Left reason => release_fail (List (Pair String String)) (str_cat3 name ": " reason)
+            | Right digest => match! collect rest with
+              | Left reason => release_fail (List (Pair String String)) reason
+              | Right tail => release_ok (List (Pair String String))
+                  (Cons (Pair String String) (MkPair String String name digest) tail)
+              end
+            end
+          else release_fail (List (Pair String String)) (str_concat "unsafe artifact: " name)
+        end
+      else release_fail (List (Pair String String)) "invalid artifact name"
+    end;
+
+private def package_inventory (root : String) : IO (Either String (List (Pair String String))) :=
+    match! fs_list_checked root with
+    | Left error => release_fail (List (Pair String String)) (fs_error_message error)
+    | Right entries =>
+      if andb (leb_nat (length String (take String 65 entries)) 64)
+          (andb (elem String str_eq package_report_file entries) (elem String str_eq "SHA256SUMS" entries))
+        then package_files root (quality_sort String prim_string_le entries)
+        else release_fail (List (Pair String String)) "missing or oversized release report inventory"
+    end;
+
+private inductive PackageScan : Type :=
+  | PackageScanOf : String -> String -> (List (Pair String String)) -> PackageScan;
+
+private def package_scan (root digest : String) : IO (Either String PackageScan) :=
+    match! package_sums root digest with
+    | Left reason => release_fail PackageScan reason
+    | Right sums => match! native_release_archive_read (package_child root package_report_file) (pow_nat 2 12) with
+      | Left reason => release_fail PackageScan reason
+      | Right report => match! package_inventory root with
+        | Left reason => release_fail PackageScan reason
+        | Right files => release_ok PackageScan (PackageScanOf sums report files)
+        end
+      end
+    end;
+
+private def package_same_file (one two : Pair String String) : Bool :=
+    let (MkPair first hash1) := one in
+    let (MkPair second hash2) := two in
+    andb (str_eq first second) (str_eq hash1 hash2);
+
+def native_release_package_verify_report (root digest : String)
+    : IO (Either String Unit) :=
+    let scan := package_scan root digest in
+    match! scan with
+    | Left reason => release_fail Unit reason
+    | Right one => match! scan with
+      | Left reason => release_fail Unit reason
+      | Right two =>
+        let (PackageScanOf sums report files) := one in
+        let (PackageScanOf sums2 report2 files2) := two in
+        if andb (andb (str_eq sums sums2) (str_eq report report2))
+            (list_eq (Pair String String) package_same_file files files2) then
+          io_pure (Either String Unit) (native_release_package_report_checked files report sums)
+        else release_fail Unit "release package directory changed"
+      end
+    end;

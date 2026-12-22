@@ -1,0 +1,142 @@
+-- Validate inventories and both worker artifacts against the assigned slice.
+-- Keep the existing quality finding, ordering, suppression and SARIF models.
+import "native_shed_args.ouro", "quality/registry_model.ouro", "../std/jsonx.ouro";
+
+record ShedPlan : Type where
+    files : List String;
+    scopes : List String;
+    root : String;
+    profile : String;
+    warn : Bool;
+    rules : Nat;
+    families : Nat;
+end;
+
+record ShedRows : Type where
+    findings : List QrFinding;
+    issues : List String;
+end;
+
+def shed_empty_rows : ShedRows := MkShedRows [] [];
+
+def shed_decode (text : String) : Maybe Json :=
+    let budget := 16 * (32 * 32) * (32 * 32) in
+    let limits := MkJsonCodecLimits budget 32 budget budget 16 64 (budget * 64) in
+    match parse_json_checked limits text with
+    | Left _ => Nothing Json
+    | Right doc => if qr_is_obj doc then Just Json doc else Nothing Json
+    end;
+
+private def shed_string (doc : Json) (key : String) : String := qr_str_or doc key "";
+
+private def shed_nat (doc : Json) (key : String) : Nat := match qr_get doc key with
+    | Nothing => 0
+    | Just value => match value with
+      | JNum raw => if ltb_nat 9 (str_len raw) then 0 else (jsonx_as_nat value ?? 0)
+      | JNull | JStr _ | JBool _ | JArr _ | JObj _ => 0
+      end
+    end;
+
+private def shed_strings (doc : Json) (key : String) : List String :=
+    map Json String (fun (item : Json) => jsonx_as_string item ?? "") (qr_arr doc key);
+
+def shed_ordered : List String -> Bool :=
+    fix check (paths : List String) : Bool := match paths with
+      | Nil => True
+      | Cons first rest => if str_null first then False else match rest with
+        | Nil => True
+        | Cons next _ => if str_lt first next then check rest else False
+        end
+      end;
+
+def shed_inventory_json (plan : ShedPlan) : Json :=
+    JObj [qr_jstr "kind" "ouro.shed-inputs.v1", qr_jarr "files" (qr_str_items (ShedPlan_files plan)),
+      qr_jarr "scopes" (qr_str_items (ShedPlan_scopes plan)), qr_jstr "source_root" (ShedPlan_root plan),
+      qr_jstr "profile" (ShedPlan_profile plan), qr_jbool "warn_only" (ShedPlan_warn plan),
+      qr_jnum "rule_count" (ShedPlan_rules plan), qr_jnum "family_count" (ShedPlan_families plan)];
+
+-- The checked decoder rejects duplicate object members, including nested
+-- members. Compare complete typed documents after deterministic key ordering.
+private def shed_same (observed expected : Json) : Bool := str_eq (qr_dumps observed) (qr_dumps expected);
+
+def shed_inventory (options : List ShedOption) (doc : Json) : Either String ShedPlan :=
+    let scopes := shed_scopes options ["std", "compiler", "tools/analyze", "tools", "samples"] in
+    let files := shed_strings doc "files" in
+    let root := shed_string doc "source_root" in
+    let families := shed_nat doc "family_count" in
+    let rules := shed_nat doc "rule_count" in
+    let plan := MkShedPlan files scopes root (shed_profile options) (shed_has options "--warn-only") rules families in
+    if str_null root || notb (shed_same doc (shed_inventory_json plan)) then
+      Left String ShedPlan "native inventory differs from the requested scan"
+    else if eq_nat families 0 || ltb_nat rules families then
+      Left String ShedPlan "native inventory has invalid rule or family counts"
+    else if nullb String files || notb (shed_ordered files) then
+      Left String ShedPlan "native inventory has missing, duplicated or unordered files"
+    else Right String ShedPlan plan;
+
+private def shed_finding (doc : Json) : QrFinding :=
+    let text := shed_string doc in
+    let place := MkQrPlace (text "path") (shed_nat doc "line") (shed_nat doc "column") in
+    MkQrFinding (text "rule_id") (text "severity") place (text "message") (text "fix")
+      (text "family") (text "title") (text "witness") (jsonx_get_string doc "suppressed_by");
+
+private def shed_assigned (files : List String) (finding : QrFinding) : Bool :=
+    elem String str_eq (qr_find_path finding) files && qr_clip_level_ok (qr_find_level finding)
+      && ltb_nat 0 (qr_find_line finding) && ltb_nat 0 (qr_find_col finding) &&
+      (match qr_find_mark finding with | Just label => notb (str_null label) | Nothing => True end);
+
+def shed_blocking (rows : ShedRows) : Nat := count_if QrFinding qr_clip_blocks (ShedRows_findings rows);
+
+def shed_passed (rows : ShedRows) : Bool :=
+    eq_nat 0 (shed_blocking rows) && nullb String (ShedRows_issues rows);
+
+def shed_status (plan : ShedPlan) (rows : ShedRows) : Nat :=
+    let fatal := any QrFinding (fun (finding : QrFinding) => str_eq (qr_find_level finding) "fatal")
+      (ShedRows_findings rows) in
+    let advisory := ShedPlan_warn plan && notb fatal && nullb String (ShedRows_issues rows) in
+    if shed_passed rows || advisory then 0 else 1;
+
+def shed_report (plan : ShedPlan) (rows : ShedRows) : Json :=
+    let findings := ShedRows_findings rows in
+    JObj [ qr_jstr "kind" "ouro.clippy-grade-firewall-report.v1"
+         , qr_jnum "diagnostics_total" (count_if QrFinding qr_finding_unmarked findings)
+         , qr_jnum "diagnostics_blocking" (shed_blocking rows)
+         , qr_jnum "family_count" (ShedPlan_families plan)
+         , qr_jnum "rule_count" (ShedPlan_rules plan)
+         , qr_jnum "files_scanned" (length String (ShedPlan_files plan))
+         , qr_jarr "files" (qr_str_items (ShedPlan_files plan))
+         , qr_jarr "scopes" (qr_str_items (ShedPlan_scopes plan))
+         , qr_jarr "findings" (map QrFinding Json qr_clip_finding_json findings)
+         , qr_jarr "validation_issues" (qr_str_items (ShedRows_issues rows))
+         , qr_jbool "pass" (shed_passed rows)
+         , qr_jstr "profile" (ShedPlan_profile plan)
+         , qr_jstr "source_root" (ShedPlan_root plan)
+         , qr_jbool "warn_only" (ShedPlan_warn plan) ];
+
+def shed_sarif (plan : ShedPlan) (rows : ShedRows) : Json :=
+    let result := fun (finding : QrFinding) => qr_sarif_result finding (qr_clip_blocks finding)
+      (str_concat " Fix: " (qr_find_fix finding)) in
+    let findings := map QrFinding Json result (qr_visible (ShedRows_findings rows)) in
+    let tool := qr_jobj "tool" [qr_jobj "driver" [qr_jstr "name" "ouro-clippy-grade-firewall"]] in
+    let run := JObj [qr_jobj "properties" [qr_jstr "sourceRoot" (ShedPlan_root plan)],
+      qr_jarr "results" findings, tool] in
+    JObj [qr_jarr "runs" [run], qr_jstr "version" "2.1.0"];
+
+def shed_part (plan : ShedPlan) (code : Nat) (report sarif : Json) : Either String ShedRows :=
+    let findings := map Json QrFinding shed_finding (qr_arr report "findings") in
+    let rows := MkShedRows findings (shed_strings report "validation_issues") in
+    if notb (all QrFinding (shed_assigned (ShedPlan_files plan)) findings) then
+      Left String ShedRows "invalid or unassigned finding in Shed report"
+    else if notb (shed_same report (shed_report plan rows)) || notb (eq_nat code (shed_status plan rows)) then
+      Left String ShedRows "Shed worker assignment, fields, counts, verdict or exit status differ from its findings"
+    else if notb (shed_same sarif (shed_sarif plan rows)) then
+      Left String ShedRows "Shed worker SARIF differs from its findings"
+    else Right String ShedRows rows;
+
+def shed_slice (plan : ShedPlan) (files scopes : List String) : ShedPlan :=
+    MkShedPlan files scopes (ShedPlan_root plan) (ShedPlan_profile plan)
+      (ShedPlan_warn plan) (ShedPlan_rules plan) (ShedPlan_families plan);
+
+def shed_merge (left right : ShedRows) : ShedRows :=
+    MkShedRows (append QrFinding (ShedRows_findings left) (ShedRows_findings right))
+      (append String (ShedRows_issues left) (ShedRows_issues right));

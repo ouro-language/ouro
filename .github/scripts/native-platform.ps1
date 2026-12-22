@@ -3,7 +3,8 @@
 param(
     [Parameter(Mandatory)][string]$Compiler,
     [Parameter(Mandatory)][string]$Out,
-    [Parameter(Mandatory)][ValidateSet('http', 'sleep')][string]$Suite
+    [Parameter(Mandatory, ParameterSetName = 'Run')][ValidateSet('http', 'sleep')][string]$Suite,
+    [Parameter(Mandatory, ParameterSetName = 'Build')][string]$BuildHttpCase
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -219,9 +220,36 @@ function Invoke-SleepSuite {
     Invoke-Probe -Name 'usage' -Image $image -ExitCode 64 -Stderr $usage
 }
 
+$httpCases = @('declared', 'invalid_utf8', 'deferred', 'injection', 'roundtrip', 'status', 'timeout', 'failure')
+if ($PSCmdlet.ParameterSetName -eq 'Build') {
+    if ($BuildHttpCase -cnotin $httpCases) { throw 'Unknown HTTP build case' }
+    $image = Build-Probe $BuildHttpCase "tests/native_managed/http_$BuildHttpCase.ouro"
+    if ($observations.Count -ne 1) { throw 'Missing build observation' }
+    return [PSCustomObject]@{
+        name = $BuildHttpCase; build = $observations[0]; digest = (Get-FileHash -LiteralPath $image).Hash
+    }
+}
+
 function Invoke-HttpSuite {
-    foreach ($scenario in @('declared', 'invalid_utf8', 'deferred', 'injection', 'roundtrip', 'status', 'timeout', 'failure')) {
-        $image = Build-Probe $scenario "tests/native_managed/http_$scenario.ouro"
+    # Give each compiler invocation a fresh output directory. Wait for all
+    # compilers before observing request timeouts and keep the original order.
+    $observer = $PSCommandPath
+    $builds = @($httpCases | ForEach-Object -ThrottleLimit 4 -Parallel {
+        $ErrorActionPreference = 'Stop'
+        $script = $using:observer
+        & $script -Compiler $using:compilerPath -Out "$using:outputDir/$_" -BuildHttpCase $_
+    })
+    if ($builds.Count -ne $httpCases.Count) { throw 'Incomplete HTTP builds' }
+    foreach ($scenario in $httpCases) {
+        $matchesForCase = @($builds | Where-Object { $_.name -ceq $scenario })
+        if ($matchesForCase.Count -ne 1) { throw "Missing or duplicate build for $scenario" }
+        $result = $matchesForCase[0]
+        $image = (Get-Item -LiteralPath "$outputDir/$scenario/$scenario.exe").FullName
+        if ($result.build.case -cne "build-$scenario" -or $result.build.image_sha256 -cne $initialCompiler -or
+            (Get-FileHash -LiteralPath $image).Hash -cne $result.digest) {
+            throw "Mismatched HTTP build for $scenario"
+        }
+        $observations.Add($result.build)
         if ($scenario -in @('declared', 'invalid_utf8')) {
             $code = if ($scenario -eq 'declared') { 42 } else { 73 }
             Invoke-Probe -Name $scenario -Image $image -ExitCode $code
@@ -264,5 +292,6 @@ if ($Suite -eq 'sleep') { Invoke-SleepSuite } else { Invoke-HttpSuite }
 if ((Get-FileHash -LiteralPath $compilerPath -Algorithm SHA256).Hash -cne $initialCompiler) {
     throw 'Compiler changed during the platform probes'
 }
+if ($Suite -eq 'http' -and $observations.Count -ne 17) { throw 'Incomplete HTTP observations' }
 $observations | ConvertTo-Json -Depth 6 -AsArray | Set-Content -LiteralPath "$outputDir/observations.json" -Encoding utf8NoBOM
 Write-Host "NATIVE_PLATFORM_SUITE $Suite rows=$($observations.Count)"

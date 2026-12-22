@@ -1,0 +1,143 @@
+-- @entry main
+-- Argument laws for the archive verifier and optional offline CLI fixtures.
+-- Write only fixed names in an exclusively created directory. The caller
+-- keeps its parent immutable. No path is discovered by parsing any archive.
+import "native_release_fixture_path.ouro",
+  "../tools/native_release_archive_cli.ouro", "../tools/native_release_model.ouro",
+  "../tools/native_release_archive_zip.ouro", "native_release_package_fixtures.ouro",
+  "analyze/precision/assertions.ouro", "../std/fs.ouro", "../std/fs_create.ouro",
+  "../std/fs_bounded.ouro", "../std/pathx.ouro", "../std/io.ouro",
+  "../std/stringx.ouro", "../std/listx.ouro";
+
+private def package_cli_digest : String := "bdb16abc6f3717a3514705cbaae220e9c2940ea11b7c341b35005b1634bad16a";
+
+private def package_cli_laws : List (Pair String Bool) :=
+    let archive (verb file : String) : List String :=
+      [verb,"--root","tree","--manifest","names","--prefix","control","--archive",file] in
+    let pair (platform compiler tar zip : String) : List String :=
+      ["verify-pair","--root","tree","--manifest","names","--platform",platform,
+       "--compiler",compiler,"--tar-zst",tar,"--zip",zip] in
+    let report (path digest : String) : List String := ["verify-report","--root",path,"--sha256",digest] in
+    let marker (args : List String) := match native_release_archive_parse args with
+      | Nothing => ""
+      | Just parsed => native_release_archive_success parsed
+      end in
+    let rejects (cases : List (List String)) :=
+      all (List String) (fun (item : List String) => str_null (marker item)) cases in
+    let host := pair "windows" "C:\\bin\\ouro1.exe" "sample.tar.zst" "sample.zip" in
+    let valid := report "pkg" package_cli_digest in
+    [ MkPair String Bool "package-cli/zip" (str_eq (marker (archive "verify-zip" "a.zip")) "NATIVE_RELEASE_ZIP_OK")
+    , MkPair String Bool "package-cli/tar" (str_eq (marker (archive "verify-tar" "a.tar")) "NATIVE_RELEASE_TAR_OK")
+    , MkPair String Bool "package-cli/gzip"
+        (str_eq (marker (archive "verify-tar-gz" "a.tar.gz")) "NATIVE_RELEASE_TAR_GZ_OK")
+    , MkPair String Bool "package-cli/raw"
+        (str_eq (marker (archive "verify-tar-zst-raw" "a.tar.zst")) "NATIVE_RELEASE_TAR_ZST_RAW_OK")
+    , MkPair String Bool "package-cli/pair" (str_eq (marker host) "NATIVE_RELEASE_PAIR_OK")
+    , MkPair String Bool "package-cli/report" (str_eq (marker valid) "NATIVE_RELEASE_REPORT_OK")
+    , MkPair String Bool "package-cli/arity"
+        (rejects [[],take String 12 host,append String host ["x"],take String 4 valid,append String valid ["--root"]])
+    , MkPair String Bool "package-cli/unsupported"
+        (rejects [archive "verify-tar-zst" "a", archive "untar" "a", pair "windows_aarch64" "bin" "a" "b"])
+    , MkPair String Bool "package-cli/paths"
+        (rejects [pair "linux" "../ouro" "a" "b",pair "linux" "bin" "C:a" "b",
+          pair "darwin" "bin" "a" "--root", archive "verify-tar" "dir\\..\\x", report "NUL" package_cli_digest])
+    , MkPair String Bool "package-cli/checksum"
+        (rejects [report "p" "",report "p" (str_tail package_cli_digest),report "p" (str_upper package_cli_digest)])
+    ];
+
+-- Reference uncompressed control.tar bytes from the same Python source pair
+-- as package_fixture_control_tgz. The counts and checksums are constants.
+private def package_cli_tar : String :=
+    let nulls := package_fixture_zeros in
+    let zero := nulls 1 in
+    let fields (size checksum : String) :=
+      str_join zero ["0000644","0000000","0000000",size,"00000000000",checksum," 0"] in
+    let names := foldl String String str_concat ""
+      [nulls 100,"ustar",zero,"00root",nulls 28,"root",nulls 211] in
+    foldl String String str_concat ""
+      [ "control/tracked.txt", nulls 81, fields "00000000010" "013402", names, "tracked\n", nulls (add 256 248)
+      , "control/untracked.txt", nulls 79, fields "00000000012" "013747", names, "untracked\n"
+      , nulls (add (mul 33 256) 246) ];
+
+private def package_cli_report : String :=
+    str_concat "{\n  \"archive_bytes\": 15,\n  \"artifacts\": [\n    \"release-package-report.json\",\n"
+      "    \"toolchain.zip\"\n  ],\n  \"pass\": true\n}\n";
+
+private def package_cli_sums : String :=
+    str_concat "7aa81c8810373fc4624cb9bfa9c3bf30940cb61b25f1fa8958dc2fe252baa0d4  release-package-report.json\n"
+      "4d16e9d434a8aa60e6c51b3d6b25b24bd6ae082e8b366f1754d4879a0616a0bb  toolchain.zip\n";
+
+private def package_cli_error (reason : String) : IO Unit :=
+    do eprintln (str_concat "package fixture: " reason); exit 1
+
+private def package_cli_create (path : String) : IO Unit :=
+    match! fs_create_dir_exclusive_checked path with
+    | Left cause => package_cli_error (fs_create_dir_error_message cause)
+    | Right _ => io_unit
+    end;
+
+private def package_cli_write (root name content : String) : IO Unit :=
+    let path := fs_child root name in
+    match! fs_write_checked path content with
+    | Left err => package_cli_error (fs_error_message err)
+    | Right _ => match! fs_read_bounded_checked (str_len content) path with
+      | Left cause => package_cli_error (fs_bounded_read_error_message cause)
+      | Right bytes => if str_eq bytes content then io_unit else package_cli_error (str_concat "readback: " name)
+      end
+    end;
+
+private def package_cli_new_directory (path : String) : IO Unit :=
+    let absolute := path_has_drive path in
+    let parts := path_split (if absolute then str_drop path 3 else path) in
+    (fix walk (pending : List String) (parent : String) : IO Unit := match pending with
+      | Nil => package_cli_error "missing destination"
+      | Cons part tail => match tail with
+        | Nil => package_cli_create path
+        | Cons _ _ =>
+          let next := if str_null parent then part else fs_child parent part in
+          match! fs_kind_checked next with
+          | Left cause => package_cli_error (fs_error_message cause)
+          | Right kind => if let FsDirectory := kind then walk tail next
+              else package_cli_error "unsafe parent directory"
+          end
+        end
+      end) parts (if absolute then str_take path 2 else "");
+
+private def package_cli_fixture (root : String) : IO Unit :=
+    let write := package_cli_write root in
+    let tar := package_cli_tar in
+    let header := str_of_codes [40,181,47,253,224,0,40,0,0,0,0,0,0,1,64,1] in
+    let compiler (magic : String) :=
+      str_concat magic (package_fixture_zeros (sub (pow_nat 2 15) (str_len magic))) in
+    do package_cli_new_directory root;
+       package_cli_create (fs_child root "tree");
+       package_cli_create (fs_child root "report");
+       package_cli_create (fs_child root "report/directory");
+       write "source.txt" "0644  tracked.txt\n0644  untracked.txt\n";
+       write "host.txt" "0644  README.md\n";
+       write "tree/tracked.txt" "tracked\n";
+       write "tree/untracked.txt" "untracked\n";
+       write "tree/README.md" "readme\n";
+       write "control.zip" package_fixture_control_zip;
+       write "control.tar" tar;
+       write "control.tar.gz" package_fixture_control_tgz;
+       write "control.tar.zst" (str_concat header tar);
+       write "ouro1-linux" (compiler (str_of_codes [127,69,76,70]));
+       write "ouro1-windows" (compiler "MZ");
+       write "linux.tar.zst" package_fixture_linux_tar;
+       write "linux.zip" package_fixture_linux_zip;
+       write "windows.tar.zst" package_fixture_windows_tar;
+       write "windows.zip" package_fixture_windows_zip;
+       write "report/release-package-report.json" package_cli_report;
+       write "report/SHA256SUMS" package_cli_sums;
+       write "report/toolchain.zip" "updated archive";
+       println "NATIVE_RELEASE_PACKAGE_FIXTURE_OK"
+
+def main : IO Unit :=
+    do let! raw := argv;
+       let args := tail String raw in
+       let out := path_from_host (nth String "" 1 args) in
+       if nullb String args then precision_run "native-release-package-cli" package_cli_laws
+       else if andb (andb (eq_nat (length String args) 2) (str_eq (head String "" args) "--fixture"))
+           (native_release_fixture_destination out) then package_cli_fixture out
+       else do eprintln "usage: native-release-package-cli-tests [--fixture NEW_DIR]"; exit 2

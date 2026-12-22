@@ -925,6 +925,21 @@ in the configuration guide. It does not emit shell commands. Reporting a
 C compiler or cache setting neither runs a compiler nor changes how the
 native backend emits programs.
 
+Use `coil shed` from the repository root for semantic lint and report
+generation. The launcher resolves `ouro-shed.exe` and its analyzers beside
+the running image. For example, to list the inputs and scan one file, run
+
+```powershell
+coil shed --validate-rules
+coil shed --print-files --scope std/args.ouro
+coil shed --scope std/args.ouro --report _build/shed.json --sarif _build/shed.sarif
+```
+
+The report and SARIF paths must differ. The coordinator partitions the
+selected files according to `OURO_CLIPPY_JOBS` (one to four) and scheduler
+limits. It runs each partition in turn, checks the worker's file inventory,
+findings and exit status, then writes both reports in stable order.
+
 The sample and compiler suites use the repository root as the working
 directory and require a fresh `cases` subdirectory under the chosen output.
 For samples, the runner first compares the default listing and both
@@ -961,8 +976,13 @@ client streams. Only the sample and compiler suites accept `--shard`.
 | `fix-native` | Checked edits, rejection cases, repeated edits and quality checks |
 | `pkg-native`, `lsp-native` | Offline packages and editor protocol sessions |
 | `user-native`, `imports-native` | User tests and positive and negative import examples |
+| `repo-controls-native` | Seven repository fixture checks and seven manifest runner checks |
+| `ergonomics-native` | 482 Anvil language and record cases in 35 batches |
 | `check-manifest-native` | 59 negative Anvil checker examples, with diagnostic codes and metadata |
 | `platform-native` | Windows rename and invalid path conversion |
+| `shed-laws-native` | Semantic report coverage, diagnostics and SARIF interchange |
+| `package-cli-native` | Archive CLI argument parsing and output markers |
+| `package-laws-native` | Release archive contents, platform wrappers and report digests |
 | `lint-native`, `syntax-native` | Lint diagnostics, semantic sessions, syntax, file selection and edits |
 | `hygiene-sources-native`, `generated-native` | Compiler wiring, then generated file hashes, shape and versions |
 | `quality-laws-native`, `strict-native` | Input, diagnostic and semantic laws, then the release firewall |
@@ -1006,7 +1026,7 @@ starting with 1970-01-01 and `false` on other days. Supply
 `--date YYYY-MM-DD` after the switch to check a specific date. An invalid
 date exits with status 1. This query does not publish a release.
 
-For an unsigned tool directory, place only the compiler and twenty-six catalog executables
+For an unsigned tool directory, place only the compiler and twenty-seven catalog executables
 in `BIN`. Keep source, tool and parent directories immutable during checks.
 Write the checksum file outside `BIN`. Use a byte-preserving shell such as
 PowerShell 7.4 or newer for redirection.
@@ -1047,6 +1067,24 @@ per member, 512 MiB total uncompressed and 512 MiB for the archive. Keep
 the directory, manifest, archive and their ancestors immutable for the
 duration of the check. The manifest determines which local files belong
 in the archive.
+
+The same manifest can check a TAR or a gzip-compressed TAR. For Zstandard,
+`verify-tar-zst-raw` accepts the release packer's raw-block fallback. It
+rejects compressed blocks. A pair check compares both release archives to
+one trusted source tree and compiler. Its source manifest excludes the
+compiler and the platform wrappers. The checker adds these in packaging
+order and uses the tool's compiled version for the package prefix.
+
+```powershell
+coil toolchain archive verify-tar-gz --root TREE --manifest MEMBERS --prefix NAME --archive FILE.tar.gz
+coil toolchain archive verify-pair --root TREE --manifest SOURCES --platform windows --compiler COMPILER --tar-zst BUNDLE.tar.zst --zip BUNDLE.zip
+coil toolchain archive verify-report --root DIR --sha256 DIGEST
+```
+
+For `verify-report`, supply a trusted SHA-256 digest of `SHA256SUMS`
+independently of the directory being checked. The verifier checks the file
+inventory, report and digests. These commands do not execute the compiler,
+extract the archives or establish the provenance of the trusted inputs.
 
 ### Hosted package and test wrappers
 

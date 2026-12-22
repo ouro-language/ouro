@@ -1,40 +1,83 @@
--- Read-only ZIP comparator. The caller supplies immutable trusted inputs:
+-- Read-only archive comparator. The caller supplies immutable trusted inputs:
 -- a directory, an ordered member list and the release prefix. No file name
--- from the ZIP is used for I/O. Ancestor checks are not a lock against races.
+-- from an archive is used for I/O. Ancestor checks are not a lock against races.
 import "native_release_archive_zip.ouro", "native_release_model.ouro", "native_release_io.ouro",
-  "../std/args.ouro", "../std/fs.ouro", "../std/fs_bounded.ouro",
+  "native_release_package_tar.ouro", "native_release_package_cli.ouro", "native_release_policy.ouro",
+  "../std/args.ouro", "../std/fs.ouro",
   "../std/pathx.ouro", "../std/stringx.ouro", "../std/listx.ouro";
 
 inductive NativeReleaseArchiveCommand : Type :=
-  | NativeReleaseArchiveVerifyZip : String -> String -> String -> String -> NativeReleaseArchiveCommand;
+  | NativeReleaseArchiveVerifyZip : String -> String -> String -> String -> NativeReleaseArchiveCommand
+  | NativeReleaseArchiveVerifyTar : NativeReleaseTarFormat -> String -> String -> String -> String ->
+      NativeReleaseArchiveCommand
+  | NativeReleaseArchiveVerifyPair : String -> String -> String -> String -> String -> String ->
+      NativeReleaseArchiveCommand
+  | NativeReleaseArchiveVerifyReport : String -> String -> NativeReleaseArchiveCommand;
 
 def native_release_archive_usage : String :=
-    "usage: ouro-release-archive verify-zip --root DIR --manifest FILE --prefix NAME --archive FILE";
+    str_join "\n"
+      [ "usage: ouro-release-archive verify-zip --root DIR --manifest FILE --prefix NAME --archive FILE"
+      , str_concat "       ouro-release-archive verify-tar|verify-tar-gz|verify-tar-zst-raw"
+          " --root DIR --manifest FILE --prefix NAME --archive FILE"
+      , str_concat "       ouro-release-archive verify-pair --root DIR --manifest FILE"
+          " --platform PLATFORM --compiler FILE --tar-zst FILE --zip FILE"
+      , "       ouro-release-archive verify-report --root DIR --sha256 DIGEST" ];
 
-private def archive_drive (path : String) : Bool :=
-    if andb (path_has_drive path) (str_eq (str_slice path 2 1) "/") then
-      let code := prim_string_byte_at path 0 in
-      orb (andb (leb_nat 65 code) (leb_nat code 90)) (andb (leb_nat 97 code) (leb_nat code 122))
-    else False;
+def native_release_archive_success (command : NativeReleaseArchiveCommand) : String := match command with
+    | NativeReleaseArchiveVerifyZip _ _ _ _ => "NATIVE_RELEASE_ZIP_OK"
+    | NativeReleaseArchiveVerifyTar format _ _ _ _ => match format with
+      | ReleaseTarPlain => "NATIVE_RELEASE_TAR_OK"
+      | ReleaseTarGzip => "NATIVE_RELEASE_TAR_GZ_OK"
+      | ReleaseTarZstdRaw => "NATIVE_RELEASE_TAR_ZST_RAW_OK"
+      end
+    | NativeReleaseArchiveVerifyPair _ _ _ _ _ _ => "NATIVE_RELEASE_PAIR_OK"
+    | NativeReleaseArchiveVerifyReport _ _ => "NATIVE_RELEASE_REPORT_OK"
+    end;
 
 private def archive_arg (path : String) : Bool :=
     if orb (is_dashed path) (ltb_nat archive_zip_name_cap (str_len path)) then False
-    else native_release_path_valid (if archive_drive path then str_drop path 3 else path);
+    else native_release_path_valid (if native_release_archive_drive path then str_drop path 3 else path);
 
 def native_release_archive_parse (words : List String) : Maybe NativeReleaseArchiveCommand :=
     let word (index : Nat) := nth String "" index words in
+    let verb := word 0 in
     let root := path_from_host (word 2) in
-    let manifest := path_from_host (word 4) in
-    let prefix := word 6 in
-    let archive := path_from_host (word 8) in
-    if all Bool (fun (ok : Bool) => ok)
-        [ eq_nat (length String words) 9, str_eq (word 0) "verify-zip"
-        , str_eq (word 1) "--root", str_eq (word 3) "--manifest"
-        , str_eq (word 5) "--prefix", str_eq (word 7) "--archive"
-        , orb (str_eq root ".") (archive_arg root), archive_arg manifest, archive_arg archive
-        , archive_arg prefix, notb (str_contains prefix "/") ] then
-      Just NativeReleaseArchiveCommand (NativeReleaseArchiveVerifyZip root manifest prefix archive)
-    else Nothing NativeReleaseArchiveCommand;
+    let count := length String words in
+    let invalid := Nothing NativeReleaseArchiveCommand in
+    let accept := Just NativeReleaseArchiveCommand in
+    if andb (str_eq (word 1) "--root") (orb (str_eq root ".") (archive_arg root)) then
+      if str_eq verb "verify-report" then
+        let digest := word 4 in
+        if andb (andb (eq_nat count 5) (str_eq (word 3) "--sha256")) (native_release_digest_valid digest)
+          then accept (NativeReleaseArchiveVerifyReport root digest) else invalid
+      else
+        let manifest := path_from_host (word 4) in
+        if andb (str_eq (word 3) "--manifest") (archive_arg manifest) then
+          let label := word 6 in
+          let file := path_from_host (word 8) in
+          if str_eq verb "verify-pair" then
+            let tar := path_from_host (word 10) in
+            let zip := path_from_host (word 12) in
+            if all Bool (fun (ok : Bool) => ok)
+                [ eq_nat count 13, str_eq (word 5) "--platform", str_eq (word 7) "--compiler"
+                , str_eq (word 9) "--tar-zst", str_eq (word 11) "--zip"
+                , elem String str_eq label native_release_host_platforms
+                , archive_arg file, archive_arg tar, archive_arg zip ] then
+              accept (NativeReleaseArchiveVerifyPair root manifest label file tar zip)
+            else invalid
+          else if all Bool (fun (ok : Bool) => ok)
+              [ eq_nat count 9, str_eq (word 5) "--prefix", str_eq (word 7) "--archive"
+              , archive_arg file, archive_arg label, notb (str_contains label "/") ] then
+            let tar (format : NativeReleaseTarFormat) :=
+              accept (NativeReleaseArchiveVerifyTar format root manifest label file) in
+            if str_eq verb "verify-zip" then accept (NativeReleaseArchiveVerifyZip root manifest label file)
+            else if str_eq verb "verify-tar" then tar ReleaseTarPlain
+            else if str_eq verb "verify-tar-gz" then tar ReleaseTarGzip
+            else if str_eq verb "verify-tar-zst-raw" then tar ReleaseTarZstdRaw
+            else invalid
+          else invalid
+        else invalid
+    else invalid;
 
 private def archive_manifest_cap : Nat := pow_nat 2 20;
 
@@ -64,40 +107,6 @@ def native_release_archive_manifest (text : String) : Maybe (List NativeReleaseA
       if str_ends body "\n" then invalid else parse (str_lines body)
     else invalid;
 
--- For an absolute path, begin immediately below the trusted drive root.
--- For a relative path, begin at the immutable current working directory.
--- Classify the last component without following it too. The bounded reader
--- independently checks the opened handle using OPEN_REPARSE_POINT.
-private def archive_parents (path : String) : IO (Either String Unit) :=
-    let absolute := archive_drive path in
-    let parts := path_split (if absolute then str_drop path 3 else path) in
-    (fix walk (rest : List String) (base : String) : IO (Either String Unit) := match rest with
-      | Nil => release_fail Unit "missing file name"
-      | Cons part tail => match tail with
-        | Nil => match! fs_kind_checked path with
-          | Left error => release_fail Unit (fs_error_message error)
-          | Right kind => if let FsRegularFile := kind then release_ok Unit MkUnit
-              else release_fail Unit (str_concat "missing or unsafe file: " path)
-          end
-        | Cons _ _ =>
-          let parent := if str_null base then part else fs_child base part in
-          match! fs_kind_checked parent with
-          | Left error => release_fail Unit (fs_error_message error)
-          | Right kind => if let FsDirectory := kind then walk tail parent
-              else release_fail Unit (str_concat "missing or unsafe parent: " parent)
-          end
-        end
-      end) parts (if absolute then str_take path 2 else "");
-
-private def archive_read (path : String) (limit : Nat) : IO (Either String String) :=
-    match! archive_parents path with
-    | Left error => release_fail String error
-    | Right _ => match! fs_read_bounded_checked limit path with
-      | Left cause => release_fail String (str_cat3 path ": " (fs_bounded_read_error_message cause))
-      | Right bytes => release_ok String bytes
-      end
-    end;
-
 private def archive_load (root : String) : List NativeReleaseArchiveMember -> Nat ->
     List NativeReleaseArchiveMember -> IO (Either String (List NativeReleaseArchiveMember)) :=
   fix read (pending : List NativeReleaseArchiveMember) (budget : Nat) (rev : List NativeReleaseArchiveMember)
@@ -106,25 +115,38 @@ private def archive_load (root : String) : List NativeReleaseArchiveMember -> Na
     | Cons item rest =>
       let (NativeReleaseArchiveMemberOf name mode _) := item in
       let path := if str_eq root "." then name else fs_child root name in
-      match! archive_read path (minNat budget archive_zip_file_cap) with
+      match! native_release_archive_read path (minNat budget archive_zip_file_cap) with
       | Left error => release_fail (List NativeReleaseArchiveMember) error
       | Right bytes => read rest (sub budget (str_len bytes))
           (Cons NativeReleaseArchiveMember (NativeReleaseArchiveMemberOf name mode bytes) rev)
       end
     end;
 
-def native_release_archive_run (cmd : NativeReleaseArchiveCommand) : IO (Either String Unit) :=
-    let (NativeReleaseArchiveVerifyZip root manifest prefix archive) := cmd in
-    match! archive_read manifest archive_manifest_cap with
+private def archive_compare (root manifest kind : String)
+    (verify : List NativeReleaseArchiveMember -> IO (Either String Unit)) : IO (Either String Unit) :=
+    match! native_release_archive_read manifest archive_manifest_cap with
     | Left error => release_fail Unit error
     | Right text => match native_release_archive_manifest text with
-      | Nothing => release_fail Unit "invalid ZIP manifest"
+      | Nothing => release_fail Unit (str_cat3 "invalid " kind " manifest")
       | Just files => match! archive_load root files archive_zip_size_cap (Nil NativeReleaseArchiveMember) with
         | Left error => release_fail Unit error
-        | Right expected => match! archive_read archive archive_zip_size_cap with
-          | Left error => release_fail Unit error
-          | Right image => io_pure (Either String Unit) (native_release_archive_zip_checked prefix expected image)
-          end
+        | Right expected => verify expected
         end
       end
+    end;
+
+def native_release_archive_run (cmd : NativeReleaseArchiveCommand) : IO (Either String Unit) :=
+    match cmd with
+    | NativeReleaseArchiveVerifyZip root manifest prefix archive =>
+      archive_compare root manifest "ZIP" (fun (expected : List NativeReleaseArchiveMember) =>
+        match! native_release_archive_read archive archive_zip_size_cap with
+        | Left error => release_fail Unit error
+        | Right image => io_pure (Either String Unit) (native_release_archive_zip_checked prefix expected image)
+        end)
+    | NativeReleaseArchiveVerifyTar format root manifest prefix archive =>
+      archive_compare root manifest "TAR" (native_release_package_verify_tar format prefix archive)
+    | NativeReleaseArchiveVerifyPair root manifest host compiler tar zip =>
+      archive_compare root manifest "toolchain" (native_release_package_verify_pair host compiler tar zip)
+    | NativeReleaseArchiveVerifyReport root digest =>
+      native_release_package_verify_report root digest
     end;

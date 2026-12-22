@@ -634,7 +634,7 @@ source collector. Each matrix job runs `coil toolchain tools` with an
 empty PATH and a fresh destination. The workflow retains snapshots and
 streams, checks refusal of unknown tools and occupied output directories,
 and exercises accepted and rejected formatting. The full run assembles
-the compiler and twenty-six tools in a clean directory, compares the native
+the compiler and twenty-seven tools in a clean directory, compares the native
 manifest with independently computed SHA-256 digests and rejects a mutated
 manifest. The native clients run beside the verified tools. They exercise
 the public CLI, formatter, package manager, 23 framed LSP sessions,
@@ -662,7 +662,10 @@ root. The [fix suite](../tests/native_fix_suite.ouro) checks the
 47 generated examples, compiler refusals and repeated edits. The workflow
 binds all the executable hashes before the Windows matrix starts. Separate
 jobs exercise clients, quality checks, repository checks, user tests,
-imports, formatting, lint, syntax, samples and the strict release firewall.
+imports, language ergonomics, formatting, lint, syntax, samples and the
+strict release firewall. The acceptance job requires successful assembly
+through the selected producer. For a full or development run, the final
+job fails if assembly or acceptance failed or was skipped.
 The sample job runs both shards concurrently with separate output paths.
 The [shard verifier](../tools/ci_gate/native_shard_summary.ouro) checks the
 61 sample results against their full inventory. The job also requires
@@ -683,6 +686,29 @@ Both suites write the seed 1 inputs, the hosted and native manifests and the
 per-batch reports. They select up to 29 cases per batch, check the selected
 IDs, logs and exit codes, then recheck the inputs and executable hashes.
 Each batch has one CPU slot, 3072 MiB and 300 seconds.
+
+The [repository controls](../tests/native_repo_controls.ouro) exercise
+seven small checkouts and seven test manifest cases using the native
+repository gate and test runner directly. They check report contents,
+diagnostics, refusal of invalid selections and the four executable images.
+
+The [ergonomics suite](../tests/native_ergonomics.ouro) checks 482 language
+and record examples in 35 batches. It reads the checked-in cases, constructs
+the remaining forms and assigns eight units of the 29-unit batch budget to
+each case that imports standard IO. The native runner requires all case
+IDs in order and the matching final count.
+
+The [Shed tests](../tests/native_shed_tests.ouro) cover report coverage,
+diagnostics and SARIF. The Windows job also runs the public command on the
+same files with one and two partitions, compares both reports byte for byte
+and rejects aliased output paths. The
+[package tests](../tests/native_release_package_tests.ouro) check release
+layouts for both platforms, compressed inputs, compiler wrappers, report
+checksums and changed contents. The
+[archive CLI tests](../tests/native_release_package_cli_tests.ouro)
+check ten command forms and produce matching archives for source, Windows
+and Linux inputs. The Windows job tests those archives through the public
+commands and rejects mismatched platforms, formats and report contents.
 
 The [quality laws](../tests/native_quality_suite.ouro)
 run the five checked input, diagnostic and semantic programs.
@@ -708,7 +734,10 @@ remain separate checks.
 The separate probes compile and run the tool policy suites with N3. The
 [external observer](../.github/scripts/native-platform.ps1) measures
 blocking sleep, action reuse and conversion limits, and exercises WinHTTP
-against a local IPv4 listener. It records binary streams, image hashes,
+against a local IPv4 listener. Up to four compiler processes build the
+eight HTTP probes in separate directories. The observer waits for all
+builds, rechecks the images and runs the HTTP cases in their declared
+order. It records binary streams, image hashes,
 request bodies and marker times. All HTTP traffic stays on `127.0.0.1`.
 Clearing PATH cannot establish host isolation. These runs cover individual
 contracts and leave the full PR and release checks in force.

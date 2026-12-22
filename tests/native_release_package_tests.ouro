@@ -1,0 +1,163 @@
+-- @entry main
+-- CPU-only verification of the release self-test packages and corruptions.
+import "../tools/native_release_package_report.ouro", "../std/crypto.ouro",
+  "native_release_package_fixtures.ouro", "analyze/precision/assertions.ouro",
+  "../tools/native_release_package.ouro", "../tools/native_release_package_tar.ouro",
+  "../tools/native_release_archive_zip.ouro", "../std/listx.ouro", "../std/stringx.ouro";
+
+private def package_test_ok (result : Either String Unit) : Bool :=
+    match result with | Left _ => False | Right _ => True end;
+
+private def package_test_file (name bytes : String) : NativeReleaseArchiveMember :=
+    NativeReleaseArchiveMemberOf name (add 256 164) bytes;
+
+private def package_test_flip (image : String) (index : Nat) : String :=
+    let byte := mod_nat (S (prim_string_byte_at image index)) 256 in
+    str_cat3 (str_take image index) (str_of_codes [byte]) (str_drop image (S index));
+
+private def package_test_sources : List (Pair String Bool) :=
+    let tracked := package_test_file "tracked.txt" "tracked\n" in
+    let untracked := package_test_file "untracked.txt" "untracked\n" in
+    let files : List NativeReleaseArchiveMember := [tracked,untracked] in
+    let pax : List NativeReleaseArchiveMember :=
+      [ package_test_file "lib/雪-🌞.txt" "mono\n"
+      , package_test_file (str_cat3 "scripts/" (str_repeat "long" 25) ".sh") "" ] in
+    let image := package_fixture_control_tgz in
+    let size := str_len image in
+    let tgz := native_release_package_tar_checked ReleaseTarGzip in
+    let control (blob : String) := package_test_ok (tgz "control" files blob) in
+    [ MkPair String Bool "release-package/source-tar-gz" (control image)
+    , MkPair String Bool "release-package/source-zip"
+        (package_test_ok (native_release_archive_zip_checked "control" files package_fixture_control_zip))
+    , MkPair String Bool "release-package/pax-unicode-long-name"
+        (package_test_ok (tgz "pax" pax package_fixture_pax_tgz))
+    , MkPair String Bool "release-package/source-names-and-order"
+        (all (List NativeReleaseArchiveMember) (fun (bad : List NativeReleaseArchiveMember) =>
+          notb (package_test_ok (tgz "control" bad image)))
+          [[],[tracked],[untracked,tracked],[tracked,tracked],[tracked,untracked,tracked],
+            [tracked,package_test_file "untracked.txt" "stale\n"]])
+    , MkPair String Bool "release-package/gzip-headers-payload-crc-size"
+        (all Nat (fun (at : Nat) => notb (control (package_test_flip image at)))
+          [0,2,3,4,8,9,10,sub size 8,sub size 4])
+    , MkPair String Bool "release-package/gzip-extent"
+        (all String (fun (bad : String) => notb (control bad))
+          ["", str_take image 18, str_take image (sub size 1),
+           str_snoc image 0, str_concat image image])
+    ];
+
+private def package_test_boundary : List (Pair String Bool) :=
+    let count := pow_nat 2 17 in
+    let files : List NativeReleaseArchiveMember := [package_test_file "boundary.bin" (package_fixture_zeros count)] in
+    let image := package_fixture_boundary in
+    let check (bytes : String) := package_test_ok
+      (native_release_package_tar_checked ReleaseTarZstdRaw "bound" files bytes) in
+    let last := add count 16 in
+    [ MkPair String Bool "release-package/zstd-raw-two-blocks" (check image)
+    , MkPair String Bool "release-package/zstd-header-size-flags"
+        (all Nat (fun (at : Nat) => notb (check (package_test_flip image at)))
+          [0,4,5,9,13,14,15,sub last 1,last,S last,add last 3])
+    , MkPair String Bool "release-package/zstd-no-trailing-or-compressed"
+        (all String (fun (bad : String) => notb (check bad))
+          ["",str_take image 13,str_take image last,str_snoc image 0,
+            str_cat3 (str_take image 13) (str_of_codes [4]) (str_drop image 14)])
+    ];
+
+private def package_test_host (magic : List Nat) : String :=
+    let size := pow_nat 2 15 in
+    str_concat (str_of_codes magic) (package_fixture_zeros (sub size (length Nat magic)));
+
+private def package_test_hosts : List (Pair String Bool) :=
+    let sources : List NativeReleaseArchiveMember := [package_test_file "README.md" "readme\n"] in
+    let elf := package_test_host [127,69,76,70] in
+    let pe := package_test_host [77,90] in
+    let linux := package_fixture_linux_tar in
+    let windows := package_fixture_windows_tar in
+    let linux_zip := package_fixture_linux_zip in
+    let windows_zip := package_fixture_windows_zip in
+    let pair (host image tar zip : String) :=
+      package_test_ok (native_release_package_pair_checked host image sources tar zip) in
+    let invalid (host image : String) (inputs : List NativeReleaseArchiveMember) :=
+      match native_release_package_toolchain host image inputs with | Left _ => True | Right _ => False end in
+    [ MkPair String Bool "release-package/linux-pair" (pair "linux" elf linux linux_zip)
+    , MkPair String Bool "release-package/windows-pair" (pair "windows" pe windows windows_zip)
+    , MkPair String Bool "release-package/zip-and-tar-must-agree"
+        (notb (pair "linux" elf linux windows_zip))
+    , MkPair String Bool "release-package/wrong-host-content"
+        (notb (pair "windows" (package_test_flip pe 8) windows windows_zip))
+    , MkPair String Bool "release-package/unexpected-host"
+        (all Bool (fun (ok : Bool) => ok)
+          [invalid "windows_aarch64" pe sources, invalid "" elf sources,
+           invalid "linux" "" sources, invalid "linux" (str_take elf 20) sources,
+           invalid "windows" elf sources, invalid "linux" pe sources])
+    , MkPair String Bool "release-package/excluded-reserved-traversal"
+        (all String (fun (name : String) => invalid "linux" elf [package_test_file name "clash\n"])
+          ["bin/ouro","bin/ouro.cmd","bin/ouro1","bin/ouro1.exe","BIN/OURO1.EXE","bin",
+           "bin/ouro/sub","../../escape","d:/absolute","raw\\name","_build/private","a.tmp"])
+    , MkPair String Bool "release-package/wrapper-byte-drift"
+        (andb (notb (pair "linux" elf (str_replace linux "set -eu" "set -ex") linux_zip))
+          (notb (pair "windows" pe (str_replace windows "ERRORLEVEL" "ERRORLEVE1") windows_zip)))
+    ];
+
+private def package_test_tar : List (Pair String Bool) :=
+    let elf := package_test_host [127,69,76,70] in
+    let inputs : List NativeReleaseArchiveMember := [package_test_file "README.md" "readme\n"] in
+    let files := match native_release_package_toolchain "linux" elf inputs with
+      | Left _ => Nil NativeReleaseArchiveMember
+      | Right inventory => inventory
+      end in
+    let check (prefix body : String) :=
+      package_test_ok (native_release_package_tar_checked ReleaseTarPlain prefix files body) in
+    let image := str_drop package_fixture_linux_tar 16 in
+    let valid := check "ouro-0.1.0-linux" in
+    let final_byte := sub (str_len image) 1 in
+    let start := mul 2 256 in
+    [ MkPair String Bool "release-package/tar-exact" (valid image)
+    , MkPair String Bool "release-package/tar-untrusted-prefix"
+        (all String (fun (name : String) => notb (check name image))
+          ["", "other", "../outside", "parent/child", "C:\\", "NUL"])
+    , MkPair String Bool "release-package/tar-header-payload-padding"
+        (all Nat (fun (at : Nat) => notb (valid (package_test_flip image at)))
+          [0,100,108,116,124,136,148,156,157,add 256 1,add 256 9,start,
+           add start 7,mul 6 256,final_byte])
+    , MkPair String Bool "release-package/tar-reject-extra-and-truncation"
+        (andb (notb (valid (str_take image final_byte)))
+          (notb (valid (str_snoc image 0))))
+    ];
+
+-- Both reports and checksums are from write_package_report, before and after
+-- updating the archive. Compute the archive hashes independently from bytes.
+private def package_test_reports : List (Pair String Bool) :=
+    let report (size : String) := str_cat4 "{\n  \"archive_bytes\": " size
+      ",\n  \"artifacts\": [\n    \"release-package-report.json\",\n"
+      "    \"toolchain.zip\"\n  ],\n  \"pass\": true\n}\n" in
+    let before := report "13" in
+    let after := report "15" in
+    let first := str_concat
+      "6c74f475c6610f3a7774cea2d3dbd7eecf1c3c57c45dbede124a9e7515e14c17  release-package-report.json\n"
+      "3d191299420f1e0a81f3fcf887c431c4a0149faf240f1481262a8aaff34e0f40  toolchain.zip\n" in
+    let next := str_concat
+      "7aa81c8810373fc4624cb9bfa9c3bf30940cb61b25f1fa8958dc2fe252baa0d4  release-package-report.json\n"
+      "4d16e9d434a8aa60e6c51b3d6b25b24bd6ae082e8b366f1754d4879a0616a0bb  toolchain.zip\n" in
+    let old := sha256 "first archive" in
+    let fresh := sha256 "updated archive" in
+    let pair := MkPair String String in
+    let valid (digest text sums : String) :=
+      package_test_ok (native_release_package_report_checked [pair "toolchain.zip" digest] text sums) in
+    let reject (names : List String) := notb (package_test_ok (native_release_package_report_checked
+      (map String (Pair String String) (fun (name : String) => pair name fresh) names) after next)) in
+    [ MkPair String Bool "release-package/report-first" (valid old before first)
+    , MkPair String Bool "release-package/report-updated" (valid fresh after next)
+    , MkPair String Bool "release-package/stale-file" (notb (valid old after next))
+    , MkPair String Bool "release-package/stale-report" (notb (valid fresh before next))
+    , MkPair String Bool "release-package/report-fields"
+        (all String (fun (bad : String) => notb (valid fresh bad next))
+          ["{}",str_replace after "true" "false",str_replace after "toolchain.zip" "other",
+           str_concat "{\"pass\":true," (str_tail after)])
+    , MkPair String Bool "release-package/report-inventory"
+        (all (List String) reject [[],["SHA256SUMS"],["release-package-report.json"],["../toolchain.zip"],
+          ["toolchain.zip","TOOLCHAIN.zip"]])
+    ];
+
+def main : IO Unit := precision_run "native-release-package"
+    (flatten (Pair String Bool)
+      [package_test_sources,package_test_boundary,package_test_hosts,package_test_tar,package_test_reports]);

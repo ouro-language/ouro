@@ -1,0 +1,141 @@
+-- Load the compiler-owned equivalence and rejection cases. Names are used
+-- for directories. Only safe names and stdlib import spellings are accepted.
+import "native_check_manifest_support.ouro", "native_user_suite_inputs.ouro",
+  "../std/char.ouro", "../std/jsonx.ouro", "../tools/quality/order.ouro";
+
+def nergo_value (doc : Json) (name : String) : String := jsonx_get_string doc name ?? "";
+
+def nergo_present (doc : Json) (name : String) : Bool :=
+    match jsonx_get doc name with | Nothing => False | Just _ => True end;
+
+def nergo_strings (doc : Json) (keys : List String) : Bool :=
+    all String (fun (key : String) => notb (str_null (nergo_value doc key))) keys;
+
+def nergo_fields (doc : Json) (names : List String) : Bool :=
+    let fields : List String := jsonx_object_keys doc in
+    andb (eq_nat (length String fields) (length String (str_sort_uniq fields)))
+      (all String (fun (name : String) => elem String str_eq name names) fields);
+
+def nergo_array (doc : Json) (key : String) (valid : Json -> Bool) : Bool :=
+    match jsonx_get_array doc key with
+    | Nothing => False
+    | Just items => all Json valid items
+    end;
+
+def nergo_lint_group (doc : Json) (family : String) : Bool :=
+    let valid (item : Json) : Bool :=
+        elem String str_eq (jsonx_as_string item ?? "") ["OURO-LINT003", "OURO-LINT004"] in
+    let keys : List String := ["candidate", "canonical"] in
+    match jsonx_get doc family with
+    | Nothing => False
+    | Just group => andb (nergo_fields group keys)
+        (all String (fun (key : String) => nergo_array group key valid) keys)
+    end;
+
+def nergo_lint (doc : Json) : Bool :=
+    match jsonx_get doc "lint" with
+    | Nothing => True
+    | Just lint =>
+        let groups : List String := ["language", "semantic"] in
+        andb (nergo_fields lint groups) (all String (nergo_lint_group lint) groups)
+    end;
+
+def nergo_name (name : String) : Bool :=
+    andb (notb (str_null name)) (all Nat (fun (c : Nat) =>
+      orb (eq_nat c 45) (orb (is_lower c) (is_digit c))) (str_codes name));
+
+def nergo_import (value : Json) : Bool :=
+    let path : String := jsonx_as_string value ?? "" in
+    andb (andb (str_starts path "std/") (str_ends path ".ouro"))
+      (andb (notb (str_contains path ".."))
+        (all Nat (fun (c : Nat) => orb (is_alnum c) (elem Nat eq_nat c [45, 46, 47, 95]))
+          (str_codes path)));
+
+def nergo_positive (doc : Json) : Bool :=
+    let pointwise : Bool := orb (nergo_present doc "law_type") (nergo_present doc "law_args") in
+    let valid_inline : Bool := match jsonx_get doc "inline_equivalence" with
+        | Nothing => True
+        | Just field => match jsonx_as_bool field with
+          | Nothing => False
+          | Just selected => notb (andb pointwise selected)
+          end
+        end in
+    let setup : Bool := match jsonx_get doc "setup" with
+        | Nothing => True
+        | Just item => if let JStr _ := item then True else False
+        end in
+    all Bool (fun (ok : Bool) => ok)
+      [ nergo_fields doc ["name", "type", "sugar", "canonical", "setup", "imports_std", "inline_equivalence",
+          "law_type", "law_args", "lint"]
+      , nergo_strings doc ["type", "sugar", "canonical"]
+      , if pointwise then nergo_strings doc ["law_type", "law_args"] else True
+      , valid_inline
+      , setup
+      , nergo_lint doc
+      ];
+
+def nergo_case_ok (positive : Bool) (doc : Json) : Bool :=
+    let valid : Bool := if positive then nergo_positive doc else
+        andb (nergo_fields doc ["name", "source", "imports_std", "diagnostic"])
+          (andb (nergo_strings doc ["source"])
+            (orb (notb (nergo_present doc "diagnostic")) (nergo_strings doc ["diagnostic"]))) in
+    andb valid (andb (nergo_name (nergo_value doc "name"))
+      (orb (notb (nergo_present doc "imports_std")) (nergo_array doc "imports_std" nergo_import)));
+
+def nergo_parens (text : String) : String := str_cat3 "(" text ")";
+
+def nergo_equivalence (doc : Json) : String :=
+    let ty : String := nergo_value doc "type" in
+    let law_type : String := nergo_parens (jsonx_get_string doc "law_type" ?? ty) in
+    let apply_args (name : String) : String := match jsonx_get_string doc "law_args" with
+        | Nothing => name
+        | Just args => nergo_parens (str_cat3 name " " args)
+        end in
+    let sugar : String := nergo_value doc "sugar" in
+    let body : String := nergo_value doc "canonical" in
+    let inline_law : Bool := jsonx_get_bool doc "inline_equivalence" ?? False in
+    let candidate : String := if inline_law then nergo_parens sugar else apply_args "ergo_expansion_candidate" in
+    let reference : String := if inline_law then nergo_parens body else apply_args "ergo_expansion_reference" in
+    let setup : String := nergo_value doc "setup" in
+    let annotation : String := str_cat3 " : (" ty ") := " in
+    str_join ""
+      [ setup, if orb (str_null setup) (str_ends setup "\n") then "" else "\n"
+      , "def ergo_expansion_candidate", annotation, sugar, ";\n"
+      , "def ergo_expansion_reference", annotation, body, ";\n"
+      , "def ergo_expansion_law : ErgEq ", law_type, " ", candidate, " ", reference
+      , " := ErgRefl ", law_type, " ", reference, ";\n"
+      ];
+
+def nergo_render (prefix : String) (doc : Json) : String :=
+    let paths : List Json := jsonx_get_array doc "imports_std" ?? [] in
+    let source (value : Json) : String := nuser_import prefix (jsonx_as_string value ?? "") in
+    let body : String := match jsonx_get_string doc "source" with
+        | Nothing => nergo_equivalence doc
+        | Just text => str_concat text "\n"
+        end in
+    str_cat4 "-- ERGO_KEEP: комментарий 漢字\n" (str_join "" (map Json String source paths))
+      "import \"support.ouro\";\n" body;
+
+def nergo_expansion_name (doc : Json) : String :=
+    str_concat "ERGO.expansion-" (nergo_value doc "name");
+
+def nergo_expansions (prefix : String) (support : String) (diagnostic : String -> String -> String)
+    (doc : Json) : Maybe (List NativeManifestCase) :=
+    let positive : List Json := jsonx_get_array doc "positive" ?? [] in
+    let negative : List Json := jsonx_get_array doc "negative" ?? [] in
+    let valid : Bool := all Bool (fun (ok : Bool) => ok)
+        [ nergo_fields doc ["positive", "negative"]
+        , eq_nat (length Json positive) 197
+        , eq_nat (length Json negative) 231
+        , all Json (nergo_case_ok True) positive
+        , all Json (nergo_case_ok False) negative
+        ] in
+    let row (item : Json) : NativeManifestCase :=
+        let name : String := nergo_expansion_name item in
+        let rejected : Bool := nergo_present item "source" in
+        let expected : String := if rejected then jsonx_get_string item "diagnostic" ?? "CHECK_FAIL" else "CHECK_OK" in
+        let body : String := nergo_render prefix item in
+        NativeManifestRow name body [nman_dep "support.ouro" support] expected
+          (if rejected then diagnostic name body else "CHECK_OK") in
+    if valid then Just (List NativeManifestCase) (map Json NativeManifestCase row (append Json positive negative))
+    else Nothing (List NativeManifestCase);
