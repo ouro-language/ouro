@@ -1,0 +1,140 @@
+-- Assemble a local, unpublished release directory. No member is extracted.
+-- All caller-owned input directories and the parent of the fresh output
+-- must remain immutable. A failed stage is retained for diagnosis.
+import "native_release_assemble_inputs.ouro", "native_release_assemble_manifest.ouro",
+  "native_release_assemble_model.ouro", "native_release_check_model.ouro",
+  "native_release_cli.ouro", "native_release_pack_io.ouro", "native_release_io.ouro",
+  "native_release_hash_windows.ouro", "native_release_model.ouro",
+  "../std/fs.ouro", "../std/stringx.ouro", "../std/collections.ouro";
+
+private def assemble_absent (path : String) : IO (Either String Unit) :=
+    match! fs_kind_checked path with
+    | Left reason => release_fail Unit (fs_error_message reason)
+    | Right kind => if let FsPathUnavailable := kind then release_ok Unit MkUnit
+        else release_fail Unit (str_concat "assembly destination already exists: " path)
+    end;
+
+private def assemble_copy (src dst expected : String) : IO (Either String Unit) :=
+    let copy (size : Nat) := if ltb_nat size 32 then release_fail Unit "archive length changed"
+      else match! fs_copy_checked src dst with
+        | Left cause => release_fail Unit (fs_error_message cause)
+        | Right _ => release_ok Unit MkUnit
+        end in
+    match! assemble_absent dst with
+    | Left reason => release_fail Unit reason
+    | Right _ =>
+      -- Copy while the hashed source is held open without write or delete sharing.
+      match! native_release_hash_file_windows src (sub native_release_sha256_limit 1) copy with
+      | Left cause => release_fail Unit cause
+      | Right digest => if str_eq digest expected then release_ok Unit MkUnit
+          else release_fail Unit (str_concat "archive changed: " src)
+      end
+    end;
+
+private def assemble_copy_hosts (root stage : String) : List AssemblyHost -> IO (Either String Unit) :=
+  fix copy (hosts : List AssemblyHost) : IO (Either String Unit) := match hosts with
+    | Nil => release_ok Unit MkUnit
+    | Cons host more =>
+      let dir := fs_child root (assemble_directory (AssemblyHost_platform host)) in
+      let action := (fix transfer (items : List (Pair String String)) : IO (Either String Unit) :=
+        match items with
+        | Nil => release_ok Unit MkUnit
+        | Cons entry rest => let (MkPair name digest) := entry in
+            match! assemble_copy (fs_child dir name) (fs_child stage name) digest with
+            | Left cause => release_fail Unit cause
+            | Right _ => transfer rest
+            end
+        end) (AssemblyHost_digests host) in
+      match! action with
+      | Left cause => release_fail Unit cause
+      | Right _ => copy more
+      end
+    end;
+
+private def assemble_store (stage name bytes : String) : IO (Either String String) :=
+    match! native_release_pack_write stage name bytes with
+    | Left cause => release_fail String cause
+    | Right _ => assemble_text_digest (fs_child stage name) bytes
+    end;
+
+private def assemble_verify (root digest : String) : IO (Either String Unit) :=
+    match! native_release_run (Nil String) (NativeReleaseArchives root digest) with
+    | Left reason => release_fail Unit reason
+    | Right status => if str_eq status "NATIVE_RELEASE_ARCHIVES_OK\n" then release_ok Unit MkUnit
+        else release_fail Unit "unexpected archive verification result"
+    end;
+
+-- fs_rename_checked is for files only. As in the package manager, inspect
+-- the directory, require an absent destination and preserve the OS result.
+private def assemble_move (stage out digest : String) : IO (Either String Unit) :=
+    match! fs_kind_checked stage with
+    | Left cause => release_fail Unit (fs_error_message cause)
+    | Right kind => if let FsDirectory := kind then
+      match! assemble_absent out with
+      | Left cause => release_fail Unit cause
+      | Right _ =>
+          do let! status := prim_fs_rename stage out;
+             if eq_nat status 0 then assemble_verify out digest
+             else release_fail Unit (str_concat "directory rename status=" (str_of_nat status))
+      end
+      else release_fail Unit "assembly stage lost"
+    end;
+
+private def assemble_finish (args : NativeAssembly) (before : AssemblyInputs) (stage sums digest : String)
+    : IO (Either String String) :=
+    let bad := release_fail String in
+    match! assemble_verify stage digest with
+    | Left reason => bad reason
+    | Right _ => match! assemble_observe args with
+      | Left reason => bad reason
+      | Right after => if assemble_unchanged before after then
+        match! assemble_move stage (NativeAssembly_out args) digest with
+        | Left reason => bad reason
+        | Right _ => release_ok String (assemble_output args sums)
+        end
+        else bad "assembly inputs changed"
+      end
+    end;
+
+private def assemble_seal (args : NativeAssembly) (observed : AssemblyInputs) (stage : String)
+    : IO (Either String String) :=
+    let manifest := native_release_check_manifest_name in
+    let bad := release_fail String in
+    match! assemble_store stage manifest (AssemblyInputs_document observed) with
+    | Left cause => bad cause
+    | Right checksum =>
+      let line := MkPair String String manifest checksum in
+      let artifacts := assemble_files (AssemblyInputs_hosts observed) in
+      let sums := assemble_rows (Cons (Pair String String) line artifacts) in
+      match! assemble_store stage "SHA256SUMS" sums with
+      | Left cause => bad cause
+      | Right digest => assemble_finish args observed stage sums digest
+      end
+    end;
+
+private def assemble_run (args : NativeAssembly) : IO (Either String String) :=
+    let out := NativeAssembly_out args in
+    let stage := assemble_stage out in
+    let bad := release_fail String in
+    match! assemble_absent out with
+    | Left cause => bad cause
+    | Right _ => match! assemble_observe args with
+      | Left cause => bad cause
+      | Right inputs => match! native_release_pack_prepare stage with
+        | Left cause => bad cause
+        | Right _ => match! assemble_copy_hosts (NativeAssembly_packages args) stage (AssemblyInputs_hosts inputs) with
+          | Left cause => bad cause
+          | Right _ => assemble_seal args inputs stage
+          end
+        end
+      end
+    end;
+
+def native_release_assemble_main (words : List String) : IO Unit :=
+    match native_release_assemble_parse words with
+    | Nothing => do eprintln native_release_assemble_usage; exit 2
+    | Just options => match! assemble_run options with
+      | Left cause => do eprintln (str_concat "RELEASE_ADMISSION: FAIL " cause); exit 1
+      | Right body => print body
+      end
+    end;

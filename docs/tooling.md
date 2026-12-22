@@ -1000,6 +1000,7 @@ client streams. Only the sample and compiler suites accept `--shard`.
 | `check-manifest-native` | 59 negative Anvil checker examples, with diagnostic codes and metadata |
 | `platform-native` | Windows rename and invalid path conversion |
 | `shed-laws-native` | Semantic report coverage, diagnostics and SARIF interchange |
+| `assemble-native` | Local assembly arguments, input separation and metadata binding |
 | `admission-native` | Full and snapshot candidate decisions, workflow identity and Kernel attempt |
 | `release-check-laws-native` | Source manifests, Git status, generated files and release reports |
 | `pack-native` | Build and verify control ZIP and TAR packages, including raw Zstandard frames |
@@ -1077,6 +1078,21 @@ Snapshot decisions also use `workflow_listing` and `jobs_pages`. The
 The check retains the existing snapshot owner restriction to
 `eluvane/ouro`. It validates the supplied records offline and cannot certify
 their origin or freshness. It neither contacts GitHub nor publishes a release.
+
+To [assemble](../tools/native_release_assemble.ouro) a local candidate, keep
+all inputs in separate immutable paths below `_build/`. Supply the digest
+of the source check’s `SHA256SUMS` separately. Each of the five
+`toolchain-PLATFORM` directories contains two archives and its
+`platform-admission.json`.
+
+```powershell
+coil toolchain admission assemble --source-sha $revision --observation _build/candidate.json --sha256 $digest --metadata _build/source-check --metadata-sha256 $sumsDigest --packages _build/platforms --out _build/new-bundle
+```
+
+The command stages and checks the ten archives, manifest and checksums
+before renaming the directory. Use a fresh output directory and keep
+its parent stable. A failed operation can leave a staging directory for
+inspection. This command makes no upload or tag.
 
 For an unsigned tool directory, place only the compiler and twenty-nine catalog executables
 in `BIN`. Keep source, tool and parent directories immutable during checks.

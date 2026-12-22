@@ -770,6 +770,9 @@ The [admission tests](../tests/native_release_admission_tests.ouro) and
 snapshot observations through the native command. They exercise stale
 attempts, incomplete job listings and failed Kernel steps with local data.
 The external observer remains responsible for GitHub provenance and freshness.
+The [assembly checks](../.github/scripts/native-assembly.ps1) build local
+directories from five synthetic platform records. They compare repeated
+Full results and reject changed inputs before accepting a staged bundle.
 
 The [quality laws](../tests/native_quality_suite.ouro)
 run the five checked input, diagnostic and semantic programs.

@@ -1,0 +1,79 @@
+-- Reconstruct the canonical source-only preflight and require every field,
+-- including the inventory order and both generated artifact records. No
+-- path from a JSON document is used to open a file.
+import "native_release_assemble_model.ouro", "native_release_check_model.ouro",
+  "native_release_sources.ouro", "native_release_cli.ouro", "native_release_model.ouro",
+  "quality/json_report.ouro", "quality/order.ouro",
+  "../std/json.ouro", "../std/stringx.ouro", "../std/collections.ouro";
+
+def assemble_manifest_limit : Nat := pow_nat 2 20;
+
+private def assemble_limits : JsonCodecLimits :=
+    MkJsonCodecLimits assemble_manifest_limit 24 (pow_nat 2 16) (pow_nat 2 14) 128 256 (pow_nat 2 25);
+
+def assemble_object (text : String) : Either String Json :=
+    match parse_json_checked assemble_limits text with
+    | Left _ => Left String Json "invalid release JSON"
+    | Right value => if qr_is_obj value then Right String Json value else Left String Json "expected an object"
+    end;
+
+private def assemble_source_names (files : List String) : Bool :=
+    let required (key : String) := elem String str_eq key files in
+    let allowed (name : String) := andb (native_release_path_valid name) (native_release_source_selected name) in
+    let folded := quality_sort String prim_string_le
+      (map String String (fun (name : String) => str_concat (str_lower name) "/") files) in
+    let collisions := zip_with String String Bool (fun (a b : String) => str_starts b a) folded (tail String folded) in
+    all Bool (fun (ok : Bool) => ok)
+      [ leb_nat (length String files) (pow_nat 2 13), all String required native_release_pr_required
+      , all String allowed files, all Bool notb collisions
+      , list_eq String str_eq files (quality_sort String prim_string_le files) ];
+
+-- Both source preflight producers emit sorted keys. Compare the checked
+-- compact encoding to discard insignificant indentation but retain types.
+private def assemble_matches (value : Json) (expected : Either String String) : Bool :=
+    match expected with
+    | Left _ => False
+    | Right body => match json_print_checked assemble_limits value with
+      | Left _ => False
+      | Right bytes => str_eq (str_snoc (str_of_codes bytes) 10) body
+      end
+    end;
+
+def assemble_metadata_valid (sha out : String) (manifest report : Json) : Bool :=
+    let name (item : Json) := if let JStr path := item then path else "" in
+    let files := map Json String name (qr_arr manifest "files") in
+    let row (item : Json) := native_release_sum_row (qr_str_or item "path" "") (qr_str_or item "sha256" "") in
+    let seeds := str_join "" (map Json String row (qr_arr manifest "generated_artifacts")) in
+    if assemble_source_names files then
+      andb (assemble_matches report (native_release_check_report out False (length String files)))
+        (assemble_matches manifest (native_release_check_manifest sha False files seeds))
+    else False;
+
+record AssemblyHost : Type where
+    platform : String;
+    report : Json;
+    raw : String;
+    digests : List (Pair String String);
+end;
+
+def assemble_rows (entries : List (Pair String String)) : String :=
+    let line (entry : Pair String String) := let (MkPair name digest) := entry in native_release_sum_row name digest in
+    str_join "" (map (Pair String String) String line (quality_sort (Pair String String)
+      (fun (one two : Pair String String) => prim_string_le (fst String String one) (fst String String two)) entries));
+
+def assemble_files (hosts : List AssemblyHost) : List (Pair String String) :=
+    concat_map AssemblyHost (Pair String String) AssemblyHost_digests hosts;
+
+def assemble_manifest (candidate manifest : Json) (hosts : List AssemblyHost) : Either String String :=
+    let record_of (host : AssemblyHost) :=
+      MkPair String Json (AssemblyHost_platform host) (AssemblyHost_report host) in
+    let reports := map AssemblyHost (Pair String Json) record_of hosts in
+    let doc := JObj (append (Pair String Json) (qr_pairs manifest)
+      [MkPair String Json "validation" candidate, qr_jobj "toolchains" reports]) in
+    let text := qr_dumps doc in
+    let sums := assemble_rows (assemble_files hosts) in
+    match native_release_sums_checked native_release_published sums with
+    | Left cause => Left String String cause
+    | Right _ => if native_release_archive_metadata text sums then Right String String text
+        else Left String String "invalid candidate, package manifest or platform admission"
+    end;
