@@ -2,7 +2,7 @@
 -- the original module path and source, followed by one additional evaluation
 -- request. No temporary sibling source or host executable is created.
 import "native_eval_args.ouro", "native_eval_values.ouro", "native_build_core.ouro",
-  "collect_core.ouro", "../compiler/driver.ouro", "../std/fs.ouro";
+  "collect_core.ouro", "../compiler/lexer.ouro", "../std/fs.ouro";
 
 def native_eval_backend : String :=
     "EVAL_BACKEND: lexer=ouro parser=ouro elab=ouro normalize=kernel runtime=native";
@@ -12,19 +12,32 @@ inductive NativeEvalOutcome : Type :=
   | NativeEvalStuck : String -> NativeEvalOutcome
   | NativeEvalValue : String -> NativeEvalOutcome;
 
-private def native_eval_declaration (typ body : String) : String :=
-    str_join "" ["\n\ndef __ouro_eval : ", typ, " := ", body, ";\n"];
+-- Newlines keep trailing comments inside their own argument. Each pair of
+-- wrapper parentheses is reserved for the module parser, so a fragment
+-- cannot close its expression and start a different declaration.
+private def native_eval_balanced (tokens : List Token) : Bool :=
+    (fix scan (pending : List Token) (depth : Nat) : Bool := match pending with
+      | Nil => eq_nat depth Z
+      | Cons token rest => if let TLparen := token then scan rest (S depth)
+        else if let TRparen := token then match depth with
+          | Z => False
+          | S previous => scan rest previous
+          end
+        else scan rest depth
+      end) tokens Z;
 
--- Keep an argument from adding declarations after the requested term. The
--- real pass below performs scope resolution and checks every declaration.
-private def native_eval_single (fuel : Nat) (declaration : String) : Bool :=
-    match lex_then_parse fuel (str_codes declaration) with
-    | PErr _ => False
-    | POk declarations _ _ => match declarations with
-      | Nil => False
-      | Cons first rest => if let DDef _ _ _ _ _ := first then nullb Decl rest else False
-      end
+-- A single dot needs the module alias or record registry before lexing.
+-- For the delimiter check alone, separate names at dots. Only the original
+-- expression and type are submitted for resolution, checking and evaluation.
+private def native_eval_fragment (fuel : Nat) (text : String) : Bool :=
+    let boundary := str_replace text "." " " in
+    match lex_all_import fuel (str_codes boundary) with
+    | LexMalformed _ | LexExhausted _ => False
+    | LexOk tokens _ => native_eval_balanced tokens
     end;
+
+private def native_eval_declaration (typ body : String) : String :=
+    str_join "" ["\n\ndef __ouro_eval : (\n", typ, "\n) := (\n", body, "\n);\n"];
 
 private def native_eval_diagnostic (failure : NativeBuildFailure) : String :=
     let detail := native_build_error_message failure in
@@ -55,7 +68,7 @@ def native_eval_with_reader (reader : String -> IO (Either CollectReadError Stri
             (Right CollectReadError String (str_concat source declaration))
         end
       else reader path in
-    if notb (native_eval_single fuel declaration) then
+    if notb (native_eval_fragment fuel typ && native_eval_fragment fuel body) then
       io_pure NativeEvalOutcome (NativeEvalRejected "expected one evaluation declaration")
     else match! collect_snapshot_with_reader read collect_fuel root with
       | Left issue => io_pure NativeEvalOutcome (NativeEvalRejected issue)
