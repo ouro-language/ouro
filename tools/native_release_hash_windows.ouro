@@ -1,10 +1,10 @@
 -- Release-only CNG adapter. The SHA-256 provider receives the complete bounded
 -- file, including any embedded or trailing NUL bytes. Keep parents immutable.
-import "../runtime/platform/windows_fs_bounded.ouro", "../runtime/platform/windows_x64.ouro",
+import "../runtime/platform/windows_common.ouro", "../runtime/platform/windows_fs_bounded.ouro", "../runtime/platform/windows_x64.ouro",
   "../runtime/platform/windows_file_bounded.ouro", "../runtime/native_types.ouro",
   "../runtime/platform/windows_file.ouro", "../runtime/platform/windows_file_managed.ouro",
   "../runtime/platform/windows_path.ouro", "../runtime/platform/windows_text.ouro",
-  "../std/fs_bounded_model.ouro", "../std/string.ouro", "../std/bytes.ouro", "../std/io.ouro";
+  "../std/fs_bounded_model.ouro", "../std/string.ouro", "../std/bytes.ouro", "../std/io.ouro", "../std/utf8_scalar.ouro";
 
 private extern release_hash_open : RawPtr USize -> RawPtr U8 -> RawPtr U8 -> U32 -> Runtime U32 :=
     "windows-x86_64" "win64" "bcrypt.dll" "BCryptOpenAlgorithmProvider" "nogc";
@@ -42,9 +42,53 @@ private def release_hash_copy (content : String) (base : RawPtr U8) : IO Bool :=
     | WindowsBoundedReadValue value => io_pure Bool (match value with | Left _ => False | Right _ => True end)
     end;
 
+-- Only generated C inputs require strict UTF-8 and a leading shape
+-- marker. Keep arbitrary binary data, including archives, byte-transparent.
+inductive ReleaseHashFormat : Type :=
+  | ReleaseOpaque : ReleaseHashFormat
+  | ReleaseDriver : ReleaseHashFormat
+  | ReleaseBackend : ReleaseHashFormat;
+
+-- Match the existing text gate's first 2000 Unicode scalars, treating
+-- CRLF as one newline. The caller has validated the complete UTF-8 input.
+private def release_generated_prefix (text : String) : String :=
+    let size := str_len text in
+    let finish := (fix advance (remaining offset : Nat) : Nat :=
+      match remaining with
+      | Z => offset
+      | S rest => if leb_nat size offset then size else
+          let first := prim_string_byte_at text offset in
+          let second := if ltb_nat (S offset) size then prim_string_byte_at text (S offset) else 0 in
+          let width := if andb (eq_nat first 13) (eq_nat second 10) then 2
+            else utf8_prefix_width first second in
+          advance rest (add offset width)
+      end) (mul 20 100) 0 in
+    str_slice text 0 finish;
+
+def release_generated_shape (format : ReleaseHashFormat) (text : String) : Bool :=
+    let prefix := release_generated_prefix text in
+    let common := str_contains prefix "static ouro_v *ouro_g" in
+    match format with
+    | ReleaseOpaque => False
+    | ReleaseBackend => orb common (str_contains prefix "ouro_export_count")
+    | ReleaseDriver => orb common (orb (str_contains prefix "Do not hand-edit")
+        (str_contains prefix "Generated frontend pack"))
+    end;
+
+private def release_hash_format (format : ReleaseHashFormat) (data : RawPtr U8) (bytes : Nat)
+    (size : USize) : IO Bool :=
+    if let ReleaseOpaque := format then io_pure Bool True
+    else if usize_less (raw_windows_int_max (usize_literal 1)) size then io_pure Bool False
+    else do let! count := windows_multi_byte_to_wide_char (raw_windows_utf8_page (usize_literal 1))
+              (u32_literal 8) data (raw_size_to_u32 size) (raw_null U8) (u32_literal 0);
+            if u32_equal count (u32_literal 0) then io_pure Bool False
+            else do let! text := windows_bounded_read_bytes data (usize_literal 1)
+                      (minNat bytes (mul 80 100)) (usize_literal 0) [];
+                    io_pure Bool (release_generated_shape format text);
+
 -- Transfer through the file adapter's bounded reader into one private CNG
 -- buffer. The extra byte keeps even an empty input pointer in the allocation.
-private def release_hash_load (file_handle owner : RawPtr U8) (bytes : Nat) (size : USize)
+private def release_hash_load (format : ReleaseHashFormat) (file_handle owner : RawPtr U8) (bytes : Nat) (size : USize)
     (length_cell : RawPtr USize) (count : RawPtr U32) (probe : RawPtr U8)
     : IO (Either String String) :=
     let name : String := str_of_codes [83, 0, 72, 0, 65, 0, 50, 0, 53, 0, 54, 0, 0, 0] in
@@ -61,12 +105,15 @@ private def release_hash_load (file_handle owner : RawPtr U8) (bytes : Nat) (siz
          | WindowsBoundedReadGuard => release_hash_error "read guard"
          | WindowsBoundedReadValue result => match result with
            | Left error => release_hash_error (fs_bounded_read_error_message error)
-           | Right _ => release_hash_provider cell algorithm payload (raw_size_to_u32 size) output
+           | Right _ =>
+               do let! valid := release_hash_format format payload bytes size;
+                  if valid then release_hash_provider cell algorithm payload (raw_size_to_u32 size) output
+                  else release_hash_error "invalid UTF-8 or generated artifact shape"
            end
          end
        else release_hash_error "algorithm name transfer failed";
 
-private def release_hash_bounded (file_handle scratch : RawPtr U8) (cap : Nat)
+private def release_hash_bounded (format : ReleaseHashFormat) (file_handle scratch : RawPtr U8) (cap : Nat)
     (validate : Nat -> IO (Either String Unit)) : IO (Either String String) :=
     do let! length_cell := raw_cast U8 USize scratch;
        let! count_at := raw_add U8 scratch (usize_literal 8);
@@ -85,7 +132,7 @@ private def release_hash_bounded (file_handle scratch : RawPtr U8) (cap : Nat)
                    let! address := raw_to_bits U8 owner;
                    if usize_equal(address, usize_literal 0) then release_hash_error "allocation failed"
                    else
-                     do let! result := release_hash_load file_handle owner bytes size length_cell count probe;
+                     do let! result := release_hash_load format file_handle owner bytes size length_cell count probe;
                         let! released := raw_pages_release owner;
                         if released then
                           match result with
@@ -102,7 +149,7 @@ private def release_hash_bounded (file_handle scratch : RawPtr U8) (cap : Nat)
 
 -- OPEN_EXISTING, GENERIC_READ, FILE_SHARE_READ, OPEN_REPARSE_POINT. The
 -- caller's additional format check runs before closing this read-only handle.
-private def release_hash_open_file (wide scratch : RawPtr U8) (cap : Nat)
+private def release_hash_open_file (format : ReleaseHashFormat) (wide scratch : RawPtr U8) (cap : Nat)
     (validate : Nat -> IO (Either String Unit)) : IO (Either String String) :=
     let access : U32 := u32_shift_left (u32_literal 1) (u32_literal 31) in
     let flags : U32 := u32_shift_left (u32_literal 1) (u32_literal 21) in
@@ -116,7 +163,7 @@ private def release_hash_open_file (wide scratch : RawPtr U8) (cap : Nat)
                       let mask : USize := usize_add (usize_literal 16)
                         (usize_shift_left (usize_literal 1) (u32_literal 10)) in
                       if usize_equal(usize_and(raw_u32_to_size attributes, mask), usize_literal 0) then
-                        release_hash_bounded file_handle scratch cap validate
+                        release_hash_bounded format file_handle scratch cap validate
                       else release_hash_error "unsafe entry");
             let! closed := raw_windows_file_close file_handle;
             if u32_equal(closed, u32_literal 0) then io_pure(Either String String, result)
@@ -125,7 +172,7 @@ private def release_hash_open_file (wide scratch : RawPtr U8) (cap : Nat)
 
 -- Scratch [0,16), up to 98304 UTF-8 bytes, then 32768 UTF-16 units.
 -- VirtualAlloc returns zeroed pages. The conversion reserves the last NUL.
-private def release_hash_path (scratch : RawPtr U8) (path : String) (bytes : USize) (cap : Nat)
+private def release_hash_path (format : ReleaseHashFormat) (scratch : RawPtr U8) (path : String) (bytes : USize) (cap : Nat)
     (validate : Nat -> IO (Either String Unit)) : IO (Either String String) :=
     let capacity : USize := usize_shift_left (usize_literal 1) (u32_literal 15) in
     let input_limit : USize := usize_add capacity (usize_add capacity capacity) in
@@ -140,13 +187,13 @@ private def release_hash_path (scratch : RawPtr U8) (path : String) (bytes : USi
                  let units : USize := raw_u32_to_size actual in
                  if raw_bool_and (usize_less (usize_literal 0) units) (usize_less units capacity) then
                    do let! valid := raw_windows_path_valid wide units (usize_literal 1);
-                      if valid then release_hash_open_file wide scratch cap validate
+                      if valid then release_hash_open_file format wide scratch cap validate
                       else release_hash_error "invalid path"
                  else release_hash_error "invalid path length"
             else release_hash_error "path conversion failed"
        else release_hash_error "path transfer failed";
 
-def native_release_hash_file_windows (path : String) (cap : Nat)
+def native_release_hash_checked_windows (format : ReleaseHashFormat) (path : String) (cap : Nat)
     (validate : Nat -> IO (Either String Unit)) : IO (Either String String) :=
     let capacity : USize := usize_shift_left (usize_literal 1) (u32_literal 15) in
     let wide_bytes : USize := usize_add capacity capacity in
@@ -160,9 +207,13 @@ def native_release_hash_file_windows (path : String) (cap : Nat)
         do let! owner := raw_pages_allocate storage (usize_literal 8);
            let! address := raw_to_bits U8 owner;
            if usize_equal(address, usize_literal 0) then release_hash_error "path allocation failed"
-           else do let! result := release_hash_path owner path bytes cap validate;
+           else do let! result := release_hash_path format owner path bytes cap validate;
                    let! released := raw_pages_release owner;
                    if released then io_pure(Either String String, result)
                    else release_hash_error "path release failed"
       end
     end;
+
+def native_release_hash_file_windows : String -> Nat ->
+    (Nat -> IO (Either String Unit)) -> IO (Either String String) :=
+    native_release_hash_checked_windows ReleaseOpaque;
