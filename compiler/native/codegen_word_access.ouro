@@ -2,6 +2,7 @@
 -- and scalar inlining. The Win64 argument registers already contain all
 -- three operands. Base + 8 * index wraps at 64 bits, just like the original
 -- shift and pointer addition. Exactly one memory access remains.
+import "nat_index.ouro", "../../std/listx.ouro";
 import "codegen_model.ouro", "mir_model.ouro", "mir_managed.ouro", "x64.ouro", "pe_model.ouro";
 
 private def access_scale (value : MirValue) : Bool :=
@@ -79,3 +80,67 @@ def codegen_word_access (function : MirFunction) : Maybe X64Instruction :=
         else miss
       else miss
     else miss;
+
+-- Both the ordinary selector and the hosted body adapter emit the ABI
+-- arguments, a direct call, then its boundary. Classify the original sites
+-- separately because a checked caller may conservatively declare MayGc.
+def codegen_word_targets (program : MirProgram) : NatIndex X64Instruction :=
+    let (MirProgramDef functions _ _ startup) := program in
+    let collect (tree : NatIndex X64Instruction) (function : MirFunction) : NatIndex X64Instruction :=
+      let id := mir_function_id function in
+      if eq_nat id startup then tree else
+      match codegen_word_access function with
+      | Nothing => tree
+      | Just operation => nat_index_set X64Instruction id operation tree end in
+    foldl MirFunction (NatIndex X64Instruction) collect (NatIndexEmpty X64Instruction) functions;
+
+private def access_calls (targets : NatIndex X64Instruction)
+    (blocks : List MirBlock) : NatIndex (NatIndex Nat) :=
+    let insert_call (sites : NatIndex Nat) (site : Nat) (instruction : MirInstruction) : NatIndex Nat :=
+      if let MirCall gc _ target _ := instruction then
+        if let MirNoGc := gc then
+          if let MirDirect id := target then
+            if let Just _ := nat_index_lookup X64Instruction targets id then nat_index_set Nat site id sites
+            else sites
+          else sites
+        else sites
+      else sites in
+    let collect (tree : NatIndex (NatIndex Nat)) (block : MirBlock) : NatIndex (NatIndex Nat) :=
+      let (MirBlockDef label instructions _) := block in
+      let sites := (fix scan (items : List MirInstruction) (site : Nat) (seen : NatIndex Nat) : NatIndex Nat :=
+        match items with | Nil => seen
+        | Cons instruction rest => scan rest (S site) (insert_call seen site instruction) end)
+          instructions 0 (NatIndexEmpty Nat) in
+      if let NatIndexEmpty := sites then tree else nat_index_set (NatIndex Nat) label sites tree in
+    foldl MirBlock (NatIndex (NatIndex Nat)) collect (NatIndexEmpty (NatIndex Nat)) blocks;
+
+private def access_replace (targets : NatIndex X64Instruction) (calls : NatIndex (NatIndex Nat))
+    (atom : CodegenAtom) (tail : List CodegenAtom) : CodegenAtom :=
+    if let CodegenDirectCall id := atom then
+      if let Cons next _ := tail then
+        if let CodegenBoundary label site := (next : CodegenAtom) then
+          if let Just sites := nat_index_lookup (NatIndex Nat) calls label then
+            if let Just expected := nat_index_lookup Nat sites site then
+              if eq_nat id expected then
+                if let Just operation := nat_index_lookup X64Instruction targets id then CodegenInstruction operation
+                else atom
+              else atom
+            else atom
+          else atom
+        else atom
+      else atom
+    else atom;
+
+-- Preserve the argument moves, boundary, result spill and caller frame.
+-- A tail jump has no direct call atom. A managed allocation's internal
+-- direct calls have no corresponding MirCall at that block and site.
+def codegen_word_calls (targets : NatIndex X64Instruction) (function : MirFunction)
+    (atoms : List CodegenAtom) : List CodegenAtom :=
+    if let NatIndexEmpty := targets then atoms else
+    let (MirFunctionDef _ _ _ _ _ _ blocks) := function in
+    let calls := access_calls targets blocks in
+    if let NatIndexEmpty := calls then atoms else
+    (fix emit (items reversed : List CodegenAtom) : List CodegenAtom :=
+      match items with | Nil => reverse_lin CodegenAtom reversed
+      | Cons atom rest => emit rest (Cons CodegenAtom (access_replace targets calls atom rest) reversed)
+      end) atoms [];

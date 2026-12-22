@@ -782,6 +782,21 @@ result of the safepoint itself. This preserves the old value of a destination
 also read as a call argument. No assumption about cleared slots crosses
 a block boundary.
 
+The [Win64 word selector](../compiler/native/codegen_word_access.ouro)
+indexes checked, single-block, rootless accessors once per program. It
+excludes the startup function. After body emission, a direct call immediately
+followed by its boundary can use the accessor's single load or store. The
+block, instruction index and target must match a direct `MirNoGc` call in
+the checked caller. A conservative `MirMayGc` annotation keeps the call.
+
+The existing Win64 moves supply RCX, RDX and, for stores, R8. Scaling the
+index by eight and adding it to the base wrap at 64 bits. Loads write RAX.
+The result spill and boundary stay in place. Assembly recomputes offsets
+after selection. Indirect calls, imports, tail jumps and allocator sequences
+retain their original instructions. Both producers apply the same Ouro
+selection after the body adapter. This change extends the trusted emitter
+without changing MIR validation, pointer obligations or the collector.
+
 The host delegates both entry initialization and safepoint clearing to
 the [Ouro root emitter](../compiler/native/codegen_roots.ouro).
 `codegen_clear_planned_roots` selects managed slots in frame order.

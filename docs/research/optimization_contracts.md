@@ -157,6 +157,7 @@ The presence of a fixture does not establish that it passed on that build.
 | Win64 vector prefix | Complete groups of four words, the original accumulator and a scalar tail | Compare each reduction at lane boundaries and inspect emitted instructions |
 | Guard and self-tail rewrites | Operand preservation and parallel assignment | [Guard laws](../../tests/native_mir_dominating_guards_tests.ouro) and [tail laws](../../tests/native_tail_tests.ouro) |
 | Win64 scalar loop registers | State at each external entry and at loop exit | [Register and control-flow tests](../../tests/native_codegen_register_tests.ouro) |
+| Win64 word access at a call site | Checked direct NoGc site, exact accessor, argument registers, wrapped scale and preserved boundary | [Word access tests](../../tests/native_word_access_fixtures.ouro) and the `word_calls` and `word_conservative` MIR images |
 | Win64 small-function inlining | Callee shape, integer operands and preserved observable behavior | [MIR and image tests](../../tests/native_mir_inline_tests.ouro) |
 | Native execution checks | Managed allocation and surviving call cycles through direct callees | [Positive and negative execution checks](../../tests/native_execution_contract_tests.ouro) |
 | Closed Win64 workers | Ownership, start and join order, overflow and cleanup | [Worker identity checks](../../tests/native_parallel_worker_replay_tests.ouro) and [Windows reduction cases](../../tests/native_managed/source_parallel_u32.ouro) |
