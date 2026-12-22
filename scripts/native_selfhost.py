@@ -31,7 +31,7 @@ SUITES = ("compiler", "runtime", "tools")
 DLLS = {"kernel32.dll", "shell32.dll", "advapi32.dll", "bcrypt.dll"}
 EMPTY = "tests/native_stage_empty.golden"
 LIBRARY = "tests/native_cli/no_main.ouro"
-HELLO = "samples/demo/01_hello.golden"
+READ_AT_CAP = "tests/native_stage/read-at-cap.golden"
 GOOD = "tests/analyze/format_good/lf.ouro"
 BAD = "tests/analyze/format_bad/crlf.ouro"
 CLI = "tests/native_cli_check_tests.ouro"
@@ -283,8 +283,8 @@ def behavior_plan(suite: str, work: Path) -> tuple[dict, list[str]]:
     if suite == "runtime":
         return {
             "tests/native_fs_bounded_probe.ouro": [
-                Case("read-at-cap", (HELLO, "6"), 0, HELLO),
-                Case("reject-over-cap", (HELLO, "5"), 1, EMPTY, "tests/native_stage/limit.golden"),
+                Case("read-at-cap", (READ_AT_CAP, "6"), 0, READ_AT_CAP),
+                Case("reject-over-cap", (READ_AT_CAP, "5"), 1, EMPTY, "tests/native_stage/limit.golden"),
             ],
             "tests/native_managed/source_capture_environment.ouro": [Case("closure-captures", (), 42)],
             "tests/native_managed/source_byte_roundtrip.ouro": [Case("byte-roundtrip", (), 42)],
@@ -292,7 +292,7 @@ def behavior_plan(suite: str, work: Path) -> tuple[dict, list[str]]:
             "tests/native_gc/standalone_membership.ouro": [Case("membership", (), 42)],
             "tests/native_gc/reject_index_fabricated_root.ouro": [Case("reject-invalid-root", (), 73)],
             "tests/native_gc/reject_frame_descriptor_role.ouro": [Case("reject-invalid-role", (), 73)],
-        }, [HELLO]
+        }, [READ_AT_CAP]
     require(suite == "tools", "bad suite")
     return {
         "tools/fmt.ouro": [

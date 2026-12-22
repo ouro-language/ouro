@@ -35,6 +35,14 @@ def cli_oracle():
 
 
 class PlanTests(unittest.TestCase):
+    def test_runtime_read_fixture_has_exact_byte_budget(self):
+        plan, fixtures = stage.behavior_plan("runtime", stage.DIR / "N2-runtime")
+        self.assertIn(stage.READ_AT_CAP, fixtures)
+        self.assertEqual((ROOT / stage.READ_AT_CAP).read_bytes(), b"hello\n")
+        cases = {case.name: case for group in plan.values() for case in group}
+        self.assertEqual(cases["read-at-cap"].args, (stage.READ_AT_CAP, "6"))
+        self.assertEqual(cases["reject-over-cap"].args, (stage.READ_AT_CAP, "5"))
+
     def test_exact_cli_laws(self):
         self.assertEqual((ROOT / "tests/native_stage/cli-check.golden").read_bytes(), cli_oracle())
 
