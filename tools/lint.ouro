@@ -264,6 +264,40 @@ def lint_companion_paths (exe : String) (args_of : String -> List String) (paths
 def lint_style_args (profile path : String) : List String :=
     (["--profile", profile, "--single-file", path] : List String);
 
+-- Keep a hard cap on concurrent file state in the companion and reserve
+-- room for Win32 quoting. UTF-8 byte length bounds UTF-16 code units even
+-- for supplementary characters. A single oversized path keeps its original
+-- invocation and OS error semantics.
+private def lint_style_prefix : Nat -> Nat -> List String -> List String :=
+  fix go (slots : Nat) (budget : Nat) (paths : List String) : List String := match slots with
+    | Z => Nil String
+    | S remaining => match paths with
+      | Nil => Nil String
+      | Cons path rest =>
+          let size := add 4 (prim_string_length path) in
+          if leb_nat size budget then Cons String path (go remaining (sub budget size) rest)
+          else Nil String
+      end
+    end;
+
+private def lint_style_series (exe profile : String) (paths : List String) : IO Nat :=
+    let budget := sub (8 * (32 * 32)) (prim_string_length exe) in
+    (fix go (fuel : Nat) (pending : List String) (status : Nat) : IO Nat := match pending with
+      | Nil => io_pure Nat status
+      | Cons first rest => match fuel with
+        | Z => do let! _e := eprintln "LINT_FAIL: style supervisor made no progress"; io_pure Nat 2
+        | S remaining =>
+            let chunk := lint_style_prefix 16 budget pending in
+            if leb_nat (length String chunk) 1 then
+              do let! next := lint_run_child exe (lint_style_args profile first);
+                 go remaining rest (lint_join_status status next)
+            else
+              let args := append String (["--profile", profile, "--series-files"] : List String) chunk in
+              do let! next := lint_run_child exe args;
+                 go remaining (cg_session_drop (length String chunk) pending) (lint_join_status status next)
+        end
+      end) (length String paths) paths 0;
+
 def lint_semantic_args_many (profile : String) (paths : List String) : List String :=
     append String (["--lint-companion", "--profile", profile] : List String)
       (concat_map String String (fun (path : String) =>
@@ -300,9 +334,15 @@ def lint_family_language (wanted : Bool) (exe : String) (files : List String) : 
     if wanted then lint_paths exe files else io_pure Nat Z;
 
 def lint_family_companion (wanted : Bool) (exe : Maybe String)
-    (args_of : String -> List String) (files : List String) : IO Nat :=
-    if wanted then
-      match exe with | Nothing => io_pure(Nat, S Z) | Just path => lint_companion_paths path args_of files end
+    (profile : String) (files : List String) : IO Nat :=
+    if wanted then match exe with
+      | Nothing => io_pure Nat 1
+      | Just path => match! prim_env_get "OURO_LINT_STYLE_EXE" with
+        -- A hosted override only promises the original single-file ABI.
+        | Just _ => lint_companion_paths path (lint_style_args profile) files
+        | Nothing => lint_style_series path profile files
+        end
+      end
     else io_pure Nat Z;
 
 def lint_family_semantic (wanted : Bool) (exe : Maybe String)
@@ -344,7 +384,7 @@ def start (argv : List String) : IO Unit :=
                    | Right semantic_exe =>
                        do let! language_status := lint_family_language want_language argv0 files;
                           let! style_status := lint_family_companion
-                            want_style style_exe (lint_style_args profile) files;
+                            want_style style_exe profile files;
                           let! semantic_status := lint_family_semantic
                             want_semantic semantic_exe profile files;
                           exit (lint_join_status language_status
@@ -709,6 +749,9 @@ def lint_process_contracts : Bool :=
       , eqNat(lint_join_status(Z, S Z), S Z), eqNat(lint_join_status(S Z, Z), S Z)
       , eqNat(lint_join_status(S Z, 137), 137), eqNat(lint_join_status(137, S Z), 137)
       , eqNat(lint_join_status 137 139, 137)
+      , list_eq String prim_string_eq (lint_style_prefix 2 15 ["b", "a", "c"]) ["b", "a"]
+      , list_eq String prim_string_eq (lint_style_prefix 3 10 ["b", "a", "c"]) ["b", "a"]
+      , nullb String (lint_style_prefix 3 4 ["b", "a", "c"])
       , lint_resolution_contracts, lint_cache_contracts
       , lint_selective_contracts, lint_selective_transitive_contracts
       , lint_parse_contracts, lint_shard_contracts

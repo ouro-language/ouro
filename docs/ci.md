@@ -634,7 +634,7 @@ source collector. Each matrix job runs `coil toolchain tools` with an
 empty PATH and a fresh destination. The workflow retains snapshots and
 streams, checks refusal of unknown tools and occupied output directories,
 and exercises accepted and rejected formatting. The full run assembles
-the compiler and twenty-three tools in a clean directory, compares the native
+the compiler and twenty-six tools in a clean directory, compares the native
 manifest with independently computed SHA-256 digests and rejects a mutated
 manifest. The native clients run beside the verified tools. They exercise
 the public CLI, formatter, package manager, 23 framed LSP sessions,
@@ -660,8 +660,33 @@ fixtures, exercises four CLI cases and checks every result in order.
 These three clients use `--out` with a fresh directory below the repository
 root. The [fix suite](../tests/native_fix_suite.ouro) checks the
 47 generated examples, compiler refusals and repeated edits. The workflow
-binds all the executable hashes before starting four parallel Windows jobs
-for the clients, quality checks, repository checks and user tests.
+binds all the executable hashes before the Windows matrix starts. Separate
+jobs exercise clients, quality checks, repository checks, user tests,
+imports, formatting, lint, syntax and the strict release firewall.
+
+The [import suite](../tests/native_imports_suite.ouro) checks all 37 Anvil
+cases and preserves the hosted expectations separately. The six cases with
+a different native diagnostic format check the corresponding source code,
+position and metadata. The [quality laws](../tests/native_quality_suite.ouro)
+run the five checked input, diagnostic and semantic programs.
+The [strict suite](../tests/native_strict_suite.ouro) compares the selected
+files before and after the release scan and checks the reported counts,
+findings, SARIF results and migration text. The
+[lint suite](../tests/native_lint_suite.ouro) checks individual diagnostics,
+ordered batches, sessions and transitive imports. The
+[syntax suite](../tests/native_syntax_suite.ouro) exercises profiles,
+literals, input selection and edits. Its
+[Windows observer](../.github/scripts/native-quality.ps1) checks rejection
+of directory junctions and verifies NTFS attributes and alternate data
+streams across a write, check and repeated write.
+
+The native [hygiene checks](../tools/native_hygiene.ouro) cover 22 source
+and routing checks. The release checker also verifies the generated files.
+The host gate continues to execute the real packer self-test.
+The [Git inventory](../tools/native_release_sources.ouro) runs the supplied
+Git program directly and rejects unsafe paths, missing documents, unmerged
+entries and filesystem indirection. The package generator and its self-tests
+remain separate checks.
 
 The separate probes compile and run the tool policy suites with N3. The
 [external observer](../.github/scripts/native-platform.ps1) measures

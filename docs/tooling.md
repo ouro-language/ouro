@@ -919,11 +919,59 @@ The runner compares the selected list and all result rows with the built-in
 inventory, checks the child exit and error stream and compares the runner,
 launcher and compiler images before and after execution.
 
+For the following profiles, build the test clients with `--with-tests`
+and run from the checkout root. Give each run its own output directory.
+Use `--list` to print the fixed command and `--echo-output` to see the
+client streams. Only the sample and compiler suites accept `--shard`.
+
+| Profile | Required checks |
+| --- | --- |
+| `tools-native` | Public commands, expected rejections and a compiled program |
+| `doc-native`, `api-native` | Generated API pages and exported signatures, respectively |
+| `fmt-native`, `replace-native` | Formatting and file replacement, including recovery |
+| `fix-native` | Checked edits, rejection cases, repeated edits and quality checks |
+| `pkg-native`, `lsp-native` | Offline packages and editor protocol sessions |
+| `user-native`, `imports-native` | User tests and positive and negative import examples |
+| `platform-native` | Windows rename and invalid path conversion |
+| `lint-native`, `syntax-native` | Lint diagnostics, semantic sessions, syntax, file selection and edits |
+| `hygiene-sources-native`, `generated-native` | Compiler wiring, then generated file hashes, shape and versions |
+| `quality-laws-native`, `strict-native` | Input, diagnostic and semantic laws, then the release firewall |
+
+The runner resolves programs beside its own executable. It checks each
+required image and compares SHA-256 digests before and after the command.
+The output directory holds `images.sha256`, the command log, the result
+and `ci-summary.json`. The client must exit successfully with empty stderr
+and the complete expected stdout. The LSP client requires `OURO_ROOT` to
+resolve to the new `cases/workspace` inside the chosen output directory.
+
+```powershell
+coil toolchain check --profile imports-native --out _build/import-check --echo-output
+$env:OURO_ROOT = Join-Path $PWD "_build/editor-check/cases/workspace"
+try {
+  coil toolchain check --profile lsp-native --out _build/editor-check
+} finally {
+  Remove-Item Env:OURO_ROOT
+}
+```
+
+These profiles keep the legacy packer self-test, structural analysis and
+host-specific integration checks separate. Run the required CI jobs as well.
+
 ### Native release checks
 
 `coil toolchain release check --root .` checks the pinned generated C
-files and the project, compiler and editor versions. For an unsigned
-tool directory, place only the compiler and twenty-three catalog executables
+files and the project, compiler and editor versions. To check the required
+release documents, index entries and working tree paths, pass the absolute
+path to a trusted Git installation. Git remains an external dependency of
+this source inventory.
+
+```powershell
+$git = (Get-Command git.exe -CommandType Application).Source
+coil toolchain release check --root . --git $git
+```
+
+For an unsigned
+tool directory, place only the compiler and twenty-six catalog executables
 in `BIN`. Keep source, tool and parent directories immutable during checks.
 Write the checksum file outside `BIN`. Use a byte-preserving shell such as
 PowerShell 7.4 or newer for redirection.

@@ -1,0 +1,93 @@
+-- Check the independent style renderer and the strict report writer through
+-- the public binaries. Directory collisions are fresh, intentional failures.
+import "native_syntax_suite_support.ouro";
+
+private def ns_style (out label path : String) (status : Nat) : IO (List String) :=
+    do let! full := nsyntax_absolute path;
+       let! result := nsyntax_run 60 out label "ouro-lint-style.exe"
+         ["--profile","release","--single-file",full] "" status;
+       nsyntax_success result label;
+       let stdout := proc_stdout result in
+       if str_null stdout then io_pure (List String) []
+       else do nsyntax_require (str_ends stdout "\n") label;
+               io_pure (List String) (str_lines (str_take stdout (sub (str_len stdout) 1)))
+
+private def ns_headers (rows : List String) : List String :=
+    filter String (fun (line : String) => str_contains line ": deny[") rows;
+
+private def ns_repeat_alias (rows : List String) : Bool :=
+    let casing := "import alias 'lower' is not canonical PascalCase or shadows a built-in name" in
+    let expected : List String :=
+      [ str_concat ":2:20: deny[OURO-LINT043] lint/lint043: " casing
+      , ":3:20: deny[OURO-LINT043] lint/lint043: import alias 'lower' repeats earlier alias on line 2"
+      , str_concat ":3:20: deny[OURO-LINT043] lint/lint043: " casing
+      , ":4:8: deny[OURO-LINT037] lint/lint037: duplicate import of 'a.ouro' repeats line 2" ] in
+    let witnesses := filter String (fun (line : String) => str_starts line "  witness: ") rows in
+    andb (list_eq String str_ends (ns_headers rows) expected)
+      (list_eq String str_eq witnesses
+        [ "  witness: import \"a.ouro\" as lower;", "  witness: import \"b.ouro\" as lower;",
+          "  witness: import \"b.ouro\" as lower;", "  witness: import \"a.ouro\" as Other;" ]);
+
+def nsyntax_style (out : String) : IO Unit :=
+    let malformed := fs_child out "style-malformed.ouro" in
+    let repeated := fs_child out "style-repeated.ouro" in
+    let opened := fs_child out "style-open.ouro" in
+    let locations : List String :=
+      [":4:3: deny[OURO-LINT037]",":5:3: deny[OURO-LINT037]",
+       ":6:24: deny[OURO-LINT043]",":8:28: deny[OURO-LINT043]"] in
+    do nsyntax_write malformed "import \"a.ouro\", missing;\n";
+       nsyntax_write repeated (str_concat "--- é\r\nimport \"a.ouro\" as lower;\r\n"
+         "import \"b.ouro\" as lower;\r\nimport \"a.ouro\" as Other;\r\n");
+       nsyntax_write opened "open Names;\n";
+       let! good := ns_style out "style-good" "quality/fixtures/good/grouped_imports.ouro" 0;
+       nsyntax_require (nullb String good) "unexpected style finding";
+       let! bad := ns_style out "style-bad" "quality/fixtures/bad/grouped_imports.ouro" 1;
+       nsyntax_require (list_eq String str_contains (ns_headers bad) locations) "grouped style locations";
+       let! aliases := ns_style out "style-repeated" repeated 1;
+       nsyntax_require (ns_repeat_alias aliases) "alias order or witnesses";
+       let! rows := ns_style out "style-open" opened 1;
+       nsyntax_require (andb (eq_nat (length String rows) 3)
+         (andb (str_contains (head String "" rows) ":1:1: deny[OURO-LINT044] ")
+           (andb (str_starts (nth String "" 1 rows) "  replacement: ")
+             (str_eq (nth String "" 2 rows) "  witness: open Names;")))) "open-only style finding";
+       let! full := nsyntax_absolute malformed;
+       let! result := nsyntax_run 60 out "style-malformed" "ouro-lint-style.exe"
+         ["--profile","release","--single-file",full] "" 1;
+       nsyntax_refusal result "malformed style";
+       nsyntax_require (str_contains (proc_stderr result) "malformed import declaration") "style import failure";
+       nsyntax_group "style-grouped-imports"
+
+private def ns_report_case (out source name : String) : IO Unit :=
+    let folder := fs_child out (str_concat "strict-" name) in
+    let report := fs_child folder "report.json" in
+    let sarif := fs_child folder "report.sarif" in
+    let migration := fs_child folder "migration.md" in
+    let control := str_eq name "control" in
+    let invalid := fs_child folder name in
+    let args : List String :=
+      [ "--profile","project","--scope",source,"--skip-fixture-check","--report",report,
+        "--sarif",sarif,"--migration-report",migration ] in
+    do nsyntax_create folder;
+       if control then io_unit else nsyntax_create invalid;
+       let! result := nsyntax_strict out (str_concat "strict-log-" name) args "" (if control then 0 else 73);
+       let stdout := proc_stdout result in
+       let stderr := proc_stderr result in
+       let passed := str_contains stdout "STRICT_QUALITY_FIREWALL: PASS" in
+       do nsyntax_require (str_contains stdout "OURO-LINT029") "missing strict source finding";
+          if control then
+            do nsyntax_require (andb passed (str_null stderr)) "strict control output";
+               let! doc := nsyntax_json_file report;
+               let! exchange := nsyntax_json_file sarif;
+               let! markdown := nsyntax_read migration;
+               nsyntax_require (andb (str_eq (nsyntax_text doc "kind") "ouro.strict-quality-firewall-report.v1")
+                 (andb (eq_nat (nsyntax_num doc "files_scanned") 1)
+                   (andb (notb (str_null markdown)) (str_eq (nsyntax_text exchange "version") "2.1.0"))))
+                 "incomplete strict report"
+          else nsyntax_require (andb (notb passed) (str_contains (path_from_host stderr) invalid))
+                 (str_concat "lost failed report path: " invalid)
+
+def nsyntax_reports (out : String) : IO Unit :=
+    let source := fs_child out "probe.ouro" in
+    do nsyntax_write source "def old : List Nat := Cons Nat Z (Nil Nat);\n";
+       io_foreach String (ns_report_case out source) ["control","report.json","report.sarif","migration.md"];
+       nsyntax_group "strict-reports"

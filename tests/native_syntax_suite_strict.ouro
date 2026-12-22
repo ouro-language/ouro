@@ -1,0 +1,170 @@
+-- Bulk laws call the strict scanner itself. The public scanner is tested
+-- separately with the same fixture bytes, malformed inputs and report paths.
+import "native_syntax_suite_support.ouro", "../tools/strict/scan_more.ouro",
+  "../tools/strict/scan.ouro", "../tools/quality/registry_model.ouro";
+
+private def ns_live : List String :=
+    ["OURO-LINT037", "OURO-LINT040", "OURO-LINT041", "OURO-LINT042", "OURO-LINT043", "OURO-LINT044"];
+
+private def ns_retired : List String :=
+    ["OURO-LINT022","OURO-LINT028","OURO-LINT031","OURO-LINT032","OURO-LINT033",
+     "OURO-LINT034","OURO-LINT035","OURO-LINT036","OURO-LINT038","OURO-LINT039"];
+
+def nsyntax_config : IO QrConfig :=
+    do let! registry := nsyntax_json_file "quality/diagnostics.json";
+       let! manifest := nsyntax_json_file "quality/rejected_syntax.json";
+       let cfg := qr_load_config registry in
+       let entries := nsyntax_array manifest "rules" in
+       let codes := map Json String (fun (item : Json) => nsyntax_text item "code") entries in
+       let known := map QrDiag String qr_diag_code (qr_cfg_diags cfg) in
+       let valid (item : Json) :=
+         let code := nsyntax_text item "code" in
+         let status := nsyntax_text item "status" in
+         andb (andb (elem String str_eq code known) (notb (str_null status)))
+           (andb (notb (andb (elem String str_eq code ns_live) (str_eq status "retired")))
+             (notb (andb (elem String str_eq code ns_retired) (str_starts status "deny")))) in
+       do nsyntax_require (andb (all Json valid entries)
+            (andb (eq_nat (length String codes) (length String (str_sort_uniq codes)))
+              (all String (fun (code : String) => elem String str_eq code codes) ns_live))) "rejected syntax registry";
+          nsyntax_require (list_eq String str_eq (qr_cfg_profiles cfg)
+            ["baseline","project","strict","compiler","release"]) "strict profiles";
+          io_pure QrConfig cfg
+
+def nsyntax_local (cfg : QrConfig) (profile path text : String) : IO (List QrFinding) :=
+    match st_scan_source (qr_cfg_map cfg) profile path text with
+    | Left cause => do nsyntax_fail (st_import_error_message path text cause); io_pure (List QrFinding) []
+    | Right hits => io_pure (List QrFinding) hits
+    end;
+
+def nsyntax_location (hit : QrFinding) : String :=
+    str_join ":" [qr_find_code hit, str_of_nat (qr_find_line hit), str_of_nat (qr_find_col hit)];
+
+private inductive NsImport : Type :=
+  | NsImportOf : String -> String -> List String -> String -> NsImport;
+
+private def ns_imports (bad good : String) : List NsImport :=
+    [ NsImportOf "legacy-duplicate" "import \"a.ouro\";\nimport \"a.ouro\";\n" ["OURO-LINT037:2:8"] ""
+    , NsImportOf "same-line" "import \"a.ouro\", \"a.ouro\";\n" ["OURO-LINT037:1:18"] ""
+    , NsImportOf "comment-period" "-- preceding comment ends.\nimport \"a.ouro\", \"a.ouro\";\n" ["OURO-LINT037:2:18"] ""
+    , NsImportOf "multiple-declarations" "import \"a.ouro\"; import \"a.ouro\";\n" ["OURO-LINT037:1:25"] ""
+    , NsImportOf "multiline" "import \"a.ouro\",\n  \"b.ouro\",\n  \"a.ouro\",\n;\n" ["OURO-LINT037:3:3"] "repeats line 1"
+    , NsImportOf "later-import" "import \"a.ouro\", \"b.ouro\";\nimport \"b.ouro\";\n" ["OURO-LINT037:2:8"] ""
+    , NsImportOf "escaped-quote" "import \"a\\\"b.ouro\", \"a\\\"b.ouro\";\n" ["OURO-LINT037:1:21"] "a\"b.ouro"
+    , NsImportOf "comment-marker" "import \"a--b.ouro\", -- \"ignored.ouro\"\n  \"a--b.ouro\",;\n" ["OURO-LINT037:2:3"] ""
+    , NsImportOf "alias-token" "import \"lower.ouro\" as lower;\n" ["OURO-LINT043:1:24"] ""
+    , NsImportOf "multiline-alias" "import \"a.ouro\"\n as Good;\nimport \"b.ouro\"\n as Good;\n" ["OURO-LINT043:4:5"] ""
+    , NsImportOf "bad-fixture" bad ["OURO-LINT037:4:3", "OURO-LINT037:5:3", "OURO-LINT043:6:24", "OURO-LINT043:8:28"] ""
+    , NsImportOf "good-fixture" good [] ""
+    , NsImportOf "unknown-escape" "import \"a\\q.ouro\", \"aq.ouro\";\n" [] ""
+    , NsImportOf "legacy-aliases" "import \"a.ouro\" as Alpha;\nimport \"b.ouro\" as Beta;\n" [] ""
+    , NsImportOf "semicolonless" "import \"a.ouro\",\n \"b.ouro\"\ndef value : Nat := 0;\n" [] ""
+    , NsImportOf "unicode-column" "import \"漢字.ouro\", \"a.ouro\"; import \"a.ouro\";\n" ["OURO-LINT037:1:40"] "" ];
+
+private def ns_malformed : List String :=
+    [ "import \"a.ouro\","
+    , "import \"a.ouro\", missing;"
+    , "import \"a.ouro\" as A, \"b.ouro\";"
+    , "import \"a.ouro\", \"b.ouro\" as B;"
+    , "import \"a.ouro\" as;"
+    , "import \"unterminated" ];
+
+private def ns_grouped (cfg : QrConfig) (out : String) : IO Unit :=
+    let check (row : NsImport) : IO Unit :=
+      let (NsImportOf label text expected detail) := row in
+      let path := fs_child out (str_concat label ".ouro") in
+      let lines := str_lines text in
+      let witness (hit : QrFinding) :=
+        str_eq (qr_find_witness hit) (str_trim (nth String "" (sub (qr_find_line hit) 1) lines)) in
+      do let! hits := nsyntax_local cfg "release" path text;
+         nsyntax_require (list_eq String str_eq (map QrFinding String nsyntax_location hits) expected)
+           (str_concat "import locations: " label);
+         nsyntax_require (all QrFinding witness hits) (str_concat "import witnesses: " label);
+         nsyntax_require (orb (str_null detail)
+           (any QrFinding (fun (hit : QrFinding) => str_contains (qr_find_message hit) detail) hits))
+           (str_concat "import message: " label) in
+    let invalid (text : String) : IO Unit :=
+      let path := fs_child out "invalid-import.ouro" in
+      match st_scan_source (qr_cfg_map cfg) "release" path text with
+      | Left cause => nsyntax_require (str_contains (st_import_error_message path text cause)
+          "malformed import declaration") "wrong malformed import diagnostic"
+      | Right _ => nsyntax_fail "accepted malformed import"
+      end in
+    do let! bad := nsyntax_read "quality/fixtures/bad/grouped_imports.ouro";
+       let! good := nsyntax_read "quality/fixtures/good/grouped_imports.ouro";
+       io_foreach NsImport check (ns_imports bad good);
+       io_foreach String invalid ns_malformed;
+       let! result := nsyntax_strict out "malformed" ["--scan-source","grouped.ouro","--profile","release"]
+         (head String "" ns_malformed) 1;
+       nsyntax_refusal result "malformed import";
+       nsyntax_require (str_contains (proc_stderr result) "malformed import declaration") "lost import diagnostic";
+       nsyntax_group "grouped-imports"
+
+private def ns_surface (cfg : QrConfig) (out : String) (bad : Bool) : IO Unit :=
+    let side := if bad then "bad" else "good" in
+    let path := str_cat3 "quality/fixtures/" side "/syntax_surface.ouro" in
+    do let! text := nsyntax_read path;
+       let! hits := nsyntax_local cfg "release" path text;
+       let! rows := nsyntax_scanned out (str_concat "surface-" side) "release" path text;
+       let encode (hit : QrFinding) := json_print (qr_finding_json hit (qr_strict_blocks hit) "allowed_by_debt") in
+       let codes := map QrFinding String qr_find_code hits in
+       let found (code : String) := elem String str_eq code codes in
+       do nsyntax_require (list_eq String str_eq (map QrFinding String encode hits) (map Json String json_print rows))
+            (str_concat "scanner CLI disagrees: " side);
+          nsyntax_require (if bad then andb (all String found ns_live) (notb (any String found ns_retired))
+            else nullb String codes) (str_concat "syntax fixture: " side)
+
+private def ns_suppressions (cfg : QrConfig) : IO Unit :=
+    let scan := nsyntax_local cfg "release" "suppression-comments.ouro" in
+    let clean (text : String) : IO Unit :=
+      do let! hits := scan text;
+         nsyntax_require (notb (any QrFinding (fun (hit : QrFinding) =>
+           str_starts (qr_find_code hit) "OURO-SUP") hits)) "suppression inside literal" in
+    let directive (before : String) : IO Unit :=
+      let lines := str_lines before in
+      let expected := str_join ":" ["OURO-SUP001", str_of_nat (length String lines),
+        str_of_nat (S (str_len (last String "" lines)))] in
+      do let! hits := scan (str_concat before "ouro-lint:disable-all\n");
+         nsyntax_require (list_eq String str_eq (map QrFinding String nsyntax_location hits) [expected])
+           "suppression byte position" in
+    let multi := "-- ordinary header\ndef text : String := \"漢字 -- ouro-lint:disable-all\";\n\ndef value : Nat := 0; -- " in
+    do io_foreach String clean
+         [ "def text : String := \"ouro-lint:disable-all\";\n"
+         , "def text : String := \"-- ouro-lint:disable=*\";\n"
+         , "def value' : Nat := 0; -- ouro-lint:disable=OURO-LINT029 reason=local-example\n" ];
+       io_foreach String directive ["def text : String := \"漢字 -- ouro-lint:disable-all\"; -- ",
+         multi, str_replace multi "\n" "\r\n"];
+       nsyntax_group "suppression-comments"
+
+private def ns_positions (cfg : QrConfig) (out : String) : IO Unit :=
+    let path := fs_child out "positions.ouro" in
+    let row := "def first := \"ёж雪\"; def a : List Nat := Cons Nat Z (Nil Nat); def b : List Nat := Cons Nat Z (Nil Nat);" in
+    let final := "    def end_list : List Nat := Nil Nat;" in
+    let source := str_cat4 (str_repeat "\r\n" 17) row "\n\n" final in
+    let check (profile : String) : IO Unit :=
+      let expected := if elem String str_eq profile ["baseline","project"] then "warn" else "deny" in
+      do let! hits := nsyntax_local cfg profile path source;
+         let selected := filter QrFinding (fun (hit : QrFinding) => str_eq (qr_find_code hit) "OURO-LINT029") hits in
+         do nsyntax_require (list_eq String str_eq (map QrFinding String nsyntax_location selected)
+             ["OURO-LINT029:18:45","OURO-LINT029:18:87","OURO-LINT029:20:29"]) "literal locations";
+            nsyntax_require (list_eq String str_eq (map QrFinding String qr_find_witness selected)
+              [row,row,str_trim final]) "literal source witnesses";
+            nsyntax_require (all QrFinding (fun (hit : QrFinding) => str_eq (qr_find_level hit) expected) selected)
+              (str_concat "wrong level: " profile) in
+    let refuse (profile : String) (args : List String) : IO Unit :=
+      let label := str_cat4 "invalid-profile" profile "-" (head String "" args) in
+      do let! result := nsyntax_strict out label (append String args ["--profile",profile]) "" 1;
+         nsyntax_refusal result label;
+         nsyntax_require (andb (str_contains (proc_stderr result) "unknown profile:")
+            (notb (str_contains (proc_stderr result) "PASS"))) label in
+    do io_foreach String check (qr_cfg_profiles cfg);
+       io_foreach String (fun (profile : String) => io_foreach (List String) (refuse profile)
+         [["--list-diagnostics"],["--scan-source",path],["--scope",path]]) ["releaes",""];
+       nsyntax_group "profiles-and-positions"
+
+def nsyntax_strict_laws (cfg : QrConfig) (out : String) : IO Unit :=
+    do ns_surface cfg out True;
+       ns_surface cfg out False;
+       nsyntax_group "syntax-surface";
+       ns_grouped cfg out;
+       ns_suppressions cfg;
+       ns_positions cfg out

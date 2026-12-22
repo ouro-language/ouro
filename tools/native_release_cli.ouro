@@ -1,18 +1,20 @@
 -- Native Windows release checks. The repository and binary inventories are
 -- supplied by the program, never by the manifest being checked.
-import "native_release_model.ouro", "native_release_hash_windows.ouro",
+import "native_release_model.ouro", "native_release_io.ouro", "native_release_hash_windows.ouro",
+  "native_release_sources.ouro", "native_release_policy.ouro",
   "native_toolchain_model.ouro", "native_build_args.ouro", "pkg/seal.ouro",
   "test/native_pe_inspect.ouro", "../std/args.ouro", "../std/listx.ouro", "../std/collections.ouro",
   "../std/fs_bounded.ouro", "../std/fs.ouro", "../std/json.ouro", "../std/process.ouro";
 
 inductive NativeReleaseCommand : Type :=
   | NativeReleaseCheck : String -> Maybe String -> NativeReleaseCommand
+  | NativeReleaseCheckSources : String -> String -> NativeReleaseCommand
   | NativeReleaseArchives : String -> String -> NativeReleaseCommand
   | NativeReleaseSums : String -> NativeReleaseCommand
   | NativeReleaseVerify : String -> String -> NativeReleaseCommand;
 
 def native_release_usage : String :=
-    str_concat "usage: ouro-release check --root DIR [--tag TAG] | sums --root BIN | "
+    str_concat "usage: ouro-release check --root DIR [--tag TAG | --git ABSOLUTE_GIT_EXE] | sums --root BIN | "
       "verify --root BIN --manifest SHA256SUMS | archives --root DIR --sha256 DIGEST";
 
 private def release_argument_path (word : String) : Bool :=
@@ -36,6 +38,10 @@ def native_release_parse (words : List String) : Maybe NativeReleaseCommand :=
           else absent
         else if andb (str_eq cmd "archives") (str_eq option "--sha256") then
           if native_release_digest_valid manifest then Just NativeReleaseCommand (NativeReleaseArchives root manifest)
+          else absent
+        else if andb (str_eq cmd "check") (str_eq option "--git") then
+          if native_release_git_valid manifest then
+            Just NativeReleaseCommand (NativeReleaseCheckSources root manifest)
           else absent
         else if andb (str_eq cmd "check") (str_eq option "--tag") then
           if release_argument_path manifest then
@@ -163,12 +169,6 @@ def native_release_image_ok (image : String) : Bool :=
       else False
     else False;
 
-private def release_ok (A : Type) (value : A) : IO (Either String A) :=
-    io_pure(Either String A, Right String A value);
-
-private def release_fail (A : Type) (error : String) : IO (Either String A) :=
-    io_pure(Either String A, Left String A error);
-
 private def release_read (limit : Nat) (path : String) : IO (Either String String) :=
     match! fs_read_bounded_checked limit path with
     | Left error => release_fail String (str_cat3 path ": " (fs_bounded_read_error_message error))
@@ -217,6 +217,11 @@ private def release_sums (root : String) (validate : String -> Nat -> IO (Either
         end
       end
     end;
+
+-- The native CI runner checks a closed subset of the provisioned tools.
+-- The release verifier separately checks the entire directory inventory.
+def native_release_images_snapshot (root : String) (names : List String) : IO (Either String String) :=
+    release_sums root (release_validate_file True) names;
 
 def native_release_compare_sums (required : List String) (expected actual : String)
     : Either String Unit :=
@@ -313,8 +318,7 @@ private def release_recheck (root : String) (images : Bool) (names : List String
 
 -- An assembled bundle contains the five platform pairs and one release
 -- manifest. Its SHA256SUMS digest comes from the independent assembly step.
-private def release_platforms : List String :=
-    ["darwin", "darwin_aarch64", "linux", "linux_aarch64", "windows"];
+private def release_platforms : List String := native_release_host_platforms;
 
 private def release_prefix : String := str_cat3 "ouro-" native_build_compiled_version "-";
 
@@ -445,9 +449,14 @@ def native_release_tag_valid (tag : String) : Bool :=
     let expected := str_concat "v" native_build_compiled_version in
     orb (str_eq tag expected) (str_eq tag (str_concat "refs/tags/" expected));
 
+private def release_source_metadata (canonical : String) : IO (Either String String) :=
+    release_recheck canonical False native_release_generated_paths
+      (Just String (fs_child canonical "docs/generated_artifact_hashes.sha256")) "NATIVE_RELEASE_CHECK_OK\n";
+
 def native_release_run (images : List String) (request : NativeReleaseCommand) : IO (Either String String) :=
     let root : String := match request with
       | NativeReleaseCheck path _ => path
+      | NativeReleaseCheckSources path _ => path
       | NativeReleaseArchives path _ => path
       | NativeReleaseVerify path _ => path
       | NativeReleaseSums path => path
@@ -460,9 +469,13 @@ def native_release_run (images : List String) (request : NativeReleaseCommand) :
              match request with
              | NativeReleaseCheck _ expected =>
                let valid := match expected with | Nothing => True | Just tag => native_release_tag_valid tag end in
-               if valid then release_recheck canonical False native_release_generated_paths
-                   (Just String (fs_child canonical "docs/generated_artifact_hashes.sha256")) "NATIVE_RELEASE_CHECK_OK\n"
+               if valid then release_source_metadata canonical
                else release_fail String "release tag mismatch"
+             | NativeReleaseCheckSources _ git =>
+               match! native_release_sources_checked canonical git with
+               | Left error => release_fail String error
+               | Right _ => release_source_metadata canonical
+               end
              | NativeReleaseArchives _ digest => release_check_bundle canonical digest
              | NativeReleaseSums _ => release_recheck canonical True images (Nothing String) ""
              | NativeReleaseVerify _ path =>

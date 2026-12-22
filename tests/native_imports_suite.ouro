@@ -1,0 +1,168 @@
+-- Native equivalent of Anvil's IMP. manifest selection. Run beside the
+-- prebuilt test kit (coil, ouro-test, ouro-native-build) from the repo root.
+-- The canonical rows remain available alongside the native diagnostics.
+-- @entry main
+import "native_imports_suite_inputs.ouro", "native_user_suite_candidates.ouro",
+  "../tools/native_cli_args.ouro", "../tools/native_sibling.ouro",
+  "../std/args.ouro", "../std/fs_create.ouro", "../std/process.ouro", "../std/pathx.ouro", "../std/jsonx.ouro";
+
+def nimp_prefix : String := "NATIVE_IMPORT: FAIL ";
+
+def nimp_fail (why : String) : IO Unit := do eprintln (str_concat nimp_prefix why); exit 1
+
+def nimp_require (ok : Bool) (why : String) : IO Unit := if ok then io_unit else nimp_fail why;
+
+def nimp_expect (path : String) (expected : String) : IO Unit :=
+    do let! actual := selftest_fs_read nimp_prefix path;
+       nimp_require (prim_string_eq actual expected) (str_concat "changed or unexpected bytes: " path)
+
+def nimp_write (path : String) (value : String) : IO Unit :=
+    do selftest_fs_require nimp_prefix (fs_write_checked path value);
+       nimp_expect path value
+
+def nimp_mkdir (path : String) : IO Unit :=
+    match! fs_create_dir_exclusive_checked path with
+    | Left cause => nimp_fail (fs_create_dir_error_message cause)
+    | Right _ => io_unit
+    end
+
+def nimp_tsv (native : Bool) (selected : Bool) (item : NativeImportCase) : String :=
+    let id : String := nimp_id item in
+    let path : String := str_concat id "/main.ouro" in
+    let verdict : String := if nimp_ok item then "pass" else "fail" in
+    let check : String := nimp_diag native item in
+    let line : String := if selected then str_join "|" [id, path, "check", verdict, check]
+        else str_join "\t" [id, path, "check", verdict, "0", check] in
+    str_concat line "\n";
+
+def nimp_table (native : Bool) (selected : Bool) (rows : List NativeImportCase) : String :=
+    str_join "" (map NativeImportCase String (nimp_tsv native selected) rows);
+
+def nimp_materialize (dir : String) (create : Bool) (file : Pair String String) : IO Unit :=
+    let (MkPair name body) := file in
+    let path : String := fs_child dir name in
+    if create then
+      do selftest_fs_require nimp_prefix (fs_mkdir_p_checked (path_dirname path));
+         nimp_write path body
+    else nimp_expect path body;
+
+def nimp_fixtures (root : String) (rows : List NativeImportCase) (create : Bool) : IO Unit :=
+    let action : String -> String -> IO Unit := if create then nimp_write else nimp_expect in
+    do action (fs_child root "manifest.tsv") (nimp_table False False rows);
+       action (fs_child root "native-manifest.tsv") (nimp_table True False rows);
+       io_foreach NativeImportCase (fun (item : NativeImportCase) =>
+         let (NativeImportRow _ source deps _ _) := item in
+         let dir : String := fs_child root (nimp_id item) in
+         do if create then nimp_mkdir dir else io_unit;
+            action (fs_child dir "main.ouro") source;
+            io_foreach (Pair String String) (nimp_materialize dir create) deps) rows
+
+def nimp_manifest (root : String) : String := fs_child root "native-manifest.tsv";
+
+def nimp_log (dir : String) (item : NativeImportCase) : String :=
+    fs_child dir (str_concat (nimp_id item) ".out");
+
+def nimp_result (dir : String) (item : NativeImportCase) : Json :=
+    JObj [ nuser_field "id" (JStr (nimp_id item))
+         , nuser_field "status" (JStr "pass")
+         , nuser_field "exit_code" (JNum (if nimp_ok item then "0" else "1"))
+         , nuser_field "log" (JStr (nimp_log dir item))
+         , nuser_field "issue" (JStr "")
+         ];
+
+-- Require the full ordered report including log paths and real negative
+-- exit codes. A passing count by itself does not attest to the selection.
+def nimp_report (root : String) (dir : String) (rows : List NativeImportCase) : String :=
+    let expected : Json := JObj
+        [ nuser_field "kind" (JStr "ouro.test-manifest-report.v1")
+        , nuser_field "version" (JStr "1")
+        , nuser_field "pass" (JBool True)
+        , nuser_field "suite" (JStr "IMPORTS_SUITE")
+        , nuser_field "manifest" (JStr (nimp_manifest root))
+        , nuser_field "root" (JStr root)
+        , nuser_field "out" (JStr dir)
+        , nuser_field "prefixes" (JArr [JStr "IMP."])
+        , nuser_field "rows" (JNum "37")
+        , nuser_field "failures" (JNum "0")
+        , nuser_field "results" (JArr (map NativeImportCase Json (nimp_result dir) rows))
+        ] in str_concat (json_print expected) "\n";
+
+def nimp_diagnostic (diag : String) (output : String) : Bool :=
+    if str_starts diag "coil: source:" then str_starts output (str_concat diag " owner=")
+    else let prefix : String := if str_starts diag "collect_units: "
+             then str_concat "coil: " diag else str_concat "coil: collect_units: " diag in
+         str_starts output (str_concat prefix " ");
+
+def nimp_verify_log (dir : String) (item : NativeImportCase) : IO Unit :=
+    do let! output := selftest_fs_read nimp_prefix (nimp_log dir item);
+       let accepted : Bool := if nimp_ok item then str_eq output "CHECK_OK\n"
+          else andb (nimp_diagnostic (nimp_diag True item) output) (notb (str_contains output "CHECK_OK")) in
+       nimp_require accepted (str_concat "unexpected checker output: " (nimp_id item))
+
+def nimp_run (out : String) (root : String) (dir : String) (rows : List NativeImportCase) : IO Unit :=
+    let args : List String := [str_concat "--manifest=" (nimp_manifest root), "--prefix=IMP.",
+      str_concat "--out=" dir, "--suite-label=IMPORTS_SUITE"] in
+    let expected : String := str_cat3 "IMPORTS_SUITE: PASS rows=37 out=" dir "\n" in
+    let limits : ProcessCaptureLimits := ProcessCaptureLimitsOf (15 * (60 * 1000)) (4 * (32 * 32)) 1
+        native_sibling_capture_bytes native_sibling_capture_bytes in
+    match! native_sibling_capture limits native_cli_test_sibling args "" with
+    | Left error => nimp_fail (native_sibling_error_message error)
+    | Right child =>
+        do nimp_write (fs_child out "suite.out") (proc_stdout child);
+           nimp_write (fs_child out "suite.err") (proc_stderr child);
+           nimp_require (andb (proc_ok child) (andb (str_null (proc_stderr child))
+             (str_eq (proc_stdout child) expected))) "manifest runner failed or incomplete";
+           nimp_expect (fs_child dir "rows.tsv") (nimp_table True True rows);
+           nimp_expect (fs_child dir "manifest-report.json") (nimp_report root dir rows);
+           io_foreach NativeImportCase (nimp_verify_log dir) rows
+    end
+
+def nimp_receipt_ok (text : String) : Bool :=
+    match parse_json text with
+    | Nothing => False
+    | Just doc => str_eq (jsonx_get_string doc "suite" ?? "") "imports"
+    end;
+
+def nimp_suite (out : String) : IO Unit :=
+    let root : String := fs_child out "inputs" in
+    let dir : String := fs_child out "results" in
+    let shared : String := "tests/language_ergonomics/support.ouro" in
+    let receipt : String := fs_child out "native-candidates.json" in
+    match! native_cli_read_test_hosted_override with
+    | Just key => nimp_fail (str_concat "refused hosted override: " key)
+    | Nothing =>
+        do nimp_mkdir out;
+           nimp_mkdir root;
+           nimp_mkdir dir;
+           let! dependency := selftest_fs_read nimp_prefix shared;
+           let rows : List NativeImportCase := nimp_rows (str_replace dependency "\r\n" "\n") in
+           let ids : List String := map NativeImportCase String nimp_id rows in
+           do nimp_require (andb (eq_nat (length String ids) 37)
+                (andb (eq_nat (length String (str_sort_uniq ids)) 37)
+                  (eq_nat (count_if NativeImportCase nimp_ok rows) 18))) "incomplete import selection";
+              nimp_fixtures root rows True;
+              let! before := nuser_snapshot_for "imports" out;
+              nimp_require (nimp_receipt_ok before) "wrong candidate suite";
+              nimp_write receipt before;
+              nimp_run out root dir rows;
+              let! after := nuser_snapshot_for "imports" out;
+              nimp_require (str_eq before after) "candidate changed";
+              nimp_expect receipt before;
+              nimp_expect shared dependency;
+              nimp_fixtures root rows False;
+              io_foreach String (fun (name : String) => println (str_concat "NATIVE_IMPORT_OK " name)) ids;
+              println (str_concat "NATIVE_IMPORT_SUITE: PASS rows=37 out=" out)
+    end
+
+def main : IO Unit :=
+    do let! raw := argv;
+       let error : IO Unit := do eprintln "usage: ouro-suite-imports --out NEW_DIR"; exit 2 in
+       match tail String raw with
+       | Cons flag values => match values with
+         | Cons out rest =>
+             if andb (str_eq flag "--out") (andb (nullb String rest)
+                 (notb (orb (str_null out) (is_dashed out)))) then nimp_suite out else error
+         | Nil => error
+         end
+       | Nil => error
+       end

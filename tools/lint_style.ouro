@@ -68,7 +68,8 @@ inductive LsArgError : Type :=
   | LsMissingValue : String -> LsArgError
   | LsUnknownProfile : String -> LsArgError
   | LsSingleFile : LsArgError
-  | LsBatchFiles : LsArgError;
+  | LsBatchFiles : LsArgError
+  | LsSeriesFiles : LsArgError;
 
 def ls_arg_message (e : LsArgError) : String := match e with
     | LsUnknownOption option => prim_string_concat "unknown lint option: " option
@@ -76,14 +77,20 @@ def ls_arg_message (e : LsArgError) : String := match e with
     | LsUnknownProfile name => prim_string_concat "unknown lint profile: " name
     | LsSingleFile => "--single-file requires exactly one path"
     | LsBatchFiles => "--batch-files requires at least one path"
+    | LsSeriesFiles => "--series-files requires at least one path"
     end;
 
 inductive LsRequest : Type :=
-  | MkLsRequest : String -> List String -> LsRequest;
+  | MkLsRequest : String -> List String -> LsRequest
+  | MkLsSeries : String -> List String -> LsRequest;
 
-def ls_req_profile (r : LsRequest) : String := match r with | MkLsRequest p _ => p end;
+def ls_req_profile (r : LsRequest) : String := match r with
+    | MkLsRequest p _ => p | MkLsSeries p _ => p
+    end;
 
-def ls_req_paths (r : LsRequest) : List String := match r with | MkLsRequest _ xs => xs end;
+def ls_req_paths (r : LsRequest) : List String := match r with
+    | MkLsRequest _ xs => xs | MkLsSeries _ xs => xs
+    end;
 
 def ls_parse : List String -> String -> List String -> Either LsArgError LsRequest :=
   fix go (args : List String) (profile : String) (rev : List String) : Either LsArgError LsRequest :=
@@ -114,6 +121,11 @@ def ls_parse : List String -> String -> List String -> Either LsArgError LsReque
         | Nil => Left LsArgError LsRequest LsBatchFiles
         | Cons _ _ => Right LsArgError LsRequest (MkLsRequest profile rest)
         end
+      else if prim_string_eq arg "--series-files" then
+        match rest with
+        | Nil => Left LsArgError LsRequest LsSeriesFiles
+        | Cons _ _ => Right LsArgError LsRequest (MkLsSeries profile rest)
+        end
       else if prim_string_starts arg "--" then Left LsArgError LsRequest (LsUnknownOption arg)
       else go rest profile (Cons String arg rev)
     end;
@@ -125,13 +137,34 @@ def ls_load_map (root : String) : IO (Either String (List (Pair String QrDiag)))
           | Right obj => Right String (List (Pair String QrDiag)) (qr_cfg_map (qr_load_config obj))
           end)
 
-def ls_run (profile : String) (paths : List String) : IO Unit := match paths with
+-- A series prints each result immediately, in the same order as independent
+-- --single-file invocations. Unlike --batch-files, a bad input cannot suppress
+-- earlier findings or skip the following file.
+private def ls_series (mp : List (Pair String QrDiag)) (profile : String)
+    : List String -> Nat -> IO Unit :=
+  fix go (paths : List String) (status : Nat) : IO Unit := match paths with
+    | Nil => exit status
+    | Cons path rest => match! ls_scan_file mp profile path with
+      | Left cause => do eprintln (prim_string_concat "LINT_FAIL: " (ls_scan_error_message cause));
+                         go rest 1
+      | Right findings => do ls_print_findings findings;
+                             go rest (if any QrFinding ls_emit_ok findings then 1 else status)
+      end
+    end;
+
+private def ls_input_failure (series : Bool) (paths : List String) (message : String) : IO Unit :=
+    if series then
+      do io_foreach String (fun (_ : String) => eprintln (prim_string_concat "LINT_FAIL: " message)) paths;
+         exit 1
+    else ls_fail message;
+
+def ls_run (profile : String) (paths : List String) (series : Bool) : IO Unit := match paths with
     | Nil => ls_usage "style companion requires at least one path"
     | Cons path rest => match! quality_repo_root with
-      | Left e => ls_fail (quality_input_message e)
+      | Left e => ls_input_failure series paths (quality_input_message e)
       | Right canonical => match! ls_load_map canonical with
-        | Left err => ls_fail (prim_string_concat "unreadable diagnostics inventory: " err)
-        | Right mp =>
+        | Left err => ls_input_failure series paths (prim_string_concat "unreadable diagnostics inventory: " err)
+        | Right mp => if series then ls_series mp profile paths 0 else
             let scan : IO (Either LsScanError (List QrFinding)) := match rest with
               | Nil => ls_scan_file mp profile path
               | Cons _ _ => ls_scan_files mp profile paths [] end in
@@ -149,5 +182,6 @@ def main : IO Unit :=
     do let! argv := prim_argv;
        match ls_parse(tail String argv, "project", Nil String) with
        | Left e => ls_usage (ls_arg_message e)
-       | Right req => ls_run(ls_req_profile req, ls_req_paths req)
+       | Right req => ls_run (ls_req_profile req) (ls_req_paths req)
+           (match req with | MkLsRequest _ _ => False | MkLsSeries _ _ => True end)
        end

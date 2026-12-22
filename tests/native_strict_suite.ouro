@@ -1,0 +1,146 @@
+-- Run the release firewall on its full configured inventory, with fixtures.
+-- Bind the process verdict to fresh JSON, SARIF and migration reports.
+import "../tools/native_sibling.ouro", "../tools/selftest_fs.ouro",
+  "../tools/strict/walk.ouro", "../tools/quality/registry.ouro",
+  "../std/args.ouro", "../std/fs_create.ouro", "../std/jsonx.ouro", "../std/json_types.ouro";
+
+private def nstrict_prefix : String := "NATIVE_STRICT_FAIL ";
+
+private def nstrict_fail (message : String) : IO Unit := do eprintln (str_concat nstrict_prefix message); exit 1
+
+private def nstrict_assert (ok : Bool) (message : String) : IO Unit :=
+    if ok then io_unit else nstrict_fail message;
+
+private def nstrict_object (path : String) : IO Json :=
+    match! qr_read_object path with
+    | Left reason => do nstrict_fail reason; io_pure Json JNull
+    | Right doc =>
+        let keys := jsonx_object_keys doc in
+        do nstrict_assert (eq_nat (length String keys) (length String (str_sort_uniq keys))) path;
+           io_pure Json doc
+    end
+
+private def nstrict_string (doc : Json) (key : String) : String := jsonx_get_string doc key ?? "";
+
+private def nstrict_number (doc : Json) (key : String) : Nat := jsonx_get_nat doc key ?? 0;
+
+private def nstrict_field (doc : Json) (key : String) (expected : Json) : Bool :=
+    match jsonx_get doc key with
+    | Nothing => False
+    | Just actual => prim_string_eq (json_print actual) (json_print expected)
+    end;
+
+private def nstrict_decode (item : Json) : QrFinding :=
+    let field := nstrict_string item in
+    let at := MkQrPlace (field "path") (nstrict_number item "line") (nstrict_number item "column") in
+    MkQrFinding (field "code") (field "level") at (field "message") (field "replacement")
+      (field "analyzer") (field "rule") (field "witness") (jsonx_get_string item "allowed_by_debt");
+
+private def nstrict_valid (cfg : QrConfig) (finding : QrFinding) : Bool :=
+    let place := qr_find_place finding in
+    let code := qr_find_code finding in
+    let index := qr_cfg_map cfg in
+    all Bool (fun (item : Bool) => item)
+      [ notb (qr_strict_blocks finding), notb (str_null (qr_place_path place))
+      , ltb_nat 0 (qr_place_line place), ltb_nat 0 (qr_place_col place)
+      , match qr_lookup_diag index code with | Nothing => False | Just _ => True end
+      , str_eq (qr_profile_level index code "release") (qr_find_level finding)
+      ];
+
+private def nstrict_report (doc : Json) (cfg : QrConfig) (out : String) (size : Nat)
+    (findings : List QrFinding) : Bool :=
+    let check := nstrict_field doc in
+    let reports := jsonx_get doc "reports" ?? JNull in
+    let row (item : QrFinding) := qr_finding_json item False "allowed_by_debt" in
+    all Bool (fun (ok : Bool) => ok)
+      [ check "kind" (JStr "ouro.strict-quality-firewall-report.v1")
+      , check "profile" (JStr "release"), check "pass" (JBool True), check "issues" (JArr [])
+      , check "files_scanned" (jsonx_num_nat size), ltb_nat 0 size
+      , check "scopes" (JArr (qr_str_items (qr_cfg_scopes cfg)))
+      , check "diagnostics_blocking" (jsonx_num_nat 0)
+      , check "diagnostics_total" (jsonx_num_nat (length QrFinding findings))
+      , check "diagnostics_debt_allowed" (jsonx_num_nat (qr_count_mark findings))
+      , all QrFinding (nstrict_valid cfg) findings
+      , check "findings" (JArr (map QrFinding Json row (qr_sort_findings findings)))
+      , nstrict_field reports "migration" (JStr (fs_child out "migration-report.md"))
+      , nstrict_field reports "sarif" (JStr (fs_child out "strict-quality-firewall.sarif"))
+      ];
+
+private def nstrict_sarif (doc : Json) (findings : List QrFinding) : Bool :=
+    let rows := map QrFinding Json (fun (f : QrFinding) =>
+        qr_sarif_result f False (str_concat " Replacement: " (qr_find_fix f))) (qr_visible findings) in
+    let runs := jsonx_get_array doc "runs" ?? Nil Json in
+    let run := head Json JNull runs in
+    let tool := jsonx_get run "tool" ?? JNull in
+    let driver := jsonx_get tool "driver" ?? JNull in
+    all Bool (fun (ok : Bool) => ok)
+      [ nstrict_field doc "version" (JStr "2.1.0"), eq_nat (length Json runs) 1
+      , nstrict_field doc "$schema" (JStr "https://json.schemastore.org/sarif-2.1.0.json")
+      , nstrict_field driver "name" (JStr "ouro-strict-quality-firewall")
+      , notb (nullb Json (jsonx_get_array driver "rules" ?? Nil Json))
+      , nstrict_field run "results" (JArr rows)
+      ];
+
+private def nstrict_inputs (root : String) (cfg : QrConfig) : IO (List String) :=
+    let scopes := map String String (qr_resolve root) (qr_cfg_scopes cfg) in
+    match! st_collect root "strict" False scopes with
+    | Left error => do nstrict_fail (quality_input_message error); io_pure (List String) []
+    | Right files => io_pure (List String) files
+    end
+
+private def nstrict_worker (out : String) (label : String) (words : List String) : IO ProcResult :=
+    let limits := native_sibling_limits (30 * (60 * 1000)) in
+    match! native_sibling_capture limits "ouro-strict-quality-firewall.exe" words "" with
+    | Left error => do nstrict_fail (native_sibling_error_message error); io_pure ProcResult (MkProcResult 127 "" "")
+    | Right child =>
+        let log := fs_child out label in
+        do selftest_fs_require nstrict_prefix (fs_write_checked (str_concat log ".out") (proc_stdout child));
+           selftest_fs_require nstrict_prefix (fs_write_checked (str_concat log ".err") (proc_stderr child));
+           io_pure ProcResult child
+    end
+
+private def nstrict_run (out : String) : IO Unit :=
+    let report := fs_child out "strict-quality-firewall.json" in
+    let sarif := fs_child out "strict-quality-firewall.sarif" in
+    let migration := fs_child out "migration-report.md" in
+    do let! cwd := prim_fs_realpath ".";
+       let root := quality_normalize_path cwd in
+       do let! config := nstrict_object "quality/diagnostics.json";
+          let cfg := qr_load_config config in
+          do let! before := nstrict_inputs root cfg;
+             let! invalid := nstrict_worker out "invalid" ["--profile", "unknown"];
+             nstrict_assert (andb (eq_nat (proc_code invalid) 1) (andb (str_null (proc_stdout invalid))
+               (str_eq (proc_stderr invalid) "STRICT_QUALITY_FIREWALL: FAIL unknown profile: unknown\n"))) "profile refusal";
+             let! child := nstrict_worker out "release" ["--profile", "release", "--report", report,
+               "--sarif", sarif, "--migration-report", migration];
+             nstrict_assert (andb (proc_ok child) (str_null (proc_stderr child))) "release scan";
+             let! after := nstrict_inputs root cfg;
+             nstrict_assert (list_eq String str_eq before after) "source selection changed";
+             let! doc := nstrict_object report;
+             let! wire := nstrict_object sarif;
+             let! text := selftest_fs_read nstrict_prefix migration;
+             let files := length String before in
+             let findings := map Json QrFinding nstrict_decode (jsonx_get_array doc "findings" ?? Nil Json) in
+             let status := str_join "" ["STRICT_QUALITY_FIREWALL: PASS profile=release files=", str_of_nat files,
+               " blocking=0 debt=", str_of_nat (qr_count_mark findings), " report=", report, "\n"] in
+             do nstrict_assert (nstrict_report doc cfg out files findings) "release report";
+                nstrict_assert (nstrict_sarif wire findings) "SARIF mismatch";
+                nstrict_assert (str_eq text (str_concat (str_unlines (qr_migration_lines findings)) "\n")) "migration";
+                nstrict_assert (str_ends (proc_stdout child) status) "release summary";
+                println "NATIVE_STRICT_SUITE_OK"
+
+-- @entry main
+def main : IO Unit :=
+    do let! raw := argv;
+       let words := tail String raw in
+       let out := nth String "" 1 words in
+       if andb (eq_nat (length String words) 2) (andb (str_eq (head String "" words) "--out")
+           (andb (notb (str_null out)) (notb (is_dashed out)))) then
+         match! prim_env_get "OURO_ROOT" with
+         | Just _ => nstrict_fail "OURO_ROOT override"
+         | Nothing => match! fs_create_dir_exclusive_checked out with
+           | Left error => nstrict_fail (fs_create_dir_error_message error)
+           | Right _ => nstrict_run out
+           end
+         end
+       else do eprintln "usage: ouro-suite-strict --out NEW_DIR"; exit 2

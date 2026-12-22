@@ -1,0 +1,179 @@
+-- Read-only preflight for the Git-backed release source selection. A trusted
+-- Git executable is explicit. Never fall back to a walk, PATH or a shell.
+import "native_release_model.ouro", "native_release_io.ouro", "quality/order.ouro",
+  "../std/collections.ouro", "../std/fs.ouro", "../std/pathx.ouro",
+  "../std/io.ouro", "../std/process.ouro", "../std/stringx.ouro";
+
+def native_release_git_valid (path : String) : Bool :=
+    let normalized := path_from_host path in
+    if andb (process_directory_valid path) (path_has_drive normalized) then
+      andb (native_release_path_valid (str_drop normalized 3))
+        (str_eq (str_lower (path_basename normalized)) "git.exe")
+    else False;
+
+def native_release_pr_required : List String :=
+    [ "README.md", "CONTRIBUTING.md", "SECURITY.md", "docs/stability.md", "docs/releasing.md",
+      "Ouro.seal", "editors/vscode/package.json", "editors/vscode/package-lock.json",
+      "docs/generated_artifact_hashes.sha256", "compiler/stage0/backend_u.c", "compiler/stage0/driver_u.c" ];
+
+def native_release_source_selected (name : String) : Bool :=
+    let excluded : List String := [ ".git", "_build", "_cache", "_opam", "_tools", ".pytest_cache",
+      "__pycache__", "node_modules", "out", "dist" ] in
+    notb (orb (any String (fun (part : String) => elem String str_eq part excluded) (path_split name))
+      (orb (elem String str_eq (path_basename name) [".DS_Store", "Thumbs.db"])
+        (elem String str_eq (path_ext name) [".pyc", ".pyo", ".swp", ".tmp"])));
+
+private def release_object_id (digest : String) : Bool :=
+    let size := str_len digest in
+    if orb (eq_nat size 40) (eq_nat size 64) then
+      all Nat (fun (code : Nat) => orb (andb (leb_nat 48 code) (leb_nat code 57))
+        (andb (leb_nat 97 code) (leb_nat code 102))) (str_codes digest)
+    else False;
+
+-- Only ordinary, merged files may reach the selection filter. In particular
+-- a tracked symlink is rejected even when its name would otherwise be ignored.
+private def release_index_path (entry : String) : Either String String :=
+    let invalid := Left String String "invalid or unsafe Git index entry" in
+    match str_index entry "\t" with
+    | Nothing => invalid
+    | Just at =>
+      let metadata := str_split (str_take entry at) 32 in
+      let field (n : Nat) := nth String "" n metadata in
+      if all Bool (fun (ok : Bool) => ok)
+          [ eq_nat (length String metadata) 3, elem String str_eq (field 0) ["100644","100755"],
+            release_object_id (field 1), str_eq (field 2) "0" ] then
+        Right String String (str_drop entry (S at))
+      else invalid
+    end;
+
+private def release_source_cap : Nat := pow_nat 2 13;
+private def release_stream_cap : Nat := pow_nat 2 21;
+
+private def release_git_rows (tracked : Bool) (text : String) : Either String (List String) :=
+    let bad := Left String (List String) in
+    let nul := str_of_codes [0] in
+    let size := str_len text in
+    if str_null text then
+      if tracked then bad "empty Git index" else Right String (List String) []
+    else if andb (leb_nat size release_stream_cap) (str_ends text nul) then
+      let body := str_take text (sub size 1) in
+      (fix collect (rows : List String) (left : Nat) (rev : List String) : Either String (List String) :=
+        match rows with
+        | Nil => Right String (List String) rev
+        | Cons row rest => match left with
+          | Z => bad "too many Git records"
+          | S budget => match (if tracked then release_index_path row else Right String String row) with
+            | Left error => bad error
+            | Right name =>
+              if leb_nat (str_len name) (pow_nat 2 12) then
+                if native_release_path_valid name then
+                  collect rest budget (if native_release_source_selected name then Cons String name rev else rev)
+                else bad "invalid release source path"
+              else bad "release source path too long"
+            end
+          end
+        end) (str_split body 0) release_source_cap (Nil String)
+    else bad "truncated or oversized Git records";
+
+-- Add a final slash to make folded file/child collisions adjacent in the
+-- sorted sequence even when another name such as a.b is present.
+private def release_source_distinct (names : List String) : Bool :=
+    let keys := map String String (fun (s : String) => str_concat (str_lower s) "/") names in
+    (fix scan (left : List String) : Bool := match left with
+      | Nil => True
+      | Cons key tail => match tail with
+        | Nil => True
+        | Cons next _ => if str_starts next key then False else scan tail
+        end
+      end) (quality_sort String prim_string_le keys);
+
+def native_release_git_inventory (tracked others : String) : Either String (List String) :=
+    let bad := Left String (List String) in
+    match release_git_rows True tracked with
+    | Left error => bad error
+    | Right known => match release_git_rows False others with
+      | Left error => bad error
+      | Right local =>
+        let files := append String known local in
+        if leb_nat (length String files) release_source_cap then
+          if release_source_distinct files then
+            match find String (fun (required : String) => notb (elem String str_eq required files))
+                native_release_pr_required with
+            | Just missing => bad (str_concat "missing required release input: " missing)
+            | Nothing => Right String (List String) (quality_sort String prim_string_le files)
+            end
+          else bad "conflicting release source paths"
+        else bad "too many release sources"
+      end
+    end;
+
+private def release_git_query (root git : String) (tracked : Bool) : IO (Either String String) :=
+    let limits := process_capture_default_limits (mul 60 1000) release_stream_cap (pow_nat 2 16) in
+    let arguments : List String := if tracked then
+      ["-c", "core.fsmonitor=false", "ls-files", "--cached", "--stage", "-z"]
+      else ["-c", "core.fsmonitor=false", "ls-files", "--others", "--exclude-standard", "-z"] in
+    match! process_run_captured_bounded_at limits root git arguments with
+    | Left error => release_fail String (process_directory_error_message error)
+    | Right capture =>
+      let result := process_capture_proc_result capture in
+      if andb (eq_nat (proc_code result) 0) (str_null (proc_stderr result)) then
+        io_pure (Either String String) (Right String String (proc_stdout result))
+      else release_fail String "git ls-files failed or emitted diagnostics"
+    end;
+
+-- Each selected file and every ancestor below the trusted checkout must
+-- retain the expected kind. No filesystem path comes from unchecked Git text.
+private def release_source_file (root name : String) : IO (Either String Unit) :=
+    let bad := release_fail Unit (str_concat "missing or unsafe release input: " name) in
+    (fix walk (parts : List String) (parent : String) : IO (Either String Unit) := match parts with
+      | Nil => bad
+      | Cons part tail =>
+        let path := fs_child parent part in
+        match! fs_kind_checked path with
+        | Left cause => release_fail Unit (fs_error_message cause)
+        | Right kind => match tail with
+          | Nil => if let FsRegularFile := kind then io_pure (Either String Unit) (Right String Unit MkUnit)
+              else bad
+          | Cons _ _ => if let FsDirectory := kind then walk tail path else bad
+          end
+        end
+      end) (path_split name) root;
+
+private def release_source_files (root : String) : List String -> IO (Either String Unit) :=
+  fix check (files : List String) : IO (Either String Unit) := match files with
+    | Nil => io_pure (Either String Unit) (Right String Unit MkUnit)
+    | Cons name rest => match! release_source_file root name with
+      | Left error => release_fail Unit error
+      | Right _ => check rest
+      end
+    end;
+
+private def release_source_collect (root git : String) : IO (Either String Unit) :=
+    match! release_git_query root git True with
+    | Left error => release_fail Unit error
+    | Right tracked => match! release_git_query root git False with
+      | Left error => release_fail Unit error
+      | Right others => match native_release_git_inventory tracked others with
+        | Left error => release_fail Unit error
+        | Right names => release_source_files root names
+        end
+      end
+    end;
+
+def native_release_sources_checked (root git : String) : IO (Either String Unit) :=
+    let bad := release_fail Unit in
+    if native_release_git_valid git then match! fs_kind_checked git with
+      | Left cause => bad (fs_error_message cause)
+      | Right kind => if let FsRegularFile := kind then
+          match! fs_kind_checked (fs_child root ".git") with
+          | Left cause => bad (fs_error_message cause)
+          | Right metadata => match metadata with
+            | FsDirectory => release_source_collect root git
+            | FsRegularFile => release_source_collect root git
+            | FsPathUnavailable => bad "missing Git metadata"
+            | FsUnsafeEntry => bad "unsafe Git metadata"
+            end
+          end
+        else bad "missing or unsafe git.exe"
+      end
+    else bad "invalid git.exe path";
