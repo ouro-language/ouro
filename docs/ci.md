@@ -792,7 +792,9 @@ The [evaluation tests](../tests/native_eval_laws.ouro) cover argument
 handling, imported terms, result printing and rejection of invalid input.
 
 The [structural report verifier](../tools/structural/report.ouro) checks
-the rule inventory, source coverage, classifications and counts. Development
+the rule inventory, source coverage, classifications and counts. It
+derives fixture ownership from the analyzer, quality, semantic and lexical
+manifests. Generated boundaries require matching stage0 hashes. Development
 builds generate the full report on Linux and recheck it against Git on
 Windows. Structural source analysis and the existing blocking suite still
 run through the hosted implementation.

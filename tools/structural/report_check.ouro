@@ -1,18 +1,19 @@
 -- Read a complete report from a trusted checkout. Recheck the ordered Git
 -- inventory, including non-source files, and preserve the original bytes.
-import "report.ouro", "../native_release_digest.ouro", "../native_release_io.ouro", "../../std/fs.ouro",
+import "report.ouro", "boundaries.ouro", "boundary_inputs.ouro", "../native_release_digest.ouro", "../native_release_io.ouro", "../../std/fs.ouro",
   "../native_release_sources.ouro", "../native_release_package_cli.ouro",
   "../native_windows_paths.ouro", "../../std/args.ouro", "../../std/json.ouro",
   "../../std/collections.ouro", "../../std/io.ouro";
 
 def structural_report_limit : Nat := pow_nat 2 23;
 
-def structural_report_parse (paths : List String) (digest bytes : String) : Either String Unit :=
+def structural_report_parse (paths : List String) (bounds : List STBoundary)
+    (digest bytes : String) : Either String Unit :=
     let limits := MkJsonCodecLimits structural_report_limit 48 (pow_nat 2 19)
         (pow_nat 2 20) 128 (pow_nat 2 12) (pow_nat 2 27) in
     match parse_json_checked limits bytes with
     | Left _ => Left String Unit "malformed or oversized structural JSON"
-    | Right doc => structural_report_check paths digest doc
+    | Right doc => structural_report_check paths bounds digest doc
     end;
 
 -- Bind the canonical name list to the existing closed-file CNG operation.
@@ -34,16 +35,36 @@ private def sr_digest (names : List String) : IO (Either String String) :=
 
 private def sr_fail (message : String) : IO Unit := do eprintln (str_concat "NATIVE_STRUCTURAL_FAIL " message); exit 1
 
-private def sr_recheck (root git path bytes : String) (paths : List String) : IO Unit :=
+private def sr_recheck (root git path bytes : String) (paths inputs : List String) : IO Unit :=
     match! native_checkout_names_checked root git with
     | Left reason => sr_fail reason
     | Right current =>
         if notb (list_eq String prim_string_eq paths current) then sr_fail "Git inventory changed" else
-        match! native_release_archive_read path structural_report_limit with
+        match! st_boundary_inputs current with
         | Left reason => sr_fail reason
-        | Right observed => if prim_string_eq observed bytes then println "NATIVE_STRUCTURAL_REPORT_OK"
-            else sr_fail "structural report changed"
+        | Right files =>
+            if notb (list_eq String prim_string_eq inputs files) then sr_fail "structural manifests changed" else
+            match! native_release_archive_read path structural_report_limit with
+            | Left reason => sr_fail reason
+            | Right observed => if prim_string_eq observed bytes then println "NATIVE_STRUCTURAL_REPORT_OK"
+                else sr_fail "structural report changed"
+            end
         end
+    end;
+
+private def sr_verify (root git path bytes : String) (paths : List String) : IO Unit :=
+    match! st_boundary_inputs paths with
+    | Left reason => sr_fail reason
+    | Right inputs => match st_structural_boundaries paths inputs with
+      | Left reason => sr_fail reason
+      | Right bounds => match! sr_digest paths with
+        | Left reason => sr_fail reason
+        | Right digest => match structural_report_parse paths bounds digest bytes with
+          | Left reason => sr_fail reason
+          | Right _ => sr_recheck root git path bytes paths inputs
+          end
+        end
+      end
     end;
 
 def structural_report_options (words : List String) : Bool :=
@@ -64,12 +85,6 @@ def structural_report_run (words : List String) : IO Unit :=
             | Left reason => sr_fail reason
             | Right bytes => match! native_checkout_names_checked root git with
               | Left reason => sr_fail reason
-              | Right paths => match! sr_digest paths with
-                | Left reason => sr_fail reason
-                | Right digest => match structural_report_parse paths digest bytes with
-                  | Left reason => sr_fail reason
-                  | Right _ => sr_recheck root git path bytes paths
-                  end
-                end
+              | Right paths => sr_verify root git path bytes paths
               end
             end;

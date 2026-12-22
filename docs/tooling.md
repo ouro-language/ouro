@@ -954,7 +954,7 @@ Hosted runs retain their usual `git` command when this variable is unset.
 The `host-bound` inventory requires Git.
 
 ```powershell
-$env:OURO_REPO_GIT = (Get-Command git.exe -CommandType Application).Source
+$env:OURO_REPO_GIT = (Get-Command git.exe -CommandType Application -TotalCount 1 -ErrorAction Stop).Source
 coil toolchain check --profile pr-native --root . --out _build/repo
 coil toolchain check --profile host-bound --root . --out _build/inventory
 coil toolchain check --profile samples --list --shard=2/2
@@ -1075,7 +1075,7 @@ path to a trusted Git installation. Git remains an external dependency of
 this source inventory.
 
 ```powershell
-$git = (Get-Command git.exe -CommandType Application).Source
+$git = (Get-Command git.exe -CommandType Application -TotalCount 1 -ErrorAction Stop).Source
 coil toolchain release check --root . --git $git
 ```
 
@@ -1088,13 +1088,18 @@ To verify a completed structural report from the same immutable checkout,
 run the following command at the repository root.
 
 ```powershell
-$git = (Get-Command git.exe -CommandType Application).Source
+$git = (Get-Command git.exe -CommandType Application -TotalCount 1 -ErrorAction Stop).Source
 coil toolchain check --verify-structural --report _build/quality/structural-quality.json --git $git
 ```
 
 The [verifier](../tools/structural/report_check.ouro) binds the report to
 the sorted tracked and untracked inventory, checks every source row and
-recounts findings. It requires a complete, passing report. The inventory
+recounts findings. Each excluded source must match the
+[fixture selectors](../tools/structural/boundaries.ouro) or a pinned
+generated input. Only the lexical corpus can declare an expected lexer
+error. The verifier checks the generated files against the stage0 hashes
+and rereads the manifests before accepting a complete, passing report.
+The inventory
 digest covers path names. Keep `_build` writable and its parent stable.
 The verifier hashes a private temporary inventory file with Windows CNG,
 compares the locked bytes with the names from Git and removes the file.
@@ -1105,7 +1110,7 @@ To prepare a source-only report, run the following command at the checkout
 root with an absolute path to Git and a new directory below `_build`.
 
 ```powershell
-$git = (Get-Command git.exe -CommandType Application).Source
+$git = (Get-Command git.exe -CommandType Application -TotalCount 1 -ErrorAction Stop).Source
 coil toolchain release-check --git $git --out _build/source-check
 ```
 
