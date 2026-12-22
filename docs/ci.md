@@ -611,8 +611,9 @@ sh scripts/samples_suite.sh --shard=2/2
 ### Native tool acceptance
 
 The [Windows tool workflow](../.github/workflows/ouro-native-tools.yml)
-accepts a push to `native-selfhost` with `[p8-smoke]` for a formatter build
-or `[p8]` for the whole tool matrix. It retrieves N3 and its accepted
+accepts a push to `native-selfhost` with `[p8-smoke]` for a formatter build,
+`[p8-probes]` for the platform and tool tests alone, or `[p8]` for the
+whole tool matrix. It retrieves N3 and its accepted
 report from the same P7 run. A GitHub Linux runner verifies the pinned
 report and executable hashes, checks the PE and requires the complete
 ordered compiler inputs to match the checkout. If the artifacts expire
@@ -623,8 +624,20 @@ On Windows, N3 builds `coil.exe` and `ouro-tools.exe` using its internal
 source collector. Each matrix job runs `coil toolchain tools` with an
 empty PATH and a fresh destination. The workflow retains snapshots and
 streams, checks refusal of unknown tools and occupied output directories,
-and exercises accepted and rejected formatting. Building the tools is
-only the first step of their behavioral acceptance.
+and exercises accepted and rejected formatting. The full run assembles
+the compiler and fifteen tools in a clean directory, compares the native
+manifest with independently computed SHA-256 digests and rejects a mutated
+manifest. It exercises the public CLI including a framed LSP session, runs
+the native repository checks and checks one compiler test shard. Only
+repository inventory checks get a Git search path.
+
+The separate probes compile and run the tool policy suites with N3. The
+[external observer](../.github/scripts/native-platform.ps1) measures
+blocking sleep, action reuse and conversion limits, and exercises WinHTTP
+against a local IPv4 listener. It records binary streams, image hashes,
+request bodies and marker times. All HTTP traffic stays on `127.0.0.1`.
+Clearing PATH cannot establish host isolation. These runs cover individual
+contracts and leave the full PR and release checks in force.
 
 Use Windows x86-64 and a shell that can execute PE images. Follow the
 [standalone build commands](tooling.md#standalone-native-tools) and put

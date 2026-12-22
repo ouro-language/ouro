@@ -866,6 +866,49 @@ assertions. A C-host candidate cannot exercise the bounded native process API.
 Use `--native-tools DIR` in the [native acceptance suites](ci.md#native-tool-acceptance)
 to test the provisioned tools.
 
+### Native repository checks
+
+From the checkout root, use `coil toolchain check --profile pr-native`
+to run the project, documentation, workflow and compiler boundary checks.
+The runner uses `ouro-repo-gate.exe` beside its own image. It rejects
+stale, malformed, incomplete and failing reports. The separate
+`pr-native-full` profile runs the combined repository check. These
+profiles cover only part of the full pull request workflow. The
+`host-bound` inventory requires Git.
+
+```powershell
+coil toolchain check --profile pr-native --root . --out _build/repo
+coil toolchain check --profile host-bound --root . --out _build/inventory
+coil toolchain check --profile samples --list --shard=2/2
+coil toolchain check --profile compiler-checking --shard=16/16 --out _build/shard
+```
+
+The sample and compiler suites use the repository root as the working
+directory and require a fresh `cases` subdirectory under the chosen output.
+The runner compares the selected list and all result rows with the built-in
+inventory, checks the child exit and error stream and compares the runner,
+launcher and compiler images before and after execution.
+
+### Native release checks
+
+`coil toolchain release check --root .` checks the pinned generated C
+files and the project, compiler and editor versions. For an unsigned
+tool directory, place only the compiler and fifteen catalog executables
+in `BIN`. Keep source, tool and parent directories immutable during checks.
+Write the checksum file outside `BIN`. Use a byte-preserving shell such as
+PowerShell 7.4 or newer for redirection.
+
+```powershell
+coil toolchain release sums --root BIN > SHA256SUMS
+coil toolchain release verify --root BIN --manifest SHA256SUMS
+```
+
+Verification requires the exact file set, order, lowercase digests,
+two spaces before each file name, and LF line endings. Use an independently
+authenticated manifest to verify provenance. A locally generated checksum
+file establishes consistency only. The [release procedure](releasing.md)
+still governs archive validation and publication.
+
 ### Hosted package and test wrappers
 
 The hosted `ouro1 pkg` wrapper supplies `OURO_PKG_CHECK` when both that

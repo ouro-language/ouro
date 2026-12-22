@@ -1,0 +1,209 @@
+-- Direct PE execution of the repository profiles in the CI registry.
+import "gates.ouro", "native_host_bound_model.ouro", "host_bound.ouro",
+  "../test/suites.ouro", "../test/sample_cases.ouro",
+  "../repo_gate/policy_names.ouro", "../repo_gate/selftest_parity.ouro",
+  "../repo_gate/hardening.ouro", "../quality/json_surface.ouro",
+  "../../std/args.ouro", "../../std/json_types.ouro";
+
+def native_check_profile (a : Args) : String := args_opt_or a "profile" "pr-native";
+
+def native_check_flag (name : String) : Bool :=
+    elem String str_eq name native_host_bound_switches;
+
+def native_check_option (name : String) : Bool :=
+    orb (elem String str_eq name ["gate", "shard"]) (elem String str_eq name native_host_bound_allowed_options);
+
+-- Args maps keep the last occurrence. Reject duplicate switches and options
+-- before a second --profile or --gate can narrow the required selection.
+def native_check_distinct (words : List String) : Bool :=
+    let keys : List String := map String String (fun (word : String) => str_before word "=")
+        (filter String is_dashed words) in
+    andb (all String (fun (word : String) => andb (str_starts word "--") (notb (str_eq word "--"))) keys)
+      (eq_nat (length String keys) (length String (nub String str_eq keys)));
+
+def native_check_cli_valid (raw : List String) (a : Args) : Bool :=
+    let options : List String := map_keys String (args_opts a) in
+    andb (args_argv_options_complete native_host_bound_switches raw)
+      (andb (native_check_distinct (tail String raw))
+        (andb (nullb String (args_positional a))
+          (andb (all String native_check_flag (args_flags a))
+            (all String (fun (key : String) =>
+              andb (native_check_option key) (notb (str_null (args_opt_or a key "")))) options))));
+
+-- Only entire profiles with a native route can be selected. Filtering a
+-- host-only profile down to a single supported gate must not admit it.
+def native_check_select (profile : String) (gate : Maybe String) : List CiGate :=
+    if str_eq profile "compiler-boundary" then
+      filter CiGate (ci_gate_matches_name gate)
+        (select_ci_gates "pr-native" (Just String "compiler-boundary"))
+    else if elem String str_eq profile
+        ["pr-native", "pr-native-full", "smoke", "docs", "docs-native", "project", "project-native",
+         "workflow", "workflow-native", "repo", "repo-native", "selftest-pass"]
+      then select_ci_gates profile gate
+    else Nil CiGate;
+
+def native_check_child_profile (gate : CiGate) : String := nth String "" 2 (ci_gate_args gate);
+
+def native_check_subdir (gate : CiGate) : String :=
+    str_after (nth String "" 6 (ci_gate_args gate)) "{out}/";
+
+-- Bind each CI gate name to its sole repository profile and output folder.
+-- Checking independent allowlists would also permit a fixture run in place
+-- of documentation, or two gate results overwriting the same report.
+def native_check_route (name : String) : Maybe (Pair String String) :=
+    let route (profile : String) (out : String) : Maybe (Pair String String) :=
+        Just (Pair String String) (MkPair String String profile out) in
+    if str_eq name "repo-gate-docs" then route "docs-native" "repo-docs"
+    else if str_eq name "repo-gate-project" then route "project-native" "repo-project"
+    else if str_eq name "repo-gate-workflow" then route "workflow-native" "repo-workflow"
+    else if str_eq name "repo-gate-pr-native" then route "pr-native" "repo-pr-native"
+    else if str_eq name "compiler-boundary" then route "compiler-boundary" "compiler-boundary"
+    else if str_eq name "repo-gate-fixture" then route "fixture" "fixture"
+    else Nothing (Pair String String);
+
+-- Only the metadata is reused. A changed launcher, new argument or
+-- unsupported route must fail closed.
+def native_check_route_valid (gate : CiGate) : Bool :=
+    match native_check_route (ci_gate_name gate) with
+    | Nothing => False
+    | Just pair =>
+        let (MkPair profile child) := pair in
+        let available : Bool := match ci_gate_unavailable gate with | Just _ => False | Nothing => True end in
+        andb (andb available (andb (ci_gate_required gate) (ci_gate_blocking gate)))
+          (andb (str_eq (ci_gate_program gate) "sh")
+            (list_eq String str_eq (ci_gate_args gate)
+              ["scripts/ouro_repo_gate.sh", "--profile", profile, "--root", "{root}",
+               "--out", str_concat "{out}/" child]))
+    end;
+
+def native_check_selection_valid (gates : List CiGate) : Bool :=
+    let names : List String := map CiGate String ci_gate_name gates in
+    andb (notb (nullb CiGate gates))
+      (andb (eq_nat (length String names) (length String (nub String str_eq names)))
+        (all CiGate native_check_route_valid gates));
+
+def native_check_child_argv (gate : CiGate) (root : String) (out : String) : List String :=
+    ["--profile", native_check_child_profile gate, "--root", root,
+     "--out", fs_child out (native_check_subdir gate)];
+
+def native_check_names (requested : String) : List String :=
+    let profile : String := if str_eq requested "pr-native" then "repo" else str_before requested "-native" in
+    append String (repo_profile_check_names profile)
+      (append String (selftest_extra_names profile) (hardening_extra_check_names profile));
+
+-- Require every blocking check in the selected profile, in registry order.
+-- The shared inventory validator checks each metric and duplicate key.
+def native_check_gate_ok (name : String) (gate : Json) : Bool :=
+    match gate_jsonx_get_bool gate "blocking" with
+    | Nothing => False
+    | Just blocking => andb blocking
+        (andb (json_string_field_eq gate "name" name) (host_bound_validation_gate_ok gate))
+    end;
+
+def native_check_rows_ok : List String -> List Json -> Bool :=
+  fix check (names : List String) (rows : List Json) : Bool :=
+    match names, rows with
+    | Nil, Nil => True
+    | Nil, Cons _ _ => False
+    | Cons _ _, Nil => False
+    | Cons name rest, Cons row tail_rows =>
+        if native_check_gate_ok name row then check rest tail_rows else False
+    end;
+
+def native_check_report_ok (profile : String) (text : String) : Bool :=
+    match gate_parse_json text with
+    | Nothing => False
+    | Just doc => match gate_jsonx_get_bool doc "pass", gate_jsonx_get_array doc "gates" with
+      | Just passed, Just rows =>
+          andb (andb passed (notb (nullb Json rows)))
+            (andb (host_bound_json_unique_object doc)
+              (andb (host_bound_json_empty_array doc "issues")
+                (andb (json_string_field_eq doc "kind" "ouro.repo-gate-report.v1")
+                  (andb (json_string_field_eq doc "version" "1")
+                    (andb (json_string_field_eq doc "profile" profile)
+                      (andb (json_string_field_eq doc "execution_backend" "ouro-native-repo-gate")
+                        (andb (json_string_field_eq doc "execution_mode" "native")
+                          (native_check_rows_ok (native_check_names profile) rows))))))))
+      | Nothing, Nothing => False
+      | Nothing, Just _ => False
+      | Just _, Nothing => False
+      end
+    end;
+
+-- Match the selected ouro-test inventory and every successful row, including
+-- rejected source samples. Never infer test success from a final marker alone.
+inductive NativeCheckSuite : Type :=
+  | NativeCheckSuiteOf : String -> List String -> List String -> NativeCheckSuite;
+
+def native_check_suite_profile (profile : String) : Bool :=
+    elem String str_eq profile ["samples", "compiler-checking"];
+
+def native_check_sample_listing (item : SampleCase) : String :=
+    str_concat (sample_case_slug item) (if sample_case_run item then " native" else " check");
+
+def native_check_sample_result (item : SampleCase) : String :=
+    let suffix : String := sample_case_success_suffix item in
+    str_cat3 "SAMPLES_OK " (sample_case_path item)
+      (if str_null suffix then "" else str_concat " " suffix);
+
+def native_check_samples (shard : String) : List SampleCase :=
+    if str_eq shard "all" then sample_suite_cases
+    else if elem String str_eq shard ["1/2", "2/2"] then
+      sample_suite_alternate (str_eq shard "1/2") sample_suite_cases True True
+    else Nil SampleCase;
+
+def native_check_balanced (left : Nat) (right : Nat) : Bool :=
+    andb (ltb_nat 0 right) (andb (leb_nat right left) (leb_nat left (S right)));
+
+def native_check_sample_partition : Bool :=
+    let left : List SampleCase := native_check_samples "1/2" in
+    let right : List SampleCase := native_check_samples "2/2" in
+    let counts (cases : List SampleCase) : Nat := count_if SampleCase sample_case_run cases in
+    let runs : Nat := counts left in
+    let other : Nat := counts right in
+    let paths : List String := map SampleCase String sample_case_path sample_suite_cases in
+    let slugs : List String := map SampleCase String sample_case_slug sample_suite_cases in
+    andb (native_check_balanced runs other)
+      (andb (native_check_balanced (sub (length SampleCase left) runs) (sub (length SampleCase right) other))
+        (andb (eq_nat (length String paths) (length String (nub String str_eq paths)))
+          (andb (eq_nat (length String slugs) (length String (nub String str_eq slugs)))
+            (list_eq String str_eq (str_sort paths)
+              (str_sort (map SampleCase String sample_case_path (append SampleCase left right)))))));
+
+def native_check_suite (profile : String) (shard : String) : Maybe NativeCheckSuite :=
+    if str_eq profile "samples" then
+      let cases : List SampleCase := native_check_samples shard in
+      if orb (nullb SampleCase cases) (notb native_check_sample_partition) then Nothing NativeCheckSuite
+      else Just NativeCheckSuite (NativeCheckSuiteOf "SAMPLES"
+        (map SampleCase String native_check_sample_listing cases)
+        (map SampleCase String native_check_sample_result cases))
+    else if str_eq profile "compiler-checking" then
+      let partition : List (List SuiteFixture) := compiler_suite_shards compiler_check_suite_fixtures in
+      if compiler_suite_partition_valid compiler_check_suite_fixtures partition then
+        match compiler_suite_selection_from_partition shard compiler_check_suite_fixtures partition with
+        | Nothing => Nothing NativeCheckSuite
+        | Just fixtures => if nullb SuiteFixture fixtures then Nothing NativeCheckSuite
+          else Just NativeCheckSuite (NativeCheckSuiteOf "COMPILER_CHECK"
+            (map SuiteFixture String suite_fixture_path fixtures)
+            (map SuiteFixture String (fun (item : SuiteFixture) =>
+              str_cat3 "COMPILER_CHECK_OK " (suite_fixture_name item) "-run") fixtures))
+        end
+      else Nothing NativeCheckSuite
+    else Nothing NativeCheckSuite;
+
+def native_check_listing (suite : NativeCheckSuite) : String :=
+    let (NativeCheckSuiteOf _ rows _) := suite in
+    str_concat (str_unlines rows) "\n";
+
+def native_check_expected (suite : NativeCheckSuite) (out : String) : String :=
+    let (NativeCheckSuiteOf label _ rows) := suite in
+    let summary : String := str_cat4 label "_SUITE: PASS rows=" (str_of_nat (length String rows))
+        (str_concat " out=" out) in
+    str_cat4 (str_unlines rows) "\n" summary "\n";
+
+def native_check_suite_ok (child : ProcResult) (expected : String) : Bool :=
+    andb (proc_ok child) (andb (str_null (proc_stderr child)) (str_eq (proc_stdout child) expected));
+
+def native_check_suite_args (profile : String) (shard : String) (out : String) (listing : Bool) : List String :=
+    [str_concat "--native-suite=" profile, str_concat "--shard=" shard,
+      if listing then "--list" else str_concat "--out=" out];

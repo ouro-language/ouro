@@ -1,0 +1,100 @@
+-- Place this test executable beside the assembled native tool suite.
+-- Every child goes through the public launcher with literal arguments.
+import "../tools/native_build_args.ouro", "../tools/native_sibling.ouro", "../tools/native_cli_args.ouro",
+  "../std/jsonrpc.ouro", "../std/process.ouro", "../std/string.ouro";
+
+private def native_accept_frame (body : String) : String :=
+    str_cat4 "Content-Length: " (str_of_nat (str_len body)) "\r\n\r\n" body;
+
+private def native_accept_lsp_input : String :=
+    str_join "" (map String String native_accept_frame
+      [ "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"
+      , "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}"
+      , "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/rename\",\"params\":{}}"
+      , "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\"}"
+      , "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}" ]);
+
+private def native_accept_lsp_result (text : String) : Bool :=
+    match rpc_take text with
+    | Nothing => False
+    | Just pair => let (MkPair body rest) := pair in
+      match parse_json body with
+      | Nothing => False
+      | Just msg =>
+        let result := json_field msg "result" in
+        let capabilities := json_field result "capabilities" in
+        let valid := andb (str_eq (json_field_str msg "jsonrpc" "") "2.0")
+          (andb (eq_nat (json_field_nat msg "id" 0) 1)
+            (andb (str_eq (json_field_str (json_field result "serverInfo") "name" "") "ouro-lsp")
+              (andb (str_eq (json_field_str capabilities "positionEncoding" "") "utf-16")
+                (match json_lookup capabilities "renameProvider" with | Nothing => True | Just _ => False end)))) in
+        let refused := rpc_error (json_num 2) (JNum "-32601") "unsupported method: textDocument/rename" in
+        let suffix := str_concat (rpc_send_json refused) (rpc_send_json (rpc_result (json_num 3) JNull)) in
+        andb valid (prim_string_eq rest suffix)
+      end
+    end;
+
+private def native_accept_exact (output errors : String) (result : ProcResult) : Bool :=
+    andb (prim_string_eq output (proc_stdout result)) (prim_string_eq errors (proc_stderr result));
+
+private def native_accept_run (label : String) (words : List String) (input : String)
+    (expected : Nat) (verify : ProcResult -> Bool) : IO Unit :=
+    match! native_sibling_capture (native_sibling_limits (mul 300 1000)) "coil.exe" words input with
+    | Left error => do eprintln (str_cat3 label ": " (native_sibling_error_message error)); exit 1
+    | Right result =>
+        if andb (eq_nat expected (proc_code result)) (verify result) then
+          println (str_concat "NATIVE_TOOL_OK " label)
+        else do eprintln (str_cat3 label " unexpected exit or streams, exit=" (str_of_nat (proc_code result)));
+                eprint (proc_stdout result);
+                eprint (proc_stderr result);
+                exit 1
+    end;
+
+private def native_accept_args (label : String) (words : List String) (status : Nat)
+    (output errors : String) : IO Unit :=
+    native_accept_run label words "" status (native_accept_exact output errors);
+
+private def native_accept_core : IO Unit :=
+    do native_accept_args "doctor" ["doctor"] 0 native_build_doctor_text "";
+       native_accept_args "library" ["check", "tests/native_cli/no_main.ouro"] 0 "CHECK_OK\n" "";
+       native_accept_args "no-entry" ["build", "tests/native_cli/no_main.ouro", "--out", "_build/missing-entry.exe"]
+         1 "" "coil: lower:entry:0\n";
+       native_accept_args "format" ["fmt", "--check", "tests/analyze/format_good/lf.ouro"] 0 "" "";
+       native_accept_args "drift" ["fmt", "--check", "tests/analyze/format_bad/crlf.ouro"]
+         1 "" "tests/analyze/format_bad/crlf.ouro: needs formatting\n";
+       native_accept_args "packages" ["pkg", "list"] 0
+         (str_cat3 "ouro " native_build_compiled_version "\ndeps:\nlocked: none\n") "";
+       native_accept_args "test-selection" ["test", "--native-suite=compiler-checking", "--shard=16/16", "--list"]
+         0 "tests/source_span_tests.ouro\n" "";
+       native_accept_args "closed-catalog" ["toolchain", "tools", "--source", ".", "--out", "_build/no-tool",
+         "--only", "../missing"] 2 "" "arguments: unknown tool: ../missing\n"
+
+private def native_accept_session : IO Unit :=
+    do native_accept_run "lsp" ["lsp"] native_accept_lsp_input 0
+         (fun (result : ProcResult) => andb (str_null (proc_stderr result))
+           (native_accept_lsp_result (proc_stdout result)));
+       native_accept_run "lsp-no-shutdown" ["lsp"]
+         (native_accept_frame "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}") 1
+         (native_accept_exact "" "")
+
+private def native_accept_analysis : IO Unit :=
+    do native_accept_run "analyze" ["analyze", "--strict", "--scope=std/args.ouro"] "" 0
+         (fun (result : ProcResult) => andb (str_null (proc_stderr result))
+           (str_contains (proc_stdout result) "ANALYZE_OK profile=strict "));
+       native_accept_run "analyze-invalid" ["analyze", "--unknown-option"] "" 2
+         (fun (result : ProcResult) => andb (str_null (proc_stdout result))
+           (str_starts (proc_stderr result) "ANALYZE_FAIL: "))
+
+-- @entry main
+def main : IO Unit :=
+    match! native_cli_read_test_hosted_override with
+    | Just name => do eprintln (str_concat "hosted override refused: " name); exit 1
+    | Nothing => match! prim_env_get "OURO_HOSTED_FMT" with
+      | Just _ => do eprintln "hosted formatter refused"; exit 1
+      | Nothing => do native_accept_core;
+                      native_accept_session;
+                      native_accept_analysis;
+                      native_accept_args "run" ["run", "samples/demo/01_hello.ouro"] 0 "hello\n" "";
+                      println "NATIVE_TOOLS_ACCEPTANCE_OK"
+      end
+    end;

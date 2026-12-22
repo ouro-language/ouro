@@ -15,7 +15,7 @@ concurrency:
 jobs:
   seed:
     name: Bind the Windows compiler to its accepted P7 report
-    if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[p8]') || contains(github.event.head_commit.message, '[p8-smoke]') }}
+    if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[p8]') || contains(github.event.head_commit.message, '[p8-smoke]') || contains(github.event.head_commit.message, '[p8-probes]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -68,6 +68,7 @@ jobs:
   bootstrap:
     name: Build ${{ matrix.name }} directly with N3
     needs: seed
+    if: ${{ !contains(github.event.head_commit.message, '[p8-probes]') }}
     runs-on: blacksmith-4vcpu-windows-2025
     timeout-minutes: 240
     strategy:
@@ -127,7 +128,7 @@ jobs:
       - name: Restore the compiler and native drivers
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: 'p8-{compiler,coil,ouro-tools}'
+          pattern: 'p8-*'
           merge-multiple: true
           path: _build/p8
       - name: Exercise rejection and build one checked source snapshot
@@ -157,5 +158,159 @@ jobs:
         with:
           name: tool-${{ matrix.tool }}
           path: _build/native/
+          if-no-files-found: error
+          retention-days: 7
+
+  probes:
+    name: Native Windows tests / ${{ matrix.suite }}
+    needs: seed
+    if: ${{ !contains(github.event.head_commit.message, '[p8-smoke]') }}
+    runs-on: blacksmith-4vcpu-windows-2025
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        suite: [native-tools, native-check, native-release-cli, native-toolchain-model, sleep, http]
+    steps:
+      - name: Checkout the tool sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore the checked native compiler
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: p8-compiler
+          path: _build/p8
+      - name: Compile and run tests using the native compiler
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          $seed = "_build/p8/ouro-native-build.exe"
+          $hash = (Get-FileHash $seed).Hash
+          if ($hash -ne "b6469aad746f93e05ebccceb9cf030c2576b987924b144299ab3194d7789f920") { throw "Seed changed" }
+          $env:PATH = ""
+          if ($env:SUITE -in "http", "sleep") {
+            ./.github/scripts/native-platform.ps1 -Compiler $seed -Out _build/probes -Suite $env:SUITE
+          } else {
+            $count = @{"native-tools"=7; "native-check"=48; "native-release-cli"=24; "native-toolchain-model"=69}[$env:SUITE]
+            if (!$count) { throw "Unknown test suite" }
+            $label = $env:SUITE -replace "-model$", ""
+            $name = $env:SUITE.Replace("-", "_")
+            $test = "_build/probes/$name.exe"
+            New-Item -ItemType Directory _build/probes | Out-Null
+            & $seed "tests/${name}_tests.ouro" $test
+            if ($LASTEXITCODE -ne 0) { throw "Cannot compile $name" }
+            $before = (Get-FileHash $test).Hash
+            & $test 1> _build/probes/stdout 2> _build/probes/stderr
+            if ($LASTEXITCODE -ne 0 -or (Get-Item _build/probes/stderr).Length) { throw "Failed $name" }
+            $lines = @(Get-Content _build/probes/stdout)
+            $rows = @($lines | Where-Object { $_ -cmatch '^PRECISION_OK [^ ]+$' } | Sort-Object -Unique)
+            if ($rows.Count -ne $count -or $lines.Count -ne ($count + 1) -or
+                $lines[-1] -cne "PRECISION_SUITE $label rows=$count") { throw "Incomplete suite $name" }
+            if ((Get-FileHash $test).Hash -ne $before) { throw "Test changed" }
+            $lines
+          }
+          if ((Get-FileHash $seed).Hash -ne $hash) { throw "Compiler changed" }
+          exit 0
+      - name: Retain the observed Windows probes
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: probe-${{ matrix.suite }}
+          path: _build/probes/
+          if-no-files-found: error
+          retention-days: 7
+
+  acceptance:
+    name: Exercise the assembled Windows tool directory
+    needs: tools
+    if: ${{ !contains(github.event.head_commit.message, '[p8-smoke]') }}
+    runs-on: blacksmith-4vcpu-windows-2025
+    timeout-minutes: 360
+    steps:
+      - name: Checkout the tool sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore the compiler and native drivers
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: 'p8-*'
+          merge-multiple: true
+          path: _build/bin
+      - name: Restore the tool snapshots separately
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: 'tool-*'
+          path: _build/tools
+      - name: Verify the exact inventory and compare independent SHA-256 results
+        run: |
+          $dir = "_build/bin"
+          $coil = "$dir/coil.exe"
+          $env:PATH = ""
+          $tools = @(Get-ChildItem _build/tools -Directory)
+          if ($tools.Count -ne 13) { throw "Missing tool snapshot" }
+          foreach ($item in $tools) {
+            $name = $item.Name.Substring(5)
+            $path = Join-Path $item.FullName "ouro-$name.exe"
+            if (Test-Path "$dir/ouro-$name.exe") { throw "Duplicate tool" }
+            Copy-Item -LiteralPath $path -Destination $dir
+          }
+          New-Item -ItemType Directory _build/results | Out-Null
+          $manifest = "_build/results/SHA256SUMS"
+          & $coil toolchain release check --root .
+          if ($LASTEXITCODE -ne 0) { throw "Invalid release metadata or generated artifacts" }
+          & $coil toolchain release sums --root $dir > $manifest
+          if ($LASTEXITCODE -ne 0) { throw "Cannot enumerate unsigned tools" }
+          [string[]]$names = Get-ChildItem $dir -Name
+          if ($names.Count -ne 16) { throw "Incomplete directory" }
+          [Array]::Sort($names, [StringComparer]::Ordinal)
+          $expected = -join $(foreach ($name in $names) {
+            (Get-FileHash "$dir/$name").Hash.ToLowerInvariant() + "  $name`n"
+          })
+          $bytes = [Text.Encoding]::UTF8.GetBytes($expected)
+          if (![Linq.Enumerable]::SequenceEqual([IO.File]::ReadAllBytes($manifest), $bytes)) { throw "Digest mismatch" }
+          & $coil toolchain release verify --root $dir --manifest $manifest
+          if ($LASTEXITCODE -ne 0) { throw "Valid manifest rejected" }
+          $bytes[0] = if ($bytes[0] -eq 48) { 49 } else { 48 }
+          [IO.File]::WriteAllBytes("_build/results/changed", $bytes)
+          & $coil toolchain release verify --root $dir --manifest _build/results/changed
+          if ($LASTEXITCODE -ne 1) { throw "Altered manifest accepted" }
+          exit 0
+      - name: Check CLI streams, package resolution, formatting, analysis, LSP and native execution
+        run: |
+          $env:PATH = ""
+          $test = "_build/bin/acceptance.exe"
+          & _build/bin/ouro-native-build.exe tests/native_tools_acceptance.ouro $test
+          if ($LASTEXITCODE -ne 0) { throw "Could not compile tool tests" }
+          & $test | Tee-Object _build/results/acceptance.log
+          if ($LASTEXITCODE -ne 0 -or (Get-Content _build/results/acceptance.log -Tail 1) -cne "NATIVE_TOOLS_ACCEPTANCE_OK") {
+            throw "Native tool acceptance failed"
+          }
+      - name: Exercise repository profiles and test selection
+        run: |
+          $coil = "_build/bin/coil.exe"
+          $env:PATH = Split-Path (Get-Command git.exe).Source
+          foreach ($profile in "pr-native", "host-bound") {
+            & $coil toolchain check --profile $profile --root . --out "_build/results/$profile"
+            if ($LASTEXITCODE -ne 0) { throw "Failed $profile" }
+          }
+          $env:PATH = ""
+          & $coil toolchain check --profile samples --list --shard=2/2
+          if ($LASTEXITCODE -ne 0) { throw "Sample selection failed" }
+          & $coil toolchain check --profile compiler-checking --shard=16/16 --out _build/results/compiler
+          if ($LASTEXITCODE -ne 0) { throw "Compiler test failed" }
+          & $coil toolchain check --profile compiler-checking --shard=17/16 --list
+          if ($LASTEXITCODE -ne 2) { throw "Invalid shard accepted" }
+          exit 0
+      - name: Retain native acceptance reports
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: accepted-tools
+          path: |
+            _build/results/
+            _build/bin/
           if-no-files-found: error
           retention-days: 7

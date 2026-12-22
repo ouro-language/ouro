@@ -1086,6 +1086,20 @@ and Python replay owners are retired;
 their historical schema and corpus are documented in
 [Core artifacts](kernel_core_artifact.md).
 
+The [native release checker](tooling.md#native-release-checks) trusts the
+Windows CNG SHA-256 provider in `bcrypt.dll`. The release adapter opens
+a regular file without following its final reparse point, denies write
+and delete sharing, bounds the size and checks the byte count, EOF and
+size again before hashing. It keeps the handle open for PE inspection
+through the managed file API. This assumes immutable parent directories.
+Two matching scans detect drift between observations. They cannot establish
+the origin of the expected manifest or authenticate the publisher.
+
+The bounded reader assembles managed strings from aligned little-endian
+words only where eight complete bytes remain in its owned range. Prefix
+and suffix bytes use one-byte reads. This relies on Win64 alignment and
+the adapter's live-buffer and checked-length invariants.
+
 ### Executable path and timed actions
 
 The checked current-executable path API calls `GetModuleFileNameW` through
