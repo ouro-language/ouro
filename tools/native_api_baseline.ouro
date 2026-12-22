@@ -1,0 +1,113 @@
+-- Read-only public API gate. Run from the repository root with --check.
+import "native_api_baseline_compare.ouro", "quality/source.ouro", "../std/fs.ouro";
+
+private def baseline_fail (message : String) : IO Unit :=
+    do eprintln (str_concat "API_BASELINE: FAIL " message); exit 1;
+
+-- Text input has the same UTF-8 and universal-newline contract as the
+-- checked-in TSV. Never discard an invalid byte sequence in a comment.
+private def baseline_utf8 (text : String) : Bool :=
+    let size := str_len text in
+    (fix scan (fuel pos : Nat) : Bool := match fuel with
+      | Z => eq_nat pos size
+      | S next => if eq_nat pos size then True else
+          let first := prim_string_byte_at text pos in
+          if ltb_nat first 128 then scan next (S pos) else
+            let width := byte_utf8_width first in
+            match source_scalar_only (str_codes (str_slice text pos width)) with
+            | Nothing => False
+            | Just _ => scan next (add pos width)
+            end
+      end) size 0;
+
+private def baseline_read (path : String) : IO (Either String String) :=
+    match! fs_read_checked path with
+    | Left error => io_pure(Either String String, Left String String (fs_error_message error))
+    | Right text =>
+        let normalized := if str_contains text "\r" then str_replace (str_replace text "\r\n" "\n") "\r" "\n"
+          else text in
+        io_pure (Either String String) (if baseline_utf8 text then Right String String normalized
+          else Left String String (str_concat path ": invalid UTF-8"))
+    end;
+
+private def baseline_fragments (paths : List String) : IO (Either String (List String)) :=
+    (fix go (remaining rev : List String) : IO (Either String (List String)) := match remaining with
+      | Nil => io_pure(Either String (List String), Right String (List String) (reverse_lin String rev))
+      | Cons path rest =>
+          do let! kind := prim_fs_kind path;
+             if eq_nat kind 2 then go rest rev
+             else if eq_nat kind 1 then match! baseline_read path with
+               | Left cause => io_pure(Either String (List String), Left String (List String) cause)
+               | Right text => go rest (rev_append String (qt_split_lines text) rev)
+               end
+             else io_pure(Either String (List String), Left String (List String) (str_concat "invalid fragment " path))
+      end) paths [];
+
+private def baseline_inputs : IO (Either String (List String)) :=
+    let folder := "quality/api_surface" in
+    do let! kind := prim_fs_kind folder;
+       if eq_nat kind 0 then io_pure(Either String (List String), Right String (List String) [])
+       else if eq_nat kind 2 then match! fs_list_checked folder with
+         | Left error => io_pure(Either String (List String), Left String (List String) (fs_error_message error))
+         | Right names =>
+             let selected := filter String (fun (name : String) => str_ends name ".tsv") names in
+             baseline_fragments (map String String (quality_child folder) (quality_sort String str_le selected))
+         end
+       else io_pure(Either String (List String), Left String (List String) (str_concat "invalid directory " folder));
+
+private def baseline_sources (paths : List String) : IO (Either String (List BaselineExport)) :=
+    (fix go (remaining : List String) (rev : List BaselineExport) : IO (Either String (List BaselineExport)) :=
+      match remaining with
+      | Nil => io_pure(Either String (List BaselineExport), Right String (List BaselineExport)
+          (reverse_lin BaselineExport rev))
+      | Cons path rest => match! baseline_read path with
+          | Left cause => io_pure(Either String (List BaselineExport), Left String (List BaselineExport) cause)
+          | Right text => match baseline_exports path text with
+              | Left error => io_pure(Either String (List BaselineExport), Left String (List BaselineExport) error)
+              | Right rows => go rest (rev_append BaselineExport rows rev)
+              end
+          end
+      end) paths [];
+
+private def baseline_print (kind key : String) : IO Unit :=
+    println (str_cat4 "  " kind " " key);
+
+private def baseline_report (exports : List BaselineExport) (sources : Nat) (current : String)
+    (fragments : List String) : IO Unit :=
+    match baseline_compare exports current fragments with
+    | Left cause => baseline_fail cause
+    | Right changes =>
+        let (MkBaselineChanges drift removed added changed) := changes in
+        let counts := str_cat4 " rows=" (str_of_nat (length BaselineExport exports)) " sources=" (str_of_nat sources) in
+        if drift then do println (str_concat "API_BASELINE: DRIFT" counts);
+                         io_foreach String (baseline_print "removed") removed;
+                         io_foreach String (baseline_print "added") added;
+                         io_foreach String (baseline_print "changed") changed;
+                         exit 1
+        else println (str_concat "API_BASELINE: OK unchanged" counts)
+    end;
+
+private def baseline_check (current : String) : IO Unit :=
+    match! quality_inventory (fun (_ : String) => False) (fun (_ : String) => True) ["std"] with
+    | Left error => baseline_fail (quality_input_message error)
+    | Right paths => match! baseline_sources paths with
+        | Left cause => baseline_fail cause
+        | Right exports => match! baseline_inputs with
+            | Left message => baseline_fail message
+            | Right fragments => baseline_report exports (length String paths) current fragments
+            end
+        end
+    end;
+
+-- @entry main
+def main : IO Unit :=
+    do let! args := argv;
+       let flags := tail String args in
+       if eq_nat (length String flags) 1 && str_eq (head String "" flags) "--check" then
+         do let! kind := prim_fs_kind baseline_file;
+            if notb (eq_nat kind 1) then do eprintln (str_concat "API_BASELINE: missing " baseline_file); exit 1
+            else match! baseline_read baseline_file with
+              | Left cause => baseline_fail cause
+              | Right current => baseline_check current
+              end
+       else do eprintln "usage: native-api-baseline --check"; exit 2;

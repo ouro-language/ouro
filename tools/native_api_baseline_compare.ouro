@@ -1,0 +1,130 @@
+-- Read-only comparison. Maintainer rows dictate their own order, namespace
+-- and intent. Fragments can supply metadata but never stand in for the
+-- checked-in aggregate that the analyzer actually loads.
+import "native_api_baseline_exports.ouro", "quality/order.ouro", "../std/bytes.ouro";
+import "quality/fingerprint.ouro" as Fingerprint exposing (quality_fingerprint_bytes);
+
+def baseline_file : String := "quality/api_surface.tsv";
+
+def baseline_header_line : String :=
+    "# Ouro public API baseline v2. Columns: path<TAB>name<TAB>fnv1a64(sig)<TAB>namespace<TAB>use-intent";
+
+def baseline_digest (signature : String) : String :=
+    let bytes := Fingerprint.quality_fingerprint_bytes signature in
+    let digits := drop_while Nat (eq_nat 48) (hex_encode (reverse_lin Nat bytes)) in
+    if nullb Nat digits then "0" else str_of_codes digits;
+
+private def baseline_default (text fallback : String) : String :=
+    if str_null text then fallback else text;
+
+def baseline_render_row (entry : BaselineExport) (previous : String) : String :=
+    let (MkBaselineExport path name signature) := entry in
+    let columns := str_split previous 9 in
+    let metadata := if leb_nat 5 (length String columns) then
+      let namespace := baseline_default (nth String "" 3 columns) "std" in
+      let intent := qt_strip (str_before (nth String "" 4 columns) "#") in
+      str_cat3 namespace "\t" (baseline_default intent "public")
+      else "std\tpublic" in
+    str_join "\t" [path, name, baseline_digest signature, metadata, str_concat "# " signature];
+
+record BaselineChanges : Type where
+    drift : Bool;
+    removed : List String;
+    added : List String;
+    changed : List String;
+end;
+
+inductive BaselineInput : Type :=
+  | BaselineSource : String -> BaselineExport -> BaselineInput
+  | BaselineListed : String -> String -> Bool -> BaselineInput;
+
+private def baseline_key (item : BaselineInput) : String := match item with
+    | BaselineSource key _ => key | BaselineListed key _ _ => key
+    end;
+
+private def baseline_source (entry : BaselineExport) : BaselineInput :=
+    BaselineSource (str_cat3 (BaselineExport_path entry) "::" (BaselineExport_name entry)) entry;
+
+private def baseline_listed (fragment : Bool) (lines : List String)
+    : Either String (List BaselineInput) :=
+    (fix collect (remaining : List String) (rev : List BaselineInput) : Either String (List BaselineInput) :=
+      match remaining with
+      | Nil => Right String (List BaselineInput) (reverse_lin BaselineInput rev)
+      | Cons line more =>
+          if str_starts line "#" || str_null (qt_strip line) then collect more rev else
+          let fields := str_split line 9 in
+          if ltb_nat (length String fields) 3 then
+            if fragment then collect more rev
+            else Left String (List BaselineInput) (str_concat "malformed row in " baseline_file)
+          else let path := head String "" fields in
+            let name := nth String "" 1 fields in
+            if str_null path || str_null name then collect more rev else
+              let item := BaselineListed (str_cat3 path "::" name) line fragment in
+              collect more (Cons BaselineInput item rev)
+      end) lines [];
+
+private def baseline_apply (item : BaselineInput) (others : List BaselineInput) (changes : BaselineChanges)
+    : Either String BaselineChanges :=
+    let (MkBaselineChanges drift removed added changed) := changes in
+    match item with
+    | BaselineListed key _ fragment =>
+        Right String BaselineChanges (if fragment then changes else
+          MkBaselineChanges True (Cons String key removed) added changed)
+    | BaselineSource key entry =>
+        let new := MkBaselineChanges True removed (Cons String key added) changed in
+        match others with
+        | Nil => Right String BaselineChanges new
+        | Cons first rest => match first with
+          | BaselineSource _ _ => Left String BaselineChanges
+              (str_cat3 (BaselineExport_path entry) ": duplicate public definition " (BaselineExport_name entry))
+          | BaselineListed _ old fragment =>
+              let expected := baseline_render_row entry old in
+              let current := foldl BaselineInput String (fun (line : String) (next : BaselineInput) =>
+                match next with
+                | BaselineListed _ text extra => if extra then line else text
+                | BaselineSource _ _ => line
+                end) old rest in
+              Right String BaselineChanges (if fragment then new else
+                if str_eq current expected then changes
+                else MkBaselineChanges True removed added (Cons String key changed))
+          end
+        end
+    end;
+
+-- Stable grouping puts all declarations before existing lines for that key.
+-- The first existing line supplies metadata. The last aggregate occurrence
+-- is the one reported by the change inventory. Duplicates also cause drift.
+private def baseline_grouped (sorted : List BaselineInput) (shape : Bool) : Either String BaselineChanges :=
+    (fix go (fuel : Nat) (pending : List BaselineInput) (changes : BaselineChanges)
+        : Either String BaselineChanges := match pending with
+      | Nil => Right String BaselineChanges changes
+      | Cons item rest => match fuel with
+        | Z => Left String BaselineChanges "incomplete baseline inventory"
+        | S next =>
+            let key := baseline_key item in
+            let (MkPair group more) := span BaselineInput (fun (row : BaselineInput) =>
+              str_eq key (baseline_key row)) rest in
+            match baseline_apply item group changes with
+            | Left message => Left String BaselineChanges message
+            | Right updated => go next more updated
+            end
+        end
+      end) (length BaselineInput sorted) sorted (MkBaselineChanges (notb shape) [] [] []);
+
+def baseline_compare (exports : List BaselineExport) (current : String) (fragments : List String)
+    : Either String BaselineChanges :=
+    let lines := qt_split_lines current in
+    let shape := str_eq (head String "" lines) baseline_header_line &&
+      str_null (last String "" lines) && eq_nat (length String lines) (add 2 (length BaselineExport exports)) in
+    match baseline_listed False lines with
+    | Left cause => Left String BaselineChanges cause
+    | Right aggregate => match baseline_listed True fragments with
+      | Left cause => Left String BaselineChanges cause
+      | Right supplied =>
+          let items := append BaselineInput (map BaselineExport BaselineInput baseline_source exports)
+            (append BaselineInput aggregate supplied) in
+          let sorted := quality_sort BaselineInput (fun (a b : BaselineInput) =>
+            str_le (baseline_key b) (baseline_key a)) items in
+          baseline_grouped sorted shape
+      end
+    end;

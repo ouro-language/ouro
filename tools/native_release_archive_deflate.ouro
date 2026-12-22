@@ -1,0 +1,265 @@
+-- RFC 1951 verification against caller-owned bytes. No extraction buffer:
+-- a backreference is valid exactly when the corresponding slices of the
+-- expected file agree, including overlap. Never allocate from stream sizes.
+import "../std/string.ouro", "../std/listx.ouro", "../runtime/native_types.ouro";
+
+private intrinsic zip_count_and : U32 -> U32 -> U32 := "ouro.u32.and";
+private intrinsic zip_count_shr : U32 -> U32 -> U32 := "ouro.u32.shr";
+private intrinsic zip_count_nat : U32 -> Nat := "ouro.u32.to_nat.bits";
+
+private def zip_byte (s : String) (index : Nat) : Nat :=
+    if ltb_nat index (str_len s) then prim_string_byte_at s index else 0;
+
+-- Little-endian fields are at most 16 bits. The final window can reach
+-- beyond the last byte. Each caller checks its exact bit extent.
+private def zip_bits (s : String) (at width : Nat) : Nat :=
+    let byte := div_nat at 8 in
+    let bits := add (zip_byte s byte) (mul 256 (add (zip_byte s (S byte))
+      (mul 256 (zip_byte s (add byte 2))))) in
+    mod_nat (div_nat bits (pow_nat 2 (mod_nat at 8))) (pow_nat 2 width);
+
+private def zip_room (s : String) (stop : Nat) : Bool := leb_nat stop (mul 8 (str_len s));
+
+private def zip_range (first size : Nat) : List Nat :=
+    (fix collect (left value : Nat) : List Nat := match left with
+      | Z => Nil Nat
+      | S rest => Cons Nat value (collect rest (S value))
+      end) size first;
+
+private inductive ZipLevel : Type :=
+  | ZipLevelOf : Nat -> String -> ZipLevel;
+
+-- Every symbol is at most 287. Two bytes per symbol permit constant-time
+-- rank lookup, including literals above 255 in the fixed trees.
+private def zip_level (count : Nat) (symbols : List Nat) : ZipLevel :=
+    let bytes (value : Nat) : List Nat :=
+      if ltb_nat value 256 then [value, 0] else [sub value 256, 1] in
+    ZipLevelOf count (str_of_codes (concat_map Nat Nat bytes symbols));
+
+private def ZipTree : Type := List ZipLevel;
+
+private def zip_level_symbols (width : Nat) : List Nat -> Nat -> List Nat :=
+    fix gather (lengths : List Nat) (symbol : Nat) : List Nat := match lengths with
+      | Nil => Nil Nat
+      | Cons bits rest => let more := gather rest (S symbol) in
+        if eq_nat width bits then Cons Nat symbol more else more
+      end;
+
+-- Count the remaining prefix slots at every depth. A single one-bit
+-- symbol is legal for data trees. An absent distance tree can decode no
+-- distances, so only a literal-only block can use it.
+private def zip_tree (widths : List Nat) (allow_one allow_empty : Bool) : Maybe ZipTree :=
+    let one := andb allow_one (eq_nat (length Nat (zip_level_symbols 1 widths 0)) 1) in
+    let incomplete := orb (andb one (all Nat (fun (n : Nat) => leb_nat n 1) widths))
+      (andb allow_empty (all Nat (eq_nat 0) widths)) in
+    (fix levels (left width available : Nat) (rev : ZipTree) : Maybe ZipTree :=
+      if eq_nat available 0 then
+        if all Nat (fun (n : Nat) => ltb_nat n width) widths then Just ZipTree (reverse_lin ZipLevel rev)
+        else Nothing ZipTree
+      else match left with
+      | Z => if incomplete then Just ZipTree (reverse_lin ZipLevel rev) else Nothing ZipTree
+      | S more =>
+        let row := zip_level_symbols width widths 0 in
+        let count := length Nat row in
+        let slots := mul 2 available in
+        if ltb_nat slots count then Nothing ZipTree
+        else levels more (S width) (sub slots count) (Cons ZipLevel (zip_level count row) rev)
+      end) 15 1 1 (Nil ZipLevel);
+
+private def zip_fixed_literals : ZipTree :=
+    let blank := zip_level 0 (Nil Nat) in
+    ([blank, blank, blank, blank, blank, blank,
+     zip_level 24 (zip_range 256 24),
+     zip_level 152 (append Nat (zip_range 0 144) (zip_range (add 256 24) 8)),
+     zip_level 112 (zip_range 144 112)] : List ZipLevel);
+
+private def zip_fixed_distances : ZipTree :=
+    let blank := zip_level 0 (Nil Nat) in
+    ([blank, blank, blank, blank, zip_level 32 (zip_range 0 32)] : List ZipLevel);
+
+-- A single 24-bit window contains any 15-bit Huffman code, including
+-- unaligned input. A zero extension may never complete a truncated code.
+private def zip_window (s : String) (start : Nat) : Maybe U32 :=
+    match u32_from_nat start with
+    | Nothing => Nothing U32
+    | Just at =>
+      let byte := zip_count_nat (zip_count_shr at (u32_literal 3)) in
+      let value := add (zip_byte s byte) (mul 256 (add (zip_byte s (S byte))
+        (mul 256 (zip_byte s (add byte 2))))) in
+      match u32_from_nat value with
+      | Nothing => Nothing U32
+      | Just bits => Just U32 (zip_count_shr bits (zip_count_and at (u32_literal 7)))
+      end
+    end;
+
+-- Huffman codes appear most significant bit first. The running rank is
+-- relative to the first code of the next length.
+private def zip_decode (s : String) (start : Nat) (tree : ZipTree) : Maybe (Pair Nat Nat) :=
+    match zip_window s start with
+    | Nothing => Nothing (Pair Nat Nat)
+    | Just word =>
+      (fix walk (rows : ZipTree) (at rank : Nat) (bits : U32) : Maybe (Pair Nat Nat) :=
+        match rows with
+        | Nil => Nothing (Pair Nat Nat)
+        | Cons row rest =>
+          let (ZipLevelOf count symbols) := row in
+          let one := u32_literal 1 in
+          let bit := if u32_equal (zip_count_and bits one) one then 1 else 0 in
+          let index := add (mul 2 rank) bit in
+          if ltb_nat index count then
+            if zip_room s (S at) then
+              let offset := mul index 2 in
+              let value := add (prim_string_byte_at symbols offset)
+                (mul 256 (prim_string_byte_at symbols (S offset))) in
+              Just (Pair Nat Nat) (MkPair Nat Nat value (S at))
+            else Nothing (Pair Nat Nat)
+          else walk rest (S at) (sub index count) (zip_count_shr bits one)
+        end) tree start 0 word
+    end;
+
+private def zip_length_tree (s : String) (at count : Nat) : Maybe ZipTree :=
+    let order : List Nat := [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15] in
+    let width (symbol : Nat) : Nat :=
+      (fix seek (remaining : List Nat) (index : Nat) : Nat := match remaining with
+        | Nil => 0
+        | Cons value rest => if eq_nat value symbol then
+            if ltb_nat index count then zip_bits s (add at (mul index 3)) 3 else 0
+          else seek rest (S index)
+        end) order 0 in
+    zip_tree (map Nat Nat width (zip_range 0 19)) False False;
+
+private inductive ZipLengths : Type :=
+  | ZipLengthsOf : Nat -> List Nat -> ZipLengths;
+
+private def zip_lengths (s : String) (tree : ZipTree) (at count : Nat) : Maybe ZipLengths :=
+    (fix parse (fuel left pos : Nat) (rev : List Nat) : Maybe ZipLengths :=
+      if eq_nat left 0 then Just ZipLengths (ZipLengthsOf pos (reverse_lin Nat rev))
+      else match fuel with
+      | Z => Nothing ZipLengths
+      | S rest => match zip_decode s pos tree with
+        | Nothing => Nothing ZipLengths
+        | Just decoded => let (MkPair code next) := decoded in
+          if ltb_nat code 16 then parse rest (sub left 1) next (Cons Nat code rev)
+          else
+            let previous := eq_nat code 16 in
+            let width := if previous then 2 else if eq_nat code 17 then 3 else 7 in
+            let start := if eq_nat code 18 then 11 else 3 in
+            let amount := add start (zip_bits s next width) in
+            let value := if previous then head Nat 0 rev else 0 in
+            if andb (andb (leb_nat amount left) (zip_room s (add next width)))
+                (notb (andb previous (nullb Nat rev))) then
+              parse rest (sub left amount) (add next width) (append Nat (replicate Nat value amount) rev)
+            else Nothing ZipLengths
+        end
+      end) count count at (Nil Nat);
+
+private inductive ZipTables : Type :=
+  | ZipTablesOf : Nat -> ZipTree -> ZipTree -> ZipTables;
+
+private def zip_dynamic (s : String) (at : Nat) : Maybe ZipTables :=
+    let literals := add (S 256) (zip_bits s at 5) in
+    let distances := S (zip_bits s (add at 5) 5) in
+    let count := add 4 (zip_bits s (add at 10) 4) in
+    let start := add at 14 in
+    let after := add start (mul 3 count) in
+    if andb (andb (leb_nat literals (add 256 30)) (leb_nat distances 30)) (zip_room s after) then
+      match zip_length_tree s start count with
+      | Nothing => Nothing ZipTables
+      | Just tree => match zip_lengths s tree after (add literals distances) with
+        | Nothing => Nothing ZipTables
+        | Just decoded => let (ZipLengthsOf next widths) := decoded in
+          if eq_nat (nth Nat 0 256 widths) 0 then Nothing ZipTables
+          else let? (Nothing, Just) : Maybe ZipTables do
+            let first : ZipTree := (zip_tree (take Nat literals widths) True False)?;
+            let second : ZipTree := (zip_tree (drop Nat literals widths) True True)?;
+            ZipTablesOf next first second
+          end
+        end
+      end
+    else Nothing ZipTables;
+
+private def zip_copy (s expected : String) (tree : ZipTree) (pos out slot : Nat)
+    : Maybe (Pair Nat Nat) :=
+    let width := if eq_nat slot 28 then 0 else sub (div_nat slot 4) 1 in
+    let base := if ltb_nat slot 8 then add slot 3 else if eq_nat slot 28 then add 256 2
+      else add 3 (mul (add 4 (mod_nat slot 4)) (pow_nat 2 width)) in
+    let count := add base (zip_bits s pos width) in
+    if orb (ltb_nat 28 slot) (andb (eq_nat slot 27) (eq_nat count (add 256 2))) then Nothing (Pair Nat Nat)
+    else match zip_decode s (add pos width) tree with
+      | Nothing => Nothing (Pair Nat Nat)
+      | Just decoded => let (MkPair symbol next) := decoded in
+        let bits := sub (div_nat symbol 2) 1 in
+        let offset := if ltb_nat symbol 4 then S symbol
+          else S (mul (add 2 (mod_nat symbol 2)) (pow_nat 2 bits)) in
+        let distance := add offset (zip_bits s next bits) in
+        let target := add out count in
+        if andb (andb (ltb_nat symbol 30) (zip_room s (add next bits)))
+            (andb (leb_nat distance out) (leb_nat target (str_len expected))) then
+          if prim_string_eq (str_slice expected out count) (str_slice expected (sub out distance) count)
+            then Just (Pair Nat Nat) (MkPair Nat Nat (add next bits) target)
+            else Nothing (Pair Nat Nat)
+        else Nothing (Pair Nat Nat)
+      end;
+
+private def zip_coded (s expected : String) (out : Nat) (tables : ZipTables)
+    : Maybe (Pair Nat Nat) :=
+    let (ZipTablesOf start literals distances) := tables in
+    (fix walk (fuel pos index : Nat) : Maybe (Pair Nat Nat) := match fuel with
+      | Z => Nothing (Pair Nat Nat)
+      | S rest => match zip_decode s pos literals with
+        | Nothing => Nothing (Pair Nat Nat)
+        | Just decoded => let (MkPair value next) := decoded in
+          if eq_nat value 256 then Just (Pair Nat Nat) (MkPair Nat Nat next index)
+          else if ltb_nat value 256 then
+            if ltb_nat index (str_len expected) then
+              if eq_nat value (prim_string_byte_at expected index) then walk rest next (S index)
+              else Nothing (Pair Nat Nat)
+            else Nothing (Pair Nat Nat)
+          else match zip_copy s expected distances next index (sub value (S 256)) with
+            | Nothing => Nothing (Pair Nat Nat)
+            | Just copied => let (MkPair end_bit end_index) := copied in walk rest end_bit end_index
+            end
+        end
+      end) (S (sub (str_len expected) out)) start out;
+
+private def zip_stored (s expected : String) (pos out : Nat) : Maybe (Pair Nat Nat) :=
+    let aligned := mul 8 (div_nat (add pos 7) 8) in
+    let count := zip_bits s aligned 16 in
+    let inverse := zip_bits s (add aligned 16) 16 in
+    let first := add 4 (div_nat aligned 8) in
+    let next := add first count in
+    if andb (andb (eq_nat (add count inverse) (sub (pow_nat 2 16) 1))
+        (eq_nat (zip_bits s pos (sub aligned pos)) 0))
+        (andb (leb_nat next (str_len s)) (leb_nat (add out count) (str_len expected))) then
+      if prim_string_eq (str_slice s first count) (str_slice expected out count) then
+        Just (Pair Nat Nat) (MkPair Nat Nat (mul 8 next) (add out count))
+      else Nothing (Pair Nat Nat)
+    else Nothing (Pair Nat Nat);
+
+private def zip_block (s expected : String) (pos index kind : Nat) : Maybe (Pair Nat Nat) :=
+    if eq_nat kind 0 then zip_stored s expected pos index
+    else if eq_nat kind 1 then zip_coded s expected index (ZipTablesOf pos zip_fixed_literals zip_fixed_distances)
+    else if eq_nat kind 2 then match zip_dynamic s pos with
+      | Nothing => Nothing (Pair Nat Nat)
+      | Just tables => zip_coded s expected index tables
+      end
+    else Nothing (Pair Nat Nat);
+
+-- Restrict empty block runs and require the packer's zero padding.
+def native_release_archive_deflate_matches (s expected : String) : Bool :=
+    let budget := add 64 (div_nat (str_len expected) (mul 4 256)) in
+    (fix scan (fuel pos index : Nat) : Bool := match fuel with
+      | Z => False
+      | S rest => if zip_room s (add pos 3) then
+          let final := eq_nat (zip_bits s pos 1) 1 in
+          match zip_block s expected (add pos 3) index (zip_bits s (S pos) 2) with
+          | Nothing => False
+          | Just decoded => let (MkPair next size) := decoded in
+            if final then
+              let remaining := sub (mul 8 (str_len s)) next in
+              if andb (eq_nat size (str_len expected)) (ltb_nat remaining 8)
+                then eq_nat (zip_bits s next remaining) 0 else False
+            else scan rest next size
+          end
+        else False
+      end) budget 0 0;

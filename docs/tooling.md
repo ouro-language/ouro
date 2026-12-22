@@ -834,6 +834,36 @@ A single-tool build omits the compiler and other siblings. The same
 `--source`, `--out` and optional `--only` arguments work with `ouro-tools.exe`
 in that order. The tool name must match the catalog exactly.
 
+For a checkout with the native test clients, append `--with-tests`
+instead of `--only NAME`. The clients use the same snapshot and image
+checks as the tools. Keep these extra executables outside the release
+directory. To build just one client, use its catalog name, for example
+`--only suite-doc`. Place it beside its verified tools before running it.
+
+```powershell
+coil toolchain tools --source . --out _build/checked --with-tests
+.\_build\checked\ouro-suite-doc.exe --out _build/doc-checks
+.\_build\checked\ouro-suite-pkg.exe --out _build/package-checks
+.\_build\checked\ouro-suite-user.exe --out _build/user-checks
+```
+
+Run `coil toolchain api --check` from the repository root to verify
+the public baseline and its fragments. The check compares the exported
+signatures and record projections in `std` and reports changed, added or
+removed entries. It leaves the baseline and maintainer metadata unchanged.
+
+Use `coil doc --check --files-from LIST` to compare API pages with a list
+of source files. The documentation tool also accepts explicit file names.
+Use `coil lint --deny --family language --family style -- PATH` for language
+and style checks. With no family filter, lint includes semantic analysis.
+The native launcher rejects `OURO_LINT_STYLE_EXE`, `OURO_LINT_SEMANTIC_EXE`,
+`OURO_CI_LINT_STAGE` and `OURO_CI_LINT_SUBSHARD` to keep companion selection
+and the requested scope under the toolchain's control. Keep the lint, style,
+Clippy grade and Clippy structural images together.
+
+Use `coil fix --check PATH` to detect pending edits or `coil fix --write PATH`
+to apply them. Keep `ouro-fix-check.exe` beside `ouro-fix.exe`.
+
 Invoke the formatter through `coil fmt` or `ouro-fmt.exe`. Formatter writes that
 change source require the `ouro-fix-check.exe` compiler worker beside the
 formatter. A missing worker prevents the write. The worker checks the complete
@@ -893,7 +923,7 @@ launcher and compiler images before and after execution.
 
 `coil toolchain release check --root .` checks the pinned generated C
 files and the project, compiler and editor versions. For an unsigned
-tool directory, place only the compiler and fifteen catalog executables
+tool directory, place only the compiler and twenty-three catalog executables
 in `BIN`. Keep source, tool and parent directories immutable during checks.
 Write the checksum file outside `BIN`. Use a byte-preserving shell such as
 PowerShell 7.4 or newer for redirection.
@@ -916,6 +946,24 @@ the artifact set, archive headers, package and platform metadata and
 every checksum twice. It does not extract archives, inspect their
 members or attest the build. Follow the [release procedure](releasing.md)
 for those checks and publication.
+
+Compare the members of an individual ZIP with an independent, immutable
+directory and an ordered file list. Use the package directory name for
+`--prefix`. The UTF-8 list contains one member per line, in packing order.
+Each line starts with `0644` or `0755`, followed by two spaces, a relative
+path with forward slashes and LF. Omit the prefix from these paths.
+
+```powershell
+coil toolchain archive verify-zip --root TREE --manifest MEMBERS --prefix NAME --archive FILE.zip
+```
+
+The reader verifies the directory and local records, names, modes,
+DEFLATE output and CRCs without extracting files. It supports the ZIP
+layout produced by the release packer, with at most 8192 files, 128 MiB
+per member, 512 MiB total uncompressed and 512 MiB for the archive. Keep
+the directory, manifest, archive and their ancestors immutable for the
+duration of the check. The manifest determines which local files belong
+in the archive.
 
 ### Hosted package and test wrappers
 

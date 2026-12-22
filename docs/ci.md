@@ -634,7 +634,7 @@ source collector. Each matrix job runs `coil toolchain tools` with an
 empty PATH and a fresh destination. The workflow retains snapshots and
 streams, checks refusal of unknown tools and occupied output directories,
 and exercises accepted and rejected formatting. The full run assembles
-the compiler and fifteen tools in a clean directory, compares the native
+the compiler and twenty-three tools in a clean directory, compares the native
 manifest with independently computed SHA-256 digests and rejects a mutated
 manifest. The native clients run beside the verified tools. They exercise
 the public CLI, formatter, package manager, 23 framed LSP sessions,
@@ -649,6 +649,19 @@ The [package suite](../tests/native_pkg_suite.ouro) takes `--out` with
 a fresh directory under the checkout. It tests an offline registry,
 lock migration, invalid dependencies, binary data and digest failures.
 Each parent directory must already exist.
+
+The [documentation suite](../tests/native_doc_suite.ouro) creates both
+the annotated input and its independent expected pages before checking
+the standard library. The [rename tests](../tests/native_platform_suite.ouro)
+exercise action reuse and conversion failures in isolated processes.
+The [user suite](../tests/native_user_suite.ouro) verifies all three
+candidate images before and after the tests, recreates the seed-one
+fixtures, exercises four CLI cases and checks every result in order.
+These three clients use `--out` with a fresh directory below the repository
+root. The [fix suite](../tests/native_fix_suite.ouro) checks the
+47 generated examples, compiler refusals and repeated edits. The workflow
+binds all the executable hashes before starting four parallel Windows jobs
+for the clients, quality checks, repository checks and user tests.
 
 The separate probes compile and run the tool policy suites with N3. The
 [external observer](../.github/scripts/native-platform.ps1) measures
