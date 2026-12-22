@@ -323,8 +323,10 @@ Local reports under `_build/` remain uncommitted outputs.
 
 The [native self-host workflow](../.github/workflows/ouro-native-selfhost.yml)
 runs on a push to `native-selfhost` whose head commit message contains
-`[p7]`. Use `[p7-watch]` for the external observer tests alone. All jobs
-check out the triggering revision. The producer uses the pinned C bootstrap,
+`[p7]`. Use `[p7-watch]` for the external observer tests alone. Each job
+checks out the triggering revision on a Blacksmith Windows Server 2025
+x64 runner (`blacksmith-4vcpu-windows-2025`).
+The producer uses the pinned C bootstrap,
 compares the two complete generated C files at p1 and p2 and builds
 `tools/native_build.ouro` with hosted fuel 60000. It retains the installed
 seed, C comparison inputs, P and their receipts.
