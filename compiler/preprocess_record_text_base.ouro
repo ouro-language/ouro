@@ -346,21 +346,42 @@ def record_relative_path (current : List Nat) (target : List Nat) : List Nat :=
   let (MkPair parents suffix) := record_path_suffix (drop_last (split_segs current)) (split_segs target) in
   join_segs (append (List Nat) (record_parent_segments parents) suffix);
 
-def record_marker_present (alias : List Nat) (src : List Nat) : Bool :=
-  (fix go (fuel : Nat) (xs : List Nat) (literal_prior : Bool) : Bool := match fuel with
-    | Z => False
-    | S remaining => match xs with | Nil => False
-      | Cons c rest => if source_is_comment xs then go remaining (source_skip_line rest) False
-        else if source_is_literal_start literal_prior xs then go remaining (source_skip_literal xs) False
-        else match source_is_ident_start c with | False => go remaining rest (source_is_ident_char c)
+-- Use the same literal boundaries, atom consumption and fuel for exact lookups
+-- and grant discovery. A lookup can stop at the first matching atom.
+private def record_fold_atoms (A : Type) (step : A -> List Nat -> A) (done : A -> Bool)
+    (initial : A) (src : List Nat) : A :=
+  (fix go (fuel : Nat) (xs : List Nat) (literal_prior : Bool) (acc : A) : A := match fuel with
+    | Z => acc
+    | S remaining => match xs with | Nil => acc
+      | Cons c rest => if source_is_comment xs then go remaining (source_skip_line rest) False acc
+        else if source_is_literal_start literal_prior xs then go remaining (source_skip_literal xs) False acc
+        else match source_is_ident_start c with | False => go remaining rest (source_is_ident_char c) acc
           | True => let (MkPair atom after) := record_take_atom xs in
-              match record_marker_parts atom with | Nothing => go remaining after True
-              | Just parts => let (MkPair prefix _) := parts in
-                  if source_bytes_equal prefix alias then True else go remaining after True
-              end
+              let next : A := step acc atom in
+              if done next then next else go remaining after True next
           end
       end
-    end) (S (length Nat src)) src False;
+    end) (S (length Nat src)) src False initial;
+
+private def record_atom_satisfies (test : List Nat -> Bool) (src : List Nat) : Bool :=
+  record_fold_atoms Bool (fun (_ : Bool) => test)
+    (fun (found : Bool) => found) False src;
+
+def record_marker_present (alias : List Nat) (src : List Nat) : Bool :=
+  record_atom_satisfies (fun (atom : List Nat) => match record_marker_parts atom with
+    | Nothing => False
+    | Just parts => let (MkPair prefix _) := parts in source_bytes_equal prefix alias end) src;
+
+def record_atom_present (wanted : List Nat) (src : List Nat) : Bool :=
+  record_atom_satisfies (fun (atom : List Nat) => source_bytes_equal atom wanted) src;
+
+-- Both record_marker_parts and the generated type marker require '@'.
+-- Keep entire atoms in reverse order, including repeated occurrences.
+private def record_marked_atoms (src : List Nat) : List (List Nat) :=
+  record_fold_atoms (List (List Nat))
+    (fun (acc : List (List Nat)) (atom : List Nat) =>
+      if memNat 64 atom then Cons (List Nat) atom acc else acc)
+    (fun (_ : List (List Nat)) => False) [] src;
 
 def record_grant_members (info : RecInfo) : List (List Nat) :=
   let (MkRecInfo _ name ctor fields _) := info in
@@ -368,50 +389,52 @@ def record_grant_members (info : RecInfo) : List (List Nat) :=
     (map RecField (List Nat) (fun (field : RecField) =>
       let (MkRecField label _) := field in append Nat name (append Nat s_uscore label)) fields));
 
+private def record_prepend_grants (alias : List Nat) (owner : List Nat)
+    (members : List (List Nat)) (marked : List (List Nat)) (tail : List ImpRule) : List ImpRule :=
+  (fix go (items : List (List Nat)) (rules : List ImpRule) : List ImpRule := match items with
+    | Nil => rules
+    | Cons atom rest =>
+        let next : List ImpRule := match record_marker_parts atom with | Nothing => rules
+          | Just parts => let (MkPair prefix member) := parts in
+              if andb(source_bytes_equal prefix alias, name_in member members) then
+                Cons ImpRule (ImpRecordGrant atom owner member) rules
+              else rules
+          end in
+        go rest next
+    end) marked tail;
+
 def record_grants_for (alias : List Nat) (owner : List Nat)
     (members : List (List Nat)) (src : List Nat) : List ImpRule :=
-  (fix go (fuel : Nat) (xs : List Nat) (literal_prior : Bool) : List ImpRule := match fuel with
-    | Z => Nil ImpRule
-    | S remaining => match xs with | Nil => Nil ImpRule
-      | Cons c rest => if source_is_comment xs then go remaining (source_skip_line rest) False
-        else if source_is_literal_start literal_prior xs then go remaining (source_skip_literal xs) False
-        else match source_is_ident_start c with | False => go remaining rest (source_is_ident_char c)
-          | True => let (MkPair atom after) := record_take_atom xs in
-              let tail : List ImpRule := go remaining after True in
-              match record_marker_parts atom with | Nothing => tail
-              | Just parts => let (MkPair prefix member) := parts in
-                  if andb(source_bytes_equal prefix alias, name_in member members) then
-                    Cons ImpRule (ImpRecordGrant atom owner member) tail
-                  else tail
-              end
-          end
-      end
-    end) (S (length Nat src)) src False;
+  record_prepend_grants alias owner members (record_marked_atoms src) [];
 
-def record_atom_present (wanted : List Nat) (src : List Nat) : Bool :=
-  (fix go (fuel : Nat) (xs : List Nat) (literal_prior : Bool) : Bool := match fuel with
-    | Z => False
-    | S remaining => match xs with | Nil => False
-      | Cons c rest => if source_is_comment xs then go remaining (source_skip_line rest) False
-        else if source_is_literal_start literal_prior xs then go remaining (source_skip_literal xs) False
-        else match source_is_ident_start c with | False => go remaining rest (source_is_ident_char c)
-          | True => let (MkPair atom after) := record_take_atom xs in
-              if source_bytes_equal atom wanted then True else go remaining after True
-          end
-      end
-    end) (S (length Nat src)) src False;
-
-def record_field_type_grants (reg : RecReg) (aliases : ImpReg)
-    (bare_atoms : List (List Nat)) (index : Nat) (info : RecInfo) (src : List Nat) : List ImpRule :=
+private def record_field_grants_with (reg : RecReg) (aliases : ImpReg)
+    (bare_atoms : List (List Nat)) (index : Nat) (info : RecInfo)
+    (present : List Nat -> Bool) : List ImpRule :=
   let (MkRecInfo owner _ _ fields _) := info in
   (fix go (remaining : List RecField) : List ImpRule := match remaining with
     | Nil => Nil ImpRule
     | Cons field rest => let (MkRecField _ ty) := field in
         let tail : List ImpRule := go rest in
         match record_type_marker reg aliases bare_atoms index ty with | Nothing => tail
-        | Just marker => match record_atom_present marker src with | False => tail
+        | Just marker => match present marker with | False => tail
           | True => match record_atomic_type ty with | Nothing => tail
             | Just atom => Cons ImpRule (ImpFieldTypeGrant marker owner atom) tail end
           end
         end
     end) fields;
+
+def record_field_type_grants (reg : RecReg) (aliases : ImpReg)
+    (bare_atoms : List (List Nat)) (index : Nat) (info : RecInfo) (src : List Nat) : List ImpRule :=
+  record_field_grants_with reg aliases bare_atoms index info
+    (fun (marker : List Nat) => record_atom_present marker src);
+
+-- Scan once per rewritten source. Record grants precede the field grants in
+-- each group, while field grants retain declaration order and multiplicity.
+def record_grant_lookup (reg : RecReg) (aliases : ImpReg) (bare_atoms : List (List Nat))
+    (src : List Nat) : Nat -> RecInfo -> List Nat -> List ImpRule -> List ImpRule :=
+  let marked : List (List Nat) := record_marked_atoms src in
+  let present (marker : List Nat) : Bool := name_in marker marked in
+  fun (index : Nat) (info : RecInfo) (alias : List Nat) (rules : List ImpRule) =>
+    let (MkRecInfo owner _ _ _ _) := info in
+    let fields := record_field_grants_with reg aliases bare_atoms index info present in
+    record_prepend_grants alias owner (record_grant_members info) marked (append ImpRule fields rules);
