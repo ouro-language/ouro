@@ -1,0 +1,131 @@
+import "native_anvil_surface_model.ouro", "native_check_manifest_inputs.ouro", "native_imports_suite_inputs.ouro",
+  "native_ergonomics_forms.ouro", "native_lint_suite_inputs.ouro";
+
+-- Reuse the executable seed-1 CHECK, IMP, ERGO, REC and lint fixtures.
+-- Manifest reports have a separate native diagnostic and omit the cases
+-- that need a fuel override or more than one acceptable diagnostic.
+record AnvilNegative : Type where
+    name : String;
+    source : String;
+    dependencies : List (Pair String String);
+    tool : String;
+    fuel : Nat;
+    diagnostics : List String;
+end;
+
+private def nasi_fuel : Nat := 999999;
+private def nasi_checker_fuel : Nat := 300;
+
+private def nasi_extras : List AnvilNegative :=
+    let checker := str_unlines ["inductive Nat : Type := | Z : Nat | S : Nat -> Nat;",
+      "def type_after : Nat -> Type :=", "  fix go (count : Nat) : Type :=",
+      "    match count with | Z => Nat | S rest => go rest end;",
+      "def value : type_after 300 := Z;", "def result : Nat := value;", ""] in
+    [MkAnvilNegative "lex-fuel" (str_concat nman_prelude "def bad1 : Nat := 1;") [] "check" 0 ["CErr code=12"],
+     MkAnvilNegative "checker-fuel" checker [] "check" nasi_checker_fuel ["CErr code=44"],
+     MkAnvilNegative "parse-missing-colon" (str_concat nman_prelude "def bad1 Nat := Z;") [] "check"
+       nasi_fuel ["CErr code=1", "CErr code=10"]];
+
+private def nasi_check (row : NativeManifestCase) : AnvilNegative :=
+    let (NativeManifestRow name source deps diagnostic _) := row in
+    MkAnvilNegative (str_after name ".") source deps "check" nasi_fuel [diagnostic];
+
+private def nasi_lint_diagnostic (diagnostic : String) : String :=
+    if str_starts diagnostic "OURO-IMP-" then str_drop_suffix_or diagnostic ":"
+    else if str_starts diagnostic "warning[" then str_before (str_after diagnostic "warning[") "]"
+    else str_drop_prefix_or diagnostic "lint/";
+
+-- Three lint failures share the actual dep.ouro from the import checks.
+-- lint-import-malformed instead imports a missing name from the prelude.
+private def nasi_lint (imports : List NativeManifestCase) (row : NativeLintInput) : Maybe AnvilNegative :=
+    let (NativeLintCase name source diagnostic) := row in
+    if str_eq name "large-source" || str_eq name "unsupported-mutual" then Nothing AnvilNegative else
+    let original := str_concat "IMP." (str_drop_prefix_or name "lint-") in
+    let deps := if str_starts name "lint-import-" && notb (str_eq name "lint-import-malformed") then
+      (match find NativeManifestCase (fun (item : NativeManifestCase) => str_eq (nman_id item) original) imports with
+       | Nothing => ([] : List (Pair String String))
+       | Just item => let (NativeManifestRow _ _ files _ _) := item in files
+       end)
+      else ([] : List (Pair String String)) in
+    Just AnvilNegative (MkAnvilNegative name source deps "lint" nasi_fuel [nasi_lint_diagnostic diagnostic]);
+
+def nasi_catalog : List AnvilNegative :=
+    let manifest := flatten NativeManifestCase [ncheck_rows, nimp_failures, nergo_mutations] in
+    flatten AnvilNegative [map NativeManifestCase AnvilNegative nasi_check manifest, nasi_extras,
+      filter_map NativeLintInput AnvilNegative (nasi_lint nimp_failures) nlint_bad];
+
+-- A single literal per named template uses seed modulo five. Other digits
+-- (including directive ordinals and fuel stress terms) must never change.
+private def nasi_number (name text number : String) : String :=
+    let fill (before after : String) := str_replace text (str_cat3 before "1" after) (str_cat3 before number after) in
+    if str_eq name "lex-trailing-invalid" || str_eq name "lex-fuel" then fill " : Nat := " ";"
+    else if str_eq name "coalesce-fallback-type" then fill "(Full Nat " ")"
+    else if str_eq name "do-case-branch-type" then fill "io_pure Nat " "\n"
+    else if str_eq name "applied-lambda-domain" || str_eq name "applied-lambda-branch" then fill "end) " ";"
+    else if str_eq name "trailing-lambda-wrong-body" then fill "apply_last(" ")"
+    else if str_eq name "lint-match-literal" then fill "match " " with"
+    else text;
+
+private def nasi_seed (seed : Nat) (template : AnvilNegative) : AnvilNegative :=
+    let (MkAnvilNegative name source dependencies tool fuel diagnostics) := template in
+    let suffix := str_of_nat seed in
+    let rename (text old : String) := str_replace text (str_concat old "1") (str_concat old suffix) in
+    let body := nasi_number name source (str_of_nat (mod_nat seed 5)) in
+    let changed := rename (rename (rename (rename body "bad") "missing") "?goal") "ouro.unknown." in
+    let rewrite (file : Pair String String) :=
+      let (MkPair path content) := file in nman_dep path (rename content "bad") in
+    MkAnvilNegative name changed (map (Pair String String) (Pair String String) rewrite dependencies)
+      tool fuel diagnostics;
+
+private def nasi_contract_row (row : AnvilNegative) : Pair String Json :=
+    let (MkAnvilNegative name _ _ tool _ diagnostics) := row in
+    let owner := if str_eq tool "check" then "runtime/frontend_link.c"
+      else if str_starts name "lint-import-" then "tools/lint_host.ouro" else "compiler/lint.ouro" in
+    qr_jobj name [qr_jstr "tool" tool, qr_jstr "source" owner, qr_jarr "diagnostics" (qr_str_items diagnostics)];
+
+private def nasi_expected_dependencies (name : String) : List String :=
+    if str_eq name "reflect-unknown-target" then ["subject.ouro"]
+    else if str_eq name "module-ambiguous-short-name" then ["left.ouro", "right.ouro"]
+    else if str_starts name "import-transitive-" || str_eq name "private-transitive-import"
+      then ["middle.ouro", "dep.ouro"]
+    else if str_starts name "import-" || str_starts name "module-" || str_starts name "selective-" ||
+      str_starts name "private-" ||
+      (str_starts name "lint-import-" && notb (str_eq name "lint-import-malformed"))
+      then ["dep.ouro"]
+    else [];
+
+private def nasi_valid (row : AnvilNegative) : Bool :=
+    let (MkAnvilNegative name source dependencies _ fuel _) := row in
+    let expected := if str_eq name "lex-fuel" then 0
+      else if str_eq name "checker-fuel" then nasi_checker_fuel else nasi_fuel in
+    let present (item : Pair String String) := notb (str_null (snd String String item)) in
+    eq_nat fuel expected && notb (str_null source) && all (Pair String String) present dependencies &&
+      list_eq String str_eq (map (Pair String String) String (fst String String) dependencies)
+        (nasi_expected_dependencies name);
+
+-- Check the complete bijection before any bytes are published. A missing
+-- template must not turn a filter_map into a shorter, successful plan.
+def nasi_ordered (catalog : List AnvilNegative) (contracts : Json) : Maybe (List AnvilNegative) :=
+    let expected := quality_sort String str_le nas_mutations in
+    let keys := quality_sort String str_le (map AnvilNegative String AnvilNegative_name catalog) in
+    let lookup_row (name : String) :=
+      find AnvilNegative (fun (row : AnvilNegative) => str_eq (AnvilNegative_name row) name) catalog in
+    if list_eq String str_eq keys expected && list_eq String str_eq expected (nas_sorted_unique expected) &&
+      all AnvilNegative nasi_valid catalog &&
+      str_eq (qr_dumps (JObj (map AnvilNegative (Pair String Json) nasi_contract_row catalog))) (qr_dumps contracts)
+    then
+      let ordered := filter_map String AnvilNegative lookup_row nas_mutations in
+      if list_eq String str_eq (map AnvilNegative String AnvilNegative_name ordered) nas_mutations
+      then Just (List AnvilNegative) ordered else Nothing (List AnvilNegative)
+    else Nothing (List AnvilNegative);
+
+private def nasi_json (index seed : Nat) (item : AnvilNegative) : Json :=
+    let (MkAnvilNegative name source dependencies tool fuel diagnostics) := nasi_seed seed item in
+    let file (value : Pair String String) := JArr [JStr (fst String String value), JStr (snd String String value)] in
+    JObj [qr_jnum "index" index, qr_jnum "seed" seed, qr_jstr "mutation" name, qr_jstr "source" source,
+      qr_jstr "tool" tool, qr_jnum "fuel" fuel, qr_jarr "diagnostics" (qr_str_items diagnostics),
+      qr_jarr "dependencies" (map (Pair String String) Json file dependencies)];
+
+def nasi_inputs (ordered : List AnvilNegative) : List Json :=
+    let batch (index seed : Nat) := map AnvilNegative Json (nasi_json index seed) ordered in
+    flatten Json (map_indexed Nat (List Json) batch (take Nat 2 nas_seeds));

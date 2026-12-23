@@ -811,8 +811,12 @@ with the hosted reference. Run
 `ouro-suite-anvil-surface.exe --report _build/ci/smith-pr/report.json`
 from the repository root to check the recorded surface coverage against
 the PR seed sequence, cases, declared strategies and exceptions.
-The hosted gate still owns generation, provenance, strategy freshness
-and the overall verdict.
+
+The [negative input generator](../tests/native_anvil_surface_negative.ouro)
+prints 216 cases with `--negative-inputs`. Development builds compare each
+program, dependency list, target tool, fuel and diagnostic list with the
+hosted PR generator. The hosted gate still runs the programs, checks
+provenance and strategy freshness, and determines the overall verdict.
 
 The [production runner](../tests/native_analyze_production.ouro) checks
 the strict and all-family selections on Windows. The
