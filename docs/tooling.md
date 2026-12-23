@@ -1208,7 +1208,11 @@ error. The verifier checks the generated files against the stage0 hashes
 and rereads the manifests before accepting a complete, passing report.
 It checks each [lexical corpus source](../tools/structural/corpus.ouro)
 twice, including the declaration count or expected lexical error, and
-requires identical source bytes. Each file has a 1 MiB cap. The inventory
+requires identical source bytes. It also recomputes Python findings for
+literal boolean conditions and three exception fallback rules from
+[all production Python sources](../tools/structural/python_control_replay.ouro).
+A missing, extra or changed finding fails verification. All checked
+Python sources must match on reread. Each file has a 1 MiB cap. The inventory
 digest covers path names. Keep `_build` writable and its parent stable.
 The verifier hashes a private temporary inventory file with Windows CNG,
 compares the locked bytes with the names from Git and removes the file.

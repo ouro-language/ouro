@@ -1056,7 +1056,12 @@ cover source positions, continuations, nested suites, f-strings,
 indirect calls and malformed input. [Fourteen more](../tests/native_structural_python_owner_tests.ouro)
 exercise scope and declaration errors. The reader does not validate
 the full Python grammar or preserve the order of every nested call.
-Python still owns the full AST, marker classification and blocking suite.
+The [replay](../tools/structural/python_control_replay.ouro) scans all
+production Python sources in the checked Git inventory, including files
+with no reported findings. It merges repeated evidence and compares the
+four rules in report order. Each file must fit within 1 MiB and remain
+identical on a second read. Python still owns the full AST, marker
+classification and blocking suite.
 
 The [quality laws](../tests/native_quality_suite.ouro)
 run the five checked input, diagnostic and semantic programs.
