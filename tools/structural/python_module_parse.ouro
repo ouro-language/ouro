@@ -1,14 +1,13 @@
 -- Read logical lines in reverse. One frame contains the already parsed
--- siblings at its indentation. An else or elif remains pending until
+-- siblings at its indentation. Each following clause waits until
 -- the preceding header at exactly the same indentation consumes it.
-import "python_definition.ouro", "python_ast.ouro", "python_targets.ouro", "python_statement.ouro",
+import "python_with.ouro", "python_try.ouro", "python_definition.ouro", "python_ast.ouro", "python_targets.ouro", "python_statement.ouro",
   "python_tokens.ouro", "python_scan.ouro", "lex.ouro",
   "../../std/collections.ouro", "../../std/stringx.ouro";
 
 record STPythonSuite : Type where
     indent : Nat;
-    clause : String;
-    pending : List STPythonValue;
+    clause : STPythonContinuation;
     body : List STPythonValue;
 end;
 
@@ -27,16 +26,15 @@ private def stsuite_line (items : List STTok) : Maybe (List STPythonValue) :=
          else fail
        end) (length STTok items) items [];
 
-private def stsuite_stop (nodes : List STPythonValue) : Nat :=
-    if let STPyLocated _ stop _ _ := last STPythonValue STPyMissing nodes then stop else 0;
-
 private def stsuite_header (key : String) (start : Nat) (asynchronous : Bool) (arguments : List STTok)
     (body other : List STPythonValue) : Maybe STPythonValue :=
-    let stop := stsuite_stop (if nullb STPythonValue other then body else other) in
+    let stop := st_python_suite_stop (if nullb STPythonValue other then body else other) in
     let field := MkPair String STPythonValue in
     let tree := STPyLocated start stop in
     let fail := Nothing STPythonValue in
-    if elem String str_eq key ["def","class"] then
+    if str_eq key "with" then
+      if nullb STPythonValue other then st_python_with start stop asynchronous arguments body else fail
+    else if elem String str_eq key ["def","class"] then
       if nullb STPythonValue other then st_python_definition start stop (str_eq key "class") asynchronous arguments body
       else fail
     else if str_eq key "for" then
@@ -57,17 +55,26 @@ private def stsuite_header (key : String) (start : Nat) (asynchronous : Bool) (a
 
 private def stsuite_attach (current : STPythonSuite) (key : String) (start : Nat) (asynchronous : Bool)
     (arguments : List STTok) (body : List STPythonValue) : Maybe STPythonSuite :=
-    let (MkSTPythonSuite indent clause other siblings) := current in
+    let (MkSTPythonSuite indent clause siblings) := current in
     let fail := Nothing STPythonSuite in
-    let group := MkSTPythonSuite indent in
-    if str_eq key "else" then
-      if str_null clause && nullb STTok arguments then Just STPythonSuite (group key body siblings)
-      else fail
-    else if str_eq clause "elif" && notb (elem String str_eq key ["if","elif"]) then fail
-    else if let Just node := stsuite_header key start asynchronous arguments body other then
-      if str_eq key "elif" then Just STPythonSuite (group key [node] siblings)
-      else Just STPythonSuite (group "" [] (Cons STPythonValue node siblings))
-    else fail;
+    let pending (next : STPythonContinuation) := Just STPythonSuite (MkSTPythonSuite indent next siblings) in
+    let complete (node : STPythonValue) := Just STPythonSuite
+      (MkSTPythonSuite indent STSuiteEnd (Cons STPythonValue node siblings)) in
+    if elem String str_eq key ["except","finally","else"] then
+      if let Just next := st_python_clause clause key start arguments body then pending next else fail
+    else if str_eq key "try" then
+      if let Just node := st_python_try clause start arguments body then complete node else fail
+    else
+      let attach (other : List STPythonValue) :=
+        if let Just node := stsuite_header key start asynchronous arguments body other then
+          if str_eq key "elif" then pending (STSuiteElif node) else complete node
+        else fail in
+      match clause with
+      | STSuiteEnd => attach []
+      | STSuiteElse other => attach other
+      | STSuiteElif node => if elem String str_eq key ["if","elif"] then attach [node] else fail
+      | STSuiteTry _ _ _ _ => fail
+      end;
 
 private def stsuite_row (current : STPythonSuite) (tokens : List STTok)
     (children : List STPythonValue) : Maybe STPythonSuite :=
@@ -76,14 +83,14 @@ private def stsuite_row (current : STPythonSuite) (tokens : List STTok)
       let word := st_tok_value first in
       let asynchronous := str_eq word "async" in
       let key := if asynchronous then st_tok_value (head STTok first rest) else word in
-      if asynchronous && notb (elem String str_eq key ["for","def"]) then fail else
+      if asynchronous && notb (elem String str_eq key ["for","def","with"]) then fail else
       if str_eq key "@" then
-        if notb (nullb STPythonValue children && str_null (STPythonSuite_clause current)) then fail else
+        if notb (nullb STPythonValue children && st_python_suite_complete (STPythonSuite_clause current)) then fail else
         if let Just nodes := st_python_decorate rest (STPythonSuite_body current) then
-          Just STPythonSuite (MkSTPythonSuite (STPythonSuite_indent current) "" [] nodes)
+          Just STPythonSuite (MkSTPythonSuite (STPythonSuite_indent current) STSuiteEnd nodes)
         else fail
       else
-      if elem String str_eq key ["if","elif","else","while","for","def","class"] then
+      if elem String str_eq key ["if","elif","else","while","for","def","class","with","try","except","finally"] then
         let header := if asynchronous then tail STTok rest else rest in
         let (MkPair arguments more) := st_python_top_split [":"] header in
         if let Cons _ inline := more then
@@ -93,9 +100,9 @@ private def stsuite_row (current : STPythonSuite) (tokens : List STTok)
           else if notb (nullb STPythonValue children) then fail else
             if let Just body := stsuite_line inline then attach body else fail
         else fail
-      else if nullb STPythonValue children && str_null (STPythonSuite_clause current) then
+      else if nullb STPythonValue children && st_python_suite_complete (STPythonSuite_clause current) then
         if let Just statements := stsuite_line tokens then
-          Just STPythonSuite (MkSTPythonSuite (STPythonSuite_indent current) "" []
+          Just STPythonSuite (MkSTPythonSuite (STPythonSuite_indent current) STSuiteEnd
             (append STPythonValue statements (STPythonSuite_body current)))
         else fail
       else fail
@@ -105,7 +112,7 @@ private def stsuite_step (indent : Nat) (tokens : List STTok) (stack : List STPy
     : Maybe (List STPythonSuite) :=
     let fail := Nothing (List STPythonSuite) in
     let insert (children : List STPythonValue) (groups : List STPythonSuite) :=
-      let empty := MkSTPythonSuite indent "" [] [] in
+      let empty := MkSTPythonSuite indent STSuiteEnd [] in
       let top := head STPythonSuite empty groups in
       let level := STPythonSuite_indent top in
       let same := eq_nat indent level in
@@ -117,15 +124,15 @@ private def stsuite_step (indent : Nat) (tokens : List STTok) (stack : List STPy
     | Nil => insert [] []
     | Cons frame rest =>
       if indent < STPythonSuite_indent frame then
-        if str_null (STPythonSuite_clause frame) then insert (STPythonSuite_body frame) rest else fail
+        if st_python_suite_complete (STPythonSuite_clause frame) then insert (STPythonSuite_body frame) rest else fail
       else insert [] stack
     end;
 
 private def stsuite_root (stack : List STPythonSuite) : Maybe STPythonValue :=
     let fail := Nothing STPythonValue in
-    let empty := MkSTPythonSuite 0 "" [] [] in
-    let (MkSTPythonSuite level clause _ nodes) := head STPythonSuite empty stack in
-    if notb (eq_nat level 0 && str_null clause && nullb STPythonSuite (tail STPythonSuite stack)) then fail else
+    let empty := MkSTPythonSuite 0 STSuiteEnd [] in
+    let (MkSTPythonSuite level clause nodes) := head STPythonSuite empty stack in
+    if notb (eq_nat level 0 && st_python_suite_complete clause && nullb STPythonSuite (tail STPythonSuite stack)) then fail else
     let field := MkPair String STPythonValue in
     let tree := STPyNode "Module" [field "body" (STPyList nodes),field "type_ignores" (STPyList [])] in
     if let Just _ := stpa_walk [tree] then Just STPythonValue tree else fail;

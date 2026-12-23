@@ -1312,11 +1312,15 @@ handles dotted paths, relative imports and aliases. [Eight tests](../tests/nativ
 check locations and reject malformed paths and member lists.
 The [module parser](../tools/structural/python_module_parse.ouro) groups
 statements by indentation and separates inline suites at semicolons.
-It attaches `elif` and `else` to the corresponding conditional or loop
-and preserves line ranges through the last clause. [Ten tests](../tests/native_structural_python_suite_tests.ouro)
+It attaches `elif` and `else` to the corresponding conditional or loop.
+[Exception handlers](../tools/structural/python_try.ouro) preserve the
+order and ranges of handlers, `else` and `finally` blocks. The
+[context manager parser](../tools/structural/python_with.ouro) distinguishes
+a list of managers from a tuple expression and assigns store context
+to each `as` target. [Seventeen tests](../tests/native_structural_python_suite_tests.ouro)
 cover nested suites, invalid clause order, inline bodies, asynchronous
-loops, imports and projection into module symbols. Parsing alone does
-not check whether a control transfer is valid in its enclosing scope.
+loops and context managers, imports and projection into module symbols.
+The parser leaves validation of control transfers to the enclosing scope.
 The [parameter parser](../tools/structural/python_parameters.ouro)
 separates positional and keyword parameters, defaults and annotations.
 [Nine tests](../tests/native_structural_python_parameter_tests.ouro)
