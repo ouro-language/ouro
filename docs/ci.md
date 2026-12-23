@@ -1331,13 +1331,16 @@ loops and context managers, imports and projection into module symbols.
 The parser leaves validation of control transfers to the enclosing scope.
 The [parameter parser](../tools/structural/python_parameters.ouro)
 separates positional and keyword parameters, defaults and annotations.
-[Nine tests](../tests/native_structural_python_parameter_tests.ouro)
-check order, spans and invalid signatures. The [definition parser](../tools/structural/python_definition.ouro)
+The [lambda parser](../tools/structural/python_lambda.ouro) shares
+the [parameter ordering rules](../tools/structural/python_parameter_list.ouro)
+and keeps defaults separate from the surrounding call or tuple.
+[Sixteen tests](../tests/native_structural_python_parameter_tests.ouro)
+check order, spans, invalid signatures and lambda precedence. The [definition parser](../tools/structural/python_definition.ouro)
 builds class and function nodes, including asynchronous definitions
 and decorators. [Seven tests](../tests/native_structural_python_definition_tests.ouro)
 check method order, nested declarations, malformed headers and decorators.
-Unsupported syntax, including type parameter lists and lambdas,
-fails the parse. The hosted repository check remains required.
+The parser rejects unsupported syntax such as type parameter lists
+and unparenthesized lambda annotations. The hosted repository check remains required.
 The [token reader](../tools/structural/python_tokens.ouro) uses each
 word's UTF-8 byte range to distinguish adjacent punctuation from
 separated symbols. It combines operators and decimal literals, keeps
