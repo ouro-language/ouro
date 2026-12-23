@@ -825,6 +825,14 @@ the inputs, raw streams and per-case observations in `_build/anvil_check/`
 and `_build/anvil_lint/`. The hosted gate still checks provenance and
 strategy freshness and determines the overall verdict.
 
+The [positive client](../tests/native_anvil_positive.ouro) generates all
+40 PR programs, including their formatting and naming variants. Development
+builds compare the complete inputs to the reference generator. Each case
+uses four checker calls, five formatter calls and a clean lint run. The
+client compares the checked programs byte for byte and keeps all 400
+process observations under `_build/anvil_positive/`. The hosted gate
+continues to compile and run the runtime reference for each expression.
+
 The [projection client](../tests/native_analyze_projection.ouro) checks
 18 import and 38 API header cases on LF and CRLF inputs. It compares
 the staged bytes and exported signatures, including fingerprints and
