@@ -117,6 +117,7 @@ jobs:
               loopback=tests/native_loopback_tests.ouro
               loopback_value=tests/native_managed/loopback_value.ouro
               validate_http=samples/examples/validate_http.ouro
+              native_http=tests/native_http_suite.ouro
           - group: clients
             entries: >-
               ouro-suite-acceptance=tests/native_tools_acceptance.ouro ouro-suite-format=tests/native_format_suite.ouro
@@ -226,13 +227,23 @@ jobs:
               require(inputs(entry) == graph and sha256_file(producer) == digest, "changed build inputs")
               if group == "loopback":
                   winsock = {"WSAStartup", "WSACleanup", "WSAGetLastError", "WSASocketW", "closesocket",
-                             "ioctlsocket", "setsockopt", "bind", "listen", "getsockname", "WSAAccept",
-                             "WSAPoll", "recv", "send"}
+                             "ioctlsocket", "WSAPoll", "recv", "send"}
+                  if name == "native_http":
+                      winsock.update({"connect", "getsockopt"})
+                      required = {"kernel32.dll": {"CreatePipe", "PeekNamedPipe", "CreateProcessW",
+                                                   "CreateJobObjectW", "SetInformationJobObject",
+                                                   "WaitForSingleObject", "GetExitCodeProcess",
+                                                   "GetModuleFileNameW", "GetTickCount64"},
+                                  "shell32.dll": {"CommandLineToArgvW"}}
+                  else:
+                      winsock.update({"setsockopt", "bind", "listen", "getsockname", "WSAAccept"})
+                      required = {"kernel32.dll": {"SetHandleInformation"}}
                   dlls = ["kernel32.dll", "ws2_32.dll"]
                   if name != "loopback_value":
                       dlls.append("shell32.dll")
-                  info = inspect_image(image, dlls, {"kernel32.dll": {"SetHandleInformation"}, "ws2_32.dll": winsock})
-                  require(set(info["import_symbols"]["ws2_32.dll"]) == winsock, "unexpected Winsock import")
+                  required["ws2_32.dll"] = winsock
+                  info = inspect_image(image, dlls, required)
+                  require(sorted(info["import_symbols"]["ws2_32.dll"]) == sorted(winsock), "unexpected Winsock import")
               else:
                   info = inspect(image, compiler=(name == "ouro-native-build"))
               reports[name] = dict(source_revision=os.environ["GITHUB_SHA"], producer_sha256=digest, argv=command,
@@ -1725,6 +1736,46 @@ jobs:
           ./.github/scripts/native-loopback.ps1 -Image "$bin/loopback.exe" -Out _build/results/loopback
           & $observer -B scripts/http_loopback_suite.py "$bin/validate_http.exe"
           if ($LASTEXITCODE -ne 0) { throw "Public HTTP protocol failed" }
+      - name: Verify the native validate-http client and its sibling server
+        if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'clients' && needs.assembly.outputs.development == 'success' }}
+        env:
+          EXPECTED: ${{ needs.assembly.outputs.digest }}
+        run: |
+          $env:PATH = ""
+          $bin = "_build/dev-pe/dev-pe-loopback"
+          $client = "$bin/native_http.exe"
+          $receipt = [IO.File]::ReadAllBytes((Get-Item _build/receipts.json).FullName)
+          if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($receipt)) -cne $env:EXPECTED) {
+            throw "HTTP assembly receipt changed"
+          }
+          $items = [Text.Encoding]::UTF8.GetString($receipt) | ConvertFrom-Json
+          # Keep both images open for reading alone, including across child startup.
+          $locks = [Collections.Generic.List[IO.FileStream]]::new()
+          try {
+            foreach ($path in $client, "$bin/validate_http.exe") {
+              $file = Get-Item -LiteralPath $path -ErrorAction Stop
+              $locks.Add([IO.File]::Open($file.FullName, 'Open', 'Read', 'Read'))
+            }
+            function Assert-HttpImages {
+              foreach ($image in $locks) {
+                $relative = [IO.Path]::GetRelativePath($PWD.Path, $image.Name)
+                $row = @($items | Where-Object { $_.path -ceq $relative })
+                if ($row.Count -ne 1 -or (Get-FileHash -LiteralPath $image.Name).Hash -cne $row[0].hash) {
+                  throw "HTTP image differs from the assembly receipt: $relative"
+                }
+              }
+            }
+            Assert-HttpImages
+            ./.github/scripts/native-streams.ps1 -Program $client -Log _build/results/native-http-self `
+              -Words @("--self-test") -ExitCode 0 -StderrText "" -StdoutText "PASS validate-http self-test 24`n"
+            ./.github/scripts/native-streams.ps1 -Program $client -Log _build/results/native-http-bad `
+              -Words @("--bad") -ExitCode 2 -StderrText "usage: native_http [--self-test]`n"
+            ./.github/scripts/native-streams.ps1 -Program $client -Log _build/results/native-http `
+              -Words @() -ExitCode 0 -StderrText "" -StdoutText "PASS validate-http loopback responses, deadline, and shutdown`n"
+            Assert-HttpImages
+          } finally {
+            foreach ($image in $locks) { $image.Dispose() }
+          }
       - name: Check CLI streams, package resolution, formatting, analysis, LSP and native execution
         if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'clients' }}
         run: |

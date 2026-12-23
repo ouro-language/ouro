@@ -3,7 +3,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Program,
-    [Parameter(Mandatory)][AllowEmptyString()][string[]]$Words,
+    [Parameter(Mandatory)][AllowEmptyCollection()][AllowEmptyString()][string[]]$Words,
     [Parameter(Mandatory)][string]$Log,
     [Parameter(Mandatory)][int]$ExitCode,
     [Parameter(Mandatory)][AllowEmptyString()][string]$StderrText,

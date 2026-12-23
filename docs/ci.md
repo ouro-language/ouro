@@ -623,6 +623,14 @@ selectors, nine dynamic products up to 321 bits and malformed arguments.
 The product cases cover both operand orders and partially applied functions.
 This development route makes no claim about native stage equality.
 
+The [native HTTP test](../tests/native_http_suite.ouro) runs beside
+`validate_http.exe` with an empty `PATH`. Both images stay open for reading
+and their hashes must match the transfer record before and after the test.
+The client starts the server on an ephemeral port, checks seven requests
+including an incomplete request and verifies that the port refuses a new
+connection after shutdown. The development job also runs the
+[Python test](../scripts/http_loopback_suite.py) as an independent comparison.
+
 The Windows [build collection suite](../tests/native_build_collection_tests.ouro)
 compares the complete images produced with automatic import collection,
 normalized paths and explicitly ordered units. It checks that a missing
