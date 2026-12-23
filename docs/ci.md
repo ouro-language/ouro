@@ -825,6 +825,11 @@ the inputs, raw streams and per-case observations in `_build/anvil_check/`
 and `_build/anvil_lint/`. The hosted gate still checks provenance and
 strategy freshness and determines the overall verdict.
 
+The [projection client](../tests/native_analyze_projection.ouro) checks
+18 import and 38 API header cases on LF and CRLF inputs. It compares
+the staged bytes and exported signatures, including fingerprints and
+errors for invalid declarations.
+
 The [aggregation client](../tests/native_analyze_aggregation.ouro) checks
 the native drive executor in 42 cases with controlled worker responses.
 It verifies the order and arguments of 86 capture calls, the resulting

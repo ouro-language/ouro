@@ -1,0 +1,181 @@
+-- @entry main
+-- analyze_bounded's LF/CRLF matrices over the same import and header
+-- fixtures. Compare the staged bytes and the public API owner's outputs.
+import "analyze/precision/assertions.ouro", "../tools/analyze/native_skeleton.ouro",
+  "../tools/native_api_baseline_compare.ouro", "../std/listx.ouro", "../std/stringx.ouro";
+
+private def nproj_path : String := "fixtures/headers.ouro";
+
+private def nproj_check (mode : NativeSkeletonMode) (source expected : String) : Bool :=
+    match native_skeleton_plan mode nproj_path source with
+    | Left _ => False
+    | Right plan => native_skeleton_is_for plan mode nproj_path source &&
+        prim_string_eq (native_skeleton_contents plan) expected
+    end;
+
+private def nproj_unclosed : Bool :=
+    let text : String := "import \"unterminated" in
+    match native_skeleton_plan SkeletonArchitecture nproj_path text with
+    | Right _ => False
+    | Left refusal =>
+        let (MkNativeSkeletonRefusal mode path original problem) := refusal in
+        native_skeleton_mode_eq mode SkeletonArchitecture && str_eq path nproj_path &&
+          prim_string_eq original text &&
+          (if let SkeletonLexical cause := problem then
+             str_eq (st_lex_error_message cause) "unclosed string at line 1" else False)
+    end;
+
+private def nproj_import (template : String) (lines : Nat) (nl : String) : Bool :=
+    let prefix := str_replace template "\n" nl in
+    let declaration := str_cat3 prefix "def result : Nat :=" nl in
+    let source := str_cat3 declaration "  0;" nl in
+    let formatted := if str_eq nl "\r\n" then source else str_repeat "\n" lines in
+    nproj_check SkeletonArchitecture source (str_cat3 prefix nl nl) &&
+      nproj_check SkeletonLocal source (str_concat declaration nl) && nproj_check SkeletonFormat source formatted;
+
+private def nproj_imports : List (Pair String Bool) :=
+    let both (name prefix : String) (lines : Nat) :=
+      [ MkPair String Bool (str_concat name "-lf") (nproj_import prefix lines "\n")
+      , MkPair String Bool (str_concat name "-crlf") (nproj_import prefix lines "\r\n") ] in
+    let literal : String := "def text : String := \"\\\"import \\\"ghost.ouro\\\";\";\n" in
+    let fake := str_concat "-- import \"comment.ouro\";\n" literal in
+    flatten (Pair String Bool)
+      [ both "single" "import \"a.ouro\";\n" 3
+      , both "pair" "import \"a.ouro\", \"b.ouro\";\n" 3
+      , both "trailing" "import \"a.ouro\",\n  \"b.ouro\",\n;\n" 5
+      , both "escaped" "import\n  \"a.ouro\", -- keep both dependencies\n  \"b\\\"c--d.ouro\",\n;\n" 6
+      , both "alias" "import \"a.ouro\"\n  as Alias;\n" 4
+      , both "no-end" "import \"a.ouro\",\n  \"b.ouro\"\n" 4
+      , both "no-name" "import \"a.ouro\",\n  missing;\n" 4
+      , [ MkPair String Bool "quoted-architecture" (nproj_check SkeletonArchitecture fake "\n\n")
+        , MkPair String Bool "quoted-local" (nproj_check SkeletonLocal fake (str_concat "\n" literal))
+        , MkPair String Bool "comment" (nproj_check SkeletonArchitecture "-- comment only\n" "\n")
+        , MkPair String Bool "unclosed" nproj_unclosed ] ];
+
+-- The line helper accepts a bare CR. Whole source plans still refuse it.
+private def nproj_line (text expected : String) : Bool :=
+    let lines := str_lines text in
+    match native_skeleton_rows lines lines with
+    | Nothing => False
+    | Just rows => prim_string_eq (native_skeleton_render SkeletonFormat rows []) expected
+    end;
+
+private def nproj_prerequisites : Bool :=
+    let datum : String := "record Datum : Type where\n  number : Nat;\nend;\n" in
+    let dependency : String := "import \"dep.ouro\";\n" in
+    nproj_check SkeletonLocal datum datum && nproj_check SkeletonFormat datum "\n\n\n" &&
+      nproj_check SkeletonLocal "def use : Nat :=\n  static\n" "def use : Nat :=\n\n" &&
+      nproj_check SkeletonArchitecture
+        (str_concat dependency "private -- internal\n static -- computed\n def hidden := 9;\n")
+        (str_concat dependency "\n\n\n") &&
+      nproj_line "" "" && nproj_line "body\n" "\n" && nproj_line "body " "body " &&
+      nproj_line "body \n" "body \n" && nproj_line "body\r\n" "body\r\n" &&
+      nproj_line "body\r" "body\r" && nproj_line "\tbody\n" "\tbody\n";
+
+private def nproj_signature (source signature digest : String) : Bool :=
+    match baseline_exports nproj_path source with
+    | Left _ => False
+    | Right entries => match entries with
+      | Nil => False
+      | Cons entry rest =>
+          let actual := BaselineExport_signature entry in
+          nullb BaselineExport rest && str_eq (BaselineExport_path entry) nproj_path &&
+            prim_string_eq actual signature && str_eq (baseline_digest actual) digest
+      end
+    end;
+
+private def nproj_region (kind : String) (start stop : Nat) (region : NativeSkeletonRegion) : Bool :=
+    let (MkNativeSkeletonRegion actual line finish) := region in
+    str_eq actual kind && eq_nat line start && eq_nat finish stop;
+
+private def nproj_position (first finish : Nat) (regions : List NativeSkeletonRegion) : Bool :=
+    any NativeSkeletonRegion (nproj_region "def" first finish) regions &&
+      (eq_nat first 3 || any NativeSkeletonRegion (nproj_region "def-prefix" 3 first) regions);
+
+private def nproj_header (nl template signature digest : String) (first finish : Nat) : Bool :=
+    let header := str_replace template "\n" nl in
+    let source := str_join "" ["-- preserve original locations", nl, nl, header, "    original_body;", nl] in
+    match native_skeleton_plan SkeletonLocal nproj_path source with
+    | Left _ => False
+    | Right plan =>
+        let (MkNativeSkeletonPlan _ _ _ projected regions _) := plan in
+        native_skeleton_is_for plan SkeletonLocal nproj_path source && prim_string_eq projected (str_cat4 nl nl header nl) &&
+          nproj_position first finish regions && nproj_signature source signature digest &&
+          nproj_signature projected signature digest
+    end;
+
+private def nproj_dirty (nl template : String) : Bool :=
+    let header := str_replace template "\n" nl in
+    let source := str_join "" ["-- preserve original locations", nl, nl, header, "    original_body;", nl] in
+    nproj_check SkeletonFormat source (if str_eq nl "\r\n" then source else str_cat4 nl nl header nl);
+
+private def nproj_invalid (nl template reason : String) : Bool :=
+    let body := str_replace template "\n" nl in
+    let source := str_cat4 "-- preserve original locations" nl nl body in
+    let expected := str_concat "fixtures/headers.ouro:3: " reason in
+    let rejected (text : String) := match baseline_exports nproj_path text with
+      | Right _ => False
+      | Left cause => str_eq (baseline_export_error_message cause) expected
+      end in
+    match native_skeleton_plan SkeletonLocal nproj_path source with
+    | Left _ => False
+    | Right plan =>
+        let staged := native_skeleton_contents plan in
+        native_skeleton_is_for plan SkeletonLocal nproj_path source && prim_string_eq staged (str_cat3 nl nl body) &&
+          rejected source && rejected staged
+    end;
+
+-- Golden signatures and end lines from collect_signature. The last case
+-- starts with static on line three and the def token on line four.
+private def nproj_headers (suffix nl : String) : List (Pair String Bool) :=
+    let row (name : String) (ok : Bool) := MkPair String Bool (str_concat name suffix) ok in
+    let header := nproj_header nl in
+    let unchanged (text : String) :=
+      let source := str_replace text "\n" nl in nproj_check SkeletonLocal source source in
+    let incomplete : String := "unterminated API signature" in
+    [ row "abs" (header
+        "def abs_div_issue (ids : AbsIds) (env : List (Pair Nat Nat)) (f : Ast) (x : Ast)\n    : List AbsIssue :=\n"
+        "def abs_div_issue (ids : AbsIds) (env : List (Pair Nat Nat)) (f : Ast) (x : Ast) : List AbsIssue"
+        "7cb48d3d15daeb19" 3 4)
+    , row "header" (header
+        "def api_header_line (code : List Nat) (source : List Nat)\n    (brackets : List Nat) (rev : List Nat) : ApiHeaderStep :=\n"
+        "def api_header_line (code : List Nat) (source : List Nat) (brackets : List Nat) (rev : List Nat) : ApiHeaderStep"
+        "ac24c6aa23b3f03c" 3 4)
+    , row "continued" (header "def continued {A : Type} (x : A) -- keep header comments\n    : A\n    :=\n"
+        "def continued {A : Type} (x : A) : A" "3292754d15b962eb" 3 5)
+    , row "defaulted" (header "def defaulted (x : Nat := 30)\n    : Nat :=\n"
+        "def defaulted (x : Nat := 30) : Nat" "389a14be4a9d505f" 3 4)
+    , row "quoted" (header "def quoted : Eq String r#\"left\ndef hidden := text\nright\"# :=\n"
+        "def quoted : Eq String r#\"left def hidden := text right\"#" "b4a57e65a6b2628b" 3 5)
+    , row "one-line" (header "def one_line : Nat := 0;\n" "def one_line : Nat" "c24f187236ff9de8" 3 3)
+    , row "static" (header "static def table : Nat :=\n" "static def table : Nat" "df6378caf14f6343" 3 3)
+    , row "split-static" (header "static -- constant\n    def table : Nat :=\n"
+        "static def table : Nat" "df6378caf14f6343" 4 4)
+    , row "previous" (unchanged "def first : Nat :=\n  0;\nstatic def computed : Nat := 1;\n")
+    , row "raw-previous" (unchanged
+        "def label : String :=\n  r#\"label\n; private static def fake := 2;\"#;\nstatic def computed : Nat := 1;\n")
+    , row "private" (unchanged "private -- internal\n static -- computed\n def hidden := 9;\n")
+    , row "operand" (unchanged "def static : Nat := 9;\ndef prior :=\n  static\ndef next : Nat := prior;\n")
+    , row "dirty-static" (nproj_dirty nl "static def table\n\t: Nat :=\n")
+    , row "dirty-def" (nproj_dirty nl "def\tcontinued (x : Nat)\n    : Nat :=\n")
+    , row "dirty-next" (nproj_dirty nl "def continued (x : Nat)\n\t: Nat :=\n")
+    , row "dirty-space" (nproj_dirty nl "def continued (x : Nat) \n    : Nat :=\n")
+    , row "unfinished" (nproj_invalid nl "def incomplete : Nat\n" incomplete)
+    , row "malformed" (nproj_invalid nl "def incomplete ]\n    : Nat := 0;\n" "malformed API signature")
+    , row "missing" (nproj_invalid nl "def incomplete (x : Nat)\n    : Nat;\ndef next : Nat := 0;\n" incomplete) ];
+
+private def nproj_run (imports headers : List (Pair String Bool)) : IO Unit :=
+    let rows := append (Pair String Bool) imports headers in
+    let names := map (Pair String Bool) String (fun (item : Pair String Bool) => let (MkPair name _) := item in name) rows in
+    if eq_nat (length (Pair String Bool) imports) 18 && eq_nat (length (Pair String Bool) headers) 38 &&
+        eq_nat (length String (nub String str_eq names)) 56 && nproj_prerequisites then
+      do let! ok := io_fold (Pair String Bool) Bool precision_report True rows;
+         if ok then println "NATIVE_ANALYZE_PROJECTION: PASS import-skeletons=18 api-header-skeletons=38"
+         else exit 1
+    else do eprintln "NATIVE_ANALYZE_PROJECTION: FAIL inventory or prerequisites"; exit 1
+
+def main : IO Unit :=
+    do let! args := argv;
+       if nullb String (tail String args) then
+         nproj_run nproj_imports (append (Pair String Bool) (nproj_headers "-lf" "\n") (nproj_headers "-crlf" "\r\n"))
+       else do eprintln "usage: ouro-suite-analyze-projection"; exit 2
