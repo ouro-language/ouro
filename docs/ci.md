@@ -756,8 +756,13 @@ diagnostics, refusal of invalid selections and the four executable images.
 The [ergonomics suite](../tests/native_ergonomics.ouro) checks 482 language
 and record examples in 35 batches. It reads the checked-in cases, constructs
 the remaining forms and assigns eight units of the 29-unit batch budget to
-each case that imports standard IO. The native runner requires all case
-IDs in order and the matching final count.
+each case that imports standard IO. Five selections contain multiple
+standard IO cases. The runner executes their cases individually in
+manifest order after verifying that each full ID selects exactly one case.
+It records the original 35 selections in `selectors.tsv` and the resulting
+44 invocations in `invocations.tsv`. Each child has 300 seconds, 3072 MiB
+and one worker. The runner checks both plans after execution and requires
+all case IDs in order and the matching final count.
 
 The [Shed tests](../tests/native_shed_tests.ouro) cover report coverage,
 diagnostics and SARIF. The Windows job also runs the public command on the

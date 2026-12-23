@@ -1048,7 +1048,7 @@ client streams. Only the sample and compiler suites accept `--shard`.
 | `analyze-inputs-native` | Seven file read checks and 50 analyzer input and command-line checks |
 | `retained-native` | 55 retained compiler laws and the process wall-time budget |
 | `repo-controls-native` | Seven repository fixture checks and seven manifest runner checks |
-| `ergonomics-native` | 482 Anvil language and record cases in 35 batches |
+| `ergonomics-native` | 482 Anvil language and record cases in 35 selections and 44 child processes |
 | `check-manifest-native` | 59 negative Anvil checker examples, with diagnostic codes and metadata |
 | `platform-native` | Windows rename and invalid path conversion |
 | `shed-laws-native` | Semantic report coverage, diagnostics and SARIF interchange |
