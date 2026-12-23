@@ -1,0 +1,173 @@
+-- Read the same files through a fixed installed driver. The C compatibility
+-- protocol requires diagnostics on failed raw reads. The Windows primitives
+-- terminate silently, including malformed path predicates (effects_design).
+import "native_fs_read.ouro", "native_analyze_inputs_support.ouro";
+
+inductive NativeFsLive : Type :=
+  | NflRaw : NativeFsLive
+  | NflNativeRaw : NativeFsLive
+  | NflDrive : NativeFsLive;
+
+def nfl_name (mode : NativeFsLive) : String := match mode with
+    | NflRaw => "raw" | NflNativeRaw => "native-raw" | NflDrive => "drive" end;
+
+def nfl_driver (mode : NativeFsLive) : String := match mode with
+    | NflRaw => "ouro-io-selftest.exe"
+    | NflNativeRaw => "ouro-suite-fs-raw.exe"
+    | NflDrive => "ouro-analyze-drive.exe" end;
+
+private def nfl_count (mode : NativeFsLive) : Nat := match mode with
+    | NflRaw => 16 | NflNativeRaw => 18 | NflDrive => 7 end;
+
+private def nfl_pass (mode : NativeFsLive) : String :=
+    str_concat "FS_READ_SUITE: PASS checks=" (str_of_nat (nfl_count mode));
+
+private inductive NativeFsReply : Type :=
+  | NflBytes : String -> NativeFsReply
+  | NflLine : String -> NativeFsReply
+  | NflCError : NativeFsReply
+  | NflSilent : NativeFsReply
+  | NflDriveError : NativeFsReply;
+
+private inductive NativeFsCase : Type :=
+  | NflCase : String -> List String -> NativeFsReply -> NativeFsCase;
+
+private def nfl_arguments : List String :=
+    ["", "plain", "two words", "quote\"inside", "back\\slash", "ends\\", "путь 漢字 🧪"];
+
+private def nfl_unicode (files : String) : String :=
+    nfb_child (nfb_child files nfr_unicode_dir) "путь с пробелами.ouro";
+
+private def nfl_raw_cases (native : Bool) (files : String) : List NativeFsCase :=
+    let path := nfl_unicode files in
+    let folder := nfb_child files nfr_unicode_dir in
+    let no := NflLine "exists=0 directory=0\n" in
+    let invalid := if native then NflSilent else no in
+    let failure := if native then NflSilent else NflCError in
+    let zero := str_of_codes [0] in
+    let words := str_concat (str_join zero nfl_arguments) zero in
+    let common : List NativeFsCase :=
+      [ NflCase "nul-path" ["--read-nul-path", nfb_child files "input.ouro"] failure
+      , NflCase "host-arguments" (Cons String "--host-arguments" nfl_arguments) (NflBytes words)
+      , NflCase "unicode-path" ["--read-file", path] (NflBytes nfr_utf8)
+      , NflCase "malformed-utf8-path" ["--read-invalid-utf8-path", path] failure
+      , NflCase "unicode-file-info" ["--path-info", path] (NflLine "exists=1 directory=0\n")
+      , NflCase "unicode-directory-info" ["--path-info", folder] (NflLine "exists=1 directory=1\n")
+      , NflCase "unicode-missing-info" ["--path-info", nfb_child folder "absent"] no
+      , NflCase "nul-path-info" ["--path-info-nul", path] invalid
+      , NflCase "malformed-utf8-info" ["--path-info-invalid-utf8", path] invalid ] in
+    -- A terminal exists query cannot exercise the subsequent is_dir call.
+    if native then append NativeFsCase common
+      [ NflCase "nul-directory-info" ["--directory-info-nul", path] NflSilent
+      , NflCase "malformed-utf8-directory-info" ["--directory-info-invalid-utf8", path] NflSilent ]
+    else common;
+
+private def nfl_strict : List String := ["--strict", "--enable-all"];
+
+private def nfl_cases (mode : NativeFsLive) (files content families : String) : List NativeFsCase :=
+    let source := nfb_child files "input.ouro" in
+    let read (name path : String) := NflCase name (match mode with
+      | NflDrive => append String nfl_strict ["--scope", path]
+      | NflNativeRaw | NflRaw => ["--read-file", path] end) in
+    let ok (body : String) := match mode with
+      | NflDrive => NflLine (anip_banner 1 0 families)
+      | NflNativeRaw | NflRaw => NflBytes body end in
+    let failed := match mode with
+      | NflDrive => NflDriveError | NflNativeRaw => NflSilent | NflRaw => NflCError end in
+    let extra : List NativeFsCase := match mode with
+      | NflDrive => [] | NflRaw => nfl_raw_cases False files | NflNativeRaw => nfl_raw_cases True files end in
+    append NativeFsCase
+      [ read "empty-file" source (ok "")
+      , read "complete-file" source (ok content)
+      , read "missing-file" (nfb_child files "missing.ouro") failed
+      , read "empty-directory" (nfb_child files "empty") failed
+      , read "empty-path" "" failed ]
+      (append NativeFsCase extra [read "locked-file" source failed, read "read-after-refusal" source (ok content)]);
+
+private def nfl_timeout (args : List String) : Nat :=
+    let command := head String "" args in
+    if str_starts command "--read-" || str_eq command "--strict" then mul 3 nfb_timeout else nfb_timeout;
+
+-- Python prints progress for its run() calls only. Native raw also reports
+-- the argument and metadata observations, under a distinct report kind.
+private def nfl_announce (mode : NativeFsLive) (args : List String) : Bool := match mode with
+    | NflRaw => str_starts (head String "" args) "--read-"
+    | NflNativeRaw | NflDrive => True end;
+
+private def nfl_output_line (mode : NativeFsLive) (item : NativeFsCase) : String :=
+    let (NflCase name args _) := item in
+    if nfl_announce mode args then str_cat3 "FS_READ_OK " name "\n" else "";
+
+def nfl_output (mode : NativeFsLive) : String :=
+    let rows := nfl_cases mode "" "" "" in
+    str_cat3 (str_join "" (map NativeFsCase String (nfl_output_line mode) rows)) (nfl_pass mode) "\n";
+
+private def nfl_accept (reply : NativeFsReply) (observed : NativeAnvilObservation) : Bool :=
+    let stdout := NativeAnvilObservation_output observed in
+    let stderr := NativeAnvilObservation_errors observed in
+    match reply with
+    | NflBytes body => nfb_accepted observed 0 body ""
+    | NflLine text => nfb_accepted observed 0 stdout "" && str_eq (str_replace stdout "\r\n" "\n") text
+    | NflSilent => nfb_accepted observed 73 "" ""
+    | NflCError => nfb_accepted observed 73 "" stderr && notb (str_null stderr)
+    | NflDriveError => match NativeAnvilObservation_code observed with
+      | Nothing => False
+      | Just code => ltb_nat 0 code && notb (str_null stderr) &&
+          notb (str_contains stdout "ANALYZE_DRIVE ") && nfb_accepted observed code stdout stderr
+      end
+    end;
+
+-- Reconstruct the banner from its nonempty distinct [a-z_]+ fields.
+-- Use this inventory even if its canonical order changes in the driver.
+private def nfl_families (observed : NativeAnvilObservation) : Maybe String :=
+    let raw := NativeAnvilObservation_output observed in
+    let size := sub (str_len raw) (if str_ends raw "\r\n" then 2 else 1) in
+    let text := str_drop (str_take raw size) (str_len "ANALYZE_FAMILIES families=") in
+    let names := str_split text ch_comma in
+    let valid (name : String) := notb (str_null name) &&
+        all Nat (fun (c : Nat) => is_lower c || eq_nat c ch_under) (str_codes name) in
+    if nfl_accept (NflLine (anip_families text)) observed && notb (str_null text) &&
+       all String valid names && str_eq (str_join "," names) text &&
+       eq_nat (length String names) (length String (str_sort_uniq names))
+    then Just String text else Nothing String;
+
+private def nfl_metadata (root out driver : String) : IO String :=
+    let args := snoc String nfl_strict "--print-families" in
+    do let! observed := nfr_capture root out driver "families" nfb_timeout args;
+       nfr_streams out "families" observed;
+       match nfl_families observed with
+       | Nothing => do nman_fail nfb_tag "invalid analyzer families"; io_pure String ""
+       | Just text => io_pure String text
+       end
+
+private def nfl_step (mode : NativeFsLive) (root out driver digest content : String)
+    (rows : List Json) (item : NativeFsCase) : IO (List Json) :=
+    let (NflCase name args reply) := item in
+    let section := nfl_name mode in
+    do nfr_before section out content name (last String "" args);
+       let! observed := nfr_capture root out driver name (nfl_timeout args) args;
+       if str_eq name "locked-file" then nfbs_signal out "lock-done" "lock-closed" else io_unit;
+       nfr_checkpoint section out digest name (nfl_announce mode args) (nfl_accept reply observed) observed rows
+
+def native_fs_live (mode : NativeFsLive) (root out driver : String) : IO Unit :=
+    let files := nfb_child out "files" in
+    let section := nfl_name mode in
+    let content := match mode with
+      | NflDrive => "inductive Nat : Type := | Z : Nat;\ndef retained_value : Nat := Z;\n"
+      | NflNativeRaw | NflRaw => nfb_expand 15 nfb_block end in
+    do let! digest := nfr_begin section out driver;
+       let! families := match mode with
+         | NflDrive => nfl_metadata root out driver
+         | NflNativeRaw | NflRaw => io_pure String "" end;
+       let! rows := io_fold NativeFsCase (List Json) (nfl_step mode root out driver digest content)
+         [] (nfl_cases mode files content families);
+       nfb_absent (nfb_child files "missing.ouro");
+       nfr_confirm section (nfb_child files "input.ouro") content;
+       match mode with
+       | NflDrive => io_unit
+       | NflNativeRaw | NflRaw =>
+           do nman_expect nfb_tag (nfl_unicode files) nfr_utf8;
+              nfb_absent (nfb_child (nfb_child files nfr_unicode_dir) "absent")
+       end;
+       nfr_end section out driver digest rows (nfl_count mode);
+       println (nfl_pass mode)

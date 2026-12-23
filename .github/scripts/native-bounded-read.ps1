@@ -1,5 +1,5 @@
 #requires -Version 7.4
-param([ValidateSet("bounded","status")][string] $Section = "bounded")
+param([ValidateSet("bounded","status","native-raw","drive")][string] $Section = "bounded")
 # Windows creates the two external filesystem conditions. The Ouro runner
 # controls the children, validates their results and writes the observations.
 $ErrorActionPreference = 'Stop'
@@ -8,13 +8,29 @@ Set-StrictMode -Version Latest
 $repo = (Get-Item -LiteralPath .).FullName
 $parent = '_build/results/source-laws'
 $out = "$parent/$Section"
-$statusDriver = '_build/bin/ouro-suite-fs-status.exe'
-$statusDigest = '7d212b9c884f5c77896de960ae17cc341cda43b14d6a971f34ca29ebd4badf7f'
-$statusNames = @(
-    'empty-file','complete-file','missing-file','empty-directory','empty-path','nul-path','unicode-path',
-    'malformed-utf8-path','deferred-removal','checked-missing-file','locked-file','checked-locked-file',
-    'read-after-refusal','reused-action'
-)
+$readDriver = '_build/bin/ouro-suite-fs-status.exe'
+$readDigest = '7d212b9c884f5c77896de960ae17cc341cda43b14d6a971f34ca29ebd4badf7f'
+$readLength = 8MB
+$firstReads = 'empty-file','complete-file','missing-file','empty-directory','empty-path'
+$lastReads = 'locked-file','read-after-refusal'
+$readNames = $firstReads + $lastReads
+if ($Section -eq 'drive') {
+    $readDriver = '_build/bin/ouro-analyze-drive.exe'
+    $readDigest = 'dc32fdb5cca3e657332dab93b2ca78f002e5d6ed8ced20943e576f8cc5cd8b20'
+    $readLength = 66
+} elseif ($Section -eq 'native-raw') {
+    $readDriver = '_build/bin/ouro-suite-fs-raw.exe'
+    $readNames = $firstReads + @(
+        'nul-path','host-arguments','unicode-path','malformed-utf8-path',
+        'unicode-file-info','unicode-directory-info','unicode-missing-info',
+        'nul-path-info','malformed-utf8-info','nul-directory-info','malformed-utf8-directory-info'
+    ) + $lastReads
+} elseif ($Section -eq 'status') {
+    $readNames = $firstReads + @(
+        'nul-path','unicode-path','malformed-utf8-path','deferred-removal','checked-missing-file',
+        'locked-file','checked-locked-file','read-after-refusal','reused-action'
+    )
+}
 $files = "$out/files"
 $exe = '_build/bin/ouro-suite-fs-run.exe'
 $locks = [Collections.Generic.List[IO.FileStream]]::new()
@@ -113,9 +129,9 @@ function Confirm-Link([string]$Phase) {
 
 function Confirm-LockedInput([IO.FileStream]$Stream) {
     $Stream.Position = 0
-    if ($Section -eq 'status') {
+    if ($Section -ne 'bounded') {
         $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Stream)).ToLowerInvariant()
-        if ($Stream.Length -ne 8MB -or $digest -cne $statusDigest) { throw 'Unexpected locked file contents' }
+        if ($Stream.Length -ne $readLength -or $digest -cne $readDigest) { throw 'Unexpected locked file contents' }
         return
     }
     $bytes = [byte[]]::new(3)
@@ -156,7 +172,7 @@ function Invoke-Supervisor {
                     if (Test-Path -LiteralPath "$out/lock-$id") { throw "Early lock-$id" }
                 }
                 Confirm-Directory $files
-                $inputFile = if ($Section -eq 'status') { 'input.ouro' } else { 'binary.bin' }
+                $inputFile = if ($Section -ne 'bounded') { 'input.ouro' } else { 'binary.bin' }
                 $binary = Get-Item -LiteralPath "$files/$inputFile" -Force
                 if ($binary.PSIsContainer -or ($binary.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
                     throw 'Unsafe locked file'
@@ -178,8 +194,8 @@ function Invoke-Supervisor {
         }
         if (![Threading.Tasks.Task]::WaitAll($tasks,10000)) { throw 'Incomplete bounded read streams' }
         $expected = (-join ($names | ForEach-Object { "FS_BOUNDED_OK $_$lf" })) + "FS_BOUNDED_SUITE: PASS checks=22$lf"
-        if ($Section -eq 'status') {
-            $expected = (-join ($statusNames | ForEach-Object { "FS_READ_OK $_$lf" })) + "FS_READ_SUITE: PASS checks=14$lf"
+        if ($Section -ne 'bounded') {
+            $expected = (-join ($readNames | ForEach-Object { "FS_READ_OK $_$lf" })) + "FS_READ_SUITE: PASS checks=$($readNames.Count)$lf"
         }
         if ($proc.ExitCode -ne 0 -or $state -ne 2 -or $stderr.Length -ne 0 -or
             $time.ElapsedMilliseconds -gt 300000 -or
@@ -362,9 +378,142 @@ function Confirm-Results($Receipt) {
     }
 }
 
+function Confirm-ReadChild([string] $Name, [string[]] $Words, [int] $Timeout, [int] $Code) {
+    $job = Read-Record "$out/$Name.job.json"
+    foreach ($field in 'exit_code','peak_bytes','elapsed_ms','timeout_ms','memory_mib','cpu_count','stdout_limit','stderr_limit') {
+        if ($job[$field] -isnot [long]) { throw "Invalid $field for $Name" }
+    }
+    if ($job.cwd -cne $repo -or $job.argv -isnot [array] -or $job.argv.Count -ne $Words.Count + 1 -or
+        $job.argv[0] -cne $driver -or $job.exit_code -ne $Code -or $job.capture_status -cne 'ok' -or
+        $job.capture_message -cne '' -or $job.status -cne 'ok' -or $job.peak_status -cne 'measured' -or
+        $job.peak_bytes -le 0 -or $job.peak_bytes -gt 3GB -or $job.elapsed_ms -lt 0 -or
+        $job.timeout_ms -ne $Timeout -or $job.memory_mib -ne 3072 -or $job.cpu_count -ne 1 -or
+        $job.stdout_limit -ne 16777216 -or $job.stderr_limit -ne 16777216) {
+        throw "Unexpected file read process for $Name"
+    }
+    for ($i = 0; $i -lt $Words.Count; $i++) {
+        if ($job.argv[$i + 1] -isnot [string] -or !$job.argv[$i + 1].Equals($Words[$i],[StringComparison]::Ordinal)) {
+            throw "Wrong argument $i for $Name"
+        }
+    }
+    $folder = "$out/raw/$Name"
+    Confirm-Directory $folder
+    foreach ($stream in 'stdout','stderr') {
+        $raw = "$folder/$stream.bin"
+        Lock-ClientFile $locks $raw
+        $file = Get-Item -LiteralPath $raw
+        if ($file.Length -gt 16MB -or $job["${stream}_path"] -cne $file.FullName) { throw "Unexpected $Name $stream" }
+    }
+}
+
+function Confirm-LiveReads {
+    $record = Read-Record "$out/report.json"
+    $driver = (Get-Item -LiteralPath $readDriver).FullName
+    $drive = $Section -eq 'drive'
+    $kind = if ($drive) { 'ouro.fs-read.v1' } else { 'ouro.native-fs-read.v1' }
+    if ($record.kind -cne $kind -or $record.complete -isnot [bool] -or !$record.complete -or
+        $record.mode -cne $Section -or $record.driver_sha256 -cne (Get-Digest $driver) -or
+        $record.checks.Count -ne $readNames.Count) { throw "Incomplete $Section report" }
+    Confirm-Directory "$out/raw"
+    Confirm-Directory $files
+    Confirm-Directory "$files/empty"
+    $dir = (Get-Item -LiteralPath "$files/empty").FullName
+    $source = (Get-Item -LiteralPath "$files/input.ouro").FullName
+    $missing = [IO.Path]::GetFullPath("$files/missing.ouro",$repo)
+    Lock-ClientFile $locks $source
+    if ((Test-Path -LiteralPath $missing) -or (Get-Digest $source) -cne $readDigest) { throw 'Changed read input' }
+    if ($drive) {
+        Confirm-ReadChild 'families' @('--strict','--enable-all','--print-families') 30000 0
+        $text = $encoding.GetString([IO.File]::ReadAllBytes("$out/raw/families/stdout.bin"))
+        if ((Get-Item "$out/raw/families/stderr.bin").Length -or
+            $text -cnotmatch '\AANALYZE_FAMILIES families=([a-z_]+(?:,[a-z_]+)*)\r?\n\z') {
+            throw 'Invalid analyzer family inventory'
+        }
+        $families = $Matches[1]
+        $list = $families.Split(',')
+        if (@($list | Sort-Object -Unique).Count -ne $list.Count) { throw 'Repeated analyzer family' }
+        $banner = "ANALYZE_DRIVE files=1 findings=0 rejected=0 families=$families`n"
+    } else {
+        $words = @('','plain','two words','quote"inside','back\slash','ends\','путь 漢字 🧪')
+        $unicodeDir = "$files/каталог 漢字 🧪"
+        Confirm-Directory $unicodeDir
+        $parentPath = (Get-Item -LiteralPath $unicodeDir).FullName
+        $unicode = (Get-Item -LiteralPath "$unicodeDir/путь с пробелами.ouro").FullName
+        $absent = [IO.Path]::Combine($parentPath,'absent')
+        Lock-ClientFile $locks $unicode
+        $utf8 = '756E69636F646520736F75726365006279746573FF0A'
+        if ((Test-Path -LiteralPath $absent) -or [Convert]::ToHexString([IO.File]::ReadAllBytes($unicode)) -cne $utf8) {
+            throw 'Unexpected Unicode read fixtures'
+        }
+    }
+    for ($index = 0; $index -lt $readNames.Count; $index++) {
+        $name = $readNames[$index]
+        $row = $record.checks[$index]
+        if ($row.name -cne $name -or $row.status -cne 'pass' -or $row.exit -isnot [long]) {
+            throw "Unexpected read result for $name"
+        }
+        $path = $source
+        $mode = '--read-file'
+        $expected = ''
+        $line = ''
+        $code = 0
+        switch ($name) {
+            'empty-file' {}
+            'complete-file' { $expected = $readDigest }
+            'missing-file' { $path = $missing; $code = 73 }
+            'empty-directory' { $path = $dir; $code = 73 }
+            'empty-path' { $path = ''; $code = 73 }
+            'nul-path' { $mode = '--read-nul-path'; $code = 73 }
+            'host-arguments' {
+                $mode = '--host-arguments'
+                $expected = [Convert]::ToHexString($encoding.GetBytes(($words -join [char]0) + [char]0))
+            }
+            'unicode-path' { $path = $unicode; $expected = $utf8 }
+            'malformed-utf8-path' { $mode = '--read-invalid-utf8-path'; $path = $unicode; $code = 73 }
+            'unicode-file-info' { $mode = '--path-info'; $path = $unicode; $line = "exists=1 directory=0`n" }
+            'unicode-directory-info' { $mode = '--path-info'; $path = $parentPath; $line = "exists=1 directory=1`n" }
+            'unicode-missing-info' { $mode = '--path-info'; $path = $absent; $line = "exists=0 directory=0`n" }
+            'nul-path-info' { $mode = '--path-info-nul'; $path = $unicode; $code = 73 }
+            'malformed-utf8-info' { $mode = '--path-info-invalid-utf8'; $path = $unicode; $code = 73 }
+            'nul-directory-info' { $mode = '--directory-info-nul'; $path = $unicode; $code = 73 }
+            'malformed-utf8-directory-info' { $mode = '--directory-info-invalid-utf8'; $path = $unicode; $code = 73 }
+            'locked-file' { $code = 73 }
+            'read-after-refusal' { $expected = $readDigest }
+            default { throw "Unknown case $name" }
+        }
+        $arguments = @($mode,$path)
+        $timeout = if ($mode.StartsWith('--read-',[StringComparison]::Ordinal)) { 90000 } else { 30000 }
+        if ($drive) {
+            $arguments = @('--strict','--enable-all','--scope',$path)
+            if ($code -eq 0) { $line = $banner }
+            elseif ($row.exit -le 0) { throw "Analyzer accepted invalid scope $name" }
+            else { $code = $row.exit }
+        } elseif ($mode -eq '--host-arguments') { $arguments = @($mode) + $words }
+        if ($row.exit -ne $code) { throw "Wrong exit for $name" }
+        Confirm-ReadChild $name $arguments $timeout $code
+        $output = "$out/raw/$name/stdout.bin"
+        $errors = (Get-Item -LiteralPath "$out/raw/$name/stderr.bin").Length
+        if ($drive -and $code -ne 0) {
+            if (!$errors -or [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($output)).Contains('ANALYZE_DRIVE ')) {
+                throw "False completion for $name"
+            }
+        } elseif ($errors) { throw "Unexpected stderr for $name" }
+        elseif ($line) {
+            $actual = $encoding.GetString([IO.File]::ReadAllBytes($output)).Replace("`r`n","`n")
+            if (!$actual.Equals($line,[StringComparison]::Ordinal)) { throw "Wrong result for $name" }
+        } elseif ($expected -ceq $readDigest) {
+            if ((Get-Item $output).Length -ne 8MB -or (Get-Digest $output) -cne $expected) {
+                throw "Wrong binary contents for $name"
+            }
+        } elseif ([Convert]::ToHexString([IO.File]::ReadAllBytes($output)) -cne $expected) {
+            throw "Wrong raw stream for $name"
+        }
+    }
+}
+
 function Confirm-ReadStatus {
     $record = Read-Record "$out/report.json"
-    $driver = (Get-Item -LiteralPath $statusDriver).FullName
+    $driver = (Get-Item -LiteralPath $readDriver).FullName
     if ($record.kind -cne 'ouro.fs-read.v1' -or $record.complete -isnot [bool] -or !$record.complete -or
         $record.mode -cne 'status' -or $record.driver_sha256 -cne (Get-Digest $driver) -or
         $record.checks.Count -ne 14) { throw 'Incomplete file status report' }
@@ -385,7 +534,7 @@ function Confirm-ReadStatus {
         [Convert]::ToHexString([IO.File]::ReadAllBytes($unicode)) -cne $utf8) { throw 'Changed file status input' }
     for ($i=0; $i -lt 14; $i++) {
         $row = $record.checks[$i]
-        $name = $statusNames[$i]
+        $name = $readNames[$i]
         $mode = '--read-status'
         $path = $source
         $code = 1
@@ -393,7 +542,7 @@ function Confirm-ReadStatus {
         $diagnostic = ''
         switch ($name) {
             'empty-file' { $code = 0 }
-            'complete-file' { $code = 0; $expected = $statusDigest }
+            'complete-file' { $code = 0; $expected = $readDigest }
             'missing-file' { $path = $missing }
             'empty-directory' { $path = $dir }
             'empty-path' { $code = 73; $path = '' }
@@ -404,35 +553,19 @@ function Confirm-ReadStatus {
             'checked-missing-file' { $path = $missing; $mode = '--read-checked'; $diagnostic = "path not found: $missing" }
             'locked-file' {}
             'checked-locked-file' { $mode = '--read-checked'; $diagnostic = "filesystem read OS status=32 failed: $source" }
-            'read-after-refusal' { $code = 0; $expected = $statusDigest }
+            'read-after-refusal' { $code = 0; $expected = $readDigest }
             'reused-action' { $code = 0; $mode = '--read-reuse-status'; $expected = $reuse }
             default { throw "Unknown case $name" }
         }
         $timeout = if ($mode.StartsWith('--read-status',[StringComparison]::Ordinal)) { 90000 } else { 30000 }
-        $job = Read-Record "$out/$name.job.json"
-        foreach ($field in 'exit_code','peak_bytes','elapsed_ms','timeout_ms','memory_mib','cpu_count','stdout_limit','stderr_limit') {
-            if ($job[$field] -isnot [long]) { throw "Invalid $field for $name" }
-        }
-        if ($row.name -cne $name -or $row.status -cne 'pass' -or $row.exit -isnot [long] -or $row.exit -ne $code -or
-            $job.cwd -cne $repo -or $job.argv.Count -ne 3 -or $job.argv[0] -cne $driver -or $job.argv[1] -cne $mode -or
-            $job.argv[2] -isnot [string] -or $job.argv[2] -cne $path -or $job.exit_code -ne $code -or
-            $job.capture_status -cne 'ok' -or $job.capture_message -cne '' -or $job.status -cne 'ok' -or
-            $job.peak_status -cne 'measured' -or $job.peak_bytes -le 0 -or $job.peak_bytes -gt 3GB -or
-            $job.elapsed_ms -lt 0 -or $job.timeout_ms -ne $timeout -or $job.memory_mib -ne 3072 -or
-            $job.cpu_count -ne 1 -or $job.stdout_limit -ne 16777216 -or $job.stderr_limit -ne 16777216) {
+        if ($row.name -cne $name -or $row.status -cne 'pass' -or $row.exit -isnot [long] -or $row.exit -ne $code) {
             throw "Unexpected file read process for $name"
         }
+        Confirm-ReadChild $name @($mode,$path) $timeout $code
         $folder = "$out/raw/$name"
-        Confirm-Directory $folder
-        foreach ($stream in 'stdout','stderr') {
-            $raw = "$folder/$stream.bin"
-            Lock-ClientFile $locks $raw
-            $file = Get-Item -LiteralPath $raw
-            if ($file.Length -gt 16MB -or $job["${stream}_path"] -cne $file.FullName) { throw "Unexpected $name $stream" }
-        }
         $output = "$folder/stdout.bin"
-        if ($expected -ceq $statusDigest) {
-            if ((Get-Item -LiteralPath $output).Length -ne 8MB -or (Get-Digest $output) -cne $statusDigest) {
+        if ($expected -ceq $readDigest) {
+            if ((Get-Item -LiteralPath $output).Length -ne 8MB -or (Get-Digest $output) -cne $readDigest) {
                 throw "Incorrect file contents for $name"
             }
         } elseif ([Convert]::ToHexString([IO.File]::ReadAllBytes($output)) -cne $expected) {
@@ -456,20 +589,23 @@ try {
     foreach ($path in $out,"$out.log","$out.err") {
         if (Test-Path -LiteralPath $path) { throw "Stale workspace $path" }
     }
-    $programs = if ($Section -eq 'status') { $exe,$statusDriver } else { @($exe) + @($siblings.Values) }
+    $programs = if ($Section -ne 'bounded') { $exe,$readDriver } else { @($exe) + @($siblings.Values) }
     Confirm-ClientInputs $locks $programs 'tests/native_anvil_process.ouro'
-    if ($Section -eq 'status') {
-        foreach ($owner in 'tests/native_fs_status.ouro','tests/native_fs_bounded_run.ouro',
-                            'tests/native_managed/source_file_read_status.ouro','scripts/fs_read_suite.py') {
-            Lock-ClientFile $locks $owner
+    if ($Section -ne 'bounded') {
+        $owners = 'tests/native_fs_bounded_run.ouro','tests/native_fs_read.ouro','scripts/fs_read_suite.py'
+        $owners += switch ($Section) {
+            'status' { 'tests/native_fs_status.ouro','tests/native_managed/source_file_read_status.ouro' }
+            'native-raw' { 'tests/native_fs_live.ouro','tests/native_managed/source_file_read_raw.ouro' }
+            'drive' { 'tests/native_fs_live.ouro','tools/analyze/drive_main.ouro' }
         }
+        foreach ($owner in $owners) { Lock-ClientFile $locks $owner }
         New-Item -ItemType Directory -Path $out | Out-Null
         Invoke-Supervisor
         foreach ($phase in 'ready','held','done','closed') { Confirm-Directory "$out/lock-$phase" }
         Confirm-ClientInputs $locks $programs 'tests/native_anvil_process.ouro'
         Confirm-Supervisor
-        Confirm-ReadStatus
-        Write-Host 'Verified 14 Windows read status observations'
+        if ($Section -eq 'status') { Confirm-ReadStatus } else { Confirm-LiveReads }
+        Write-Host "Verified $($readNames.Count) Windows $Section observations"
         return
     }
     $receipt = New-InputRecord

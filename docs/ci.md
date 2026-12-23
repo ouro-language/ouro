@@ -903,6 +903,19 @@ reject three read status and eight process fixtures with the expected
 lowering diagnostics and no image. The separate n1-host checks still
 verify which cases require a managed fallback diagnostic.
 
+The [raw read driver](../tests/native_managed/source_file_read_raw.ouro)
+covers 18 cases including the original Windows argument boundaries
+and empty, Unicode and malformed paths. The
+[live runner](../tests/native_fs_live.ouro) checks existence and directory
+queries in separate processes because each malformed path terminates
+the native process with code 73. The C self-test has its own 16-case
+contract. The development job runs the native cases and keeps the C
+checks separate. Seven additional runs exercise absolute analyzer scopes
+against the family list printed by the same driver. A failed scope must
+produce a diagnostic without a completion banner. Windows holds the input
+open exclusively for the locked read and checks its contents before and
+after releasing the handle.
+
 The [projection client](../tests/native_analyze_projection.ouro) checks
 18 import and 38 API header cases on LF and CRLF inputs. It compares
 the staged bytes and exported signatures, including fingerprints and
