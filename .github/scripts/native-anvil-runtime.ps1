@@ -67,7 +67,16 @@ function Confirm-Build([string] $Out, $Row, $Case) {
         throw "Unexpected Anvil build for $name"
     }
     $unique = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    $prefix = if ($name -ceq 'extract_large_literal') {
+    $prefix = if ($Out -ceq '_build/anvil_frontend') {
+        $base = '(?:std|runtime(?:/platform)?)/[a-z0-9_]+'
+        $other = switch -CaseSensitive ($name) {
+            'analyzer_ast'   { 'compiler/(?:base|ast)|tools/(?:analyze/[a-z_]+|quality/order)' }
+            'analyzer_lines' { 'compiler/[a-z_]+|tools/(?:analyze/[a-z_]+|quality/order|repo_gate/checker_boundary_paths)' }
+            'parser_contract' { 'compiler/(?:[a-z_]+|native/nat_index)' }
+            default { throw "Unknown frontend program $name" }
+        }
+        "^(?:$base|$other)\.ouro$"
+    } elseif ($name -ceq 'extract_large_literal') {
         '^(?:(?:std|runtime|tools/analyze)/.+|compiler/(?:base|ast)|tools/quality/order)\.ouro$'
     } elseif ($name -ceq 'application') {
         '^(?:(?:std|runtime)/.+|tools/(?:app_surface_lib|quality/json_surface))\.ouro$'
@@ -211,6 +220,16 @@ function Read-Case($Section, $Item, [int] $Index) {
         $name = "surface-$seed"
         if ($Item.case -cne $name) { throw "Wrong Anvil case at index $Index" }
         $expected = $Item.runtime_output
+    } elseif ($Section -ceq 'frontend') {
+        $name = @('analyzer_ast','analyzer_lines','parser_contract')[$Index]
+        $units = @(76,111,83)[$Index]
+        $seed = 1
+        $expected = $Item.expected_stdout
+        if ($Item.Count -ne 4 -or $Item.recipe -cne $name -or $Item.source -isnot [string] -or
+            !$Item.source -or $expected -isnot [string] -or !$expected.EndsWith("`n") -or
+            $expected.Split("`n").Length -ne @(184,11,41)[$Index]) {
+            throw "Wrong frontend inputs at index $Index"
+        }
     } elseif ($Section -ceq 'library') {
         $name = @('strings','paths','data','crypto','protocols','tables','helpers','workflow','application')[$Index]
         $units = @(69,66,69,70,80,74,66,96,98)[$Index]
@@ -360,14 +379,15 @@ try {
     foreach ($file in Get-ChildItem -LiteralPath $saved -Force) {
         Lock-ClientFile $locks $file.FullName
     }
-    Confirm-Folder $bundle 8
+    Confirm-Folder $bundle 9
     Lock-ClientFile $locks $receipt
     if ((Get-Digest $receipt) -cne $env:RUNTIME_DIGEST -or (Test-Path -LiteralPath $front) -or
         (Test-Path -LiteralPath $fixerFront) -or (Test-Path -LiteralPath $formsFront)) {
         throw 'Changed Anvil runtime receipt or stale output'
     }
     $build = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json -AsHashtable
-    if ($build.library_inputs -cnotmatch '^[0-9a-f]{64}$' -or
+    if ($build.frontend_inputs -cnotmatch '^[0-9a-f]{64}$' -or
+        $build.library_inputs -cnotmatch '^[0-9a-f]{64}$' -or
         $build.form_inputs -cnotmatch '^[0-9a-f]{64}$' -or
         $build.fixer_inputs -cnotmatch '^[0-9a-f]{64}$' -or
         $build.saved_inputs -cnotmatch '^[0-9a-f]{64}$' -or $build.recipe_inputs -cnotmatch '^[0-9a-f]{64}$' -or
@@ -383,6 +403,7 @@ try {
     Invoke-Batch fixer $client FIXER $build.fixer $build.fixer_inputs 1 13
     Invoke-Batch forms $client FORMS $build.forms $build.form_inputs 41 205
     Invoke-Batch library $runner LIBRARY $build.library $build.library_inputs 9 9
+    Invoke-Batch frontend $runner FRONTEND $build.frontend $build.frontend_inputs 3 3
     Invoke-AnvilIO $build
     Invoke-AnvilIOCheck
     Confirm-Folder $bundle 1
@@ -391,7 +412,7 @@ try {
         if ((Get-Digest $path) -cne $hashes[$path]) { throw "Input changed during execution $path" }
     }
     if ((Get-Digest $receipt) -cne $env:RUNTIME_DIGEST) { throw 'Anvil runtime receipt changed during execution' }
-    Write-Host 'Verified 97 development builds, 96 Windows runtime observations and 191 frontend checks'
+    Write-Host 'Verified 100 development builds, 99 Windows runtime observations and 191 frontend checks'
 } finally {
     foreach ($handle in $locks) { $handle.Dispose() }
 }

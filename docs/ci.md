@@ -937,6 +937,12 @@ same 20 second, 2048 MiB and one CPU limits. The development job keeps
 the manifests, sources, executables and observations under
 `_build/anvil_library/`.
 
+The [frontend client](../tests/native_anvil_frontend.ouro) checks the
+PR analyzer trees, line splitting and parser contract. It compares
+183 analyzer tree results, 10 line cases and 40 parser results with the
+outputs from three separate programs. The build records, source inputs
+and process results cover each program separately.
+
 The [runtime I/O client](../tests/native_anvil_io_runner.ouro) checks
 argument boundaries, environment variables, a binary stream containing
 NUL bytes, file effects and nested process results. The native run uses

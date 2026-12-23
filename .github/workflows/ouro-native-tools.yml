@@ -126,7 +126,7 @@ jobs:
           retention-days: 7
 
   runtime-images:
-    name: Build 97 Anvil programs with P, including the native I/O helper
+    name: Build 100 Anvil programs with P, including analyzer and parser checks
     needs: dev-producer
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -155,13 +155,12 @@ jobs:
           chmod +x _build/dev/P
           PYTHONPATH=scripts python3 -B - <<'PY'
           import hashlib, json, multiprocessing, os, resource
-          from concurrent.futures import ProcessPoolExecutor
           from contextlib import nullcontext
           from pathlib import Path
           from native_selfhost import emission_argv, inputs, inspect, require, sha256_file
           from ourosmith.limits import run_limited_bytes
           from ourosmith.host import BUILD_TIMEOUT_S
-          from ourosmith.surface import forms, gen, io, tools
+          from ourosmith.surface import analyzer, analyzer_lines, forms, gen, io, parser, tools
           from ourosmith.surface.corpus import validate_input
           from ourosmith.surface.library import FAMILIES
 
@@ -364,6 +363,32 @@ jobs:
               return [plan("io", "main", seed, (header + body).encode(), 86, BUILD_TIMEOUT_S),
                       plan("io", "helper", seed, helper.encode(), 69, BUILD_TIMEOUT_S)], hashlib.sha256(text.encode()).hexdigest()
 
+          def expressions(rows):
+              definitions = "".join(f"def observed{i} : String := {expr};\n" for i, (expr, _) in enumerate(rows))
+              calls = "".join(f"     println observed{i};\n" for i in range(len(rows)))
+              body = definitions + "\n-- @entry main\ndef main : IO Unit :=\n  do\n" + calls + "     exit 0\n"
+              return body, "".join(text + "\n" for _, text in rows)
+
+          def frontend_programs():
+              seed = pr["seed_base"]
+              plans, rows = [], []
+              def add(name, count, modules, body, expected, prelude=""):
+                  header = "".join(f'import "../../../{p}";\n' for p in ("std/io.ouro", *modules))
+                  rows.append(dict(recipe=name, seed=seed, source=body, expected_stdout=expected))
+                  plans.append(plan("frontend", name, seed, (header + prelude + body).encode(), count, BUILD_TIMEOUT_S))
+              ast_modules = [f"tools/analyze/{name}.ouro" for name in
+                             ("ast", "expr_adapt", "minimal", "bounds", "duplication", "dataflow")]
+              body, expected = expressions(list(analyzer.rows(seed)))
+              add("analyzer_ast", 76, ["std/format.ouro", *ast_modules], analyzer.definitions(seed) + body, expected)
+              add("analyzer_lines", 111, ["tools/analyze/unit.ouro"], *analyzer_lines.program(seed))
+              body, expected = expressions(list(parser.rows(seed)))
+              add("parser_contract", 83, ["std/format.ouro", "compiler/parser_parse.ouro", "compiler/module_names.ouro"],
+                  parser.definitions() + body, expected,
+                  "private def import_err (A : Type) (code : Nat) (detail : Nat) : CompResult A :=\n"
+                  "    module_import_error A code detail;\n")
+              text = json.dumps(rows, separators=(",", ":"), ensure_ascii=False) + "\n"
+              return plans, hashlib.sha256(text.encode()).hexdigest()
+
           def library_programs():
               seed = pr["seed_base"]
               counts = dict(strings=69, paths=66, data=69, crypto=70, protocols=80, tables=74,
@@ -373,16 +398,14 @@ jobs:
               for name, (generate, modules) in FAMILIES.items():
                   cases = list(generate(seed))
                   header = "".join(f'import "../../../{p}";\n' for p in ("std/io.ouro", "std/format.ouro", *modules))
-                  definitions = "".join(f"def observed{i} : String := {expr};\n" for i, (expr, _) in enumerate(cases))
-                  calls = "".join(f"     println observed{i};\n" for i in range(len(cases)))
-                  body = definitions + "\n-- @entry main\ndef main : IO Unit :=\n  do\n" + calls + "     exit 0\n"
-                  rows.append(dict(recipe="stdlib_" + name, seed=seed, source=body,
-                                   expected_stdout="".join(text + "\n" for _, text in cases)))
+                  body, expected = expressions(cases)
+                  rows.append(dict(recipe="stdlib_" + name, seed=seed, source=body, expected_stdout=expected))
                   plans.append(plan("library", name, seed, (header + body).encode(), counts[name], BUILD_TIMEOUT_S))
               text = json.dumps(rows, separators=(",", ":"), ensure_ascii=False) + "\n"
               return plans, hashlib.sha256(text.encode()).hexdigest()
 
-          groups = {"runtime": 40, "saved": 2, "recipes": 2, "fixer": 1, "forms": 41, "library": 9, "io": 2}
+          groups = {"runtime": 40, "saved": 2, "recipes": 2, "fixer": 1, "forms": 41, "library": 9, "io": 2,
+                    "frontend": 3}
           for group in groups:
               base = Path("_build/anvil_" + group)
               base.mkdir()
@@ -396,12 +419,19 @@ jobs:
           form_cases, form_inputs = form_programs()
           library, library_inputs = library_programs()
           io_cases, io_inputs = io_programs()
+          frontend, frontend_inputs = frontend_programs()
 
           # Each fresh worker accounts for exactly one child with Linux wait usage.
           # The child inherits one allowed CPU. The observer restores its own mask.
-          def measure(command, timeout):
+          context = multiprocessing.get_context("fork")
+          cpus = sorted(os.sched_getaffinity(0))[:4]
+          slots = context.SimpleQueue()
+          for cpu in cpus:
+              slots.put(cpu)
+
+          def measure(command, timeout, cpu):
               allowed = os.sched_getaffinity(0)
-              cpu = min(allowed)
+              require(cpu in allowed, "unavailable emission CPU")
               def monitor(pid):
                   os.sched_setaffinity(0, allowed)
                   require(os.sched_getaffinity(pid) == {cpu}, "runtime producer affinity mismatch")
@@ -410,7 +440,7 @@ jobs:
               os.sched_setaffinity(0, {cpu})
               result = run_limited_bytes(command, timeout_s=timeout, memory_mb=2048, observe_process=monitor)
               peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-              return result, cpu, peak
+              return result, peak
 
           def stable(graph):
               require(sha256_file(producer) == digest and inputs(graph["entry"]) == graph,
@@ -420,8 +450,11 @@ jobs:
               stable(graph)
               require(not image.exists() and not image.is_symlink(), f"stale PE: {case}")
               command = emission_argv(producer, image, graph)
-              with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("fork")) as worker:
-                  result, cpu, peak = worker.submit(measure, command, timeout).result()
+              cpu = slots.get()
+              try:
+                  result, peak = measure(command, timeout, cpu)
+              finally:
+                  slots.put(cpu)
               stable(graph)
               require(result.status == "ok" and result.returncode == 0 and result.argv == command
                       and result.stdout == (image.as_posix()+"\n").encode() and not result.stderr,
@@ -442,7 +475,12 @@ jobs:
           bundle = Path("_build/anvil_images")
           bundle.mkdir()
           def collect(group, plans):
-              rows = [emit(*item) for item in plans]
+              # Each worker measures just one producer. starmap returns results
+              # in plan order even when independent builds finish out of order.
+              # Keep short, 20-second builds serial to avoid CPU contention.
+              width = min(len(cpus), len(plans)) if all(p[-1] == BUILD_TIMEOUT_S for p in plans) else 1
+              with context.Pool(width, maxtasksperchild=1) as workers:
+                  rows = workers.starmap(emit, plans, chunksize=1)
               base = Path("_build/anvil_" + group)
               src, dest = base / "src", base / "bin"
               require(len(rows) == groups[group] and set(src.iterdir()) == {Path(row["graph"]["entry"]) for row in rows}
@@ -461,7 +499,8 @@ jobs:
                          fixer_inputs=fixer_inputs, fixer=collect("fixer", fixer),
                          form_inputs=form_inputs, forms=collect("forms", form_cases),
                          library_inputs=library_inputs, library=collect("library", library),
-                         io_inputs=io_inputs, io=collect("io", io_cases))
+                         io_inputs=io_inputs, io=collect("io", io_cases),
+                         frontend_inputs=frontend_inputs, frontend=collect("frontend", frontend))
           with report.open("xb") as output:
               output.write((json.dumps(receipt, separators=(",", ":")) + "\n").encode())
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as output:
@@ -480,6 +519,7 @@ jobs:
             _build/anvil_images/forms/*.exe
             _build/anvil_images/library/*.exe
             _build/anvil_images/io/*.exe
+            _build/anvil_images/frontend/*.exe
           if-no-files-found: error
           retention-days: 7
 
@@ -525,6 +565,10 @@ jobs:
               ouro-suite-lint=tests/native_lint_suite.ouro
               ouro-suite-analyze-production=tests/native_analyze_production.ouro
               ouro-suite-analyze-project=tests/native_analyze_project.ouro
+              ouro-suite-analyze-contracts=tests/native_analyze_contracts.ouro
+              ouro-suite-analyze-inputs=tests/native_analyze_inputs.ouro
+              ouro-suite-analyze-provider=tests/native_analyze_provider.ouro
+              ouro-analyze-report=tools/analyze/bounded_report_main.ouro
               ouro-compiler-smith=tests/compiler_smith_runner.ouro
               ouro-suite-anvil-kernel=tests/native_anvil_kernel_tests.ouro
               ouro-suite-anvil-surface=tests/native_anvil_surface_tests.ouro
@@ -534,13 +578,13 @@ jobs:
               ouro-suite-semantic-performance=tests/clippy_semantic/performance.ouro
               ouro-suite-quickstart=tests/native_quickstart.ouro
               ouro-suite-clippy-grade=tests/native_clippy_grade.ouro
-              ouro-anvil-check=tests/native_anvil_surface_check.ouro
               ouro-suite-anvil-positive=tests/native_anvil_positive.ouro
               ouro-suite-analyze-projection=tests/native_analyze_projection.ouro
           - group: session-tests
             entries: >-
               ouro-suite-semantic-session=tests/clippy_semantic/session.ouro
               ouro-suite-semantic-wire=tests/clippy_semantic/session_wire.ouro
+              ouro-anvil-check=tests/native_anvil_surface_check.ouro
               ouro-suite-anvil-run=tests/native_anvil_surface_run.ouro
               ouro-suite-analyze-aggregation=tests/native_analyze_aggregation.ouro
               ouro-suite-clippy-precision=tests/native_clippy_precision.ouro
@@ -579,10 +623,6 @@ jobs:
               ouro-suite-ergonomics=tests/native_ergonomics.ouro
               ouro-suite-check-manifest=tests/native_check_manifest.ouro
               ouro-suite-repo-controls=tests/native_repo_controls.ouro
-              ouro-suite-analyze-contracts=tests/native_analyze_contracts.ouro
-              ouro-suite-analyze-inputs=tests/native_analyze_inputs.ouro
-              ouro-suite-analyze-provider=tests/native_analyze_provider.ouro
-              ouro-analyze-report=tools/analyze/bounded_report_main.ouro
               ouro-suite-retained=tests/compiler_retained_tests.ouro
               ouro-suite-shed=tests/native_shed_tests.ouro
               ouro-suite-shed-cli=tests/native_shed_cli_tests.ouro
@@ -1323,9 +1363,9 @@ jobs:
             if (Test-Path _build/dev-pe) {
               $group = switch ($name) {
                 { $_ -in "ouro-fix-laws","ouro-suite-fix","ouro-suite-api","ouro-suite-archive","ouro-suite-release-platform","ouro-suite-release-package","ouro-suite-pack","ouro-suite-package-cli","ouro-suite-release-sources","ouro-suite-zstd","ouro-suite-assemble","ouro-suite-structural-report" } { "quality-tests" }
-                { $_ -in "ouro-suite-syntax","ouro-suite-lint","ouro-suite-strict","ouro-suite-quality","ouro-suite-quality-inputs","ouro-suite-quality-diagnostics","ouro-suite-analyze-production","ouro-suite-analyze-project","ouro-compiler-smith","ouro-suite-anvil-kernel","ouro-suite-anvil-surface","ouro-suite-anvil-negative" } { "firewall-tests" }
-                { $_ -in "ouro-suite-semantic-performance","ouro-suite-quickstart","ouro-suite-clippy-grade","ouro-anvil-check","ouro-suite-analyze-projection","ouro-suite-anvil-positive" } { "performance-tests" }
-                { $_ -in "ouro-suite-semantic-session","ouro-suite-semantic-wire","ouro-suite-clippy-precision","ouro-suite-clippy-closed","ouro-suite-clippy-summary","ouro-suite-anvil-run","ouro-suite-analyze-aggregation" } { "session-tests" }
+                { $_ -in "ouro-suite-syntax","ouro-suite-lint","ouro-suite-strict","ouro-suite-quality","ouro-suite-quality-inputs","ouro-suite-quality-diagnostics","ouro-suite-analyze-production","ouro-suite-analyze-project","ouro-suite-analyze-contracts","ouro-suite-analyze-inputs","ouro-suite-analyze-provider","ouro-analyze-report","ouro-compiler-smith","ouro-suite-anvil-kernel","ouro-suite-anvil-surface","ouro-suite-anvil-negative" } { "firewall-tests" }
+                { $_ -in "ouro-suite-semantic-performance","ouro-suite-quickstart","ouro-suite-clippy-grade","ouro-suite-analyze-projection","ouro-suite-anvil-positive" } { "performance-tests" }
+                { $_ -in "ouro-suite-semantic-session","ouro-suite-semantic-wire","ouro-anvil-check","ouro-suite-clippy-precision","ouro-suite-clippy-closed","ouro-suite-clippy-summary","ouro-suite-anvil-run","ouro-suite-analyze-aggregation" } { "session-tests" }
                 { $_ -in "ouro-suite-source-laws","ouro-suite-toolchain-reader","ouro-suite-toolchain-io","ouro-suite-toolchain-child","ouro-suite-release-model","ouro-suite-release-stage","ouro-suite-fs-bounded","ouro-suite-fs-order","ouro-suite-cli-args","ouro-suite-capture-laws","ouro-suite-fs-run","ouro-suite-fs-probe","ouro-suite-fs-calls","ouro-suite-fs-status","ouro-suite-fs-raw" } { "source-law-tests" }
                 default { "clients" }
               }
@@ -2956,6 +2996,7 @@ jobs:
             _build/anvil_saved_frontend/
             _build/anvil_library/
             _build/anvil_io/
+            _build/anvil_frontend/
             _build/io-*.log
             _build/io-*.err
             _build/library-generate.*
