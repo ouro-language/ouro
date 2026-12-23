@@ -1091,7 +1091,7 @@ These [four checks](../tools/structural/python_control_file.ouro)
 take a path and source text. They sort and deduplicate the affected
 call names. [Thirty-seven checks](../tests/native_structural_python_control_tests.ouro)
 cover source positions, continuations, nested suites, f-strings,
-indirect calls and malformed input. [Fourteen more](../tests/native_structural_python_owner_tests.ouro)
+indirect calls and malformed input. [Twenty-six more](../tests/native_structural_python_owner_tests.ouro)
 exercise scope and declaration errors. The reader does not validate
 the full Python grammar or preserve the order of every nested call.
 The [binding reader](../tools/structural/python_bindings.ouro) resolves
@@ -1101,6 +1101,10 @@ uses the neighboring module only when its path is in the supplied source
 map. Substituting a representative keeps the original dependency.
 [The binding tests](../tests/native_structural_python_binding_tests.ouro)
 exercise local names, aliases, shadowing and unsupported syntax.
+The [scanner](../tools/structural/python_scan.ouro) tracks nested f-string
+fields, including calls and assignments inside format specifications.
+It ignores escaped braces and literal text. It rejects unsupported
+named Unicode escapes inside nested strings.
 The blocking fingerprint calculation and AST normalization still run in
 Python.
 The [replay](../tools/structural/python_control_replay.ouro) scans all
