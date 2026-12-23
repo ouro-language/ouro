@@ -1310,9 +1310,10 @@ cover these forms, invalid targets and ambiguous call arguments.
 The [simple statement parser](../tools/structural/python_statement.ouro)
 takes a single tokenized statement. It handles expressions, assignments,
 annotations, augmented assignments, assertions, exceptions and control
-transfers. [Assignment targets](../tools/structural/python_targets.ouro)
+transfers. It also distinguishes scope declarations, deletion, standalone
+`yield` and `yield from`. [Assignment and deletion targets](../tools/structural/python_targets.ouro)
 preserve load context on the base of an attribute or a subscript
-and on each index. [Ten tests](../tests/native_structural_python_statement_tests.ouro)
+and on each index. [Sixteen tests](../tests/native_structural_python_statement_tests.ouro)
 cover these contexts, unpacking, line ranges and malformed statements.
 The [import parser](../tools/structural/python_import_statement.ouro)
 handles dotted paths, relative imports and aliases. [Eight tests](../tests/native_structural_python_import_tests.ouro)
