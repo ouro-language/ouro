@@ -1305,8 +1305,8 @@ the structure and line ranges of formatted strings.
 The [comprehension parser](../tools/structural/python_generators.ouro)
 keeps generator expressions, list, set and dictionary comprehensions
 distinct. It preserves the order of nested loops and filters, including
-asynchronous loops. [Eleven tests](../tests/native_structural_python_generator_tests.ouro)
-cover these forms, invalid targets and ambiguous call arguments.
+asynchronous loops. [Fifteen tests](../tests/native_structural_python_generator_tests.ouro)
+cover nested unpacking, invalid targets and ambiguous call arguments.
 The [simple statement parser](../tools/structural/python_statement.ouro)
 takes a single tokenized statement. It handles expressions, assignments,
 annotations, augmented assignments, assertions, exceptions and control
@@ -1336,14 +1336,15 @@ check order, spans and invalid signatures. The [definition parser](../tools/stru
 builds class and function nodes, including asynchronous definitions
 and decorators. [Seven tests](../tests/native_structural_python_definition_tests.ouro)
 check method order, nested declarations, malformed headers and decorators.
-Unsupported syntax, including type parameter lists, comprehensions
-and lambdas, fails the parse. The hosted repository check remains required.
+Unsupported syntax, including type parameter lists and lambdas,
+fails the parse. The hosted repository check remains required.
 The [token reader](../tools/structural/python_tokens.ouro) uses each
 word's UTF-8 byte range to distinguish adjacent punctuation from
 separated symbols. It combines operators and decimal literals, keeps
 quoted strings intact and preserves the original statement inventory.
-[Seven checks](../tests/native_structural_python_tokens_tests.ouro)
-cover offsets, line endings, adjacency and unsupported numeric spellings.
+[Eight checks](../tests/native_structural_python_tokens_tests.ouro)
+cover offsets, line endings, adjacency, unsupported numeric spellings
+and the limit of 200 nested delimiters, including replacement fields.
 The [number reader](../tools/structural/python_number.ouro) converts a
 single unsigned Python token to its AST number spelling. It handles
 decimal, binary, octal and hexadecimal integers and a bounded subset of

@@ -3,7 +3,7 @@
 -- expression. In particular a conditional before 'for' is part of the
 -- element, but an ungrouped 'if' after the iterable starts a filter.
 import "python_ast.ouro", "python_primary.ouro", "python_scan.ouro", "lex.ouro",
-  "../../std/collections.ouro", "../../std/listx.ouro", "../../std/stringx.ouro";
+  "../../std/collections.ouro", "../../std/json.ouro", "../../std/listx.ouro", "../../std/stringx.ouro";
 
 inductive STPyGeneratorStep : Type :=
   | STGenPlain : STPyGeneratorStep
@@ -16,32 +16,76 @@ private inductive STGenPiece : Type :=
 private def stgen_field : String -> STPythonValue -> Pair String STPythonValue :=
     MkPair String STPythonValue;
 
--- Name and flat tuple assignment. Parentheses by themselves do not
--- create a tuple. The extent of a tuple includes its trailing comma.
+-- Parse binding lists directly. A comma fixes the tuple context, while
+-- a bare pair of parentheses around a single name preserves its span.
+-- Unlike a name, a starred target extends over the closing delimiter of
+-- its operand. No child of these bindings is evaluated in Load context.
+private inductive STGenBinding : Type :=
+  | STGenPending : STGenBinding
+  | STGenUnpack : Nat -> STGenBinding
+  | STGenBound : STPythonValue -> STGenBinding;
+
+private inductive STGenFrame : Type :=
+  | STGenScope : Nat -> String -> List STPythonValue -> STGenBinding -> STGenFrame;
+
+private def stgen_store : Pair String STPythonValue := stgen_field "ctx" (STPyNode "Store" []);
+
+private def stgen_bind (part : STGenBinding) (stop : Nat) (node : STPythonValue) : STGenBinding :=
+    if let STGenUnpack start := part then
+      STGenBound (STPyLocated start stop "Starred" [stgen_field "value" node,stgen_store])
+    else STGenBound node;
+
+private def stgen_bound_group (scope : STGenFrame) (stop : Nat) : Maybe STPythonValue :=
+    let (STGenScope start opener rev part) := scope in
+    let reject := Nothing STPythonValue in
+    let square := str_eq opener "[" in
+    let build (values : List STPythonValue) := Just STPythonValue
+      (STPyLocated start stop (if square then "List" else "Tuple")
+        [stgen_field "elts" (STPyList (reverse_lin STPythonValue values)),stgen_store]) in
+    match part with
+    | STGenUnpack _ => reject
+    | STGenPending => if str_null opener && nullb STPythonValue rev then reject else build rev
+    | STGenBound node =>
+      if square || notb (nullb STPythonValue rev) then build (Cons STPythonValue node rev)
+      else if str_eq opener "(" && stpa_is node "Starred" then reject
+      else Just STPythonValue node
+    end;
+
 private def stgen_target (items : List STTok) : Maybe STPythonValue :=
     let reject := Nothing STPythonValue in
     if let Cons first more := items then
-      let final := last STTok first more in
-      let grouped := str_eq (st_tok_value first) "(" && str_eq (st_tok_value final) ")" in
-      let tokens := if grouped then init STTok more else items in
-      let store := stgen_field "ctx" (STPyNode "Store" []) in
-      let tuple (rev : List STPythonValue) := Just STPythonValue
-        (STPyLocated (st_tok_line first) (st_tok_line final) "Tuple"
-          [stgen_field "elts" (STPyList (reverse_lin STPythonValue rev)),store]) in
-      (fix names (pending : List STTok) (rev : List STPythonValue) : Maybe STPythonValue :=
+      let stop := st_tok_line (last STTok first more) in
+      (fix names (pending : List STTok) (scope : STGenFrame) (stack : List STGenFrame) : Maybe STPythonValue :=
         match pending with
-        | Nil => if nullb STPythonValue rev then reject else tuple rev
-        | Cons name rest =>
-          let word := st_tok_value name in
-          if notb (st_python_name word) then reject else
-          let line := st_tok_line name in
-          let node := STPyLocated line line "Name" [stgen_field "id" (STPyString word),store] in
-          let values := Cons STPythonValue node rev in
-          match rest with
-          | Nil => if nullb STPythonValue rev then Just STPythonValue node else tuple values
-          | Cons comma tail_items => if str_eq (st_tok_value comma) "," then names tail_items values else reject
-          end
-        end) tokens []
+        | Nil => if nullb STGenFrame stack then stgen_bound_group scope stop else reject
+        | Cons item rest =>
+          let (STGenScope start opener rev part) := scope in
+          let word := st_tok_value item in
+          let line := st_tok_line item in
+          let update := STGenScope start opener rev in
+          if str_eq word "," then
+            if let STGenBound value := part then
+              names rest (STGenScope start opener (Cons STPythonValue value rev) STGenPending) stack
+            else reject
+          else if elem String str_eq word [")","]"] then
+            if let Cons frame parents := stack then
+              if notb (str_eq word (if str_eq opener "(" then ")" else "]")) then reject else
+              if let Just node := stgen_bound_group scope line then
+                let (STGenScope row outer values prior) := frame in
+                names rest (STGenScope row outer values (stgen_bind prior line node)) parents
+              else reject
+            else reject
+          else if let STGenBound _ := part then reject
+          else if str_eq word "*" then
+            if let STGenPending := part then names rest (update (STGenUnpack line)) stack else reject
+          else if elem String str_eq word ["(","["] then
+            if json_max_depth <= length STGenFrame stack then reject else
+            names rest (STGenScope line word [] STGenPending) (Cons STGenFrame scope stack)
+          else if st_python_name word then
+            let node := STPyLocated line line "Name" [stgen_field "id" (STPyString word),stgen_store] in
+            names rest (update (stgen_bind part line node)) stack
+          else reject
+        end) items (STGenScope (st_tok_line first) "" [] STGenPending) []
     else reject;
 
 -- Walk the slices backwards. Each iterable receives its filters in
