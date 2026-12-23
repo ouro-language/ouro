@@ -891,6 +891,19 @@ ordered input graphs, build records and raw outputs under a single
 receipt digest. The job retains `_build/anvil_saved/`,
 `_build/anvil_saved_frontend/` and `_build/anvil_recipes/`.
 
+For the first PR seed, the [forms client](../tests/native_anvil_form_runtime.ouro)
+checks 41 standalone language examples. It runs the checker before and
+after formatting, compares both snapshots and requires a second formatting
+pass to produce the same bytes. Five examples pass their source as an
+explicit unit. Only the named argument shorthand changes layout.
+The runtime harness uses import aliases where a standalone example
+declares a type already supplied by the runtime. It keeps the formatted
+result expression intact. The development run compares the manifest
+from `--forms-inputs` with the hosted generator and runs `--forms`
+with the same limits as the 40 PR expressions. The job preserves all
+164 frontend observations under `_build/anvil_forms_frontend/` and
+the 41 runtime records under `_build/anvil_forms/`.
+
 The [fixer case](../tests/native_anvil_fixer.ouro) exercises the first
 PR seed with twelve frontend commands and one runtime program.
 A dead binding needs review, so preview and `--write` must preserve the

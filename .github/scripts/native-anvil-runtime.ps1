@@ -10,6 +10,7 @@ $checker = '_build/bin/ouro-anvil-check.exe'
 $fmt = '_build/bin/ouro-fmt.exe'
 $lint = '_build/bin/ouro-lint.exe'
 $front = '_build/anvil_saved_frontend'
+$formsFront = '_build/anvil_forms_frontend'
 $fixer = '_build/bin/ouro-fix.exe'
 $fixerFront = '_build/anvil_fixer_frontend'
 $bundle = '_build/runtime-images'
@@ -132,8 +133,7 @@ function Confirm-Observation($Dir, $Cwd, $Name, [string[]] $Words, [int] $Code) 
     return $info
 }
 
-function Confirm-SavedFrontend($Case, [bool] $Form) {
-    $dir = "$front/$($Case.case)"
+function Confirm-Frontend($Dir, [string] $Layout, [bool] $Form, [bool] $Unit) {
     $cwd = (Get-Item -LiteralPath $dir).FullName
     # Match the native programs' argv, including the deliberately dirty formatter input.
     $steps = [ordered]@{ 'check' = 'main' }
@@ -147,9 +147,9 @@ function Confirm-SavedFrontend($Case, [bool] $Form) {
             'fmt-core-equality' = 'messy'; 'comment-core-equality' = 'commented'; 'alpha-core-equality' = 'renamed'
         }
         Confirm-Folder $dir 18
-        Confirm-Bytes "$dir/messy.ouro" $Case.input.source
+        Confirm-Bytes "$dir/messy.ouro" $Layout
     }
-    Confirm-Bytes "$dir/main.ouro" $Case.input.source
+    Confirm-Bytes "$dir/main.ouro" $Layout
     $original = $null
     foreach ($step in $steps.Keys) {
         $stem = $steps[$step]
@@ -157,7 +157,9 @@ function Confirm-SavedFrontend($Case, [bool] $Form) {
         $code = if ($step -ceq 'fmt-check-dirty') { 1 } else { 0 }
         if ($step -ceq 'check' -or $step -ceq 'form-format-core' -or $step -clike '*-core-equality') {
             $file = (Get-Item -LiteralPath "$dir/$stem.checked").FullName
-            $words = @((Get-Item $checker).FullName, 'check', $source, '999999', '--emit-checked-program', $file)
+            $words = @((Get-Item $checker).FullName, 'check', $source, '999999')
+            if ($Unit) { $words += @('--unit', $source) }
+            $words += @('--emit-checked-program', $file)
             $snapshot = if ($Form -and $step -ceq 'check') { "$dir/original.checked" } else { $file }
             Lock-ClientFile $locks $snapshot
             $core = [IO.File]::ReadAllText($snapshot).Replace("`r`n","`n").Replace("`r","`n")
@@ -173,9 +175,9 @@ function Confirm-SavedFrontend($Case, [bool] $Form) {
             $words = @((Get-Item $fmt).FullName, $source)
         }
         $info = Confirm-Observation "$dir/$step" $cwd $step $words $code
-        if ($words.Count -eq 6 -and !$info.stdout.Contains('CHECK_OK')) { throw "Missing checker output for $step" }
+        if ($words[0] -ceq (Get-Item $checker).FullName -and !$info.stdout.Contains('CHECK_OK')) { throw "Missing checker output for $step" }
         if ($words.Count -eq 2 -and $step -cne 'lint-clean' -and
-            $info.stdout.Replace("`r`n","`n") -cne $Case.input.source) { throw "Wrong formatter output for $step" }
+            $info.stdout.Replace("`r`n","`n") -cne $Layout) { throw "Wrong formatter output for $step" }
     }
 }
 
@@ -242,6 +244,25 @@ function Read-Case($Section, $Item, [int] $Index) {
         $name = "surface-$seed"
         if ($Item.case -cne $name) { throw "Wrong Anvil case at index $Index" }
         $expected = $Item.runtime_output
+    } elseif ($Section -ceq 'forms') {
+        $name = $Item.name
+        $seed = 1
+        $value = $Item.expected
+        $unit = $name -cin 'if-let-effectful-once','coalesce-lazy-fallback','destructure-effectful-subject','handler','handler-two-ops'
+        if ($Item.Count -ne 5 -or $name -isnot [string] -or $name -cnotmatch '^[a-z][a-z-]+$' -or
+            $value -isnot [long] -or $value -lt 0 -or $value -gt 153 -or $Item.source -isnot [string] -or
+            $Item.formatted -isnot [string] -or $Item.units_needed -isnot [bool] -or $Item.units_needed -ne $unit) {
+            throw "Wrong form inputs at index $Index"
+        }
+        $layout = $Item.source
+        if ($name -ceq 'named-call') {
+            $layout = $layout.Replace('combine(back :=, front :=);','combine(back := , front := );')
+            if ($layout -ceq $Item.source) { throw 'Missing named argument shorthand' }
+        }
+        if (![string]::Equals($Item.formatted, $layout, [StringComparison]::Ordinal)) { throw "Wrong layout for $name" }
+        $expected = if ($value -eq 0) { "Z : Nat`n" } else {
+            'S ' + ('(S ' * ($value - 1)) + 'Z' + (')' * ($value - 1)) + " : Nat`n"
+        }
     } elseif ($Section -ceq 'fixer') {
         $name = 'fixer'
         $seed = 1
@@ -270,7 +291,8 @@ function Read-Case($Section, $Item, [int] $Index) {
             throw "Wrong Anvil recipe at index $Index"
         }
     }
-    if ($Item.seed -isnot [long] -or $Item.seed -ne $seed -or $expected -isnot [string] -or !$expected) {
+    if (($Section -cne 'forms' -and ($Item.seed -isnot [long] -or $Item.seed -ne $seed)) -or
+        $expected -isnot [string] -or !$expected) {
         throw "Unexpected inputs for $name"
     }
     if ($Section -cin 'saved','recipes') {
@@ -308,8 +330,19 @@ function Invoke-Batch($Section, $Program, $Label, $Rows, $Digest, [int] $Count, 
     })
     $lines = @($cases | ForEach-Object { "ANVIL_RUNTIME_OK $($_.name)" })
     $text = ($lines -join "`n") + "`nANVIL_$($Label)_RUN: PASS cases=$Count processes=$Processes`n"
-    ./.github/scripts/native-streams.ps1 -Program $Program -Log ($log + 'execute') -Words @("--$Section") `
-        -ExitCode 0 -StderrText '' -StdoutText $text
+    if ($Section -ceq 'forms') {
+        # The 205 child processes each have their own 20-second limit.
+        & $Program --forms 1> "$($log)execute.log" 2> "$($log)execute.err"
+        if ($LASTEXITCODE -ne 0) {
+            Get-Content "$($log)execute.err" -Tail 10
+            throw 'Anvil forms failed'
+        }
+        Confirm-Bytes "$($log)execute.log" $text
+        Confirm-Bytes "$($log)execute.err" ''
+    } else {
+        ./.github/scripts/native-streams.ps1 -Program $Program -Log ($log + 'execute') -Words @("--$Section") `
+            -ExitCode 0 -StderrText '' -StdoutText $text
+    }
     Confirm-Folder $out 4
     Confirm-Folder "$out/results" $Count
     Confirm-Folder "$out/bin" $Count
@@ -327,8 +360,13 @@ function Invoke-Batch($Section, $Program, $Label, $Rows, $Digest, [int] $Count, 
     }
     if ($Section -ceq 'saved') {
         Confirm-Folder $front 2
-        Confirm-SavedFrontend $items[0] $false
-        Confirm-SavedFrontend $items[1] $true
+        Confirm-Frontend "$front/$($items[0].case)" $items[0].input.source $false $false
+        Confirm-Frontend "$front/$($items[1].case)" $items[1].input.source $true $false
+    } elseif ($Section -ceq 'forms') {
+        Confirm-Folder $formsFront $Count
+        foreach ($item in $items) {
+            Confirm-Frontend "$formsFront/surface-1-form-$($item.name)" $item.formatted $true $item.units_needed
+        }
     } elseif ($Section -ceq 'fixer') {
         Confirm-FixerFrontend $items[0]
     }
@@ -345,14 +383,15 @@ try {
     foreach ($file in Get-ChildItem -LiteralPath $saved -Force) {
         Lock-ClientFile $locks $file.FullName
     }
-    Confirm-Folder $bundle 5
+    Confirm-Folder $bundle 6
     Lock-ClientFile $locks $receipt
     if ((Get-Digest $receipt) -cne $env:RUNTIME_DIGEST -or (Test-Path -LiteralPath $front) -or
-        (Test-Path -LiteralPath $fixerFront)) {
+        (Test-Path -LiteralPath $fixerFront) -or (Test-Path -LiteralPath $formsFront)) {
         throw 'Changed Anvil runtime receipt or stale output'
     }
     $build = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json -AsHashtable
-    if ($build.fixer_inputs -cnotmatch '^[0-9a-f]{64}$' -or
+    if ($build.form_inputs -cnotmatch '^[0-9a-f]{64}$' -or
+        $build.fixer_inputs -cnotmatch '^[0-9a-f]{64}$' -or
         $build.saved_inputs -cnotmatch '^[0-9a-f]{64}$' -or $build.recipe_inputs -cnotmatch '^[0-9a-f]{64}$' -or
         $build.source_revision -cne $env:GITHUB_SHA -or $build.producer_sha256 -cne $env:PRODUCER_SHA -or
         $build.surface_positives -cne $env:SURFACE_POSITIVES) {
@@ -364,13 +403,14 @@ try {
     Invoke-Batch saved $client SAVED $build.saved $build.saved_inputs 2 16
     Invoke-Batch recipes $runner RECIPE $build.recipes $build.recipe_inputs 2 2
     Invoke-Batch fixer $client FIXER $build.fixer $build.fixer_inputs 1 13
+    Invoke-Batch forms $client FORMS $build.forms $build.form_inputs 41 205
     Confirm-Folder $bundle 1
     Confirm-Folder $saved 13
     foreach ($path in $hashes.Keys) {
         if ((Get-Digest $path) -cne $hashes[$path]) { throw "Input changed during execution $path" }
     }
     if ((Get-Digest $receipt) -cne $env:RUNTIME_DIGEST) { throw 'Anvil runtime receipt changed during execution' }
-    Write-Host 'Verified 45 development builds, 45 Windows runtime observations and 26 frontend checks'
+    Write-Host 'Verified 86 development builds, 86 Windows runtime observations and 190 frontend checks'
 } finally {
     foreach ($handle in $locks) { $handle.Dispose() }
 }

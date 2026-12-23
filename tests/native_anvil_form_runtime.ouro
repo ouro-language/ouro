@@ -1,0 +1,114 @@
+-- Only the runtime harness imports the standard types. Bind duplicate
+-- primitive declarations to the existing representations by import alias.
+-- Both frontend checks use the standalone text, including its prelude.
+import "native_anvil_forms.ouro", "native_anvil_runtime.ouro", "native_anvil_minimize.ouro",
+  "native_check_manifest_support.ouro", "../tools/selftest_fs.ouro", "../std/text.ouro";
+
+private def nafr_bool : String := "representation Bool := \"ouro.bool\";\n";
+
+private def nafr_shared : String := "import \"../../../std/types.ouro\" as AnvilShared;\n";
+
+private def nafr_choice : String :=
+    str_join "\n" ["inductive Choice (A : Type) : Type :=",
+      "  | Empty : Choice A | Full : A -> Choice A;", "representation Choice := \"ouro.maybe\";", ""];
+
+private def nafr_strings : String :=
+    str_join "\n" ["intrinsic prim_string_concat : String -> String -> String := \"ouro.string.concat\";",
+      "intrinsic prim_string_of_nat : Nat -> String := \"ouro.string.of_nat\";",
+      "intrinsic prim_string_eq : String -> String -> Bool := \"ouro.string.eq\";", ""];
+
+private def nafr_replace (text header replacement : String) : Maybe String :=
+    match str_strip_prefix text header with
+    | Nothing => Nothing String
+    | Just body => Just String (str_concat replacement body)
+    end;
+
+private def nafr_machine (text : String) : Maybe String :=
+    let signed := "intrinsic I8 : Type := \"ouro.i8\";\n" in
+    let word := "intrinsic U32 : Type := \"ouro.u32\";\n" in
+    let single := "intrinsic F32 : Type := \"ouro.f32\";\n" in
+    let small := "intrinsic small_literal : Nat -> I8 := \"ouro.i8.literal\";\n" in
+    let literal := "intrinsic word_literal : Nat -> U32 := \"ouro.u32.literal\";\n" in
+    let alias := "import \"../../../runtime/native_types.ouro\" as AnvilWords exposing (u32_literal as word_literal);\n" in
+    nafr_replace text (str_join "" [nafr_bool,signed,word,single,small,literal]) (str_cat4 alias signed single small);
+
+private def nafr_arithmetic (text : String) : Maybe String :=
+    let byte := "intrinsic U8 : Type := \"ouro.u8\";\n" in
+    let literal := "intrinsic byte_literal : Nat -> U8 := \"ouro.u8.literal\";\n" in
+    let ops := str_join "\n" ["intrinsic byte_bits : U8 -> Nat := \"ouro.u8.to_nat.bits\";",
+      "intrinsic byte_add : U8 -> U8 -> U8 := \"ouro.u8.add.wrap\";",
+      "intrinsic byte_mul : U8 -> U8 -> U8 := \"ouro.u8.mul.wrap\";",
+      "intrinsic byte_less : U8 -> U8 -> Bool := \"ouro.u8.lt\";", ""] in
+    let equal := "intrinsic byte_equal : U8 -> U8 -> Bool := \"ouro.u8.eq\";\n" in
+    let alias := str_concat "import \"../../../runtime/native_types.ouro\" as AnvilWords exposing "
+      "(u8_literal as byte_literal, u8_equal as byte_equal);\n" in
+    nafr_replace text (str_join "" [nafr_bool,byte,literal,ops,equal]) (str_concat alias ops);
+
+private def nafr_extern (text : String) : Maybe String :=
+    let word := "intrinsic NativeWord : Type := \"ouro.u32\";\n" in
+    let host := "intrinsic HostAction : Type -> Type := \"ouro.runtime\";\n" in
+    let alias := str_concat "import \"../../../runtime/native_types.ouro\" as AnvilShared exposing "
+      "(U32 as NativeWord, Runtime as HostAction);\n" in
+    nafr_replace text (str_concat word host) alias;
+
+private def nafr_body (name text : String) : Maybe String :=
+    if str_eq name "machine-literals" then nafr_machine text
+    else if str_eq name "infix-arithmetic" then nafr_arithmetic text
+    else if str_eq name "extern-declaration" then nafr_extern text
+    else if str_eq name "interpolated-string" then nafr_replace text (str_concat nafr_bool nafr_strings) ""
+    else if str_eq name "if-expression" then nafr_replace text nafr_bool ""
+    else if elem String str_eq name ["coalesce-value","coalesce-lazy-fallback"] then
+      nafr_replace text nafr_choice (str_concat "import \"../../../std/types.ouro\" as AnvilShared exposing "
+        "(Maybe as Choice, Just as Full, Nothing as Empty);\n")
+    else if elem String str_eq name ["nested-tree-fold","list","byte-string","list-spread"] then
+      nafr_replace text (str_concat nergo_list "\n") nafr_shared
+    else if elem String str_eq name ["do-case-binding","do-pure-let"] then
+      nafr_replace text "inductive Unit : Type := | MkUnit : Unit;\n" nafr_shared
+    else if elem String str_eq name ["polymorphic-sum","pair-match","destructure-pair"] then
+      Just String (str_concat nafr_shared text)
+    else Just String text;
+
+private def nafr_image (item : AnvilForm) : Maybe AnvilRuntimeCase :=
+    let (MkAnvilForm name _ formatted expected _) := item in
+    match str_strip_prefix formatted nman_prelude with
+    | Nothing => Nothing AnvilRuntimeCase
+    | Just text => match nafr_body name text with
+      | Nothing => Nothing AnvilRuntimeCase
+      | Just body => Just AnvilRuntimeCase (MkAnvilRuntimeCase name (nart_render body) (nap_nat_output expected))
+      end
+    end;
+
+private def nafr_run (tag dir : String)
+    (test : String -> String -> String -> Bool -> IO AnvilTrial) (item : AnvilForm) : IO Unit :=
+    let (MkAnvilForm name source formatted _ units) := item in
+    let work := fs_child dir (str_concat "surface-1-form-" name) in
+    do let! trial := test work source formatted units;
+       match trial with
+       | TrialPassed => io_unit
+       | TrialFailed property _ issue => nman_fail tag (str_join " " [name,property,issue])
+       end
+
+def nafr_batch (tag root : String) (generate : Bool)
+    (test : String -> String -> String -> Bool -> IO AnvilTrial) : IO Unit :=
+    let work := fs_child root "_build/anvil_forms" in
+    let front := fs_child root "_build/anvil_forms_frontend" in
+    let items := naform_cases in
+    let images := filter_map AnvilForm AnvilRuntimeCase nafr_image items in
+    do let! raw := selftest_fs_read (nman_prefix tag) "quality/smith/strategies.json";
+       nman_require tag (naform_registry (jsonx_parse_or_null raw) &&
+         eq_nat (length AnvilRuntimeCase images) 41) "Anvil forms inventory";
+       if generate then
+         do nart_cases tag work naform_inputs True images;
+            println "ANVIL_FORMS_INPUTS: PASS cases=41"
+       else
+         do nman_mkdir tag front;
+            io_foreach AnvilForm (nafr_run tag front test) items;
+            nart_cases tag work naform_inputs False images;
+            println "ANVIL_FORMS_RUN: PASS cases=41 processes=205"
+
+def nafr_laws : Bool :=
+    let named (name : String) := if let Nothing := nafr_body name "def result : Nat := Z;\n" then True else False in
+    naform_laws && eq_nat (length AnvilRuntimeCase
+      (filter_map AnvilForm AnvilRuntimeCase nafr_image naform_cases)) 41 &&
+      all String named ["machine-literals","infix-arithmetic","interpolated-string","if-expression",
+        "coalesce-value","list","do-case-binding","extern-declaration"] && notb (named "named-call");
