@@ -1295,10 +1295,11 @@ parentheses around nested boolean expressions and comparison chains.
 The [formatted string parser](../tools/structural/python_formatted.ouro)
 uses the scanner's field boundaries to parse nested expressions, escaped
 braces and conversions. Adjacent strings share a single sequence of
-text and replacement fields. The parser accepts plain single-line
-format specifications. It rejects nested fields in specifications,
-mixed bytes and text, and debug fields.
-[Twenty-nine tests](../tests/native_structural_python_expression_tests.ouro)
+text and replacement fields. For debug fields such as `f"{x=}"`, the
+parser preserves the label and surrounding spaces. It accepts plain
+single-line format specifications and rejects nested specifications,
+mixed bytes and text, and debug labels with a hash character.
+[Thirty-four tests](../tests/native_structural_python_expression_tests.ouro)
 check precedence, associativity, missing operands, starred items and
 the structure and line ranges of formatted strings.
 The [simple statement parser](../tools/structural/python_statement.ouro)
