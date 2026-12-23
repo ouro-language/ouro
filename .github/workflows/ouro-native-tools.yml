@@ -23,6 +23,13 @@ jobs:
       analysis: ${{ steps.sources.outputs.analysis }}
       provider_inputs: ${{ steps.sources.outputs.provider_inputs }}
       surface_plan: ${{ steps.sources.outputs.surface_plan }}
+      seed_coverage: ${{ steps.sources.outputs.seed_coverage }}
+      replay_coverage: ${{ steps.sources.outputs.replay_coverage }}
+      library_coverage: ${{ steps.sources.outputs.library_coverage }}
+      editor_coverage: ${{ steps.sources.outputs.editor_coverage }}
+      surface_text: ${{ steps.sources.outputs.surface_text }}
+      frontend_coverage: ${{ steps.sources.outputs.frontend_coverage }}
+      replay_negatives: ${{ steps.sources.outputs.replay_negatives }}
       surface_inventory: ${{ steps.sources.outputs.surface_inventory }}
       surface_negatives: ${{ steps.sources.outputs.surface_negatives }}
       surface_positives: ${{ steps.sources.outputs.surface_positives }}
@@ -56,7 +63,7 @@ jobs:
           python3 -B - >> "$GITHUB_OUTPUT" <<'PY'
           import hashlib, json, sys
           sys.path.insert(0, "scripts")
-          from ourosmith.surface import doc_contract, gen, inventory as surface, lint_contracts, tools
+          from ourosmith.surface import doc_contract, gen, inventory as surface, lint_contracts, text_contracts, tools
           from analyze_production_suite import DEFAULT_POLICY, ROOT, SWEEPS, load_policy, source_snapshot
           from analyze_bounded import parse_analyzer_args
           from repo_support import sha256_file
@@ -98,15 +105,132 @@ jobs:
                   commented="-- leading generated trivia\n\n" + source + "-- trailing generated trivia\n",
                   renamed=gen.program(gen.alpha_rename(expr)), expected=value, runtime_output=gen.nat_output(value),
                   features=sorted(gen.features(expr)), ast=expr.json()))
+          # The development oracle counts only properties exercised by these
+          # three suites. A native executable supplies a runtime observation.
+          from collections import Counter
+          features = Counter(tag for item in positives for tag in [*item["features"], "prelude"])
+          kinds = Counter(row["mutation"] for row in negatives)
+          properties = kinds.copy()
+          properties["negative-no-artifact"] += sum(row["tool"] == "check" for row in negatives)
+          typed_properties = ("core-emitted", "core-protocol", "accepts-typed-source")
+          for tag in typed_properties:
+              properties[tag] += 4 * len(positives)
+          ast_properties = ("lint-clean", "fmt-layout", "fmt-check-clean", "fmt-check-dirty", "fmt-roundtrip",
+                            "fmt-idempotent", "fmt-core-equality", "comment-core-equality", "alpha-core-equality",
+                            "runtime-reference")
+          for tag in ast_properties:
+              properties[tag] += len(positives)
+          seed_coverage = dict(
+              kind="ouro.anvil-pr-seed-coverage.v1", profile="pr", seeds=list(seeds), cases=len(positives),
+              positive_checks=len(positives), negative_checks=len(negatives), property_checks=sum(properties.values()),
+              coverage=dict(seed_cases=dict.fromkeys(plan, 1), features=dict(sorted(features.items())),
+                            negative_kinds=dict(sorted(kinds.items())), properties=dict(sorted(properties.items()))),
+              excluded_properties=["emit-c", "native-compile"])
+          # The form generator and stored corpus are independent of the native
+          # reports. Only the two frontend-based saved cases have checked dumps.
+          from ourosmith.surface import analyzer, corpus, forms, mutate
+          generated = [name for name, *_ in forms.programs(seeds[0])]
+          saved = corpus.load()
+          names = [row["name"] for row in saved]
+          if (tuple(generated) != forms.FEATURES or len(generated) != 41 or len(saved) != 13 or
+                  names[:4] != ["applied_lambda_match", "do_case_binding", "extract_large_literal", "json_array_trailing_comma"]):
+              raise ValueError("unexpected Anvil replay inventory")
+          ast, form, extract, protocol = (row["input"] for row in saved[:4])
+          if (form["recipe"] != "form-do-case-binding" or extract["recipe"] != "analyzer_ast" or
+                  extract["source"].splitlines()[0] != "def observed : String := show_nat (ast_size (AVar 999));" or
+                  protocol["recipe"] != "stdlib_protocols"):
+              raise ValueError("unexpected Anvil replay recipes")
+          rejections = []
+          for record in saved[4:]:
+              item, seed = record["input"], record["seed"]
+              original = next(row for row in mutate.mutations(seed) if row.name == item["mutation"])
+              rejections.append(dict(index=0, seed=seed, mutation=original.name, source=item["source"],
+                                     tool=item.get("tool", original.tool), fuel=item.get("fuel", original.fuel),
+                                     diagnostics=item["diagnostics"], dependencies=item.get("dependencies", [])))
+          form_ids = generated + [form["recipe"][5:]]
+          replay_features = Counter("form:" + name for name in form_ids)
+          replay_features.update(gen.features(gen.Expr.from_json(ast["ast"])))
+          replay_features.update(["prelude", "analyzer:AVar", "stdlib:protocols"])
+          replay_kinds = Counter(row["mutation"] for row in rejections)
+          checks = replay_kinds.copy()
+          checks["negative-no-artifact"] += sum(row["tool"] == "check" for row in rejections)
+          checks.update("form-runtime-" + name for name in form_ids)
+          checks.update([saved[2]["property"], saved[3]["property"]])
+          for tag in ("form-format", "form-format-core", "form-format-idempotent"):
+              checks[tag] += len(form_ids)
+          for tag in typed_properties:
+              checks[tag] += 2 * len(form_ids) + 4
+          checks.update(ast_properties)
+          replay_coverage = dict(
+              kind="ouro.anvil-pr-replay-coverage.v1", profile="pr", forms=generated, saved=names,
+              cases=len(saved), positive_checks=len(form_ids) + 1, negative_checks=len(rejections),
+              property_checks=sum(checks.values()),
+              coverage=dict(seed_cases={}, features=dict(sorted(replay_features.items())),
+                            negative_kinds=dict(sorted(replay_kinds.items())), properties=dict(sorted(checks.items()))),
+              excluded_properties=["emit-c", "native-compile"], excluded_recipe_properties=["accepts-typed-source"],
+              excluded_features=["analyzer:" + tag for tag in analyzer.AST_TAGS if tag != "AVar"])
+          # Count only outputs of the generated PR recipes. The two
+          # frontend programs exercising the AST and parser run the full
+          # generator, unlike their much smaller historical examples.
+          from ourosmith.surface.library import FAMILIES
+
+          def recipe_coverage(group, programs, features, properties):
+              def counts(values):
+                  return dict(sorted(Counter(values).items()))
+              return dict(
+                  kind="ouro.anvil-pr-recipe-coverage.v1", profile="pr", group=group, seed=seeds[0], programs=programs,
+                  cases=0, positive_checks=0, negative_checks=0, property_checks=len(properties),
+                  coverage=dict(seed_cases={}, features=counts(features), negative_kinds={}, properties=counts(properties)),
+                  excluded_properties=["emit-c", "native-compile", "accepts-typed-source"])
+
+          library_coverage = recipe_coverage(
+              "library", list(FAMILIES), ["stdlib:" + name for name in FAMILIES], ["stdlib-" + name for name in FAMILIES])
+          frontend_coverage = recipe_coverage(
+              "frontend", ["analyzer_ast", "analyzer_lines", "parser_contract"],
+              ["analyzer:" + tag for tag in analyzer.AST_TAGS] +
+              ["analyzer:line-splitting", "parser:abi-and-grammar", "module-resolution-fuel"],
+              ["analyzer-ast", "analyzer-lines", "parser-contract"])
           doc_seed = seeds[0]
           doc_source, page, signature, prose = doc_contract.program(doc_seed, "../../../std/prelude.ouro")
           documentation = dict(recipe="documentation", seed=doc_seed, source=doc_source,
                                expected_markdown=page, signature=signature, prose=prose)
           clean = [dict(recipe="lint_contracts", seed=doc_seed, case=name, source=source, dependencies=deps)
                    for name, source, deps in lint_contracts.cases(doc_seed)]
+          text_cases = [dict(recipe="text_tools", case=row.name, tool=row.tool, source=row.source,
+                             expected_source=row.expected, dependencies=row.dependencies)
+                        for row in text_contracts.cases(doc_seed)]
+          text_names = [row["case"] for row in text_cases]
+          lint_names = [row["case"] for row in clean]
+          editor_features = Counter("text-" + name for name in text_names)
+          editor_features.update("lint-clean:" + name for name in lint_names)
+          editor_props = Counter("lint-clean-" + name for name in lint_names)
+          editor_steps = len(lint_names)
+          for row in text_cases:
+              prop = "text-" + row["case"]
+              if row["tool"] == "fmt":
+                  editor_props.update(prop + suffix for suffix in ("", "-check", "-idempotent", "-clean"))
+                  editor_steps += 4
+              elif row["tool"] == "fix":
+                  editor_props.update([prop, prop + "-preserved"])
+                  editor_steps += 1
+              else:
+                  raise ValueError("unexpected Anvil text tool")
+          if (len(text_names), len(lint_names), editor_steps, sum(editor_props.values())) != (51, 7, 70, 117):
+              raise ValueError("unexpected Anvil editor inventory")
+          editor_coverage = dict(
+              kind="ouro.anvil-pr-editor-coverage.v1", profile="pr", seed=doc_seed,
+              text_tools=text_names, lint_contracts=lint_names, processes=editor_steps,
+              cases=len(text_names) + len(lint_names), positive_checks=0, negative_checks=0,
+              property_checks=sum(editor_props.values()),
+              coverage=dict(seed_cases={}, features=dict(sorted(editor_features.items())), negative_kinds={},
+                            properties=dict(sorted(editor_props.items()))))
           _, lsp_source = tools.language_server_source(doc_seed)
           lsp = dict(recipe="language_server", seed=doc_seed, source=lsp_source)
-          for key, value in (("surface_plan", plan), ("surface_inventory", surface.inventory()),
+          for key, value in (("surface_plan", plan), ("seed_coverage", seed_coverage),
+                             ("replay_coverage", replay_coverage), ("replay_negatives", rejections),
+                             ("library_coverage", library_coverage), ("frontend_coverage", frontend_coverage),
+                             ("editor_coverage", editor_coverage), ("surface_text", text_cases),
+                             ("surface_inventory", surface.inventory()),
                              ("surface_documentation", documentation), ("surface_lsp", lsp),
                              ("surface_lint_clean", clean),
                              ("surface_negatives", negatives), ("surface_positives", positives)):
@@ -160,7 +284,7 @@ jobs:
           from native_selfhost import emission_argv, inputs, inspect, require, sha256_file
           from ourosmith.limits import run_limited_bytes
           from ourosmith.host import BUILD_TIMEOUT_S
-          from ourosmith.surface import analyzer, analyzer_lines, backend, forms, gen, io, parser, tools
+          from ourosmith.surface import analyzer, analyzer_lines, backend, forms, gen, io, parity, parser, tools
           from ourosmith.surface.corpus import validate_input
           from ourosmith.surface.library import FAMILIES
 
@@ -313,6 +437,49 @@ jobs:
               require(original[original.index(result):] == text[text.index(result):], f"changed form expression: {name}")
               return render(name, text, "")
 
+          def parity_programs():
+              seed = pr["seed_base"]
+              examples = list(parity.inputs(seed))
+              require(len(examples) == 19 and all("expected" in c for c in examples[:16])
+                      and all("diagnostics" in c for c in examples[16:]), "changed parity plan")
+              base = Path("_build/anvil_parity_runtime/deps")
+              base.mkdir()
+              shared = ('import "../../../../std/types.ouro" as Shared;\n'
+                        'import "../../../../std/prelude.ouro" as Arithmetic;\n'
+                        'def Nat : Type := Shared.Nat;\ndef Z : Nat := Shared.Z;\ndef S : Nat -> Nat := Shared.S;\n'
+                        'def add : Nat -> Nat -> Nat := Arithmetic.add;\n')
+              rows, plans = [], []
+              for case in examples[:16]:
+                  name, source, deps = case["name"], case["source"], case["dependencies"]
+                  expected = []
+                  if deps:
+                      require(name.startswith("imports") and all(c.isascii() and (c.isalnum() or c == "-") for c in name),
+                              "unsafe parity name")
+                      files = ["leaf.ouro"] + (["middle.ouro"] if name == "imports-selective-transitive" else [])
+                      require([path for path, _ in deps] == files, "unexpected parity imports")
+                      folder = base / name
+                      folder.mkdir()
+                      for filename, text in [*deps, ("main.ouro", source)]:
+                          if filename == "leaf.ouro":
+                              require(text.startswith(gen.PRELUDE), "missing parity prelude")
+                              text = shared + text[len(gen.PRELUDE):]
+                          path = folder / filename
+                          with path.open("xb") as f:
+                              f.write(text.encode())
+                          expected.append(path.as_posix())
+                      body = render(name, f'import "../deps/{name}/main.ouro" as Parity exposing (result);\n', "")
+                  elif "units_needed" in case:
+                      body = form_body(name, source)
+                  else:
+                      body = render(name, source, gen.PRELUDE)
+                  job = plan("parity_runtime", name, seed, body, 20 + len(expected), BUILD_TIMEOUT_S if deps else 20)
+                  require(job[2]["units"][19:-1] == expected, f"unexpected parity order: {name}")
+                  rows.append(dict(name=name, seed=seed, expected_stdout=gen.nat_output(case["expected"])))
+                  plans.append(job)
+              require(len(list(base.iterdir())) == 8, "wrong parity import count")
+              text = json.dumps(rows, separators=(",", ":"), ensure_ascii=False) + "\n"
+              return plans, hashlib.sha256(text.encode()).hexdigest()
+
           def form_programs():
               rows, plans = [], []
               seed = pr["seed_base"]
@@ -424,7 +591,7 @@ jobs:
               return plans, hashlib.sha256(text.encode()).hexdigest()
 
           groups = {"runtime": 40, "saved": 2, "recipes": 2, "fixer": 1, "forms": 41, "library": 9, "io": 2,
-                    "frontend": 3, "depth": 1}
+                    "frontend": 3, "depth": 1, "parity_runtime": 16}
           for group in groups:
               base = Path("_build/anvil_" + group)
               base.mkdir()
@@ -440,6 +607,7 @@ jobs:
           io_cases, io_inputs = io_programs()
           frontend, frontend_inputs = frontend_programs()
           depth, depth_inputs = depth_program()
+          parity_cases, parity_inputs = parity_programs()
 
           # Each fresh worker accounts for exactly one child with Linux wait usage.
           # The child inherits one allowed CPU. The observer restores its own mask.
@@ -521,6 +689,7 @@ jobs:
                          library_inputs=library_inputs, library=collect("library", library),
                          io_inputs=io_inputs, io=collect("io", io_cases),
                          frontend_inputs=frontend_inputs, frontend=collect("frontend", frontend),
+                         parity_runtime_inputs=parity_inputs, parity_runtime=collect("parity_runtime", parity_cases),
                          depth_inputs=depth_inputs, depth=collect("depth", depth))
           with report.open("xb") as output:
               output.write((json.dumps(receipt, separators=(",", ":")) + "\n").encode())
@@ -542,6 +711,7 @@ jobs:
             _build/anvil_images/io/*.exe
             _build/anvil_images/frontend/*.exe
             _build/anvil_images/depth/*.exe
+            _build/anvil_images/parity_runtime/*.exe
           if-no-files-found: error
           retention-days: 7
 
@@ -1643,6 +1813,11 @@ jobs:
         env:
           EXPECTED: ${{ needs.assembly.outputs.digest }}
         run: ./.github/scripts/native-anvil-text.ps1
+      - name: Check direct Anvil snapshots and evaluate the parity programs
+        if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'surface' }}
+        env:
+          EXPECTED: ${{ needs.assembly.outputs.digest }}
+        run: ./.github/scripts/native-anvil-parity.ps1
       - name: Require each self-test to report a missing golden file
         if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'surface' }}
         env:
@@ -3007,6 +3182,16 @@ jobs:
           }
           if (!(Get-Item _build/results/SHA256SUMS).Length) { throw "Missing tool checksums" }
           [IO.File]::WriteAllBytes((Join-Path $PWD "_build/results/tool-images.json"), $receipt)
+      - name: Record successful Anvil inputs for the seed report
+        if: >-
+          ${{ !cancelled() && job.status == 'success' && steps.verified.outcome == 'success' && needs.assembly.outputs.development == 'success' &&
+               (matrix.suite == 'surface' || matrix.suite == 'anvil-check' || matrix.suite == 'anvil-lint') }}
+        env:
+          TARGET: ${{ matrix.suite }}
+        run: |
+          $root = $PWD.Path.Replace('\','/')
+          $stamp = "$env:GITHUB_SHA`n$env:GITHUB_RUN_ID`n$env:TARGET`n$root`n"
+          [IO.File]::WriteAllText((Join-Path $PWD '_build/results/anvil-accepted.txt'), $stamp)
       - name: Retain the suite observations
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -3025,6 +3210,7 @@ jobs:
             _build/anvil_regressions_check/
             _build/anvil_lint/
             _build/anvil_positive/
+            _build/anvil_parity/
             _build/anvil_documentation/
             _build/anvil_lsp/
             _build/anvil_lint_clean/
@@ -3039,6 +3225,9 @@ jobs:
             _build/anvil_fixer/
             _build/anvil_fixer_frontend/
             _build/anvil_runtime/
+            _build/anvil_parity_runtime/
+            _build/parity_runtime-generate.*
+            _build/parity_runtime-execute.*
             _build/anvil_saved/
             _build/anvil_saved_frontend/
             _build/anvil_library/
@@ -3067,6 +3256,65 @@ jobs:
             _build/fixer-generate.*
             _build/fixer-execute.*
             _build/clippy-probes/
+          if-no-files-found: error
+          retention-days: 7
+
+  anvil-seed-cases:
+    name: Verify the Anvil PR seed results with the native runner
+    needs: [assembly, acceptance, dev-producer, runtime-images]
+    if: >-
+      ${{ !cancelled() && needs.assembly.result == 'success' && needs.dev-producer.result == 'success' &&
+           needs.runtime-images.result == 'success' }}
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: verified-windows-tools
+          path: _build
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: accepted-tools-anvil-check
+          path: _build/seed-inputs/accepted-tools-anvil-check
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: accepted-tools-anvil-lint
+          path: _build/seed-inputs/accepted-tools-anvil-lint
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: accepted-tools-surface
+          path: _build/seed-inputs/accepted-tools-surface
+      - name: Verify all 256 seed IDs and replay 970 Anvil observations
+        env:
+          EXPECTED: ${{ needs.assembly.outputs.digest }}
+          RUNTIME_DIGEST: ${{ needs.runtime-images.outputs.digest }}
+          PRODUCER_SHA: ${{ needs.dev-producer.outputs.digest }}
+          SURFACE_PLAN: ${{ needs.dev-producer.outputs.surface_plan }}
+          SEED_COVERAGE: ${{ needs.dev-producer.outputs.seed_coverage }}
+          REPLAY_COVERAGE: ${{ needs.dev-producer.outputs.replay_coverage }}
+          LIBRARY_COVERAGE: ${{ needs.dev-producer.outputs.library_coverage }}
+          EDITOR_COVERAGE: ${{ needs.dev-producer.outputs.editor_coverage }}
+          SURFACE_TEXT: ${{ needs.dev-producer.outputs.surface_text }}
+          SURFACE_LINT_CLEAN: ${{ needs.dev-producer.outputs.surface_lint_clean }}
+          FRONTEND_COVERAGE: ${{ needs.dev-producer.outputs.frontend_coverage }}
+          REPLAY_NEGATIVES: ${{ needs.dev-producer.outputs.replay_negatives }}
+          SURFACE_POSITIVES: ${{ needs.dev-producer.outputs.surface_positives }}
+          SURFACE_NEGATIVES: ${{ needs.dev-producer.outputs.surface_negatives }}
+        run: ./.github/scripts/native-anvil-seed-cases.ps1
+      - name: Retain the seed report and diagnostics
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: anvil-pr-seed-cases
+          path: |
+            _build/results/anvil-seed-*
+            _build/results/anvil-replay-coverage.*
+            _build/results/anvil-library-coverage.*
+            _build/results/anvil-editor-coverage.*
+            _build/results/anvil-frontend-coverage.*
           if-no-files-found: error
           retention-days: 7
 
@@ -3117,7 +3365,7 @@ jobs:
 
   acceptance-result:
     name: Require completed Windows tool acceptance
-    needs: [assembly, acceptance, clippy-summary, runtime-images]
+    needs: [assembly, acceptance, clippy-summary, runtime-images, anvil-seed-cases]
     if: >-
       ${{ !cancelled() && (github.event_name == 'workflow_dispatch' ||
            contains(github.event.head_commit.message, '[p8-dev]') ||
@@ -3125,12 +3373,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require assembly, the acceptance matrix and the development grade summary
+      - name: Require assembly, the acceptance matrix and both development reports
         shell: bash
         env:
           ASSEMBLY: ${{ needs.assembly.result }}
           ACCEPTANCE: ${{ needs.acceptance.result }}
           DEVELOPMENT: ${{ needs.assembly.outputs.development }}
+          ANVIL_SEED_CASES: ${{ needs.anvil-seed-cases.result }}
           CLIPPY_SUMMARY: ${{ needs.clippy-summary.result }}
           RUNTIME_IMAGES: ${{ needs.runtime-images.result }}
         run: |
@@ -3139,6 +3388,7 @@ jobs:
           test "$ASSEMBLY" = success
           test "$ACCEPTANCE" = success
           if test "$DEVELOPMENT" = success; then
+            test "$ANVIL_SEED_CASES" = success
             test "$CLIPPY_SUMMARY" = success
             test "$RUNTIME_IMAGES" = success
           fi

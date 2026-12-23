@@ -284,7 +284,7 @@ inductive CmHarvest : Type :=
 -- Finish one parsed file. Imports keep signatures and compact origins; the
 -- selected file keeps bodies. This helper is unwrapped. The host arena seam wraps
 -- cm_load_file below so leave() drops imported function graphs.
-def cm_after_parse_indexed (path : String) (module_id : Nat) (keep_bodies : Bool)
+private def cm_harvest_file (path : String) (module_id : Nat) (keep_bodies shapes : Bool)
     (file : ParsedFile) (intern : LexerIntern) (aliases : ImpReg) : Pair CmHarvest LexerIntern :=
     let (MkPair canonical updated) := cm_canon_imports path (cm_parsed_decls file) intern in
     let flat : InternState := lexer_intern_state updated in
@@ -292,11 +292,18 @@ def cm_after_parse_indexed (path : String) (module_id : Nat) (keep_bodies : Bool
     let raw : List ScDecl := sc_declarations module_id canonical in
     let harvest : CmHarvest := if keep_bodies then
         MkHarvest flat raw imports (MkParsedFile canonical (cm_parsed_private file)) [] aliases
-      else MkHarvest flat
+      else
+        let signatures := cs_special_signatures canonical in
+        let captured := if shapes then cs_capture_origins signatures raw else cs_indirect_origins signatures raw in
+        MkHarvest flat
           (if cm_keep_result_spine path then cm_import_symbols raw else cm_import_arity raw) imports
           (MkParsedFile (cm_import_stubs imports) (cm_parsed_private file))
-          (cs_capture_origins (cs_special_signatures canonical) raw) aliases in
+          captured aliases in
     MkPair CmHarvest LexerIntern harvest updated;
+
+def cm_after_parse_indexed (path : String) (module_id : Nat) (keep_bodies : Bool)
+    (file : ParsedFile) (intern : LexerIntern) (aliases : ImpReg) : Pair CmHarvest LexerIntern :=
+    cm_harvest_file path module_id keep_bodies True file intern aliases;
 
 -- Dependency identity includes the frontend mode, canonical path, length and
 -- exact-byte hash. Immutable dependency bytes verify equality even on a hash
@@ -415,16 +422,25 @@ def cm_cache_contracts : Bool :=
 
 -- Native-tool build metadata scopes this two-argument import harvest.
 -- Type-alias following on imports stays unknown.
-def cm_load_file (req : Pair String String) (intern : LexerIntern)
+-- Only a transient session snapshot supplies a direct-owner set. Use the
+-- same interned owner as sc_declarations and the final cm_snapshot_origins.
+def cm_load_file (request : Pair (Pair String String) (Maybe (List Nat))) (intern : LexerIntern)
     : Either QualityInputError (Pair CmHarvest LexerIntern) :=
+    let (MkPair req direct) := request in
     let (MkPair path _) := req in
     match cm_parse_file_indexed False req intern with
     | Left error => Left QualityInputError (Pair CmHarvest LexerIntern) error
     | Right parsed => let (CmParsedSourceOf file lexed aliases _) := parsed in
       let (MkPair module_id updated) := lexer_intern_string lexed (prim_string_to_char_codes path) in
+      let shapes := match direct with | Nothing => True | Just owners => memNat module_id owners end in
       Right QualityInputError (Pair CmHarvest LexerIntern)
-        (cm_after_parse_indexed path module_id False file updated aliases)
+        (cm_harvest_file path module_id False shapes file updated aliases)
     end;
+
+-- The flat, cached and in-memory inspection paths need the complete harvest.
+def cm_load_full_file (req : Pair String String) (intern : LexerIntern)
+    : Either QualityInputError (Pair CmHarvest LexerIntern) :=
+    cm_load_file (MkPair (Pair String String) (Maybe (List Nat)) req (Nothing (List Nat))) intern;
 
 def cm_load_file_cached (req : Pair String String) (intern : LexerIntern)
     (cache : CmParseCache) : Either QualityInputError (Pair CmHarvest (Pair LexerIntern CmParseCache)) :=
@@ -435,7 +451,7 @@ def cm_load_file_cached (req : Pair String String) (intern : LexerIntern)
         (MkPair CmHarvest (Pair LexerIntern CmParseCache)
           (MkHarvest (lexer_intern_state intern) symbols imports decls origins aliases)
           (MkPair LexerIntern CmParseCache intern cache))
-    else match cm_load_file req intern with
+    else match cm_load_full_file req intern with
       | Left error => Left QualityInputError (Pair CmHarvest (Pair LexerIntern CmParseCache)) error
       | Right loaded => let (MkPair harvest updated) := loaded in
           Right QualityInputError (Pair CmHarvest (Pair LexerIntern CmParseCache))
@@ -445,7 +461,7 @@ def cm_load_file_cached (req : Pair String String) (intern : LexerIntern)
 
 def cm_load_file_flat (req : Pair String String) (intern : InternState)
     : Either QualityInputError CmHarvest :=
-    match cm_load_file req (lexer_intern_from intern) with
+    match cm_load_full_file req (lexer_intern_from intern) with
     | Left error => Left QualityInputError CmHarvest error
     | Right loaded => let (MkPair harvest _) := loaded in Right QualityInputError CmHarvest harvest
     end;
@@ -593,6 +609,30 @@ private def cm_snapshot_origins (direct : List Nat) (captured tail : List CsOrig
         if retain then Cons CsOriginFact fact next else next
     end) captured;
 
+-- A protected delegate carries both its origin and an independent marker.
+-- Use a fixed trace to compare their order and payload with the full harvest.
+private def cm_projection_trace (facts : List CsOriginFact) : List Nat :=
+    map CsOriginFact Nat (fun (fact : CsOriginFact) => match fact with
+      | CsImplementationOf owner name key =>
+          if eq_nat owner 1 && eq_nat name 1 && notb (nullb Nat key) then 1 else 0
+      | CsOriginOf owner name origin =>
+          if let CsDelegateOrigin target positions := origin then
+            if eq_nat owner 1 && eq_nat name 2 && eq_nat target 3 && eq_nat_list positions [0] then 2 else 0
+          else 0
+      | CsProtectedDelegate owner name => if eq_nat owner 1 && eq_nat name 2 then 3 else 0
+      end) facts;
+
+def cm_snapshot_projection_contracts : Bool :=
+    let decl (name : Nat) (body : Expr) : ScDecl :=
+      ScDeclOf name 1 0 0 (EPi 4 (ESort 0) (ESort 0)) (Just Expr (ELam 4 (Nothing Expr) body)) (Nothing Nat) in
+    let symbols : List ScDecl := [decl 1 (EIf (EVar 4) (EVar 4) (EVar 4)), decl 2 (EApp (EVar 3) (EVar 4))] in
+    let special := source_name_index_insert [2] 1 SourceNameIndexEmpty in
+    let full := cs_capture_origins special symbols in
+    let expected := cm_projection_trace (cm_snapshot_origins [2] full []) in
+    eq_nat_list (cm_projection_trace (cm_snapshot_origins [1] full [])) [1, 2, 3]
+      && eq_nat_list expected [2, 3]
+      && eq_nat_list (cm_projection_trace (cs_indirect_origins special symbols)) expected;
+
 -- Paths are repository-relative compiler canonical paths. The caller anchors
 -- disk reads to an already resolved repository root. Source text is retained
 -- only for the selected file, to give the reporting process that SAME snapshot.
@@ -679,7 +719,8 @@ private def cm_load_pending_indexed (Output : Type) (snapshot : Bool)
                             let (MkPair harvest updated) := item in
                             MkPair CmHarvest (Pair LexerIntern CmParseCache)
                               harvest (MkPair LexerIntern CmParseCache updated cache))
-                          (cm_load_file request indexed) in
+                          (cm_load_file (MkPair (Pair String String) (Maybe (List Nat)) request
+                            (if snapshot then Just (List Nat) keep else Nothing (List Nat))) indexed) in
                       match imported with
                       | Left error => io_pure (Either QualityInputError Output)
                           (Left QualityInputError Output (QualityInvalidInput (prim_string_concat path

@@ -19,96 +19,9 @@ $receipt = "$bundle/build.json"
 $locks = [Collections.Generic.List[IO.FileStream]]::new()
 $hashes = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
 
-function Get-Digest([string] $File) {
-    (Get-FileHash -LiteralPath $File).Hash.ToLowerInvariant()
-}
-
+. ./.github/scripts/native-anvil-build.ps1
 . ./.github/scripts/native-anvil-observation.ps1
 . ./.github/scripts/native-anvil-io.ps1
-
-function Confirm-Source([string] $Path, [string] $Digest) {
-    if (!$hashes.ContainsKey($Path)) {
-        $current = $PWD.Path
-        foreach ($part in $Path.Split('/')) {
-            if (!$part -or $part -match '[\\:]|[. ]$') { throw "Invalid source path $Path" }
-            $current = [IO.Path]::Combine($current, $part)
-            if ([IO.File]::GetAttributes($current) -band [IO.FileAttributes]::ReparsePoint) {
-                throw "Linked source $Path"
-            }
-        }
-        Lock-ClientFile $locks $Path
-        $hashes.Add($Path,(Get-Digest $Path))
-    }
-    if ($hashes[$Path] -cne $Digest) { throw "Changed runtime source $Path" }
-}
-
-function Confirm-Build([string] $Out, $Row, $Case) {
-    $name = $Case.name
-    $source = "$Out/src/$name.ouro"
-    $image = "$Out/bin/$name.exe"
-    $graph = $Row.graph
-    $config = $graph.config
-    $units = $graph.units
-    $count = $Case.units
-    $deadline = if ($count -eq 20) { 20 } else { 900 }
-    foreach ($field in 'seed','exit_code','timeout_s','cpu_count','cpu_id','memory_mb','peak_rss_kib') {
-        if ($Row[$field] -isnot [long]) { throw "Invalid $field for $name" }
-    }
-    if ($Row.case -cne $name -or $Row.seed -ne $Case.seed -or
-        ($Row.elapsed_s -isnot [long] -and $Row.elapsed_s -isnot [double]) -or ![double]::IsFinite($Row.elapsed_s) -or
-        $Row.exit_code -ne 0 -or $Row.stdout -cne "$image`n" -or $Row.stderr -cne '' -or
-        $Row.timeout_s -ne $deadline -or $Row.elapsed_s -le 0 -or $Row.elapsed_s -gt $deadline -or
-        $Row.cpu_count -ne 1 -or $Row.cpu_id -lt 0 -or $Row.memory_mb -ne 2048 -or
-        $Row.peak_rss_kib -le 0 -or $Row.peak_rss_kib -gt 2097152 -or
-        $graph.entry -cne $source -or $config.target -cne 'x86_64-windows' -or
-        $config.entry -cne 'main' -or $config.fuel -ne 200000 -or $config.mir_limits -ne 16777216 -or
-        $units -isnot [array] -or $units.Count -ne $count -or $units[-1] -cne $source -or
-        $graph.sources.Count -ne $count -or $Row.argv -isnot [array] -or $Row.argv.Count -ne (3 + $count) -or
-        $Row.argv[0] -cne '_build/dev/P' -or $Row.argv[1] -cne $source -or $Row.argv[2] -cne $image) {
-        throw "Unexpected Anvil build for $name"
-    }
-    $unique = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    $prefix = if ($Out -ceq '_build/anvil_frontend') {
-        $base = '(?:std|runtime(?:/platform)?)/[a-z0-9_]+'
-        $other = switch -CaseSensitive ($name) {
-            'analyzer_ast'   { 'compiler/(?:base|ast)|tools/(?:analyze/[a-z_]+|quality/order)' }
-            'analyzer_lines' { 'compiler/[a-z_]+|tools/(?:analyze/[a-z_]+|quality/order|repo_gate/checker_boundary_paths)' }
-            'parser_contract' { 'compiler/(?:[a-z_]+|native/nat_index)' }
-            default { throw "Unknown frontend program $name" }
-        }
-        "^(?:$base|$other)\.ouro$"
-    } elseif ($name -ceq 'extract_large_literal') {
-        '^(?:(?:std|runtime|tools/analyze)/.+|compiler/(?:base|ast)|tools/quality/order)\.ouro$'
-    } elseif ($name -ceq 'application') {
-        '^(?:(?:std|runtime)/.+|tools/(?:app_surface_lib|quality/json_surface))\.ouro$'
-    } else { '^(std|runtime)/.+\.ouro$' }
-    for ($i = 0; $i -lt $count; $i++) {
-        $unit = $units[$i]
-        if ($unit -isnot [string] -or !$unique.Add($unit) -or $unit -cne $Row.argv[$i + 3] -or
-            ($i -lt $count - 1 -and $unit -cnotmatch $prefix)) {
-            throw "Unexpected input for $name at index $i"
-        }
-        Confirm-Source $unit $graph.sources[$unit]
-    }
-    $pe = $Row.image
-    Confirm-Source $image $pe.sha256
-    $libraries = if ($Out -ceq '_build/anvil_io' -and $name -ceq 'main') {
-        'advapi32.dll','bcrypt.dll','kernel32.dll','shell32.dll'
-    } elseif ($Out -ceq '_build/anvil_io' -and $name -ceq 'helper') {
-        'kernel32.dll','shell32.dll'
-    } else { ,@('kernel32.dll') }
-    if ($pe.machine -cne 'x86_64' -or $pe.imports -isnot [array] -or $pe.imports.Count -ne $libraries.Count -or
-        $pe.bytes -ne (Get-Item -LiteralPath $image).Length -or
-        $pe.sha256 -cne (Get-Digest $image)) {
-        throw "Wrong executable for $name"
-    }
-    for ($i = 0; $i -lt $libraries.Count; $i++) {
-        $lib = $pe.imports[$i]
-        if ($lib -isnot [string] -or !$lib.Equals($libraries[$i], [StringComparison]::Ordinal)) {
-            throw "Wrong runtime import for $name at $i"
-        }
-    }
-}
 
 function Confirm-Frontend($Dir, [string] $Layout, [bool] $Form, [bool] $Unit, [switch] $Depth) {
     $cwd = (Get-Item -LiteralPath $dir).FullName
@@ -225,6 +138,15 @@ function Read-Case($Section, $Item, [int] $Index) {
         $name = "surface-$seed"
         if ($Item.case -cne $name) { throw "Wrong Anvil case at index $Index" }
         $expected = $Item.runtime_output
+    } elseif ($Section -ceq 'parity_runtime') {
+        $name = @('expression','string-primitive','imports','imports-open-decl','imports-open-local',
+                  'imports-plain-alias','imports-selective','imports-record','imports-selective-transitive',
+                  'imports-private','do-case-binding','do-pure-let','list','list-spread','record','handler')[$Index]
+        if ($name -ceq 'imports-selective-transitive') { $units = 23 }
+        elseif ($name.StartsWith('imports',[StringComparison]::Ordinal)) { $units = 22 }
+        $seed = 1
+        $expected = $Item.expected_stdout
+        if ($Item.Count -ne 3 -or $Item.name -cne $name) { throw "Wrong parity input at index $Index" }
     } elseif ($Section -ceq 'depth') {
         $name = 'backend_depth'
         $seed = 1
@@ -318,7 +240,9 @@ function Read-Case($Section, $Item, [int] $Index) {
 
 function Invoke-Batch($Section, $Program, $Label, $Rows, $Digest, [int] $Count, [int] $Processes) {
     $out = "_build/anvil_$Section"
-    $flag = $Label.ToLowerInvariant()
+    $flag = $Label.ToLowerInvariant().Replace('_','-')
+    $command = $Section.Replace('_','-')
+    $parity = $Section -ceq 'parity_runtime'
     $log = if ($Section -ceq 'runtime') { '_build/' } else { "_build/$Section-" }
     if ($Rows -isnot [array] -or $Rows.Count -ne $Count -or (Test-Path -LiteralPath $out)) {
         throw "Incomplete or stale Anvil batch $Section"
@@ -326,7 +250,10 @@ function Invoke-Batch($Section, $Program, $Label, $Rows, $Digest, [int] $Count, 
     Confirm-Folder "$bundle/$Section" $Count
     ./.github/scripts/native-streams.ps1 -Program $Program -Log ($log + 'generate') -Words @("--$flag-inputs") `
         -ExitCode 0 -StderrText '' -StdoutText "ANVIL_$($Label)_INPUTS: PASS cases=$Count`n"
-    Confirm-Folder $out 2
+    if ($parity) {
+        Confirm-Folder $out 3
+        Confirm-Folder "$out/deps" 8
+    } else { Confirm-Folder $out 2 }
     Confirm-Folder "$out/src" $Count
     Confirm-Source "$out/inputs.json" $Digest
     $items = Get-Content -LiteralPath "$out/inputs.json" -Raw | ConvertFrom-Json -AsHashtable -NoEnumerate
@@ -349,10 +276,13 @@ function Invoke-Batch($Section, $Program, $Label, $Rows, $Digest, [int] $Count, 
         Confirm-Bytes "$($log)execute.log" $text
         Confirm-Bytes "$($log)execute.err" ''
     } else {
-        ./.github/scripts/native-streams.ps1 -Program $Program -Log ($log + 'execute') -Words @("--$Section") `
+        ./.github/scripts/native-streams.ps1 -Program $Program -Log ($log + 'execute') -Words @("--$command") `
             -ExitCode 0 -StderrText '' -StdoutText $text
     }
-    Confirm-Folder $out 4
+    if ($parity) {
+        Confirm-Folder $out 5
+        Confirm-Folder "$out/deps" 8
+    } else { Confirm-Folder $out 4 }
     Confirm-Folder "$out/results" $Count
     Confirm-Folder "$out/bin" $Count
     Confirm-Folder "$out/src" $Count
@@ -395,14 +325,15 @@ try {
     foreach ($file in Get-ChildItem -LiteralPath $saved -Force) {
         Lock-ClientFile $locks $file.FullName
     }
-    Confirm-Folder $bundle 10
+    Confirm-Folder $bundle 11
     Lock-ClientFile $locks $receipt
     if ((Get-Digest $receipt) -cne $env:RUNTIME_DIGEST -or (Test-Path -LiteralPath $front) -or
         (Test-Path -LiteralPath $depthFront) -or (Test-Path -LiteralPath $fixerFront) -or (Test-Path -LiteralPath $formsFront)) {
         throw 'Changed Anvil runtime receipt or stale output'
     }
     $build = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json -AsHashtable
-    if ($build.depth_inputs -cnotmatch '^[0-9a-f]{64}$' -or
+    if ($build.parity_runtime_inputs -cnotmatch '^[0-9a-f]{64}$' -or
+        $build.depth_inputs -cnotmatch '^[0-9a-f]{64}$' -or
         $build.frontend_inputs -cnotmatch '^[0-9a-f]{64}$' -or
         $build.library_inputs -cnotmatch '^[0-9a-f]{64}$' -or
         $build.form_inputs -cnotmatch '^[0-9a-f]{64}$' -or
@@ -421,6 +352,7 @@ try {
     Invoke-Batch forms $client FORMS $build.forms $build.form_inputs 41 205
     Invoke-Batch library $runner LIBRARY $build.library $build.library_inputs 9 9
     Invoke-Batch frontend $runner FRONTEND $build.frontend $build.frontend_inputs 3 3
+    Invoke-Batch parity_runtime $client PARITY_RUNTIME $build.parity_runtime $build.parity_runtime_inputs 16 16
     Invoke-Batch depth $client DEPTH $build.depth $build.depth_inputs 1 2
     Invoke-AnvilIO $build
     Invoke-AnvilIOCheck
@@ -430,7 +362,7 @@ try {
         if ((Get-Digest $path) -cne $hashes[$path]) { throw "Input changed during execution $path" }
     }
     if ((Get-Digest $receipt) -cne $env:RUNTIME_DIGEST) { throw 'Anvil runtime receipt changed during execution' }
-    Write-Host 'Verified 101 development builds, 100 Windows runtime observations and 192 frontend checks'
+    Write-Host 'Verified 117 development builds, 116 Windows runtime observations and 192 frontend checks'
 } finally {
     foreach ($handle in $locks) { $handle.Dispose() }
 }

@@ -1,0 +1,128 @@
+-- Direct checks, eval and the two same-input parallel calls are distinct
+-- observations. They cannot establish an independent hosted/stage result.
+import "native_anvil_parity_inputs.ouro", "native_anvil_positive_model.ouro",
+  "native_anvil_surface_run_model.ouro", "../tools/ci_gate/native_anvil_client.ouro", "../std/fs.ouro";
+
+record AnvilParityCall : Type where
+    label : String;
+    cwd : String;
+    words : List String;
+    code : Nat;
+    stdout : String;
+    stderr : String;
+end;
+
+def npar_backend : String := "EVAL_BACKEND: lexer=ouro parser=ouro elab=ouro normalize=kernel runtime=native\n";
+
+def npar_case_dir (base name : String) : String := fs_child (fs_child base "cases") name;
+def npar_entry (dir : String) : String := fs_child dir "main.ouro";
+def npar_search (root : String) : String := fs_child root "tests/string_search_cases.ouro";
+
+def npar_check_words (dir : String) (item : AnvilParityCase) : List String :=
+    let unit (path : String) : List String := ["--unit", fs_child dir path] in
+    let files := map (Pair String String) String (fst String String) (AnvilParityCase_files item) in
+    let single := if let ParityValue _ _ _ flag := AnvilParityCase_expected item then fromMaybe Bool False flag else False in
+    let units := if notb single && nullb String files then ([] : List String)
+      else concat_map String String unit (append String files ["main.ouro"]) in
+    flatten String [["check",npar_entry dir,"999999"],units,["--emit-checked-program",fs_child dir "main.checked"]];
+
+def npar_check_issue (item : AnvilParityCase) (result : NativeAnvilProcess) (core : Maybe String) : String :=
+    match AnvilParityCase_expected item with
+    | ParityDiagnostic marker => nasr_issue "check" [marker] result (if let Just _ := core then True else False)
+    | ParityValue _ _ _ _ =>
+        let issue := nap_issue (NapChecked "main.checked" (Nothing String)) result in
+        if notb (str_null issue) then issue else
+        match core with
+        | Nothing => "core-emitted"
+        | Just text => if let Just _ := nap_snapshot text then "" else "core-protocol"
+        end
+    end;
+
+private def npar_success (name dir : String) (args : List String) (output : String) : AnvilParityCall :=
+    MkAnvilParityCall name dir (Cons String "eval" args) 0 output npar_backend;
+
+def npar_modes (base : String) (parallel : Bool) (item : AnvilParityCase) : List AnvilParityCall :=
+    match AnvilParityCase_expected item with
+    | ParityDiagnostic _ => []
+    | ParityValue value typ successor _ =>
+        let name := AnvilParityCase_name item in
+        let dir := npar_case_dir base name in
+        let path := npar_entry dir in
+        let mode (key option term : String) (number : Nat) :=
+          let label := str_cat3 (if parallel then "parallel" else name) "-" key in
+          npar_success label (if parallel then base else dir)
+            [path,option,term,"--type",typ,"--fuel","999999"] (nap_nat_output number) in
+        [mode "print" "--print" "result" value,
+         mode "expr" "--eval" (str_concat successor " result") (S value)]
+    end;
+
+def npar_constructors (base : String) : List AnvilParityCall :=
+    let path := fs_child base "switch.ouro" in
+    [npar_success "ctor-print" base [path,"--type","Switch","--print","off"] "{t:0,a:[]}\n",
+     npar_success "ctor-expr" base [path,"--type","Switch","--eval","On off"] "{t:1,a:[{t:0,a:[]}]}\n"];
+
+def npar_extras (root base : String) : List AnvilParityCall :=
+    let path := npar_entry (npar_case_dir base "expression") in
+    let missing := fs_child base "missing.ouro" in
+    let mode := "EVAL_FAIL: require exactly one of --eval / --print\n" in
+    let reject (name : String) (args : List String) (issue : String) :=
+      MkAnvilParityCall name base (Cons String "eval" args) 2 "" issue in
+    [npar_success "homonym" base [fs_child base "switch.ouro","--eval","Off"] "{t:0,a:[]}\n",
+     reject "missing-mode" [path] mode,
+     reject "both-modes" [path,"--print","result","--eval","result"] mode,
+     reject "missing-file" [missing,"--print","result"] (str_cat3 "EVAL_FAIL: missing " missing "\n"),
+     MkAnvilParityCall "missing-symbol" base ["eval",path,"--eval","missing_symbol","--fuel","999999"]
+       1 "" "CErr code=2",
+     npar_success "byte-search" base [npar_search root,"--eval","if string_search_runtime_cases then 1 else 0",
+       "--type","Nat","--fuel","999999"] (nap_nat_output 1)];
+
+-- Test the original streams, not a decoded report or normalized diagnostic.
+def npar_issue (item : AnvilParityCall) (observed : NativeAnvilObservation) : String :=
+    let (MkAnvilParityCall label _ _ code output errors) := item in
+    let stderr := NativeAnvilObservation_errors observed in
+    let valid := if str_eq label "missing-symbol" then
+        str_starts stderr "EVAL_FAIL " && nasr_marker stderr errors && str_ends stderr npar_backend
+      else prim_string_eq stderr errors in
+    match native_anvil_process observed with
+    | NativeAnvilStopped category _ _ => str_concat "capture " category
+    | NativeAnvilExit rc _ _ =>
+        if notb (eq_nat rc code) then "exit-code"
+        else if notb (prim_string_eq output (NativeAnvilObservation_output observed)) then "stdout"
+        else if notb valid then "stderr" else ""
+    end;
+
+private def npar_output_laws : Bool :=
+    let base := "C:/with space" in
+    let success := npar_success "normal" base [] "S Z : Nat\n" in
+    let missing := nth AnvilParityCall success 4 (npar_extras base base) in
+    let mock (code : Nat) (out err : String) :=
+      MkNativeAnvilObservation "ok" "" (Just Nat code) (Just Nat 100) out err in
+    let accepted (item : AnvilParityCall) (actual : NativeAnvilObservation) := str_null (npar_issue item actual) in
+    let fail (code : String) := mock 1 "" (str_cat4 "EVAL_FAIL file\nCErr code=" code "\n" npar_backend) in
+    let timeout := MkNativeAnvilObservation "timeout" "" (Nothing Nat) (Nothing Nat) "S Z : Nat\n" npar_backend in
+    accepted success (mock 0 "S Z : Nat\n" npar_backend) &&
+      notb (accepted success (mock 0 "S Z : Nat\r\n" npar_backend)) &&
+      notb (accepted success (mock 1 "S Z : Nat\n" npar_backend)) &&
+      notb (accepted success (mock 0 "S Z : Nat\n" "")) && notb (accepted success timeout) &&
+      accepted missing (fail "2") && notb (accepted missing (fail "20")) &&
+      notb (accepted missing (mock 1 "CErr code=2" npar_backend));
+
+def npar_laws : Bool :=
+    let base := "C:/checkout" in
+    let items := npar_plan 1 in
+    let modes := concat_map AnvilParityCase AnvilParityCall (npar_modes base False) items in
+    let fallback := MkAnvilParityCase "" "" [] (ParityDiagnostic "") in
+    let first := head AnvilParityCase fallback items in
+    let bad := last AnvilParityCase fallback items in
+    let good := NativeAnvilExit 0 "CHECK_OK\n" "" in
+    let rejected := NativeAnvilExit 1 "" "OURO-IMP-003\n" in
+    let core := Just String "ouro.checked-program.v1\n1 2 3 \n" in
+    npar_output_laws && npar_valid items && notb (npar_valid (npar_plan 2)) &&
+      notb (npar_valid (tail AnvilParityCase items)) && notb (npar_valid (reverse_lin AnvilParityCase items)) &&
+      eq_nat (length AnvilParityCall modes) 32 &&
+      eq_nat (length AnvilParityCall (npar_modes base True first)) 2 &&
+      str_null (npar_check_issue first good core) && notb (str_null (npar_check_issue first good (Nothing String))) &&
+      notb (str_null (npar_check_issue first good (Just String "ouro.checked-program.v1\n00 \n"))) &&
+      str_null (npar_check_issue bad rejected (Nothing String)) &&
+      notb (str_null (npar_check_issue bad rejected core)) &&
+      notb (str_null (npar_check_issue bad good (Nothing String)));

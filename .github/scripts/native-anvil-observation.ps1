@@ -22,7 +22,7 @@ function Confirm-Observation($Dir, $Cwd, $Name, [string[]] $Words, [int] $Code, 
 }
 
 function Confirm-ObservationWithin($Dir, $Cwd, $Name, [string[]] $Words, [int] $Code,
-    [int] $Entries, [ValidateSet(20000,120000,180000,900000)][int] $TimeoutMs) {
+    [int] $Entries, [ValidateSet(20000,60000,120000,180000,900000)][int] $TimeoutMs) {
     Confirm-Folder $Dir $Entries
     $info = Get-Content -LiteralPath "$Dir/observation.json" -Raw | ConvertFrom-Json -AsHashtable
     foreach ($field in 'exit_code','elapsed_ms','timeout_ms','memory_mib','cpu_count','stdout_limit','stderr_limit','peak_bytes') {

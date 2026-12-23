@@ -1,0 +1,109 @@
+-- Project only verified editor and clean-lint cases. The original process
+-- checks intermediate files. Replay checks its exact streams and the
+-- files still present after the formatter publishes its preview.
+import "native_anvil_text_model.ouro", "native_anvil_clean.ouro",
+  "native_anvil_seed_cases.ouro", "native_anvil_seed_coverage.ouro",
+  "native_anvil_surface_inputs.ouro", "native_check_manifest_support.ouro",
+  "../tools/ci_gate/native_anvil_client.ouro", "../tools/quality/json_report.ouro",
+  "../std/collections.ouro", "../std/io.ouro", "../std/jsonx.ouro";
+
+private def naec_tag : String := "NATIVE_ANVIL_EDITOR_COVERAGE";
+
+private def naec_text_dir : String := "_build/anvil_text";
+private def naec_lint_dir : String := "_build/anvil_lint_clean";
+
+private def naec_verify (dir : String) (pair : Pair String String) : IO Unit :=
+    let (MkPair path text) := pair in nasc_expect (fs_child dir path) text;
+
+private def naec_fix (dir name source expected : String) : IO Unit :=
+    let at := fs_child dir in
+    let out := at "results" in
+    let deps := natx_dependencies name in
+    let safety := map String String (fun (part : String) => str_cat3 "precision-" part ".ouro")
+      ["good","anchor","dep","leaf","missing","grouped-missing","malformed"] in
+    do nasc_dir dir (append String ["input.ouro","input.in","input.golden","results"]
+         (map (Pair String String) String (fst String String) deps));
+       io_foreach (Pair String String) (naec_verify dir) deps;
+       nasc_expect (at "input.ouro") source;
+       nasc_expect (at "input.in") source;
+       nasc_expect (at "input.golden") expected;
+       nasc_dir out (append String ["input.out","input.again","input.report"] safety);
+       io_foreach String (fun (file : String) => nasc_file (fs_child out file)) (Cons String "input.report" safety);
+       nasc_expect (fs_child out "input.out") expected;
+       nasc_expect (fs_child out "input.again") expected
+
+private def naec_issue (item : NativeFixCase) (step : AnvilTextStep) (seen : NativeAnvilObservation) : String :=
+    match native_anvil_process seen with
+    | NativeAnvilStopped category _ _ => str_concat "capture " category
+    | NativeAnvilExit code text _ =>
+        if natx_accepts item step code text then "" else let (NativeFixPair name _ _) := item in natx_prop name step
+    end;
+
+private def naec_text (root : String) (item : NativeFixCase) : IO Unit :=
+    let (NativeFixPair name source expected) := item in
+    let dir := fs_child naec_text_dir name in
+    let cwd := fs_child root dir in
+    let step (part : AnvilTextStep) :=
+      let prop := natx_prop name part in
+      let record_dir := fs_child (fs_child naec_text_dir "observations") prop in
+      let words := Cons String (nasc_tool root (natx_tool part)) (natx_words cwd part) in
+      nasc_process record_dir cwd prop words [] (naec_issue item part)
+    in
+    do io_foreach AnvilTextStep step (natx_steps name);
+       if str_starts name "fmt-" then
+         do nasc_dir dir ["input.ouro"];
+            nasc_expect (fs_child dir "input.ouro") expected
+       else naec_fix dir name source expected
+
+private def naec_lint (root : String) (item : AnvilClean) : IO Unit :=
+    let (MkAnvilClean name source deps) := item in
+    let dir := fs_child naec_lint_dir name in
+    let cwd := fs_child root dir in
+    let files := Cons (Pair String String) (nman_dep "main.ouro" source) deps in
+    let words : List String := [nasc_tool root "ouro-lint.exe",fs_child cwd "main.ouro"] in
+    let judge (seen : NativeAnvilObservation) := nacl_issue (native_anvil_process seen) in
+    do nasc_process dir cwd (str_concat "lint-" name) words
+         (map (Pair String String) String (fst String String) files) judge;
+       io_foreach (Pair String String) (naec_verify dir) files
+
+private def naec_steps (name : String) : List String :=
+    map AnvilTextStep String (natx_prop name) (natx_steps name);
+
+private def naec_report (texts clean : List String) : Json :=
+    let features := append String (map String String (str_concat "text-") texts)
+      (map String String (str_concat "lint-clean:") clean) in
+    let rows := concat_map String String naec_steps texts in
+    let preserved := filter_map String String (fun (name : String) =>
+      if str_starts name "fmt-" then Nothing String else Just String (str_cat3 "text-" name "-preserved")) texts in
+    let properties := flatten String [rows,preserved,map String String (str_concat "lint-clean-") clean] in
+    let coverage := JObj [qr_jobj "seed_cases" [],MkPair String Json "features" (nscov_histogram features),
+      qr_jobj "negative_kinds" [],MkPair String Json "properties" (nscov_histogram properties)] in
+    JObj [qr_jstr "kind" "ouro.anvil-pr-editor-coverage.v1",qr_jstr "profile" "pr",qr_jnum "seed" 1,
+      qr_jarr "text_tools" (qr_str_items texts),qr_jarr "lint_contracts" (qr_str_items clean),
+      qr_jnum "processes" (add (length String rows) (length String clean)),qr_jnum "cases" (length String features),
+      qr_jnum "positive_checks" 0,qr_jnum "negative_checks" 0,qr_jnum "property_checks" (length String properties),
+      MkPair String Json "coverage" coverage];
+
+private def naec_publish (root : String) (registry : Json) (_ordered : List AnvilNegative) : IO Unit :=
+    let text_name (item : NativeFixCase) := let (NativeFixPair name _ _) := item in name in
+    let lint_name (item : AnvilClean) := let (MkAnvilClean name _ _) := item in name in
+    let texts := map NativeFixCase String text_name natx_cases in
+    let clean := map AnvilClean String lint_name nacl_plan in
+    do nman_require naec_tag (natx_laws && nacl_registry registry && eq_nat (length String clean) 7) "editor plans";
+       nasc_inputs naec_text_dir natx_manifest (Cons String "observations" texts);
+       nasc_dir (fs_child naec_text_dir "observations") (concat_map String String naec_steps texts);
+       nasc_inputs naec_lint_dir (nacl_inputs 1 nacl_plan) clean;
+       io_foreach NativeFixCase (naec_text root) natx_cases;
+       io_foreach AnvilClean (naec_lint root) nacl_plan;
+       println (json_print (naec_report texts clean))
+
+def naec_run (root : String) : IO Unit := nasc_verified root (naec_publish root);
+
+def naec_laws : Bool :=
+    let report := naec_report ["fix-a","fmt-b"] ["c"] in
+    let props := qr_obj (qr_obj report "coverage") "properties" in
+    let value (obj : Json) (key : String) := fromMaybe Nat 0 (jsonx_get_nat obj key) in
+    eq_nat (value report "cases") 3 && eq_nat (value report "processes") 6 &&
+      eq_nat (value report "property_checks") 7 && eq_nat (value props "text-fix-a-preserved") 1 &&
+      eq_nat (value props "text-fmt-b-clean") 1 && eq_nat (value props "text-fmt-b-preserved") 0 &&
+      eq_nat (value props "lint-clean-c") 1 && eq_nat (value props "lint-clean:c") 0;

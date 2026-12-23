@@ -1,0 +1,155 @@
+-- Read logical lines in reverse. One frame contains the already parsed
+-- siblings at its indentation. An else or elif remains pending until
+-- the preceding header at exactly the same indentation consumes it.
+import "python_definition.ouro", "python_ast.ouro", "python_targets.ouro", "python_statement.ouro",
+  "python_tokens.ouro", "python_scan.ouro", "lex.ouro",
+  "../../std/collections.ouro", "../../std/stringx.ouro";
+
+record STPythonSuite : Type where
+    indent : Nat;
+    clause : String;
+    pending : List STPythonValue;
+    body : List STPythonValue;
+end;
+
+private def stsuite_line (items : List STTok) : Maybe (List STPythonValue) :=
+    let fail := Nothing (List STPythonValue) in
+    (fix scan (fuel : Nat) (tokens : List STTok) (rev : List STPythonValue) : Maybe (List STPythonValue) :=
+       match fuel with
+       | Z => fail
+       | S rest =>
+         let (MkPair piece more) := st_python_top_split [";"] tokens in
+         if let Right node := st_python_simple_statement piece then
+           let values := Cons STPythonValue node rev in
+           let pending := tail STTok more in
+           if nullb STTok pending then Just (List STPythonValue) (reverse_lin STPythonValue values)
+           else scan rest pending values
+         else fail
+       end) (length STTok items) items [];
+
+private def stsuite_stop (nodes : List STPythonValue) : Nat :=
+    if let STPyLocated _ stop _ _ := last STPythonValue STPyMissing nodes then stop else 0;
+
+private def stsuite_header (key : String) (start : Nat) (asynchronous : Bool) (arguments : List STTok)
+    (body other : List STPythonValue) : Maybe STPythonValue :=
+    let stop := stsuite_stop (if nullb STPythonValue other then body else other) in
+    let field := MkPair String STPythonValue in
+    let tree := STPyLocated start stop in
+    let fail := Nothing STPythonValue in
+    if elem String str_eq key ["def","class"] then
+      if nullb STPythonValue other then st_python_definition start stop (str_eq key "class") asynchronous arguments body
+      else fail
+    else if str_eq key "for" then
+      let (MkPair left remaining) := st_python_top_split ["in"] arguments in
+      if let Just node := st_python_values left then
+        if let Just target := st_python_store_target node then
+          if let Just iterable := st_python_values (tail STTok remaining) then
+            Just STPythonValue (tree (if asynchronous then "AsyncFor" else "For")
+              [field "target" target,field "iter" iterable,field "body" (STPyList body),
+               field "orelse" (STPyList other),field "type_comment" STPyNone])
+          else fail
+        else fail
+      else fail
+    else if let Just test := st_python_operand arguments then
+      Just STPythonValue (tree (if str_eq key "while" then "While" else "If")
+        [field "test" test,field "body" (STPyList body),field "orelse" (STPyList other)])
+    else fail;
+
+private def stsuite_attach (current : STPythonSuite) (key : String) (start : Nat) (asynchronous : Bool)
+    (arguments : List STTok) (body : List STPythonValue) : Maybe STPythonSuite :=
+    let (MkSTPythonSuite indent clause other siblings) := current in
+    let fail := Nothing STPythonSuite in
+    let group := MkSTPythonSuite indent in
+    if str_eq key "else" then
+      if str_null clause && nullb STTok arguments then Just STPythonSuite (group key body siblings)
+      else fail
+    else if str_eq clause "elif" && notb (elem String str_eq key ["if","elif"]) then fail
+    else if let Just node := stsuite_header key start asynchronous arguments body other then
+      if str_eq key "elif" then Just STPythonSuite (group key [node] siblings)
+      else Just STPythonSuite (group "" [] (Cons STPythonValue node siblings))
+    else fail;
+
+private def stsuite_row (current : STPythonSuite) (tokens : List STTok)
+    (children : List STPythonValue) : Maybe STPythonSuite :=
+    let fail := Nothing STPythonSuite in
+    if let Cons first rest := tokens then
+      let word := st_tok_value first in
+      let asynchronous := str_eq word "async" in
+      let key := if asynchronous then st_tok_value (head STTok first rest) else word in
+      if asynchronous && notb (elem String str_eq key ["for","def"]) then fail else
+      if str_eq key "@" then
+        if notb (nullb STPythonValue children && str_null (STPythonSuite_clause current)) then fail else
+        if let Just nodes := st_python_decorate rest (STPythonSuite_body current) then
+          Just STPythonSuite (MkSTPythonSuite (STPythonSuite_indent current) "" [] nodes)
+        else fail
+      else
+      if elem String str_eq key ["if","elif","else","while","for","def","class"] then
+        let header := if asynchronous then tail STTok rest else rest in
+        let (MkPair arguments more) := st_python_top_split [":"] header in
+        if let Cons _ inline := more then
+          let attach := stsuite_attach current key (st_tok_line first) asynchronous arguments in
+          if nullb STTok inline then
+            if nullb STPythonValue children then fail else attach children
+          else if notb (nullb STPythonValue children) then fail else
+            if let Just body := stsuite_line inline then attach body else fail
+        else fail
+      else if nullb STPythonValue children && str_null (STPythonSuite_clause current) then
+        if let Just statements := stsuite_line tokens then
+          Just STPythonSuite (MkSTPythonSuite (STPythonSuite_indent current) "" []
+            (append STPythonValue statements (STPythonSuite_body current)))
+        else fail
+      else fail
+    else fail;
+
+private def stsuite_step (indent : Nat) (tokens : List STTok) (stack : List STPythonSuite)
+    : Maybe (List STPythonSuite) :=
+    let fail := Nothing (List STPythonSuite) in
+    let insert (children : List STPythonValue) (groups : List STPythonSuite) :=
+      let empty := MkSTPythonSuite indent "" [] [] in
+      let top := head STPythonSuite empty groups in
+      let level := STPythonSuite_indent top in
+      let same := eq_nat indent level in
+      if indent < level then fail else
+      if let Just row := stsuite_row (if same then top else empty) tokens children then
+        Just (List STPythonSuite) (Cons STPythonSuite row (if same then tail STPythonSuite groups else groups))
+      else fail in
+    match stack with
+    | Nil => insert [] []
+    | Cons frame rest =>
+      if indent < STPythonSuite_indent frame then
+        if str_null (STPythonSuite_clause frame) then insert (STPythonSuite_body frame) rest else fail
+      else insert [] stack
+    end;
+
+private def stsuite_root (stack : List STPythonSuite) : Maybe STPythonValue :=
+    let fail := Nothing STPythonValue in
+    let empty := MkSTPythonSuite 0 "" [] [] in
+    let (MkSTPythonSuite level clause _ nodes) := head STPythonSuite empty stack in
+    if notb (eq_nat level 0 && str_null clause && nullb STPythonSuite (tail STPythonSuite stack)) then fail else
+    let field := MkPair String STPythonValue in
+    let tree := STPyNode "Module" [field "body" (STPyList nodes),field "type_ignores" (STPyList [])] in
+    if let Just _ := stpa_walk [tree] then Just STPythonValue tree else fail;
+
+def st_python_parse_module (source : String) : Either STPythonScanError STPythonValue :=
+    let bad := Left STPythonScanError STPythonValue in
+    match st_python_token_inventory source with
+    | Left cause => bad cause
+    | Right result =>
+      let rows := STPythonInventory_statements (STPythonTokenInventory_inventory result) in
+      let invalid := bad (MkSTPythonScanError 0 "invalid Python module structure or excessive depth") in
+      (fix parse (lines : List STPythonStatement) (items : List (List STTok)) (stack : List STPythonSuite)
+          : Either STPythonScanError STPythonValue :=
+         match lines, items with
+         | Nil, Nil => if let Just tree := stsuite_root stack then Right STPythonScanError STPythonValue tree else invalid
+         | Cons row rest, Cons raw more =>
+           match st_python_lexemes raw with
+           | Left cause => bad cause
+           | Right tokens =>
+             if let Just next := stsuite_step (STPythonStatement_indent row) tokens stack then
+               parse rest more next
+             else bad (MkSTPythonScanError (STPythonStatement_start row) "invalid or unsupported Python suite")
+           end
+         | Cons _ _, Nil => invalid
+         | Nil, Cons _ _ => invalid
+         end) (reverse_lin STPythonStatement rows) (reverse_lin (List STTok) (STPythonTokenInventory_rows result)) []
+    end;

@@ -1,0 +1,87 @@
+-- Emit executable harnesses for the successful compiler_parity cases.
+-- The direct checker keeps the original modules, including their prelude.
+import "native_anvil_parity_inputs.ouro", "native_anvil_form_image.ouro",
+  "native_anvil_surface_model.ouro", "native_anvil_runtime_cases.ouro",
+  "../tools/selftest_fs.ouro", "../std/fs.ouro";
+
+private def nprt_leaf (text : String) : Maybe String :=
+    let shared := str_join "\n" [
+      "import \"../../../../std/types.ouro\" as Shared;",
+      "import \"../../../../std/prelude.ouro\" as Arithmetic;",
+      "def Nat : Type := Shared.Nat;", "def Z : Nat := Shared.Z;",
+      "def S : Nat -> Nat := Shared.S;", "def add : Nat -> Nat -> Nat := Arithmetic.add;", ""] in
+    if let Just rest := str_strip_prefix text nman_prelude then Just String (str_concat shared rest)
+    else Nothing String;
+
+private def nprt_image (item : AnvilParityCase) : Maybe AnvilRuntimeCase :=
+    let (MkAnvilParityCase name source files expected) := item in
+    if let ParityValue value _ _ _ := expected then
+      let body := if let Cons _ _ := files then
+        Just String (str_cat3 "import \"../deps/" name "/main.ouro\" as Parity exposing (result);\n")
+        else if let Just text := str_strip_prefix source nman_prelude then nafr_body name text
+        else Nothing String in
+      if let Just program := body then
+        Just AnvilRuntimeCase (MkAnvilRuntimeCase name (nart_render program) (nap_nat_output value))
+      else Nothing AnvilRuntimeCase
+    else Nothing AnvilRuntimeCase;
+
+private def nprt_inputs (seed : Nat) (images : List AnvilRuntimeCase) : String :=
+    let row (item : AnvilRuntimeCase) := JObj [qr_jstr "name" (AnvilRuntimeCase_name item),
+      qr_jnum "seed" seed,qr_jstr "expected_stdout" (AnvilRuntimeCase_expected item)] in
+    str_concat (json_print (JArr (map AnvilRuntimeCase Json row images))) "\n";
+
+private def nprt_dependency (tag dir : String) (create : Bool) (file : Pair String String) : IO Unit :=
+    let (MkPair path text) := file in
+    if str_eq path "leaf.ouro" then
+      if let Just body := nprt_leaf text then nman_materialize tag dir create (nman_dep path body)
+      else nman_fail tag (str_concat "invalid parity prelude " dir)
+    else nman_materialize tag dir create file;
+
+private def nprt_module (tag base : String) (create : Bool) (item : AnvilParityCase) : IO Unit :=
+    let dir := fs_child base (AnvilParityCase_name item) in
+    let files := AnvilParityCase_files item in
+    let names := Cons String "main.ouro" (map (Pair String String) String (fst String String) files) in
+    do if create then nman_mkdir tag dir else nart_members tag dir False names;
+       nman_materialize tag dir create (nman_dep "main.ouro" (AnvilParityCase_source item));
+       io_foreach (Pair String String) (nprt_dependency tag dir create) files;
+       nart_members tag dir False names
+
+private def nprt_modules (tag base : String) (create : Bool) (items : List AnvilParityCase) : IO Unit :=
+    let used (item : AnvilParityCase) := if let Cons _ _ := AnvilParityCase_files item then True else False in
+    let modules := filter AnvilParityCase used (take AnvilParityCase 16 items) in
+    let names := map AnvilParityCase String AnvilParityCase_name modules in
+    do nman_require tag (list_eq String str_eq names (take String 8 (drop String 2 npar_names))) "parity imports";
+       if create then nman_mkdir tag base else nart_members tag base True names;
+       io_foreach AnvilParityCase (nprt_module tag base create) modules;
+       nart_members tag base True names
+
+def nprt_laws : Bool :=
+    let images := filter_map AnvilParityCase AnvilRuntimeCase nprt_image (npar_plan 1) in
+    let reject := MkAnvilParityCase "bad" "unexpected" [] (ParityValue 1 "Nat" "S" (Nothing Bool)) in
+    list_eq String str_eq (map AnvilRuntimeCase String AnvilRuntimeCase_name images) npar_names &&
+      (if let Nothing := nprt_image reject then True else False) &&
+      (if let Nothing := nprt_leaf "def Nat : Type := Nat;" then True else False) &&
+      (if let Just text := nprt_leaf (str_concat nman_prelude "def x : Nat := Z;") then
+        str_ends text "Arithmetic.add;\ndef x : Nat := Z;" else False);
+
+def nprt_batch (tag root : String) (generate : Bool) : IO Unit :=
+    let work := fs_child root "_build/anvil_parity_runtime" in
+    let deps := fs_child work "deps" in
+    let seed := nth Nat 0 0 nas_seeds in
+    let items := npar_plan seed in
+    let images := filter_map AnvilParityCase AnvilRuntimeCase nprt_image items in
+    let plan := "quality/smith/strategies.json" in
+    let config := "quality/smith/seeds.json" in
+    do let! raw := selftest_fs_read (nman_prefix tag) plan;
+       let! profile := selftest_fs_read (nman_prefix tag) config;
+       nman_require tag (npar_valid items && nas_pr_seed_plan (jsonx_parse_or_null profile) seed &&
+         npar_registry (jsonx_parse_or_null raw) &&
+         list_eq String str_eq (map AnvilRuntimeCase String AnvilRuntimeCase_name images) npar_names)
+         "Anvil parity runtime plan";
+       if generate then io_unit else nprt_modules tag deps False items;
+       nart_cases tag work (nprt_inputs seed images) generate images;
+       nprt_modules tag deps generate items;
+       nman_expect tag plan raw;
+       nman_expect tag config profile;
+       if generate then println "ANVIL_PARITY_RUNTIME_INPUTS: PASS cases=16"
+       else println "ANVIL_PARITY_RUNTIME_RUN: PASS cases=16 processes=16"

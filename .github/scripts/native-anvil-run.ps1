@@ -14,6 +14,7 @@ $id = if ($Regressions) { 'regressions_check' } else { $Tool }
 $out = "_build/anvil_$id"
 $log = "_build/results/anvil-$id"
 . ./.github/scripts/native-client-inputs.ps1
+. ./.github/scripts/native-anvil-observation.ps1
 $locks = [Collections.Generic.List[IO.FileStream]]::new()
 try {
     Confirm-ClientInputs $locks $images 'quality/smith/strategies.json'
@@ -43,6 +44,7 @@ try {
         Get-Content "$log.err" -Tail 10
         throw "Anvil $Tool execution failed"
     }
+    Lock-ClientFile $locks "$out/inputs.json"
     if ($Regressions) {
         $cases = @(Get-Content "$out/inputs.json" -Raw | ConvertFrom-Json)
         # The nine seed-1 checker rows in sorted recipe order, including the
@@ -65,6 +67,8 @@ try {
     if ($cases.Count -ne $count -or $lines.Count -ne ($count + 1) -or
         $lines[-1] -cne $summary -or
         @(Get-ChildItem $out -Directory -Force).Count -ne $count) { throw "Incomplete Anvil $Tool run" }
+    Confirm-Folder $out ($count + 1)
+    $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $exe = (Get-Item $worker).FullName.Replace('\','/')
     for ($i = 0; $i -lt $count; $i++) {
         $case = $cases[$i]
@@ -89,10 +93,55 @@ try {
             }
         }
         $name = "surface-$($case.seed)-$($case.mutation)"
+        if (!$names.Add($name) -or $name -cnotmatch '\Asurface-[12]-[a-z0-9-]+\z' -or
+            $case.index -ne ($case.seed - 1) -or $case.tool -cne $Tool -or
+            $case.dependencies -isnot [array] -or $case.diagnostics -isnot [array]) {
+            throw "Unexpected Anvil input for $name"
+        }
         $dir = "$out/$name"
-        $row = Get-Content "$dir/observation.json" -Raw | ConvertFrom-Json
+        $root = (Get-Item -LiteralPath $dir).FullName.Replace('\','/')
+        $entries = 4 + $case.dependencies.Count
+        Confirm-Folder $dir $entries
+        foreach ($file in 'observation.json','stdout.bin','stderr.bin','bad.ouro') {
+            Lock-ClientFile $locks "$dir/$file"
+        }
+        Confirm-Bytes "$dir/bad.ouro" $case.source
+        $expected = if ($Tool -ceq 'check') {
+            @($exe, 'check', "$root/bad.ouro", [string]$case.fuel)
+        } else { @($exe, "$root/bad.ouro") }
+        foreach ($dep in $case.dependencies) {
+            if ($dep -isnot [array] -or $dep.Count -ne 2 -or $dep[0] -cnotmatch '\A[a-z0-9_-]+\.ouro\z') {
+                throw "Invalid dependency for $name"
+            }
+            $path = "$root/$($dep[0])"
+            Lock-ClientFile $locks $path
+            Confirm-Bytes $path $dep[1]
+            if ($Tool -ceq 'check') { $expected += @('--unit', $path) }
+        }
+        if ($Tool -ceq 'check') {
+            if ($case.dependencies.Count) { $expected += @('--unit', "$root/bad.ouro") }
+            $expected += @('--emit-checked-program', "$root/bad.checked")
+        }
+        $row = Confirm-Observation $dir $root $name $expected 1 $entries
+        $stderr = $row.stderr.Replace("`r`n", "`n")
+        $stdout = $row.stdout.Replace("`r`n", "`n")
+        $output = $stderr + $stdout
+        if ($Tool -ceq 'lint') {
+            if ($case.mutation -ceq 'lint-import-malformed') {
+                $detail = "LINT_FAIL: $root/bad.ouro:18:26: malformed import declaration`n"
+                if (!$stderr.Equals($detail)) { throw "Wrong lint failure for $name" }
+                $output = $stdout
+            } elseif ($stderr -cmatch 'LINT_FAIL:|CLIPPY_GRADE_FIREWALL: FAIL |RULE_INVENTORY_ISSUE |companion unavailable:') {
+                throw "Failed lint companion for $name"
+            }
+        }
+        $found = $false
+        foreach ($marker in $case.diagnostics) {
+            if ($marker -is [string] -and $marker.Length -and
+                $output -cmatch ([Regex]::Escape($marker) + '(?![0-9A-Za-z_-])')) { $found = $true }
+        }
+        if (!$found) { throw "Missing Anvil diagnostic for $name" }
         if ($Regressions) {
-            $root = (Get-Item $dir).FullName.Replace('\','/')
             $diagnostic = [Regex]::Escape($case.diagnostics[0]) + '(?![A-Za-z0-9_-])'
             if ($row.argv.Count -ne 6 -or $row.argv[1] -cne 'check' -or
                 $row.argv[2].Replace('\','/') -cne "$root/bad.ouro" -or $row.argv[3] -cne '999999' -or
@@ -102,21 +151,11 @@ try {
                 throw "Wrong Anvil invocation or diagnostic for $name"
             }
         }
-        if ($lines[$i] -cne "ANVIL_NEGATIVE_OK $name" -or $row.case -cne $name -or
-            $row.cwd.Replace('\','/') -ine (Get-Item $dir).FullName.Replace('\','/') -or
-            $row.argv[0].Replace('\','/') -ine $exe -or $row.pass -isnot [bool] -or !$row.pass -or
-            $row.failure -cne '' -or $row.exit_code -ne 1 -or $row.status -cne 'ok' -or
-            $row.capture_status -cne 'ok' -or $row.capture_message -cne '' -or
-            $row.timeout_ms -ne 20000 -or $row.memory_mib -ne 2048 -or $row.cpu_count -ne 1 -or
-            $row.stdout_limit -ne 16777216 -or $row.stderr_limit -ne 16777216 -or
-            $null -eq $row.elapsed_ms -or $row.elapsed_ms -lt 0 -or
-            $row.peak_status -cne 'measured' -or $row.peak_bytes -le 0 -or $row.peak_bytes -gt 2GB -or
-            (Test-Path "$dir/bad.checked") -or [IO.File]::ReadAllText("$dir/bad.ouro") -cne $case.source -or
-            [IO.File]::ReadAllText("$dir/stdout.bin") -cne $row.stdout -or
-            [IO.File]::ReadAllText("$dir/stderr.bin") -cne $row.stderr) {
+        if ($lines[$i] -cne "ANVIL_NEGATIVE_OK $name" -or (Test-Path -LiteralPath "$dir/bad.checked")) {
             throw "Inconsistent Anvil observation for $name"
         }
     }
+    Confirm-ClientInputs $locks $images 'quality/smith/strategies.json'
 } finally {
     foreach ($handle in $locks) { $handle.Dispose() }
 }

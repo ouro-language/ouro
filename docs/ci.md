@@ -822,8 +822,50 @@ own directory, one CPU, 20 seconds, 2048 MiB and 16 MiB per output stream.
 A rejection requires exit code 1, an expected diagnostic and no checked
 output. A missing lint companion fails the run. The two Windows jobs keep
 the inputs, raw streams and per-case observations in `_build/anvil_check/`
-and `_build/anvil_lint/`. The hosted gate still checks provenance and
+and `_build/anvil_lint/`. The [observer](../.github/scripts/native-anvil-run.ps1)
+checks each source and dependency byte for byte, the working directory,
+fuel, ordered arguments, raw output and diagnostic against the case.
+It also checks the nine saved compiler rejections. The hosted gate
+still checks provenance and
 strategy freshness and determines the overall verdict.
+
+In the development workflow the [seed report](../tests/native_anvil_seed_cases.ouro)
+joins the check, lint and surface archives from the same run. Its
+[observer](../.github/scripts/native-anvil-seed-cases.ps1) checks the
+checkout, assembly receipt, 40 runtime builds and input hashes. With
+an empty `PATH`, the native client checks 400 frontend calls, 160 checked
+programs, 40 executions and all 216 rejections. It reconstructs the
+256 ordered entries of `seed_cases` from the 40 seeds and their mutations.
+The client treats recorded paths as data. It opens only local files at
+the expected locations. The companion [coverage report](../tests/native_anvil_seed_coverage.ouro)
+counts the features, mutation kinds and properties exercised by those
+same seeds. The development job compares both reports with the PR
+generator. Neither report counts saved cases or other recipes.
+
+The separate [replay report](../tests/native_anvil_replay.ouro) checks
+232 observations and 88 checked programs for 41 forms and 13 saved
+regressions. The observer verifies the inputs and build records for
+45 images. The native runner reads the captured results without executing
+the archived programs. Its [coverage counts](../tests/native_anvil_replay_model.ouro)
+include only the tested syntax and properties. For example, the saved
+analyzer case covers `AVar`. It cannot establish coverage for the rest
+of the analyzer expression generator. The observer compares the report
+with a separate calculation from the form generator and regression files.
+These reports exclude C emission and native compilation. The full Anvil
+verdict stays separate.
+
+Two [recipe reports](../tests/native_anvil_recipe_coverage.ouro) verify
+the nine library and three frontend programs against the same Windows
+archive. Each checks the source, runtime output and observation for every
+program in the requested group. The observer checks the build records
+and compares each report with the generator's counts. These groups add
+runtime properties without increasing the seed or typed-check counts.
+
+The [editor report](../tests/native_anvil_editor_coverage.ouro) verifies
+70 process records for 51 text tool cases and seven clean lint cases.
+Replay checks the captured streams, inputs and final files. Only live
+execution can inspect intermediate files before the formatter replaces
+them. The observer compares the report with the counts from both recipes.
 
 The [saved checker regressions](../tests/native_anvil_regressions.ouro)
 run separately with `ouro-suite-anvil-run.exe --regressions-check`.
@@ -833,6 +875,21 @@ checks the diagnostics and compiler settings against the corresponding
 seed and runs the checker again in a fresh directory. It preserves all
 nine observations under `_build/anvil_regressions_check/`. The development
 runtime job covers the four saved programs that should succeed.
+
+The [parity client](../tests/native_anvil_parity.ouro) checks 19 programs
+from the first seed. Sixteen must produce a checked program and three must
+fail without one. The client also runs 23 `coil eval` commands, including
+two that must overlap. The [observer](../.github/scripts/native-anvil-parity.ps1)
+verifies the programs, arguments, diagnostics and recorded intervals.
+The job retains the 42 process records under `_build/anvil_parity/`.
+The [runtime comparison](../tests/native_anvil_parity_runtime.ouro)
+also executes the 16 accepted cases as Windows programs. For the eight
+import cases, the harness keeps the entry and intermediate files intact
+and binds the leaf prelude to the shared runtime types. The observer
+checks the order and bytes of these dependencies and compares the output
+with the first seed's expected values. The job saves the inputs, images
+and process records under `_build/anvil_parity_runtime/`. The hosted gate
+still compares the wrapper and independent compiler stages.
 
 The [documentation test](../tests/native_anvil_documentation.ouro) runs
 the first PR seed through three separate calls to `ouro-doc.exe`. The
@@ -1224,6 +1281,64 @@ cover name binding, nested scopes, traversal order and invalid nodes.
 The [module analysis](../tools/structural/python_module.ouro) checks
 source locations and projects functions, methods, configuration settings
 and the module body into the same declaration order as the reference.
+The [primary expression parser](../tools/structural/python_primary.ouro)
+takes a complete token sequence and returns a tree with start and end
+lines. It handles ASCII names in load context, supported constants,
+parentheses, attributes, lists, tuples, indices, slices, dictionaries, sets
+and calls with positional arguments, keywords and unpacking.
+[Twenty-two tests](../tests/native_structural_python_primary_tests.ouro)
+cover traversal order, source ranges and refusals.
+The [expression parser](../tools/structural/python_expression.ouro)
+uses those same primary expressions with unary, binary and boolean
+operators, comparisons and conditional expressions. It preserves
+parentheses around nested boolean expressions and comparison chains.
+The [formatted string parser](../tools/structural/python_formatted.ouro)
+uses the scanner's field boundaries to parse nested expressions, escaped
+braces and conversions. Adjacent strings share a single sequence of
+text and replacement fields. The parser rejects mixed bytes and text,
+debug fields and format specifications.
+[Twenty-five tests](../tests/native_structural_python_expression_tests.ouro)
+check precedence, associativity, missing operands, starred items and
+the structure and line ranges of formatted strings.
+The [simple statement parser](../tools/structural/python_statement.ouro)
+takes a single tokenized statement. It handles expressions, assignments,
+annotations, augmented assignments, assertions, exceptions and control
+transfers. [Assignment targets](../tools/structural/python_targets.ouro)
+preserve load context on the base of an attribute or a subscript
+and on each index. [Ten tests](../tests/native_structural_python_statement_tests.ouro)
+cover these contexts, unpacking, line ranges and malformed statements.
+The [import parser](../tools/structural/python_import_statement.ouro)
+handles dotted paths, relative imports and aliases. [Eight tests](../tests/native_structural_python_import_tests.ouro)
+check locations and reject malformed paths and member lists.
+The [module parser](../tools/structural/python_module_parse.ouro) groups
+statements by indentation and separates inline suites at semicolons.
+It attaches `elif` and `else` to the corresponding conditional or loop
+and preserves line ranges through the last clause. [Ten tests](../tests/native_structural_python_suite_tests.ouro)
+cover nested suites, invalid clause order, inline bodies, asynchronous
+loops, imports and projection into module symbols. Parsing alone does
+not check whether a control transfer is valid in its enclosing scope.
+The [parameter parser](../tools/structural/python_parameters.ouro)
+separates positional and keyword parameters, defaults and annotations.
+[Nine tests](../tests/native_structural_python_parameter_tests.ouro)
+check order, spans and invalid signatures. The [definition parser](../tools/structural/python_definition.ouro)
+builds class and function nodes, including asynchronous definitions
+and decorators. [Seven tests](../tests/native_structural_python_definition_tests.ouro)
+check method order, nested declarations, malformed headers and decorators.
+Unsupported syntax, including type parameter lists, comprehensions
+and lambdas, fails the parse. The hosted repository check remains required.
+The [token reader](../tools/structural/python_tokens.ouro) uses each
+word's UTF-8 byte range to distinguish adjacent punctuation from
+separated symbols. It combines operators and decimal literals, keeps
+quoted strings intact and preserves the original statement inventory.
+[Seven checks](../tests/native_structural_python_tokens_tests.ouro)
+cover offsets, line endings, adjacency and unsupported numeric spellings.
+The [number reader](../tools/structural/python_number.ouro) converts a
+single unsigned Python token to its AST number spelling. It handles
+decimal, binary, octal and hexadecimal integers and a bounded subset of
+decimal floats. Tokens can have at most 256 bytes. For nonzero floats
+the reader accepts up to 15 significant digits and limits the explicit
+and normalized decimal exponents to magnitudes of 99. [Eight checks](../tests/native_structural_python_number_tests.ouro)
+cover digit separators, radix conversion, notation and rejection.
 The [literal decoder](../tools/structural/python_quoted.ouro) joins plain
 string and byte tokens. It preserves surrogate escapes as code points.
 [Nine tests](../tests/native_structural_python_quoted_tests.ouro) cover

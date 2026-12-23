@@ -364,19 +364,45 @@ private def stpf_step (s : String) (p active : Nat) (mode : STPyFormatMode)
     | STPFSuffix convert => trivia (fun q => stpf_suffix s q active convert rest rev)
     end;
 
+-- Opening brace, expression end and suffix delimiter. A conversion
+-- and comments may intervene. ':' begins an unsupported format spec.
+inductive STPyFormatField : Type :=
+  | STPFField : Nat -> Nat -> Nat -> STPyFormatField;
+
 -- Record original comment starts while the same lexer consumes them.
 -- A hash in text or a format specifier is literal, even inside a field.
 private inductive STPyFormatRead : Type :=
-  | STPFRead : Nat -> List String -> List Nat -> STPyFormatRead;
+  | STPFRead : Nat -> List String -> List Nat -> List STPyFormatField -> STPyFormatRead;
 
-private def stpf_scan (s : String) (start at outer : Nat) (comments : List Nat) : Maybe STPyFormatRead :=
+-- Observe the scanner's actual transitions, never punctuation in comments,
+-- nested strings or inner brackets. Only the outer literal owns this list.
+private def stpf_observe (rev : List STPyFormatField) (p : Nat) (mode : STPyFormatMode)
+    (after : STPyFormatStep) : List STPyFormatField :=
+    if let STPFAt _ nesting stack _ := after then
+      if notb (eq_nat nesting 1) then rev else
+      if let Cons top _ := stack then
+        if let STPFText _ _ level := mode then
+          if notb (eq_nat level 0) then rev else
+          if let STPFExpression _ _ := top then Cons STPyFormatField (STPFField p p p) rev else rev
+        else if let Cons current rest := rev then
+          let (STPFField left cut _) := current in
+          let finish (stop : Nat) := Cons STPyFormatField (STPFField left stop p) rest in
+          if let STPFExpression _ _ := mode then
+            if let STPFExpression _ _ := top then rev else finish p
+          else if let STPFText _ _ _ := top then finish cut else rev
+        else rev
+      else rev
+    else rev;
+
+private def stpf_scan (s : String) (start at outer : Nat) (comments : List Nat)
+    (capture : Bool) : Maybe STPyFormatRead :=
     let bad := Nothing STPyFormatRead in
     let size := str_len s in
-    (fix scan (fuel : Nat) (state : STPyFormatStep) (marks : List Nat) : Maybe STPyFormatRead :=
+    (fix scan (fuel : Nat) (state : STPyFormatStep) (marks : List Nat) (cuts : List STPyFormatField) : Maybe STPyFormatRead :=
       match state with
       | STPFInvalid => bad
       | STPFAt p active stack rev => match stack with
-        | Nil => Just STPyFormatRead (STPFRead p (reverse_lin String rev) marks)
+        | Nil => Just STPyFormatRead (STPFRead p (reverse_lin String rev) marks cuts)
         | Cons mode rest => match fuel with
           | Z => bad
           | S next => if size <= p then bad else
@@ -384,29 +410,54 @@ private def stpf_scan (s : String) (start at outer : Nat) (comments : List Nat) 
             let byte := prim_string_byte_at s p in
             let note := eq_nat byte 35 && (if let STPFText _ _ _ := mode then False else True) in
             if elem Nat eq_nat byte [40,91,123] && notb (stpf_within_limit outer after)
-            then bad else scan next after (if note then Cons Nat p marks else marks)
+            then bad else
+              -- A specification pushes an extra text frame. Its fields
+              -- cannot replace the enclosing expression's boundaries.
+              let observed := if capture && eq_nat active 1 && nullb STPyFormatMode (tail STPyFormatMode rest)
+                then stpf_observe cuts p mode after else cuts in
+              scan next after (if note then Cons Nat p marks else marks) observed
           end
         end
-      end) (size - start) (stpf_open s start at 0 [] []) comments;
+      end) (size - start) (stpf_open s start at 0 [] []) comments [];
 
 def st_python_field_tokens (word : String) : Maybe (List String) :=
     let at := stpf_quote word 0 in
     if eq_nat at 0 then Just (List String) [] else
     match stps_byte_error word with
     | Just _ => Nothing (List String)
-    | Nothing => match stpf_scan word 0 at 0 [] with
+    | Nothing => match stpf_scan word 0 at 0 [] False with
       | Nothing => Nothing (List String)
-      | Just pair => let (STPFRead stop words _) := pair in
+      | Just pair => let (STPFRead stop words _ _) := pair in
         if eq_nat stop (str_len word) then Just (List String) words else Nothing (List String)
       end
     end;
 
+record STPythonFormatRanges : Type where
+    raw : Bool;
+    start : Nat;
+    stop : Nat;
+    fields : List STPyFormatField;
+end;
+
+def st_python_format_ranges (word : String) : Maybe STPythonFormatRanges :=
+    let at := stpf_quote word 0 in
+    let bad := Nothing STPythonFormatRanges in
+    if eq_nat at 0 then bad else
+    if let Just _ := stps_byte_error word then bad else
+    if let Just result := stpf_scan word 0 at 0 [] True then
+      let (STPFRead stop _ _ cuts) := result in
+      let width := if stpf_wide word at then 3 else 1 in
+      if notb (eq_nat stop (str_len word)) then bad else
+      Just STPythonFormatRanges (MkSTPythonFormatRanges (eq_nat at 2) (at + width)
+        (stop - width) (reverse_lin STPyFormatField cuts))
+    else bad;
+
 private def stpf_position (s : String) (start at row base outer : Nat) (marks : List Nat)
     : Pair (Maybe STPyPosition) (List Nat) :=
     let result := MkPair (Maybe STPyPosition) (List Nat) in
-    match stpf_scan s start at outer marks with
+    match stpf_scan s start at outer marks False with
     | Nothing => result (Nothing STPyPosition) marks
-    | Just pair => let (STPFRead stop _ comments) := pair in
+    | Just pair => let (STPFRead stop _ comments _) := pair in
       let finish (line bol : Nat) := Just STPyPosition (STPyAt stop line bol) in
       let position :=
         (fix lines (fuel p line bol : Nat) : Maybe STPyPosition :=
@@ -432,8 +483,25 @@ private def stps_indent (source : String) (bol start : Nat) : Pair Nat Nat :=
           walk next (add 1 p) next_col (add 1 alt)
       end) (start - bol) bol 0 0;
 
-private def stps_finish (source : String) (base : Nat) (tokens : List STTok) (rev : List STPythonStatement)
-    : List STPythonStatement :=
+record STPythonInventory : Type where
+    statements : List STPythonStatement;
+    comment_starts : List Nat;
+end;
+
+-- Keep exact byte spans only for consumers that need to distinguish a
+-- compound operator or decimal literal from separated punctuation.
+record STPythonTokenRows : Type where
+    statements : List STPythonStatement;
+    tokens : List (List STTok);
+end;
+
+record STPythonTokenInventory : Type where
+    inventory : STPythonInventory;
+    rows : List (List STTok);
+end;
+
+private def stps_finish (keep : Bool) (source : String) (base : Nat) (tokens : List STTok) (rev : STPythonTokenRows)
+    : STPythonTokenRows :=
     match tokens with
     | Nil => rev
     | Cons final _ =>
@@ -441,28 +509,28 @@ private def stps_finish (source : String) (base : Nat) (tokens : List STTok) (re
       let first := head STTok final ordered in
       let p := st_tok_start first in
       let (MkPair indent alt) := stps_indent source base p in
-      Cons STPythonStatement (MkSTPythonStatement (st_tok_line first) (p - base) p (st_tok_end final)
-        indent alt (map STTok String st_tok_value ordered)) rev
+      let statement := MkSTPythonStatement (st_tok_line first) (p - base) p (st_tok_end final)
+        indent alt (map STTok String st_tok_value ordered) in
+      let spans := STPythonTokenRows_tokens rev in
+      MkSTPythonTokenRows (Cons STPythonStatement statement (STPythonTokenRows_statements rev))
+        (if keep then Cons (List STTok) ordered spans else spans)
     end;
 
-record STPythonInventory : Type where
-    statements : List STPythonStatement;
-    comment_starts : List Nat;
-end;
-
-private def stps_logical (source : String) : Either STPythonScanError STPythonInventory :=
-    let fail (at : Nat) (message : String) := Left STPythonScanError STPythonInventory
+private def stps_logical (source : String) (keep : Bool) : Either STPythonScanError STPythonTokenInventory :=
+    let fail (at : Nat) (message : String) := Left STPythonScanError STPythonTokenInventory
       (MkSTPythonScanError at message) in
     let size := str_len source in
     let byte := prim_string_byte_at source in
     (fix step (fuel p line bol base : Nat) (stack : List Nat) (tokens : List STTok)
-        (rev : List STPythonStatement) (comments : List Nat) : Either STPythonScanError STPythonInventory :=
+        (rev : STPythonTokenRows) (comments : List Nat) : Either STPythonScanError STPythonTokenInventory :=
       match fuel with
       | Z => fail p "Python scanner exhausted"
       | S next => if size <= p then
-          if nullb Nat stack then Right STPythonScanError STPythonInventory
-            (MkSTPythonInventory (reverse_lin STPythonStatement (stps_finish source base tokens rev))
-              (reverse_lin Nat comments))
+          if nullb Nat stack then
+            let (MkSTPythonTokenRows rows spans) := stps_finish keep source base tokens rev in
+            let summary := MkSTPythonInventory (reverse_lin STPythonStatement rows) (reverse_lin Nat comments) in
+            Right STPythonScanError STPythonTokenInventory
+              (MkSTPythonTokenInventory summary (reverse_lin (List STTok) spans))
           else fail p "unclosed delimiter"
         else let c := byte p in
           if stps_space c then step next (stps_run source p stps_space) line bol base stack tokens rev comments
@@ -471,7 +539,7 @@ private def stps_logical (source : String) : Either STPythonScanError STPythonIn
               (Cons Nat p comments)
           else if stps_nl c then
             let after := stps_next_line source p in
-            if nullb Nat stack then step next after (add 1 line) after after [] [] (stps_finish source base tokens rev) comments
+            if nullb Nat stack then step next after (add 1 line) after after [] [] (stps_finish keep source base tokens rev) comments
             else step next after (add 1 line) after base stack tokens rev comments
           else if eq_nat c 92 then
             let after := stps_next_line source (add 1 p) in
@@ -492,7 +560,7 @@ private def stps_logical (source : String) : Either STPythonScanError STPythonIn
                   pending (Cons STTok token tokens) rev marks
               end
             end
-      end) (add 1 size) 0 1 0 0 [] [] [] [];
+      end) (add 1 size) 0 1 0 0 [] [] (MkSTPythonTokenRows [] []) [];
 
 def st_py_keyword (words : List String) : String :=
     let first := head String "" words in
@@ -564,17 +632,26 @@ private def stps_layout (rows : List STPythonStatement) : Maybe STPythonScanErro
         end
       end) rows [MkPair Nat Nat 0 0] False 0;
 
-def st_python_inventory (source : String) : Either STPythonScanError STPythonInventory :=
-    let fail := Left STPythonScanError STPythonInventory in
+private def stps_inventory (source : String) (keep : Bool) : Either STPythonScanError STPythonTokenInventory :=
+    let fail := Left STPythonScanError STPythonTokenInventory in
     match stps_byte_error source with
     | Just cause => fail cause
-    | Nothing => match stps_logical source with
+    | Nothing => match stps_logical source keep with
       | Left cause => fail cause
-      | Right rows => match stps_layout (STPythonInventory_statements rows) with
+      | Right rows => match stps_layout (STPythonInventory_statements (STPythonTokenInventory_inventory rows)) with
         | Just cause => fail cause
-        | Nothing => Right STPythonScanError STPythonInventory rows
+        | Nothing => Right STPythonScanError STPythonTokenInventory rows
         end
       end
+    end;
+
+def st_python_token_inventory (source : String) : Either STPythonScanError STPythonTokenInventory :=
+    stps_inventory source True;
+
+def st_python_inventory (source : String) : Either STPythonScanError STPythonInventory :=
+    match stps_inventory source False with
+    | Left cause => Left STPythonScanError STPythonInventory cause
+    | Right result => Right STPythonScanError STPythonInventory (STPythonTokenInventory_inventory result)
     end;
 
 def st_python_scan (source : String) : Either STPythonScanError (List STPythonStatement) :=

@@ -1,0 +1,201 @@
+# The native client validates the recorded processes. Keep their files
+# read-only and independently check the producer and tool receipts.
+#requires -Version 7.4
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+. ./.github/scripts/native-client-inputs.ps1
+. ./.github/scripts/native-anvil-observation.ps1
+. ./.github/scripts/native-anvil-build.ps1
+$locks = [Collections.Generic.List[IO.FileStream]]::new()
+$hashes = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+$runner = '_build/bin/ouro-suite-anvil-run.exe'
+$images = @($runner, '_build/bin/ouro-suite-anvil-positive.exe', '_build/bin/ouro-anvil-check.exe',
+    '_build/bin/ouro-lint.exe', '_build/bin/ouro-fmt.exe', '_build/bin/ouro-fix.exe', '_build/bin/ouro-lint-style.exe',
+    '_build/bin/ouro-clippy-grade-firewall.exe', '_build/bin/ouro-clippy-structural.exe')
+$root = $PWD.Path.Replace('\','/')
+$receipt = '_build/seed-inputs/accepted-tools-surface/runtime-images/build.json'
+$log = '_build/results/anvil-seed-cases'
+$oldPath, $oldRoot = $env:PATH, $env:OURO_ROOT
+
+function Protect-Tree([string] $Folder) {
+    $dir = Get-Item -LiteralPath $Folder -Force
+    if (!$dir.PSIsContainer -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Unexpected directory $Folder"
+    }
+    foreach ($item in Get-ChildItem -LiteralPath $Folder -Force) {
+        $path = "$Folder/$($item.Name)"
+        if ($item.PSIsContainer) { Protect-Tree $path }
+        elseif (!$hashes.ContainsKey($path)) {
+            Lock-ClientFile $locks $path
+            $hashes.Add($path, (Get-Digest $path))
+        }
+    }
+}
+
+function Import-AnvilGroup([string] $Archive, [string] $Group) {
+    $dest = "_build/$Group"
+    if (Test-Path -LiteralPath $dest) { throw "Reused Anvil group $Group" }
+    Move-Item -LiteralPath "$Archive/$Group" -Destination $dest
+    Protect-Tree $dest
+}
+
+function Confirm-ReplayPrograms([string[]] $Sections) {
+    Confirm-Source $receipt $env:RUNTIME_DIGEST
+    $build = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json -AsHashtable
+    foreach ($section in $Sections) {
+        $base = "_build/anvil_$section"
+        $rows = $build[$section]
+        $field = switch ($section) { forms { 'form_inputs' } recipes { 'recipe_inputs' } default { $section + '_inputs' } }
+        $count = switch ($section) { forms { 41 } saved { 2 } recipes { 2 } library { 9 } frontend { 3 }
+            default { throw "Unknown replay section $section" } }
+        if ($build[$field] -cnotmatch '^[0-9a-f]{64}$' -or $rows -isnot [array] -or $rows.Count -ne $count) {
+            throw "Unexpected replay receipt for $section"
+        }
+        Confirm-Source "$base/inputs.json" $build[$field]
+        $items = Get-Content -LiteralPath "$base/inputs.json" -Raw | ConvertFrom-Json -AsHashtable -NoEnumerate
+        if ($items -isnot [array] -or $items.Count -ne $count) { throw "Wrong inputs for $section" }
+        for ($i = 0; $i -lt $count; $i++) {
+            $case = switch ($section) {
+                forms {
+                    $name = $items[$i].name
+                    if ($name -isnot [string] -or $name -cnotmatch '^[a-z][a-z-]+$') { throw 'Invalid form name' }
+                    @{ name = $name; seed = 1; units = 20 }
+                }
+                saved {
+                    @{ name = @('applied_lambda_match','do_case_binding')[$i]; seed = @(100248,1)[$i]; units = 20 }
+                }
+                recipes {
+                    @{ name = @('extract_large_literal','json_array_trailing_comma')[$i]; seed = 1; units = @(76,80)[$i] }
+                }
+                library {
+                    $name = @('strings','paths','data','crypto','protocols','tables','helpers','workflow','application')[$i]
+                    if ($items[$i].recipe -cne "stdlib_$name") { throw "Wrong library recipe at index $i" }
+                    @{ name = $name; seed = 1; units = @(69,66,69,70,80,74,66,96,98)[$i] }
+                }
+                frontend {
+                    $name = @('analyzer_ast','analyzer_lines','parser_contract')[$i]
+                    if ($items[$i].recipe -cne $name) { throw "Wrong frontend recipe at index $i" }
+                    @{ name = $name; seed = 1; units = @(76,111,83)[$i] }
+                }
+            }
+            Confirm-Build $base $rows[$i] $case
+        }
+    }
+}
+
+function Confirm-ReplayImages {
+    Confirm-Folder 'quality/smith/regressions' 13
+    Confirm-ReplayPrograms @('forms','saved','recipes')
+    Confirm-Source '_build/anvil_regressions_check/inputs.json' $env:REPLAY_NEGATIVES
+}
+
+function Invoke-RecipeCoverage([ValidateSet('library','frontend')] [string] $Section, [string] $Expected) {
+    Import-AnvilGroup '_build/seed-inputs/accepted-tools-surface' "anvil_$Section"
+    Confirm-ReplayPrograms @($Section)
+    $prefix = "_build/results/anvil-$Section-coverage"
+    & $runner --recipe-coverage $root $Section 1> "$prefix.json" 2> "$prefix.err"
+    if ($LASTEXITCODE -ne 0) { throw "Anvil $Section coverage failed with code $LASTEXITCODE" }
+    Confirm-Bytes "$prefix.err" ''
+    if ((Get-Digest "$prefix.json") -cne $Expected) { throw "Wrong Anvil $Section coverage" }
+    Confirm-ReplayPrograms @($Section)
+}
+
+function Invoke-EditorCoverage {
+    foreach ($section in 'text','lint_clean') {
+        Import-AnvilGroup '_build/seed-inputs/accepted-tools-surface' "anvil_$section"
+    }
+    Confirm-Source '_build/anvil_text/inputs.json' $env:SURFACE_TEXT
+    Confirm-Source '_build/anvil_lint_clean/inputs.json' $env:SURFACE_LINT_CLEAN
+    $prefix = '_build/results/anvil-editor-coverage'
+    & $runner --editor-coverage $root 1> "$prefix.json" 2> "$prefix.err"
+    if ($LASTEXITCODE -ne 0) { throw "Anvil editor coverage failed with code $LASTEXITCODE" }
+    Confirm-Bytes "$prefix.err" ''
+    if ((Get-Digest "$prefix.json") -cne $env:EDITOR_COVERAGE) { throw 'Wrong Anvil editor coverage' }
+}
+
+function Confirm-SeedImages {
+    Confirm-ClientInputs $locks $images 'quality/smith/seeds.json'
+    Confirm-Source $receipt $env:RUNTIME_DIGEST
+    $build = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json -AsHashtable
+    if ($build.source_revision -cne $env:GITHUB_SHA -or $build.producer_sha256 -cne $env:PRODUCER_SHA -or
+        $build.surface_positives -cne $env:SURFACE_POSITIVES -or $build.rows -isnot [array] -or
+        $build.rows.Count -ne 40) { throw 'Wrong Anvil runtime provenance' }
+    foreach ($seed in 1..40) {
+        $case = @{ name = "surface-$seed"; seed = $seed; units = 20 }
+        Confirm-Build '_build/anvil_runtime' $build.rows[$seed - 1] $case
+    }
+}
+
+function Confirm-SeedReport {
+    $report = Get-Content -LiteralPath "$log.json" -Raw | ConvertFrom-Json -AsHashtable
+    if ($report.Count -ne 1 -or $report.seed_cases -isnot [Collections.IDictionary] -or
+        $report.seed_cases.Count -ne 256) { throw 'Incomplete seed report' }
+    foreach ($count in $report.seed_cases.Values) {
+        if ($count -isnot [long] -or $count -ne 1) { throw 'Wrong seed count' }
+    }
+    $plan = ConvertTo-Json -InputObject @($report.seed_cases.Keys) -Compress
+    $bytes = [Text.Encoding]::UTF8.GetBytes("$plan`n")
+    if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant() -cne
+        $env:SURFACE_PLAN) { throw 'Unexpected seed IDs or order' }
+    Confirm-Bytes "$log.json" ((ConvertTo-Json -InputObject $report -Depth 4 -Compress) + "`n")
+    Confirm-Bytes "$log.err" ''
+}
+
+try {
+    foreach ($suite in 'anvil-check','anvil-lint','surface') {
+        $base = "_build/seed-inputs/accepted-tools-$suite"
+        $stamp = "$base/results/anvil-accepted.txt"
+        $imagesFile = "$base/results/tool-images.json"
+        Lock-ClientFile $locks $stamp
+        Lock-ClientFile $locks $imagesFile
+        Confirm-Bytes $stamp "$env:GITHUB_SHA`n$env:GITHUB_RUN_ID`n$suite`n$root`n"
+        if ((Get-FileHash -LiteralPath $imagesFile).Hash -cne $env:EXPECTED) { throw "Wrong tools for $suite" }
+        $groups = if ($suite -ceq 'surface') { 'anvil_positive','anvil_runtime' } else { $suite.Replace('-','_') }
+        foreach ($group in $groups) {
+            Import-AnvilGroup $base $group
+            $digest = if ($suite -ceq 'surface') { $env:SURFACE_POSITIVES } else { $env:SURFACE_NEGATIVES }
+            Confirm-Source "_build/$group/inputs.json" $digest
+        }
+    }
+    foreach ($file in 'quality/smith/strategies.json','quality/smith/diagnostic_contract.json') {
+        Lock-ClientFile $locks $file
+    }
+    Confirm-SeedImages
+    $env:PATH = ''
+    $env:OURO_ROOT = $PWD.Path
+    & $runner --seed-cases $root 1> "$log.json" 2> "$log.err"
+    if ($LASTEXITCODE -ne 0) { throw "Anvil seed replay failed with code $LASTEXITCODE" }
+    Confirm-SeedReport
+    $detail = '_build/results/anvil-seed-coverage'
+    & $runner --seed-coverage $root 1> "$detail.json" 2> "$detail.err"
+    if ($LASTEXITCODE -ne 0) { throw "Anvil seed coverage failed with code $LASTEXITCODE" }
+    Confirm-Bytes "$detail.err" ''
+    if ((Get-Digest "$detail.json") -cne $env:SEED_COVERAGE) { throw 'Wrong Anvil seed coverage' }
+    $report = Get-Content -LiteralPath "$detail.json" -Raw | ConvertFrom-Json -AsHashtable
+    $ids = [ordered]@{ seed_cases = $report.coverage.seed_cases }
+    Confirm-Bytes "$log.json" ((ConvertTo-Json -InputObject $ids -Depth 4 -Compress) + "`n")
+    # Use the same three authenticated archives and the same runner. The
+    # frontend directories contain individual captures, not input plans.
+    foreach ($group in 'forms','forms_frontend','saved','saved_frontend','recipes','regressions_check') {
+        $suite = if ($group -ceq 'regressions_check') { 'anvil-check' } else { 'surface' }
+        Import-AnvilGroup "_build/seed-inputs/accepted-tools-$suite" "anvil_$group"
+    }
+    Protect-Tree 'quality/smith/regressions'
+    Confirm-ReplayImages
+    $replay = '_build/results/anvil-replay-coverage'
+    & $runner --replay-coverage $root 1> "$replay.json" 2> "$replay.err"
+    if ($LASTEXITCODE -ne 0) { throw "Anvil replay coverage failed with code $LASTEXITCODE" }
+    Confirm-Bytes "$replay.err" ''
+    if ((Get-Digest "$replay.json") -cne $env:REPLAY_COVERAGE) { throw 'Wrong Anvil replay coverage' }
+    Confirm-ReplayImages
+    Invoke-RecipeCoverage library $env:LIBRARY_COVERAGE
+    Invoke-RecipeCoverage frontend $env:FRONTEND_COVERAGE
+    Invoke-EditorCoverage
+    foreach ($file in $hashes.Keys) {
+        if ((Get-Digest $file) -cne $hashes[$file]) { throw "Changed Anvil input $file" }
+    }
+    Confirm-SeedImages
+} finally {
+    $env:PATH, $env:OURO_ROOT = $oldPath, $oldRoot
+    foreach ($stream in $locks) { $stream.Dispose() }
+}

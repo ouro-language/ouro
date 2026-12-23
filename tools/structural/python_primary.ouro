@@ -1,0 +1,311 @@
+-- Parse one sequence from st_python_lexemes in Load context. Each open
+-- delimiter owns one frame. Preserve syntactic start and end lines even
+-- for a group, whose AST child has its own, often narrower, extent.
+import "python_ast.ouro", "python_number.ouro", "python_quoted.ouro", "python_scan.ouro", "lex.ouro",
+  "../../std/collections.ouro", "../../std/json.ouro", "../../std/listx.ouro", "../../std/stringx.ouro";
+
+inductive STPyPrimaryHead : Type :=
+  | STPriEmpty : STPyPrimaryHead
+  | STPriHead : Nat -> Nat -> STPythonValue -> STPyPrimaryHead;
+
+-- Keep positional values and keyword nodes in separate reversed lists.
+-- A call also tracks whether a ** argument has already appeared. For
+-- indices the tuple span starts at the first item, not the opening '['.
+inductive STPyPrimaryScope : Type :=
+  | STPriGroup : STPyPrimaryScope
+  | STPriList : STPyPrimaryScope
+  | STPriBraces : List STPythonValue -> STPyPrimaryScope
+  | STPriCall : STPythonValue -> List STPythonValue -> Bool -> STPyPrimaryScope
+  | STPriIndex : STPythonValue -> Nat -> Nat -> STPyPrimaryScope;
+
+inductive STPyPrimaryPart : Type :=
+  | STPriPlain : STPyPrimaryPart
+  | STPriEntry : STPythonValue -> STPyPrimaryPart
+  | STPriStar : Nat -> STPyPrimaryPart
+  | STPriNamed : Nat -> STPythonValue -> STPyPrimaryPart
+  | STPriLower : Nat -> Nat -> STPythonValue -> STPyPrimaryPart
+  | STPriUpper : Nat -> Nat -> STPythonValue -> STPythonValue -> STPyPrimaryPart;
+
+inductive STPyPrimaryFrame : Type :=
+  | STPriFrame : Nat -> STPyPrimaryScope -> List STPythonValue -> STPyPrimaryPart -> STPyPrimaryFrame;
+
+inductive STPyPrimaryStep : Type :=
+  | STPriNext : STPyPrimaryHead -> List STPyPrimaryFrame -> List STTok -> STPyPrimaryStep
+  | STPriError : String -> STPyPrimaryStep;
+
+private def stpri_field : String -> STPythonValue -> Pair String STPythonValue := MkPair String STPythonValue;
+
+private def stpri_load : Pair String STPythonValue := stpri_field "ctx" (STPyNode "Load" []);
+
+-- Non-ASCII names require XID and normalization data. Soft keywords
+-- (match, case and type) are ordinary identifiers in these expressions.
+def st_python_name (word : String) : Bool :=
+    st_name_first (str_head word) && all Nat st_name_rest (str_codes word) &&
+      notb (st_python_reserved word || elem String str_eq word ["True","False","None"]);
+
+def st_python_token_end_line (token : STTok) : Nat :=
+    let word := st_tok_value token in
+    if str_contains word "\r" then
+      st_tok_line token + str_count (str_replace (str_replace word "\r\n" "\n") "\r" "\n") "\n"
+    else if str_contains word "\n" then st_tok_line token + str_count word "\n"
+    else st_tok_line token;
+
+def st_python_primary_bounds (items : List STTok) : Either STPythonScanError Nat :=
+    (fix scan (pending : List STTok) (offset line : Nat) : Either STPythonScanError Nat :=
+      match pending with
+      | Nil => Right STPythonScanError Nat offset
+      | Cons item rest =>
+        let (MkSTTok word start stop current) := item in
+        if start < offset || current < line || str_null word || notb (eq_nat stop (start + str_len word)) then
+          Left STPythonScanError Nat (MkSTPythonScanError start "invalid Python primary token span")
+        else scan rest stop (st_python_token_end_line item)
+      end) items 0 1;
+
+private def stpri_literal (word : String) : Maybe STPythonValue :=
+    let ok := Just STPythonValue in
+    if str_eq word "None" then ok STPyNone
+    else if str_eq word "..." then ok STPyEllipsis
+    else if str_eq word "True" then ok (STPyBoolean True)
+    else if str_eq word "False" then ok (STPyBoolean False)
+    else st_python_number word;
+
+private def stpri_atom (item : STTok) (rest : List STTok) (stack : List STPyPrimaryFrame) : STPyPrimaryStep :=
+    let word := st_tok_value item in
+    let line := st_tok_line item in
+    let quoted (token : STTok) := str_contains (st_tok_value token) "'" || str_contains (st_tok_value token) "\"" in
+    let constant (stop : Nat) (value kind : STPythonValue) := STPriNext
+      (STPriHead line stop (STPyLocated line stop "Constant" [stpri_field "value" value,stpri_field "kind" kind])) stack in
+    if quoted item then
+      let (MkPair more pending) := span STTok quoted rest in
+      let words := Cons String word (map STTok String st_tok_value more) in
+      if let Just value := st_python_quoted words then
+        let kind := if str_starts word "u" then STPyString "u" else STPyNone in
+        constant (st_python_token_end_line (last STTok item more)) value kind pending
+      else STPriError "invalid or unsupported Python literal"
+    else if st_python_name word then
+      STPriNext (STPriHead line line (STPyLocated line line "Name" [stpri_field "id" (STPyString word),stpri_load])) stack rest
+    else if let Just value := stpri_literal word then constant line value STPyNone rest
+    else STPriError "expected supported Python atom";
+
+-- Only the initial token of a call argument can introduce name=value.
+-- A grouped target such as f((x)=y) must never be treated as a keyword.
+private def stpri_first (item : STTok) (rest : List STTok) (stack : List STPyPrimaryFrame) : STPyPrimaryStep :=
+    let word := st_tok_value item in
+    let line := st_tok_line item in
+    let atom := stpri_atom item rest in
+    if let Cons top outer := stack then
+      let (STPriFrame start scope rev part) := top in
+      let mark (prefix : STPyPrimaryPart) := STPriNext STPriEmpty
+        (Cons STPyPrimaryFrame (STPriFrame start scope rev prefix) outer) in
+      if let STPriPlain := part then
+        if str_eq word "*" then mark (STPriStar line) rest
+        else if str_eq word "**" then match scope with
+          | STPriBraces _ => mark (STPriEntry STPyNone) rest
+          | STPriCall _ _ _ => mark (STPriNamed line STPyNone) rest
+          | STPriGroup | STPriList | STPriIndex _ _ _ => atom stack
+          end
+        else if let STPriCall _ _ _ := scope then
+          if st_python_name word && str_eq (st_tok_value (head STTok item rest)) "=" then
+            mark (STPriNamed line (STPyString word)) (tail STTok rest)
+          else atom stack
+        else atom stack
+      else atom stack
+    else atom stack;
+
+private def stpri_open (token : STTok) (rest : List STTok) (term : STPyPrimaryHead)
+    (stack : List STPyPrimaryFrame) : STPyPrimaryStep :=
+    if json_max_depth <= length STPyPrimaryFrame stack then STPriError "Python primary nesting limit" else
+    let square := str_eq (st_tok_value token) "[" in
+    let enter (line : Nat) (scope : STPyPrimaryScope) :=
+      let frame := STPriFrame line scope [] STPriPlain in
+      STPriNext STPriEmpty (Cons STPyPrimaryFrame frame stack) rest in
+    if str_eq (st_tok_value token) "{" then
+      if let STPriEmpty := term then enter (st_tok_line token) (STPriBraces [])
+      else STPriError "unexpected Python opening brace"
+    else match term with
+    | STPriEmpty => enter (st_tok_line token) (if square then STPriList else STPriGroup)
+    | STPriHead start _ base =>
+      if square then enter start (STPriIndex base (st_tok_line (head STTok token rest)) 0)
+      else enter start (STPriCall base [] False)
+    end;
+
+private def stpri_operand (term : STPyPrimaryHead) : STPythonValue :=
+    if let STPriHead _ _ node := term then node else STPyNone;
+
+private def stpri_colon (line : Nat) (term : STPyPrimaryHead) (stack : List STPyPrimaryFrame)
+    (rest : List STTok) : STPyPrimaryStep :=
+    let bad := STPriError "unexpected Python colon" in
+    if let Cons top outer := stack then
+      let (STPriFrame start scope rev part) := top in
+      let update (field : STPyPrimaryPart) := STPriNext STPriEmpty
+        (Cons STPyPrimaryFrame (STPriFrame start scope rev field) outer) rest in
+      if let STPriBraces _ := scope then
+        if let STPriPlain := part then
+          if let STPriHead _ _ key := term then update (STPriEntry key) else bad
+        else bad
+      else if let STPriIndex _ _ _ := scope then
+        let value := stpri_operand term in
+        let first := if let STPriHead at _ _ := term then at else line in
+        match part with
+        | STPriPlain => update (STPriLower first line value)
+        | STPriLower lower _ node => update (STPriUpper lower line node value)
+        | STPriUpper _ _ _ _ | STPriStar _ | STPriNamed _ _ | STPriEntry _ => bad
+        end
+      else bad
+    else bad;
+
+private def stpri_part (part : STPyPrimaryPart) (term : STPyPrimaryHead) : Maybe STPyPrimaryHead :=
+    let ok := Just STPyPrimaryHead in
+    let value := stpri_operand term in
+    let finish (line : Nat) := if let STPriHead _ stop _ := term then stop else line in
+    let slice (start colon : Nat) (lower upper stride : STPythonValue) :=
+      let stop := finish colon in
+      let fields : List (Pair String STPythonValue) :=
+        [stpri_field "lower" lower,stpri_field "upper" upper,stpri_field "step" stride] in
+      ok (STPriHead start stop (STPyLocated start stop "Slice" fields)) in
+    let wrap (start : Nat) (tag : String) (fields : List (Pair String STPythonValue)) :=
+      if let STPriHead _ stop _ := term then ok (STPriHead start stop (STPyLocated start stop tag fields))
+      else Nothing STPyPrimaryHead in
+    match part with
+    | STPriPlain => ok term
+    | STPriEntry _ => if let STPriEmpty := term then Nothing STPyPrimaryHead else ok term
+    | STPriStar start => wrap start "Starred" [stpri_field "value" value,stpri_load]
+    | STPriNamed start name => wrap start "keyword" [stpri_field "arg" name,stpri_field "value" value]
+    | STPriLower first line lower => slice first line lower value STPyNone
+    | STPriUpper first line lower upper => slice first line lower upper value
+    end;
+
+private def stpri_container (start stop : Nat) (kind : String) (rev : List STPythonValue) : STPythonValue :=
+    STPyLocated start stop kind [stpri_field "elts" (STPyList (reverse_lin STPythonValue rev)),stpri_load];
+
+-- A comma or a starred index forces Tuple, even with one element.
+-- Its end includes a trailing comma, never the closing bracket.
+private def stpri_subscript (start stop : Nat) (base : STPythonValue) (first comma : Nat)
+    (term : STPyPrimaryHead) (rev : List STPythonValue) : Maybe STPythonValue :=
+    let node (index : STPythonValue) := Just STPythonValue (STPyLocated start stop "Subscript"
+      [stpri_field "value" base,stpri_field "slice" index,stpri_load]) in
+    if nullb STPythonValue rev then Nothing STPythonValue else
+    match term with
+    | STPriEmpty => node (stpri_container first comma "Tuple" rev)
+    | STPriHead _ end_line value =>
+        if eq_nat comma 0 && notb (stpa_is value "Starred") then node value
+        else node (stpri_container first end_line "Tuple" rev)
+    end;
+
+private def stpri_closed (start stop : Nat) (scope : STPyPrimaryScope)
+    (term : STPyPrimaryHead) (rev : List STPythonValue) : Maybe STPythonValue :=
+    let ok := Just STPythonValue in
+    match scope with
+    | STPriGroup =>
+      let tuple := stpri_container start stop "Tuple" in
+      if let STPriHead _ _ value := term then
+        if notb (nullb STPythonValue (tail STPythonValue rev)) then ok (tuple rev)
+        else if stpa_is value "Starred" then Nothing STPythonValue else ok value
+      else ok (tuple rev)
+    | STPriList => ok (stpri_container start stop "List" rev)
+    | STPriBraces keys =>
+      let items := STPyList (reverse_lin STPythonValue rev) in
+      if nullb STPythonValue keys && notb (nullb STPythonValue rev) then
+        ok (STPyLocated start stop "Set" [stpri_field "elts" items])
+      else ok (STPyLocated start stop "Dict" [stpri_field "keys" (STPyList (reverse_lin STPythonValue keys)),
+        stpri_field "values" items])
+    | STPriCall fn keywords _ =>
+      ok (STPyLocated start stop "Call" [stpri_field "func" fn,
+        stpri_field "args" (STPyList (reverse_lin STPythonValue rev)),
+        stpri_field "keywords" (STPyList (reverse_lin STPythonValue keywords))])
+    | STPriIndex base first comma => stpri_subscript start stop base first comma term rev
+    end;
+
+private def stpri_finish (token : STTok) (rest : List STTok) (start : Nat) (scope : STPyPrimaryScope)
+    (term : STPyPrimaryHead) (rev : List STPythonValue) (outer : List STPyPrimaryFrame) : STPyPrimaryStep :=
+    let word := st_tok_value token in
+    let line := st_tok_line token in
+    if str_eq word "," then
+      if let STPriEmpty := term then STPriError "missing Python item before comma" else
+      let next := if let STPriIndex base first _ := scope then STPriIndex base first line else scope in
+      STPriNext STPriEmpty (Cons STPyPrimaryFrame (STPriFrame start next rev STPriPlain) outer) rest
+    else
+      let close := match scope with
+        | STPriList | STPriIndex _ _ _ => "]"
+        | STPriBraces _ => "}"
+        | STPriGroup | STPriCall _ _ _ => ")"
+        end in
+      if notb (str_eq word close) then STPriError "mismatched Python delimiter" else
+      if let Just node := stpri_closed start line scope term rev then STPriNext (STPriHead start line node) outer rest
+      else STPriError "invalid Python grouping or index";
+
+private def stpri_boundary (token : STTok) (rest : List STTok) (term : STPyPrimaryHead)
+    (stack : List STPyPrimaryFrame) : STPyPrimaryStep :=
+    if let Cons top outer := stack then
+      let (STPriFrame start scope rev part) := top in
+      if let Just current := stpri_part part term then
+        let finish (kind : STPyPrimaryScope) (items : List STPythonValue) :=
+          stpri_finish token rest start kind current items outer in
+        if let STPriHead _ _ value := current then
+          let more := Cons STPythonValue value rev in
+          -- The first item fixes the display kind. Every dictionary
+          -- value receives one key, including a None slot for **mapping.
+          if let STPriBraces keys := scope then
+            let mixed := STPriError "mixed Python dictionary and set items" in
+            if let STPriEntry key := part then
+              if notb (nullb STPythonValue rev) && nullb STPythonValue keys then mixed
+              else finish (STPriBraces (Cons STPythonValue key keys)) more
+            else if nullb STPythonValue keys then finish scope more else mixed
+          else if let STPriCall fn keywords expanded := scope then
+            if stpa_is value "keyword" then
+              let unpack := if let STPyNone := stpa_field value "arg" then True else False in
+              finish (STPriCall fn (Cons STPythonValue value keywords) (expanded || unpack)) rev
+            else if stpa_is value "Starred" then
+              if expanded then STPriError "iterable unpacking after Python keyword unpacking" else finish scope more
+            else if nullb STPythonValue keywords then finish scope more
+            else STPriError "positional Python argument after keyword"
+          else finish scope more
+        else finish scope rev
+      else STPriError "missing Python argument value"
+    else STPriError "unexpected Python item delimiter";
+
+def st_python_primary_step (item : STTok) (rest : List STTok) (term : STPyPrimaryHead)
+    (stack : List STPyPrimaryFrame) : STPyPrimaryStep :=
+    let word := st_tok_value item in
+    if elem String str_eq word [",",")","]","}"] then stpri_boundary item rest term stack
+    else if str_eq word ":" then stpri_colon (st_tok_line item) term stack rest
+    else if elem String str_eq word ["(","[","{"] then stpri_open item rest term stack
+    else match term with
+      | STPriEmpty => stpri_first item rest stack
+      | STPriHead start _ base =>
+        if notb (str_eq word ".") then STPriError "unexpected token after Python primary" else
+        let bad := STPriError "expected Python attribute name" in
+        if let Cons name pending := rest then
+          if st_python_name (st_tok_value name) then
+            let line := st_tok_line name in
+            let node := STPyLocated start line "Attribute"
+              [stpri_field "value" base,stpri_field "attr" (STPyString (st_tok_value name)),stpri_load] in
+            STPriNext (STPriHead start line node) stack pending
+          else bad
+        else bad
+      end;
+
+def st_python_primary_expression (tokens : List STTok) : Either STPythonScanError STPythonValue :=
+    let bad := Left STPythonScanError STPythonValue in
+    let fail (at : Nat) (reason : String) := bad (MkSTPythonScanError at reason) in
+    match st_python_primary_bounds tokens with
+    | Left cause => bad cause
+    | Right stop =>
+      (fix read (fuel : Nat) (items : List STTok) (term : STPyPrimaryHead) (stack : List STPyPrimaryFrame)
+          : Either STPythonScanError STPythonValue :=
+        match items with
+        | Nil =>
+          if notb (nullb STPyPrimaryFrame stack) then fail stop "unclosed Python primary" else
+          if let STPriHead _ _ value := term then
+            if let Just _ := stpa_walk [value] then Right STPythonScanError STPythonValue value
+            else fail stop "Python primary AST depth limit"
+          else fail stop "empty Python primary"
+        | Cons item rest => match fuel with
+          | Z => fail (st_tok_start item) "Python primary work limit"
+          | S next => match st_python_primary_step item rest term stack with
+            | STPriError reason => fail (st_tok_start item) reason
+            | STPriNext value frames remaining => read next remaining value frames
+            end
+          end
+        end) (length STTok tokens) tokens STPriEmpty []
+    end;

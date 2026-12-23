@@ -1,0 +1,93 @@
+-- Parse just the interior of a function header's parameter list.
+import "../tools/structural/python_parameters.ouro", "../tools/structural/python_tokens.ouro",
+  "../tools/structural/python_ast.ouro", "../tools/structural/python_scan.ouro", "../tools/structural/lex.ouro",
+  "../std/collections.ouro", "../std/listx.ouro", "../std/stringx.ouro";
+
+private def sptpa_source (source : String) : STPythonValue :=
+    let wrapped := str_cat3 "(" source ")" in
+    if let Right found := st_python_token_inventory wrapped then
+      if let Cons row more := STPythonTokenInventory_rows found then
+        if notb (nullb (List STTok) more) then STPyMissing else
+        if let Right words := st_python_lexemes row then
+          let items := init STTok (tail STTok words) in
+          if let Just node := st_python_parameters items then node else STPyMissing
+        else STPyMissing
+      else STPyMissing
+    else STPyMissing;
+
+private def sptpa_names (node : STPythonValue) (key : String) (names : List String) : Bool :=
+    if let STPyList args := stpa_field node key then
+      let name (arg : STPythonValue) := stpa_string arg "arg" in
+      list_eq String str_eq (map STPythonValue String name args) names
+    else False;
+
+private def sptpa_arg (arg : STPythonValue) (name tag : String) (start stop : Nat) : Bool :=
+    if let STPyLocated line last_line kind _ := arg then
+      let annotation := stpa_field arg "annotation" in
+      let matches := if str_null tag then (if let STPyNone := annotation then True else False)
+        else stpa_is annotation tag in
+      str_eq kind "arg" && eq_nat line start && eq_nat last_line stop && matches &&
+        str_eq (stpa_string arg "arg") name && (if let STPyNone := stpa_field arg "type_comment" then True else False)
+    else False;
+
+private def sptpa_empty : Bool :=
+    let args := sptpa_source "" in
+    let fields : List String := ["posonlyargs","args","vararg","kwonlyargs","kw_defaults","kwarg","defaults"] in
+    let empty (key : String) := sptpa_names args key [] in
+    let absent (key : String) := if let STPyNone := stpa_field args key then True else False in
+    if let STPyNode name pairs := args then
+      str_eq name "arguments" &&
+        list_eq String str_eq (map (Pair String STPythonValue) String (fst String STPythonValue) pairs) fields &&
+        all String empty ["posonlyargs","args","kwonlyargs","kw_defaults","defaults"] &&
+        absent "vararg" && absent "kwarg"
+    else False;
+
+private def sptpa_positional : Bool :=
+    let args := sptpa_source "x, y: int = 1, /, z = 2, flag = ready," in
+    let defaults := stpa_list args "defaults" in
+    let item (i : Nat) := nth STPythonValue STPyMissing i defaults in
+    let number (i : Nat) (text : String) :=
+      if let STPyNumber value := stpa_field (item i) "value" then str_eq value text else False in
+    sptpa_names args "posonlyargs" ["x","y"] && sptpa_names args "args" ["z","flag"] &&
+      eq_nat (length STPythonValue defaults) 3 && number 0 "1" && number 1 "2" &&
+      str_eq (stpa_name (item 2)) "ready" && sptpa_names (sptpa_source "x,/") "posonlyargs" ["x"];
+
+private def sptpa_keywords : Bool :=
+    let args := sptpa_source "a, *, b=None, c, d=call(1, key=2), **kw: dict[str, int]" in
+    let defaults := stpa_list args "kw_defaults" in
+    let item (i : Nat) := nth STPythonValue STPyMissing i defaults in
+    sptpa_names args "kwonlyargs" ["b","c","d"] && eq_nat (length STPythonValue defaults) 3 &&
+      (if let STPyNone := stpa_field args "vararg" then True else False) &&
+      stpa_is (item 0) "Constant" && (if let STPyNone := stpa_field (item 0) "value" then True else False) &&
+      (if let STPyNone := item 1 then True else False) && stpa_is (item 2) "Call" &&
+      sptpa_arg (stpa_field args "kwarg") "kw" "Subscript" 1 1;
+
+private def sptpa_lines : Bool :=
+    let node := sptpa_source "\n a: (\n T\n ) =\n value,\n *args: *Ts, # note\n b,\n **kw,\n" in
+    let first (key : String) := head STPythonValue STPyMissing (stpa_list node key) in
+    sptpa_arg (first "args") "a" "Name" 2 4 && sptpa_arg (stpa_field node "vararg") "args" "Starred" 6 6 &&
+      sptpa_arg (first "kwonlyargs") "b" "" 7 7 && sptpa_arg (stpa_field node "kwarg") "kw" "" 8 8;
+
+private def sptpa_spans : Bool :=
+    let rejected (items : List STTok) :=
+      if let Nothing := st_python_parameters items then True else False in
+    rejected [MkSTTok "x" 1 2 0] && rejected [MkSTTok "xx" 1 2 1] &&
+      rejected [MkSTTok "x" 0 1 2,MkSTTok "," 1 2 1] && rejected [MkSTTok "*" 0 1 1,MkSTTok "a" 0 1 1];
+
+def st_python_parameter_laws : List (Pair String Bool) :=
+    let law (label : String) := MkPair String Bool (str_concat "structural/python-parameter-" label) in
+    let reject := all String (fun source => if let STPyMissing := sptpa_source source then True else False) in
+    [ law "empty" sptpa_empty
+    , law "positionals" sptpa_positional
+    , law "keywords" sptpa_keywords
+    , law "lines" sptpa_lines
+    , law "syntax" (sptpa_names (sptpa_source "a,a,match,type") "args" ["a","a","match","type"] &&
+        stpa_is (sptpa_source "a: tuple[int,str] = (1, 'a'), *, b={'a': 1}") "arguments")
+    , law "invalid-separators" (reject [",","a,,","/","/,a","a,/,b,/","a,*,b,/","*args,/",
+        "a,/b","*,","*,**kw","*,*,b","*args,*more","*args,*,x","**kw,x","**kw,**more"])
+    , law "invalid-defaults" (reject ["a=","a=1,b","a=1,/,b","x=,y=1","x=1=2","x=*v",
+        "x=1:T","*args=()","**kw={}","*,x="])
+    , law "invalid-parameters" (reject ["if","None","a.b","x:",":T","x:T:U","**","*:T","**kw:*T",
+        "x:*T","a b","a;b","(a, b)","*args:","x:lambda z:z","λ"])
+    , law "spans" sptpa_spans
+    ];

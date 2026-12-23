@@ -1,0 +1,106 @@
+-- Parse the lexemes between a function's parentheses. The arguments
+-- record is unlocated. Each arg spans its name and annotation only.
+import "python_ast.ouro", "python_targets.ouro", "python_primary.ouro", "lex.ouro",
+  "../../std/collections.ouro", "../../std/listx.ouro", "../../std/stringx.ouro";
+
+-- Lists accumulate in reverse. Positional defaults span both sides
+-- of '/', while keyword-only defaults keep a slot for every argument.
+private record STPARState : Type where
+    posonly : List STPythonValue;
+    positional : List STPythonValue;
+    defaults : List STPythonValue;
+    star : STPythonValue;
+    keyword : List STPythonValue;
+    kwdefaults : List STPythonValue;
+    kwarg : STPythonValue;
+end;
+
+private def stpar_annotation (items : List STTok) (variadic : Bool) : Maybe STPythonValue :=
+    if let Cons colon tokens := items then
+      if notb (str_eq (st_tok_value colon) ":") then Nothing STPythonValue else
+      if variadic && str_eq (st_tok_value (head STTok colon tokens)) "*" then st_python_values tokens
+      else st_python_operand tokens
+    else Just STPythonValue STPyNone;
+
+private def stpar_arg (items : List STTok) (variadic : Bool) : Maybe STPythonValue :=
+    let reject := Nothing STPythonValue in
+    if let Cons first more := items then
+      let word := st_tok_value first in
+      if notb (st_python_name word) then reject else
+      if let Just annotation := stpar_annotation more variadic then
+        let field := MkPair String STPythonValue in
+        let stop := st_python_token_end_line (last STTok first more) in
+        Just STPythonValue (STPyLocated (st_tok_line first) stop "arg"
+          [field "arg" (STPyString word),field "annotation" annotation,field "type_comment" STPyNone])
+      else reject
+    else reject;
+
+-- STPyMissing denotes a star not yet seen. A bare star has STPyNone
+-- and must introduce at least one named keyword-only argument.
+private def stpar_regular (state : STPARState) (items : List STTok) : Maybe STPARState :=
+    let (MkSTPARState only args defaults star names kwdefaults kwarg) := state in
+    let (MkPair left right) := st_python_top_split ["="] items in
+    let reject := Nothing STPARState in
+    if let Just arg := stpar_arg left False then
+      let parsed := if let Cons _ tokens := right then st_python_operand tokens else Just STPythonValue STPyNone in
+      if let Just value := parsed then
+        if let STPyMissing := star then
+          let more := Cons STPythonValue arg args in
+          if nullb STTok right && notb (nullb STPythonValue defaults) then reject else
+          let saved := if nullb STTok right then defaults else Cons STPythonValue value defaults in
+          Just STPARState (MkSTPARState only more saved star names kwdefaults kwarg)
+        else Just STPARState (MkSTPARState only args defaults star
+          (Cons STPythonValue arg names) (Cons STPythonValue value kwdefaults) kwarg)
+      else reject
+    else reject;
+
+private def stpar_add (state : STPARState) (items : List STTok) : Maybe STPARState :=
+    let (MkSTPARState only args defaults star names kwdefaults kwarg) := state in
+    let reject := Nothing STPARState in
+    if let STPyNone := kwarg then
+      if let Cons first rest := items then
+        let word := st_tok_value first in
+        if str_eq word "**" then
+          if let Just node := stpar_arg rest False then
+            Just STPARState (MkSTPARState only args defaults star names kwdefaults node)
+          else reject
+        else if str_eq word "/" then
+          if let STPyMissing := star then
+            if nullb STTok rest && nullb STPythonValue only && notb (nullb STPythonValue args) then
+              Just STPARState (MkSTPARState args [] defaults star names kwdefaults kwarg)
+            else reject
+          else reject
+        else if str_eq word "*" then
+          if let STPyMissing := star then
+            let parsed := if nullb STTok rest then Just STPythonValue STPyNone else stpar_arg rest True in
+            if let Just node := parsed then
+              Just STPARState (MkSTPARState only args defaults node names kwdefaults kwarg)
+            else reject
+          else reject
+        else stpar_regular state items
+      else reject
+    else reject;
+
+private def stpar_finish (state : STPARState) : Maybe STPythonValue :=
+    let (MkSTPARState only args defaults star names kwdefaults kwarg) := state in
+    let bare := if let STPyNone := star then True else False in
+    if bare && nullb STPythonValue names then Nothing STPythonValue else
+    let field := MkPair String STPythonValue in
+    let many (key : String) (rev : List STPythonValue) := field key (STPyList (reverse_lin STPythonValue rev)) in
+    let vararg := if let STPyMissing := star then STPyNone else star in
+    Just STPythonValue (STPyNode "arguments"
+      [many "posonlyargs" only,many "args" args,field "vararg" vararg,many "kwonlyargs" names,
+       many "kw_defaults" kwdefaults,field "kwarg" kwarg,many "defaults" defaults]);
+
+def st_python_parameters (items : List STTok) : Maybe STPythonValue :=
+    let reject := Nothing STPythonValue in
+    if let Right _ := st_python_primary_bounds items then
+      (fix parse (fuel : Nat) (tokens : List STTok) (state : STPARState) : Maybe STPythonValue :=
+        if nullb STTok tokens then stpar_finish state else
+        match fuel with
+        | Z => reject
+        | S rest =>
+          let (MkPair piece more) := st_python_top_split [","] tokens in
+          if let Just next := stpar_add state piece then parse rest (tail STTok more) next else reject
+        end) (length STTok items) items (MkSTPARState [] [] [] STPyMissing [] [] STPyNone)
+    else reject;
