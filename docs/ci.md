@@ -732,6 +732,12 @@ The [analyzer input client](../tests/native_analyze_inputs.ouro) checks
 seven file read outcomes and runs both analyzers directly. It compares
 28 drive cases and 22 base cases, including invalid arguments, Unicode
 paths, overlapping scopes and selection of explicit inputs.
+Another 18 checks exercise the public analyzer, the fixer and the
+formatter. A finding that needs review must survive `fix --write`
+without changing the original bytes. After the explicit edit, the
+formatter and fixer must leave the file unchanged on a second pass
+and the analyzer must report a clean result. The client verifies
+the same six executable images before and after the checks.
 
 The [analyzer contracts client](../tests/native_analyze_contracts.ouro)
 checks 52 golden outputs and 11 additional cases. Its 63 observations
