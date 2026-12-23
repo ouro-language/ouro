@@ -834,6 +834,17 @@ seed and runs the checker again in a fresh directory. It preserves all
 nine observations under `_build/anvil_regressions_check/`. The other four
 recipes still require the hosted replay.
 
+The [documentation test](../tests/native_anvil_documentation.ouro) runs
+the first PR seed through three separate calls to `ouro-doc.exe`. The
+first call writes a page with 14 declarations and an index. The second
+checks both files without changing them. After the test adds a declaration,
+the third call must reject both stale files. Development builds compare
+the source, Markdown, prose and signature to the independent
+[reference generator](../scripts/ourosmith/surface/doc_contract.py).
+The [Windows observer](../.github/scripts/native-anvil-documentation.ps1)
+checks each argument, stream and memory reading. The workflow retains
+the evidence under `_build/anvil_documentation/`.
+
 The [positive client](../tests/native_anvil_positive.ouro) generates all
 40 PR programs, including their formatting and naming variants. Development
 builds compare the complete inputs to the reference generator. Each case

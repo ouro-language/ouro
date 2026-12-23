@@ -1,0 +1,167 @@
+-- Reuse the PR seed-one Anvil source and independent expected page.
+-- The three child processes invoke the documentation tool directly.
+import "native_doc_fixtures.ouro", "native_anvil_surface_model.ouro", "native_anvil_process.ouro",
+  "../std/stringx.ouro", "../std/fs.ouro";
+
+private def nadoc_source : String := doc_probe_input "../../../std/prelude.ouro";
+
+private def nadoc_signature (seed : Nat) : String :=
+    str_cat3 "def documented" (str_of_nat seed) " (n : Nat) : Nat";
+
+private def nadoc_prose (seed : Nat) : String :=
+    str_cat3 "Generated documentation for documented" (str_of_nat seed)
+      ". This sentence belongs to the same paragraph.";
+
+private def nadoc_input (seed : Nat) : String :=
+    let item := JObj [qr_jstr "recipe" "documentation", qr_jnum "seed" seed,
+      qr_jstr "source" nadoc_source, qr_jstr "expected_markdown" doc_probe_markdown,
+      qr_jstr "signature" (nadoc_signature seed), qr_jstr "prose" (nadoc_prose seed)] in
+    str_concat (json_print item) "\n";
+
+private inductive NadocStep : Type :=
+  | NadocGenerate : NadocStep
+  | NadocCheck : NadocStep
+  | NadocDrift : NadocStep;
+
+private def nadoc_phase (step : NadocStep) : String :=
+    match step with | NadocGenerate => "doc-generate" | NadocCheck => "doc-check" | NadocDrift => "doc-drift" end;
+
+-- The first .ouro ends the page stem even inside a parent directory.
+private def nadoc_page (path : String) : String :=
+    let portable := str_replace (path_from_host path) ":" "_" in
+    str_concat (str_replace (str_before portable ".ouro") "/" "_") ".md";
+
+private def nadoc_index (path : String) : String :=
+    str_join "" ["# Ouro API reference\n\n",
+      "Choose a module to see its signatures and source comments in declaration order.\n",
+      "`ouro doc` lists declarations in the input files without following imports or\n",
+      "typechecking the source.\n\n- [", path, "](", nadoc_page path, ") — 14 declarations\n"];
+
+private def nadoc_body (seed : Nat) (path text : String) : Bool :=
+    prim_string_eq text (doc_probe_golden path) &&
+      str_contains text (nadoc_signature seed) && str_contains text (nadoc_prose seed);
+
+private def nadoc_layout (page : String) (entries : List String) : Bool :=
+    notb (str_eq page "README.md") && eq_nat (length String entries) 2 &&
+      elem String str_eq "README.md" entries && elem String str_eq page entries;
+
+private def nadoc_stdout (out path : String) : String :=
+    str_join "" ["wrote ", fs_child out (nadoc_page path), "\nwrote ", fs_child out "README.md", "\n"];
+
+private def nadoc_stale (out path : String) : String :=
+    let stale (name : String) := str_concat (fs_child out name) ": stale, rerun ouro doc\n" in
+    str_concat (stale (nadoc_page path)) (stale "README.md");
+
+private def nadoc_process (step : NadocStep) (out path : String) (observed : NativeAnvilObservation) : Bool :=
+    let (MkNativeAnvilObservation capture message status _ stdout stderr) := observed in
+    if str_eq capture "ok" && str_null message then
+      match status with
+      | Nothing => False
+      | Just code => match step with
+        | NadocGenerate => eq_nat code 0 && prim_string_eq stdout (nadoc_stdout out path) && str_null stderr
+        | NadocCheck => eq_nat code 0 && str_null stdout && str_null stderr
+        | NadocDrift => eq_nat code 1 && str_null stdout && prim_string_eq stderr (nadoc_stale out path)
+        end
+      end
+    else False;
+
+private def nadoc_file (path : String) (accept : String -> Bool) : IO Bool :=
+    match! fs_kind_checked path with
+    | Left _ => io_pure Bool False
+    | Right kind => if let FsRegularFile := (kind : FsPathKind) then
+        match! fs_read_checked path with
+        | Left _ => io_pure Bool False
+        | Right body => io_pure Bool (accept body)
+        end
+      else io_pure Bool False
+    end;
+
+-- The first .ouro ends the page stem even inside a parent directory.
+private def nadoc_pages (seed : Nat) (path out : String) : IO Bool :=
+    let page := nadoc_page path in
+    match! fs_kind_checked out with
+    | Left _ => io_pure Bool False
+    | Right kind => if let FsDirectory := (kind : FsPathKind) then
+        match! fs_list_checked out with
+        | Left _ => io_pure Bool False
+        | Right names => if nadoc_layout page names then
+            do let! ok := nadoc_file (fs_child out page) (nadoc_body seed path);
+               if ok then nadoc_file (fs_child out "README.md") (prim_string_eq (nadoc_index path))
+               else io_pure Bool False
+          else io_pure Bool False
+        end
+      else io_pure Bool False
+    end;
+
+private def nadoc_step (tag image dir : String) (seed : Nat) (step : NadocStep) : IO Unit :=
+    let path := fs_child dir "documented.ouro" in
+    let out := fs_child dir "docs" in
+    let write := if let NadocGenerate := step then True else False in
+    let modified := if let NadocDrift := step then True else False in
+    let name := nadoc_phase step in
+    let logs := fs_child dir name in
+    let changed := str_cat4 nadoc_source "\naxiom added" (str_of_nat seed) " : Type;\n" in
+    let words : List String := ["--out", out, path] in
+    let args := if write then words else Cons String "--check" words in
+    match native_sibling_command image "ouro-doc.exe" args with
+    | Left cause => nman_fail tag (native_sibling_error_message cause)
+    | Right command =>
+      do nman_mkdir tag logs;
+         nman_expect tag path nadoc_source;
+         (if modified then nman_write tag path changed else io_unit);
+         let! start := nasr_time tag;
+         let! observed := nasr_capture dir command;
+         let! stop := nasr_time tag;
+         let! valid := nadoc_pages seed path out;
+         let issue := if ltb_nat stop start then "process clock reversed"
+           else if notb (nadoc_process step out path observed) then "unexpected process result"
+           else if valid then "" else "doc-layout" in
+         do nasr_observation tag dir logs name command (sub stop start) observed issue;
+            nman_expect tag path (if modified then changed else nadoc_source)
+    end;
+
+private def nadoc_plan (config : Json) (seed : Nat) : Bool :=
+    let profile := qr_obj (qr_obj config "profiles") "pr" in
+    let number (key : String) := json_print (qr_get_or profile key JNull) in
+    str_eq (qr_str_or config "kind" "") "ouro.smith-seeds.v1" &&
+      eq_nat seed 1 && str_eq (number "seed_base") (str_of_nat seed) &&
+      str_eq (number "seeds") "40" && eq_nat (length Nat nas_seeds) 40 &&
+      str_eq (number "depth") "4" && str_eq (number "max_defs") "4" && str_eq (number "shrink_budget") "40";
+
+def nadoc_batch (tag image root : String) : IO Unit :=
+    let seed := nth Nat 0 0 nas_seeds in
+    let name := str_cat3 "surface-" (str_of_nat seed) "-documentation" in
+    let work := fs_child root "_build/anvil_documentation" in
+    let dir := fs_child work name in
+    let inputs := fs_child work "inputs.json" in
+    let registry := "quality/smith/seeds.json" in
+    do let! raw := selftest_fs_read (nman_prefix tag) registry;
+       nman_require tag (nadoc_plan (jsonx_parse_or_null raw) seed) "Anvil documentation plan";
+       nman_mkdir tag work;
+       nman_mkdir tag dir;
+       nman_write tag inputs (nadoc_input seed);
+       nman_write tag (fs_child dir "documented.ouro") nadoc_source;
+       io_foreach NadocStep (nadoc_step tag image dir seed) [NadocGenerate, NadocCheck, NadocDrift];
+       nman_expect tag inputs (nadoc_input seed);
+       nman_expect tag registry raw;
+       println "ANVIL_DOCUMENTATION: PASS cases=1 processes=3"
+
+def nadoc_laws : Bool :=
+    let path := "C:/tree/documented.ouro" in
+    let out := "C:/tree/docs" in
+    let page := nadoc_page path in
+    let valid (step : NadocStep) (code : Nat) (text errors : String) :=
+      nadoc_process step out path (MkNativeAnvilObservation "ok" "" (Just Nat code) (Nothing Nat) text errors) in
+    let stale := nadoc_stale out path in
+    let body := doc_probe_golden path in
+    str_eq (nadoc_page "C:/work/project.ouro/sub/documented.ouro") "C__work_project.md" &&
+    str_eq page "C__tree_documented.md" && nadoc_layout page ["README.md", page] &&
+      notb (nadoc_layout page [page]) && notb (nadoc_layout page [page, page]) &&
+      notb (nadoc_layout page [page, "README.md", "old.md"]) &&
+      nadoc_body 1 path body && notb (nadoc_body 1 path (str_concat body "\n")) && notb (nadoc_body 2 path body) &&
+      valid NadocGenerate 0 (nadoc_stdout out path) "" && notb (valid NadocGenerate 0 "" "") &&
+      valid NadocCheck 0 "" "" && notb (valid NadocCheck 1 "" stale) &&
+      valid NadocDrift 1 "" stale && notb (valid NadocDrift 0 "" "") &&
+      notb (valid NadocDrift 1 "" "missing file") && notb (valid NadocDrift 1 "noise" stale) &&
+      notb (nadoc_process NadocDrift out path
+        (MkNativeAnvilObservation "process_capture_timeout" "" (Nothing Nat) (Nothing Nat) "" stale));
