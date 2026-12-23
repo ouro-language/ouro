@@ -696,6 +696,13 @@ tests valid and invalid selectors for both the original two-way split and
 the four-way split. The [shard verifier](../tools/ci_gate/native_shard_summary.ouro)
 checks all 61 results in their original inventory order. The job also requires
 rejection of a changed image manifest and rechecks the restored inputs.
+Native negative cases require exit 1, empty stdout, the expected source
+code and phase, the matching file and declaration excerpt on stderr.
+For three examples that invoke external commands, the job
+[stages](../.github/scripts/native-sample-commands.ps1) the installed
+MSYS2 `echo`, `sh`, supporting libraries and the tracked fixture script
+in a separate working directory. It records SHA-256 digests and checks
+the originals and copies after execution. The search path stays empty.
 
 The Windows API job checks all exported members and verifies the full
 report digest against the reviewed inventory. To review a baseline change,

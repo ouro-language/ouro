@@ -1021,6 +1021,15 @@ directory. After all four succeed, use `--profile samples-parallel` with
 `--verify-shards` on their parent. Receipts for the two layouts cannot be
 mixed.
 
+Three Windows examples launch standalone POSIX commands. With the test
+clients installed in `_build/bin`, run
+[`./.github/scripts/native-sample-commands.ps1`](../.github/scripts/native-sample-commands.ps1)
+once from PowerShell in a fresh checkout. It copies `echo` and `sh` from
+Git for Windows or MSYS2 into `sample-commands` beside `ouro-test.exe`.
+Only those three example executables use this directory. The explicit
+Windows application names have no extension. The compiler and checks
+still run from the checkout root.
+
 For the following profiles, build the test clients with `--with-tests`
 and run from the checkout root. Give each run its own output directory.
 Use `--list` to print the fixed command and `--echo-output` to see the
