@@ -1010,6 +1010,14 @@ Git program directly and rejects unsafe paths, missing documents, unmerged
 entries and filesystem indirection. The package generator and its self-tests
 remain separate checks.
 
+On Windows the [selection test](../tests/native_release_selection.ouro)
+checks both tracked and untracked files in a temporary Git repository.
+The [observer](../.github/scripts/native-release-selection.ps1) replaces
+a tracked file's parent with a junction. Inventory, ZIP and TAR.GZ checks
+must reject that parent, and the public packer must refuse to create either
+a package or a staging directory. The observer restores the directory
+and repeats the successful checks.
+
 The separate probes compile and run the tool policy suites with N3. The
 [external observer](../.github/scripts/native-platform.ps1) measures
 blocking sleep, action reuse and conversion limits, and exercises WinHTTP
