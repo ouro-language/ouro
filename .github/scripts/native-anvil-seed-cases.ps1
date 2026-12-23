@@ -11,6 +11,7 @@ $locks = [Collections.Generic.List[IO.FileStream]]::new()
 $hashes = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
 $runner = '_build/bin/ouro-suite-anvil-run.exe'
 $images = @($runner, '_build/bin/coil.exe', '_build/bin/ouro-native-build.exe',
+    '_build/bin/ouro-suite-anvil-surface.exe',
     '_build/bin/ouro-tools.exe',
     '_build/bin/ouro-suite-anvil-positive.exe', '_build/bin/ouro-anvil-check.exe',
     '_build/bin/ouro-lint.exe', '_build/bin/ouro-fmt.exe', '_build/bin/ouro-fix.exe', '_build/bin/ouro-lint-style.exe',
@@ -226,6 +227,38 @@ function Invoke-ParityCoverage {
     Confirm-ReplayPrograms @('parity_runtime')
 }
 
+function Confirm-SurfaceCoverage {
+    $expectedReports = [ordered]@{
+        seed = $env:SEED_COVERAGE
+        replay = $env:REPLAY_COVERAGE
+        library = $env:LIBRARY_COVERAGE
+        frontend = $env:FRONTEND_COVERAGE
+        io = $env:IO_COVERAGE
+        editor = $env:EDITOR_COVERAGE
+        contract = $env:CONTRACT_COVERAGE
+        user = $env:USER_COVERAGE
+        import = $env:IMPORT_COVERAGE
+        parity = $env:PARITY_COVERAGE
+    }
+    foreach ($section in $expectedReports.Keys) {
+        Confirm-Source "_build/results/anvil-$section-coverage.json" $expectedReports[$section]
+    }
+    foreach ($file in 'compiler/ast.ouro','tools/analyze/ast.ouro','compiler/token.ouro',
+        'runtime/frontend_link.c','tools/lint_host.ouro') {
+        Lock-ClientFile $locks $file
+    }
+    $program = '_build/bin/ouro-suite-anvil-surface.exe'
+    $prefix = '_build/results/anvil-surface-coverage'
+    & $program --inventory 1> "$prefix.inventory" 2> "$prefix.inventory.err"
+    if ($LASTEXITCODE -ne 0) { throw 'Anvil source inventory failed' }
+    Confirm-Bytes "$prefix.inventory.err" ''
+    Confirm-Source "$prefix.inventory" $env:SURFACE_INVENTORY
+    & $program --coverage 1> "$prefix.json" 2> "$prefix.err"
+    if ($LASTEXITCODE -ne 0) { throw 'Anvil PR surface coverage failed' }
+    Confirm-Bytes "$prefix.err" ''
+    Confirm-Source "$prefix.json" $env:SURFACE_COVERAGE
+}
+
 function Confirm-SeedImages {
     Confirm-ClientInputs $locks $images 'quality/smith/seeds.json'
     Confirm-Source $receipt $env:RUNTIME_DIGEST
@@ -309,6 +342,7 @@ try {
     Invoke-EditorCoverage
     Invoke-ContractCoverage
     Invoke-ParityCoverage
+    Confirm-SurfaceCoverage
     foreach ($file in $hashes.Keys) {
         if ((Get-Digest $file) -cne $hashes[$file]) { throw "Changed Anvil input $file" }
     }

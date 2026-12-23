@@ -919,6 +919,15 @@ dotted paths must produce identical output, with the dependency first.
 The local open and the alias must produce the same checked program
 across one and four jobs. These five observations cover 13 properties.
 
+After all ten reports match their expected hashes, the observer locks
+their files and runs `ouro-suite-anvil-surface.exe --coverage`. The
+[coverage check](../tests/native_anvil_totals.ouro) combines the counters
+and checks the 256 seed IDs, the negative strategies, generator features
+and source inventory against the PR registry. It rejects missing reports,
+duplicate JSON keys and inconsistent counts. The hosted Anvil verdict
+still owns checks that require independent compilers, the kernel run
+and the report fingerprint.
+
 The [saved checker regressions](../tests/native_anvil_regressions.ouro)
 run separately with `ouro-suite-anvil-run.exe --regressions-check`.
 The client checks the inventory of 13 saved recipes and replays the
