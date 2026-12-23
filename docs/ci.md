@@ -879,6 +879,16 @@ The artifact records the symbolic link and target before and after the
 run and omits the link itself. The assembly receipt
 binds the tested images to the development run and its hosted producer.
 
+The [read status runner](../tests/native_fs_status.ouro) starts 14 separate
+processes. It checks empty and missing files, invalid and Unicode paths,
+exclusive locks, deferred actions, checked failures and two complete 8 MiB
+reads before and after the lock refusals. Windows verifies raw
+streams, process limits and the locked input. Reports go to
+`_build/results/source-laws/status/`. The development producer must also
+reject three read status and eight process fixtures with the expected
+lowering diagnostics and no image. The separate n1-host checks still
+verify which cases require a managed fallback diagnostic.
+
 The [projection client](../tests/native_analyze_projection.ouro) checks
 18 import and 38 API header cases on LF and CRLF inputs. It compares
 the staged bytes and exported signatures, including fingerprints and
