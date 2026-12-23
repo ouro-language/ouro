@@ -830,8 +830,16 @@ The [positive client](../tests/native_anvil_positive.ouro) generates all
 builds compare the complete inputs to the reference generator. Each case
 uses four checker calls, five formatter calls and a clean lint run. The
 client compares the checked programs byte for byte and keeps all 400
-process observations under `_build/anvil_positive/`. The hosted gate
-continues to compile and run the runtime reference for each expression.
+process observations under `_build/anvil_positive/`.
+
+On failure the [minimizer](../tests/native_anvil_minimize.ouro) tries
+up to 40 [smaller inputs](../tests/native_anvil_shrink.ouro) from the
+PR strategy in generator order. Each attempt starts in a new directory.
+A replacement must reproduce the same property and failure class.
+The client saves the smallest reproducer it found in
+`shrink/finding.json` under the failing case and still exits with an
+error. The hosted gate continues to compile and run the runtime reference
+for each expression and to aggregate the complete Anvil report.
 
 The [projection client](../tests/native_analyze_projection.ouro) checks
 18 import and 38 API header cases on LF and CRLF inputs. It compares

@@ -1,0 +1,84 @@
+-- Only observations of the same property and failure class reduce
+-- a finding. Each attempted invocation consumes one unit of budget.
+import "native_anvil_shrink.ouro", "../std/io.ouro";
+
+inductive AnvilTrial : Type :=
+  | TrialPassed : AnvilTrial
+  | TrialFailed : String -> String -> String -> AnvilTrial;
+
+def nash_same (expected actual : AnvilTrial) : Bool :=
+    match expected with
+    | TrialPassed => False
+    | TrialFailed name reason _ => match actual with
+      | TrialPassed => False
+      | TrialFailed key kind _ => str_eq name key && str_eq reason kind
+      end
+    end;
+
+record AnvilMinimum : Type where
+    attempts : Nat;
+    term : AnvilExpr;
+end;
+
+private def nash_result (attempts : Nat) (term : AnvilExpr) : IO AnvilMinimum :=
+    io_pure AnvilMinimum (MkAnvilMinimum attempts term);
+
+private def nash_walk (expected : AnvilTrial) (run : Nat -> AnvilExpr -> IO AnvilTrial)
+    : Nat -> Nat -> AnvilExpr -> List AnvilExpr -> IO AnvilMinimum :=
+    fix probe (budget : Nat) (attempts : Nat) (current : AnvilExpr) (pending : List AnvilExpr) : IO AnvilMinimum :=
+      match budget with
+      | Z => nash_result attempts current
+      | S left => match pending with
+        | Nil => nash_result attempts current
+        | Cons candidate rest =>
+          let next := S attempts in
+          do let! actual := run next candidate;
+             if nash_same expected actual then probe left next candidate (nash_candidates candidate)
+             else probe left next current rest
+        end
+      end;
+
+def nash_minimize (budget : Nat) (expected : AnvilTrial) (term : AnvilExpr)
+    (run : Nat -> AnvilExpr -> IO AnvilTrial) : IO AnvilMinimum :=
+    match expected with
+    | TrialPassed => nash_result 0 term
+    | TrialFailed _ _ _ => nash_walk expected run budget 0 term (nash_candidates term)
+    end;
+
+-- A wrong class or property must not replace the input. The first
+-- three eligible candidates exercise pass, wrong class and wrong name.
+private def nash_probe (_attempt : Nat) (term : AnvilExpr) : IO AnvilTrial :=
+    io_pure AnvilTrial (match term with
+      | ApNumber _ => TrialPassed
+      | ApSucc _ => TrialFailed "fmt-layout" "timeout" ""
+      | ApAdd _ _ => TrialFailed "fmt-layout" "property-violation" "different detail"
+      | ApLength _ | ApPipe _ | ApAscribe _ | ApChoice _ _ _ | ApBind _ _ _ _ | ApMatch _ _ _ _
+      | ApIdentity _ _ _ | ApPredecessor _ _ _ => TrialFailed "fmt-check-clean" "property-violation" ""
+      end);
+
+private def nash_match (result : AnvilMinimum) (attempts : Nat) (expected : String) : Bool :=
+    eq_nat (AnvilMinimum_attempts result) attempts && str_eq (nap_print False (AnvilMinimum_term result)) expected;
+
+private def nash_body_laws : Bool :=
+    let one := ApNumber 1 in
+    let arg := ApSucc one in
+    let subterms (term : AnvilExpr) := map AnvilExpr String (nap_print False) (nash_candidates term) in
+    let same := list_eq String str_eq in
+    let binder := ApBind True 0 one (ApNumber 2) in
+    let branch := ApMatch 1 arg one (ApNumber 3) in
+    same (subterms binder) ["0", "1", "((fun (v0 : Nat) => v0) 1)"] &&
+    same (subterms branch) ["0", "(S 1)", "1", "(match (S 1) with | Z => 1 | S v1 => v1 end)"] &&
+    eq_nat (nap_value (ApIdentity False 0 arg)) 2 && eq_nat (nap_value (ApPredecessor 1 arg (ApNumber 4))) 1 &&
+    eq_nat (nap_value (ApPredecessor 1 (ApLength "") (ApNumber 4))) 4;
+
+def nash_laws : IO Bool :=
+    let input := ApAdd (ApSucc (ApNumber 2)) (ApAscribe (ApNumber 1)) in
+    let original := nap_print False input in
+    let expected := TrialFailed "fmt-layout" "property-violation" "original" in
+    do let! none := nash_minimize 0 expected input nash_probe;
+       let! pass := nash_minimize 40 TrialPassed input nash_probe;
+       let! early := nash_minimize 3 expected input nash_probe;
+       let! first := nash_minimize 4 expected input nash_probe;
+       let! final := nash_minimize 40 expected input nash_probe;
+       io_pure Bool (nash_body_laws && nash_match none 0 original && nash_match pass 0 original &&
+         nash_match early 3 original && nash_match first 4 "(add 0 (1 : Nat))" && nash_match final 11 "(add 0 0)")
