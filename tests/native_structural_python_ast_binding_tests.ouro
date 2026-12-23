@@ -1,0 +1,89 @@
+-- Exercise the complete parsed-source contract, including literal imports
+-- and rebinding. Raw constructor tests cover invalid projection inputs.
+import "../tools/structural/python_ast_bindings.ouro", "../tools/structural/python_source.ouro",
+  "../tools/structural/python_references.ouro", "../tools/structural/python_module.ouro",
+  "../tools/structural/python_ast.ouro", "../tools/structural/python_bindings.ouro",
+  "../tools/structural/python_imports.ouro", "../std/collections.ouro", "../std/stringx.ouro";
+
+private def sptab_present (path : String) : Bool :=
+    elem String str_eq path ["p/a.py","p/sibling.py","p/other/tools.py","p/.py","p/file.ouro"];
+
+private def sptab_check (source : String) (expected : List String) (owners : List String) : Bool :=
+    let path := "p/a.py" in
+    if let Right file := st_python_source_file path source then
+      let entries := STPythonSourceAnalysis_declarations (STPythonSourceFile_analysis file) in
+      if let Right scope := st_python_ast_ownership path (STPythonSourceFile_tree file) entries sptab_present then
+        let actual := map STPythonBinding String STPythonBinding_name (STPythonOwnership_bindings scope) in
+        let render (item : Pair String String) := str_cat3 (fst String String item) "=" (snd String String item) in
+        list_eq String str_eq expected actual && list_eq String str_eq owners
+          (map (Pair String String) String render (STPythonOwnership_owners scope))
+      else False
+    else False;
+
+private def sptab_origin : Bool :=
+    let path := "a.py" in
+    if let Right file := st_python_source_file path "from ...pkg.lib import missing as alias" then
+      let entries := STPythonSourceAnalysis_declarations (STPythonSourceFile_analysis file) in
+      let scope := st_python_ast_ownership path (STPythonSourceFile_tree file) entries in
+      let check (known expected : String) :=
+        if let Right result := scope (str_eq known) then
+          let (MkPair value dep) := st_python_owned_id result (fun name => name) "alias" in
+          str_eq value (str_concat "@" expected) && str_eq (fromMaybe String "" dep) expected
+        else False in
+      check "pkg/lib.py" "pkg/lib.py#missing" && check "pkg/lib.ouro" "import:pkg.lib:missing"
+    else False;
+
+private def sptab_field : String -> STPythonValue -> Pair String STPythonValue := MkPair String STPythonValue;
+
+private def sptab_rejections : Bool :=
+    let path := "p/a.py" in
+    if let Right file := st_python_source_file path "" then
+      let tree := STPythonSourceFile_tree file in
+      let entries := STPythonSourceAnalysis_declarations (STPythonSourceFile_analysis file) in
+      let module_value (item : STPythonValue) := STPyNode "Module"
+        [sptab_field "body" (STPyList [item]),sptab_field "type_ignores" (STPyList [])] in
+      let rejects (item : STPythonValue) := if let Left _ :=
+        st_python_ast_ownership path (module_value item) entries sptab_present then True else False in
+      let names (items : List STPythonValue) := sptab_field "names" (STPyList items) in
+      let alias (word : String) (other : STPythonValue) := STPyLocated 1 1 "alias"
+        [sptab_field "name" (STPyString word),sptab_field "asname" other] in
+      let direct (item : STPythonValue) := STPyLocated 1 1 "Import" [names [item]] in
+      let relative (level : String) (items : List STPythonValue) := STPyLocated 1 1 "ImportFrom"
+        [sptab_field "module" STPyNone,names items,sptab_field "level" (STPyNumber level)] in
+      let star := alias "*" STPyNone in
+      let name := alias "x" STPyNone in
+      let malformed : List STPythonValue := [STPyNone, STPyLocated 1 1 "ClassDef" [],
+        STPyLocated 1 1 "Import" [names []],direct STPyMissing,direct (alias "a..b" STPyNone),
+        direct (alias "x" STPyMissing),direct star,relative "0" [name],relative "-1" [name],
+        relative "1" [star,name],relative "1" [alias "x.y" STPyNone],relative "1" [alias "*" (STPyString "x")],
+        STPyLocated 1 1 "Assign" [],STPyLocated 1 1 "AnnAssign" []] in
+      all STPythonValue rejects malformed &&
+        (if let Left _ := st_python_ast_ownership path tree [] sptab_present then True else False) &&
+        (if let Left _ := st_python_ast_ownership "x.py" tree entries sptab_present then True else False) &&
+        (if let Left _ := st_python_ast_ownership path (STPyNode "Module" []) entries sptab_present then True else False)
+    else False;
+
+def st_python_ast_binding_laws : List (Pair String Bool) :=
+    let law (label : String) := MkPair String Bool (str_concat "structural/python-ast-binding-" label) in
+    let top := "<module>=p/a.py#<module>" in
+    let order := "import z as a, pkg.io, os.path as alias\nfrom ...z import x as z\na=1\nimport other as alias\nfrom sibling import leaf as a" in
+    let shadow := "from sibling import f\ndef f(): return f()\nclass C:\n def f(self): pass\n_MODE = 1\ndef f(x): return x\nfrom sibling import missing" in
+    let nested := "def caller(): import name; local = 1\nif okay: import skip\nfor v in rows: y=1\nclass C:\n value = 2\n class Nested:\n  def method(self): pass" in
+    let stores := "a, (b,c) = d = [(ok:=i) for i in rows]\nv: int\nobj.x = seq[k] = val\na += 1\n_thing: str = f'{other}' + str(inner:=x)" in
+    let relative := "from ..other.tools import (leaf, x as y,)\nfrom . import sibling\nfrom missing import *" in
+    let names : List String := ["d","a","b","c","ok","i","v","_thing","inner"] in
+    let local (word : String) := str_cat3 word "=p/a.py#" word in
+    [ law "empty" (sptab_check "" [] [top])
+    , law "order" (sptab_check order ["a","pkg","alias","z"]
+        [top,"a=p/sibling.py#leaf","pkg=import:pkg.io:pkg.io","alias=import:other:other","z=import:z:x"])
+    , law "shadow" (sptab_check shadow ["f","C","_MODE","missing"]
+        ["f=p/sibling.py#f",local "C.f",local "_MODE",top,local "C","missing=p/sibling.py#missing"])
+    , law "nesting" (sptab_check nested ["C"] [local "caller",local "Nested.method",top,local "C"])
+    , law "stores" (sptab_check stores names (Cons String top (map String String local names)) &&
+        (if let Left cause := st_python_source_file "p/a.py" "_thing: str = f'{(inner:=x)}'" then
+          (if let STPySourceParse _ := cause then True else False) else False))
+    , law "relative" (sptab_check relative ["leaf","y","sibling","*"]
+        [top,"leaf=p/other/tools.py#leaf","y=p/other/tools.py#x","sibling=p/.py#sibling","*=import:missing:*"])
+    , law "origin" sptab_origin
+    , law "refusal" sptab_rejections
+    ];

@@ -1402,8 +1402,22 @@ owns its complete subtree. The module owns the remaining top-level
 statements outside classes and functions.
 [Five source checks](../tests/native_structural_surface_tests.ouro)
 cover nested defaults, repeated calls, argument positions and refusals.
-The mandatory hosted check still parses the source and computes the
-blocking fingerprints.
+
+The [project analyzer](../tools/structural/python_project.ouro) accepts
+a list of paths and source strings. It orders the paths and rejects
+duplicates before resolving [module bindings](../tools/structural/python_ast_bindings.ouro)
+against that inventory. The [Python work analysis](../tools/structural/python_work_analysis.ouro)
+locates advisory findings using the same parsed tree, source and comments.
+The analyzer combines these with the lexical findings, resolves owners,
+merges repeated evidence and computes the report counts after classification.
+Unsupported syntax or ambiguous source locations stop the analysis.
+[Binding tests](../tests/native_structural_python_ast_binding_tests.ouro),
+[work tests](../tests/native_structural_python_work_analysis_tests.ouro)
+and [project tests](../tests/native_structural_python_project_tests.ouro)
+cover these operations and their rejection paths. Supplied projects have
+no repository fixture exclusions. The mandatory hosted check still scans
+the Git inventory, applies the repository manifests and validates the report.
+
 The [replay](../tools/structural/python_control_replay.ouro) scans all
 production Python sources in the checked Git inventory, including files
 with no reported findings. It merges repeated evidence and compares the

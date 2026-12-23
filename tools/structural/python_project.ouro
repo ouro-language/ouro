@@ -1,0 +1,153 @@
+-- Analyze supplied sources without external syntax or ownership facts.
+-- This entry is for a supplied project. Repository boundary policy is
+-- separate and must run before any fixture or generated input is excluded.
+import "analyze.ouro", "python_ast_bindings.ouro", "python_bindings.ouro",
+  "python_branches.ouro", "python_control.ouro", "python_convergence.ouro", "python_fallback.ouro",
+  "python_module.ouro", "python_references.ouro", "python_scan.ouro", "python_source.ouro",
+  "python_work_analysis.ouro", "metrics.ouro", "metrics_index.ouro", "metrics_rows.ouro",
+  "references.ouro", "report.ouro", "surface.ouro", "symbols.ouro",
+  "../quality/json_report.ouro", "../../std/crypto.ouro",
+  "../../std/collections.ouro", "../../std/json.ouro", "../../std/pathx.ouro", "../../std/process.ouro";
+
+inductive STProjectProblem : Type :=
+  | STProjectPath : String -> STProjectProblem
+  | STProjectFailure : STError -> STProjectProblem
+  | STProjectParse : String -> STPythonSourceError -> STProjectProblem
+  | STProjectOwnership : String -> STPythonModuleError -> STProjectProblem
+  | STProjectControl : String -> STPythonScanError -> STProjectProblem
+  | STProjectWork : String -> STProjectProblem
+  | STProjectBranches : STBranchProblem -> STProjectProblem
+  | STProjectFallback : STFallbackProblem -> STProjectProblem;
+
+record STProjectPython : Type where
+    scope : Pair String STPythonOwnership;
+    declarations : List STPythonDeclaration;
+    surface : List STPythonSurface;
+    branches : List STPythonBranches;
+    fallback : List STPythonFallback;
+    work : List Json;
+    issues : List String;
+end;
+
+record STProjectFile : Type where
+    unit : STProjectUnit;
+    python : Maybe STProjectPython;
+end;
+
+private def stpp_facts (path source : String) (file : STPythonSourceFile) (scope : STPythonOwnership)
+    (control : STPythonControl) (work : List Json) : STProjectFile :=
+    let analysis := STPythonSourceFile_analysis file in
+    let refs := STPythonSourceAnalysis_refs analysis in
+    let has_tree (s : STSymbol) := notb (elem String str_eq (STSymbol_kind s) ["config","mode"]) in
+    let owners := filter STSymbol has_tree (STSourceReferences_declarations refs) in
+    let facts := MkSTProjectPython (MkPair String STPythonOwnership path scope)
+      (STPythonSourceAnalysis_declarations analysis) (STPythonSourceFile_surface file)
+      (map STSymbol STPythonBranches (st_python_source_branches control) owners)
+      (map STSymbol STPythonFallback (st_python_source_fallback control) owners)
+      work (STPythonSourceAnalysis_issues analysis) in
+    MkSTProjectFile (MkSTProjectUnit path source [] refs) (Just STProjectPython facts);
+
+private def stpp_file (present : String -> Bool) (input : Pair String String)
+    : Either STProjectProblem STProjectFile :=
+    let (MkPair path source) := input in
+    let fail := Left STProjectProblem STProjectFile in
+    let ok := Right STProjectProblem STProjectFile in
+    if path_is_abs path || elem String str_eq ".." (str_split path 47) then fail (STProjectPath path) else
+    if notb (str_eq (path_ext path) ".py") then
+      match st_lexical_unit input with
+      | Left cause => fail (STProjectFailure cause)
+      | Right item => ok (MkSTProjectFile item (Nothing STProjectPython))
+      end
+    else if notb (process_directory_utf8_valid (str_codes source)) then
+      fail (STProjectFailure (STInputFailure path STInvalidEncoding))
+    else match st_python_source_file path source with
+    | Left cause => fail (STProjectParse path cause)
+    | Right file =>
+        let analysis := STPythonSourceFile_analysis file in
+        let tree := STPythonSourceFile_tree file in
+        match st_python_ast_ownership path tree (STPythonSourceAnalysis_declarations analysis) present with
+        | Left cause => fail (STProjectOwnership path cause)
+        | Right scope => match st_python_control source with
+          | Left cause => fail (STProjectControl path cause)
+          | Right control =>
+            if let Just work := st_python_work_rows path source tree (STPythonSourceAnalysis_comments analysis) then
+              ok (stpp_facts path source file scope control work)
+            else fail (STProjectWork path)
+          end
+        end
+    end;
+
+private def stpp_finish (units : List STProjectUnit) (symbols : List STSymbol) (files : List STProjectPython)
+    (rows : List STMetric) : Either STProjectProblem STProjectResult :=
+    let fail := Left STProjectProblem STProjectResult in
+    let refs := st_project_refs units in
+    let fallback := concat_map STProjectPython STPythonFallback STProjectPython_fallback files in
+    let branches := concat_map STProjectPython STPythonBranches STProjectPython_branches files in
+    let calls := concat_map STProjectPython STPythonSurface STProjectPython_surface files in
+    match st_fallback_with_python symbols fallback with
+    | Left cause => fail (STProjectFallback cause)
+    | Right handlers => match st_unreachable_with_python symbols branches with
+      | Left cause => fail (STProjectBranches cause)
+      | Right unreachable => match st_surface_with_python symbols refs calls with
+        | Left cause => fail (STProjectFailure cause)
+        | Right surface =>
+          let work := concat_map STProjectPython Json STProjectPython_work files in
+          let issues := concat_map STProjectPython String STProjectPython_issues files in
+          match st_project_report units symbols refs (st_metric_findings rows) work handlers unreachable surface issues with
+          | Left cause => fail (STProjectFailure cause)
+          | Right result => Right STProjectProblem STProjectResult result
+          end
+        end
+      end
+    end;
+
+private def stpp_analyze (items : List STProjectFile) : Either STProjectProblem STProjectResult :=
+    let units := map STProjectFile STProjectUnit STProjectFile_unit items in
+    let files := filter_map STProjectFile STProjectPython STProjectFile_python items in
+    let scopes := map STProjectPython (Pair String STPythonOwnership) STProjectPython_scope files in
+    let entries := concat_map STProjectPython STPythonDeclaration STProjectPython_declarations files in
+    let fail (cause : STError) := Left STProjectProblem STProjectResult (STProjectFailure cause) in
+    match st_python_resolve_metrics scopes entries with
+    | Left cause => fail cause
+    | Right resolved =>
+      let symbols := st_project_symbols units in
+      match st_metric_rows symbols (st_project_targets units) (STPythonResolution_facts resolved) with
+      | Left cause => fail cause
+      | Right rows => stpp_finish units symbols files rows
+      end
+    end;
+
+-- Count the result after classification and merging related instances.
+-- The independent report checker still validates the resulting document.
+private def stpp_document (paths : List String) (result : STProjectResult) : Json :=
+    let (MkSTProjectResult files symbols clones findings issues) := result in
+    let complete := nullb String issues in
+    let pending (row : Json) := if let JNull := qr_get_or row "classification" JNull then True else False in
+    let raw := filter Json pending findings in
+    let unclassified := length Json raw in
+    let blocking (row : Json) := str_eq (qr_str_or row "severity" "") "error" in
+    let errors := length Json (filter Json blocking raw) in
+    JObj [qr_jstr "kind" "ouro.structural-quality.v1", qr_jbool "complete" complete,
+      qr_jbool "pass" (complete && eq_nat errors 0), qr_jnum "files_scanned" (length Json files),
+      qr_jnum "symbols_scanned" symbols, qr_jnum "clone_groups" clones, qr_jnum "actionable_findings" errors,
+      qr_jnum "intentional_cases" (length Json findings - unclassified),
+      qr_jnum "informational_candidates" (unclassified - errors),
+      qr_jstr "inventory_digest" (sha256 (structural_inventory_bytes paths)),
+      qr_jarr "files" files, qr_jarr "findings" findings, qr_jarr "issues" (map String Json JStr issues)];
+
+def st_supplied_project (files : List (Pair String String)) : Either STProjectProblem Json :=
+    let fail := Left STProjectProblem Json in
+    match st_project_order files with
+    | Left cause => fail (STProjectFailure cause)
+    | Right ordered =>
+      let paths := map (Pair String String) String (fst String String) ordered in
+      let index := stm_lookup String (fun name => name) (filter String structural_source_path paths) in
+      let present (path : String) := if let Just _ := index path then True else False in
+      match list_traverse_result STProjectProblem (Pair String String) STProjectFile (stpp_file present) ordered with
+      | Left cause => fail cause
+      | Right items => match stpp_analyze items with
+        | Left cause => fail cause
+        | Right result => Right STProjectProblem Json (stpp_document paths result)
+        end
+      end
+    end;

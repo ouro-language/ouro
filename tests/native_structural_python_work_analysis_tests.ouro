@@ -1,0 +1,68 @@
+-- Derive the work evidence without using a host report as an input.
+import "../tools/structural/python_work_analysis.ouro", "../tools/structural/python_module_parse.ouro",
+  "../tools/structural/python_ast.ouro", "../tools/structural/python_work.ouro",
+  "../tools/structural/python_comments.ouro", "../tools/quality/json_report.ouro",
+  "../std/collections.ouro", "../std/jsonx.ouro", "../std/json.ouro", "../std/stringx.ouro";
+
+private def spwa_rows (source : String) : Maybe (List Json) :=
+    let fail := Nothing (List Json) in
+    if let Right tree := st_python_parse_module source then
+      if let Just result := st_python_work_analysis "fixture.py" source tree then
+        let (MkPair findings _) := result in
+        if nullb Json findings then Just (List Json) findings else
+        if let Right _ := st_replay_python_work ["fixture.py"] [source] findings then Just (List Json) findings else fail
+      else fail
+    else fail;
+
+private def spwa_rules (source : String) (expected : List String) : Bool :=
+    if let Just rows := spwa_rows source then
+      list_eq String str_eq (map Json String (fun row => qr_str_or row "rule_id" "") rows) expected
+    else False;
+
+private def spwa_literal (source replacement confidence : String) : Bool :=
+    if let Just rows := spwa_rows source then
+      if let Cons row rest := rows then
+        let work := qr_obj (qr_obj row "evidence") "redundant_work" in
+        nullb Json rest && str_eq (qr_str_or work "confidence" "") confidence &&
+          str_eq (qr_str_or row "rule_id" "") "STRUCT_PY_LITERAL_CONCAT" &&
+          (if let Just edit := qr_get work "safe_fix" then
+             str_eq (qr_str_or edit "replacement" "") replacement && notb (str_null replacement)
+           else str_null replacement)
+      else False
+    else False;
+
+private def spwa_twice : Bool :=
+    let source := "def spans(raw: bytes, ends):\n    return [(raw[:end], raw[:end]) for end in ends]\n" in
+    if let Just rows := spwa_rows source then
+      let info (item : Json) := qr_obj (qr_obj item "evidence") "redundant_work" in
+      let column (item : Json) := jsonx_get_nat (info item) "column" ?? 0 in
+      list_eq Nat eq_nat (map Json Nat column rows) [14,25] &&
+        all Json (fun item => str_eq (qr_str_or (info item) "snippet" "") "raw[:end]") rows
+    else False;
+
+private def spwa_unlocated (source : String) : Bool :=
+    if let Right tree := st_python_parse_module source then
+      if let Nothing := st_python_work_analysis "fixture.py" source tree then True else False
+    else False;
+
+def st_python_work_analysis_laws : List (Pair String Bool) :=
+    let law (label : String) := MkPair String Bool (str_concat "structural/python-work-derive-" label) in
+    let scan := "STRUCT_PY_LOOP_INVARIANT_SCAN" in
+    let prefix := "STRUCT_PY_PREFIX_RESCAN" in
+    let build := "STRUCT_PY_LOOP_CONTAINER_BUILD" in
+    [ law "typed-scan" (spwa_rules "def f(s: str, rows):\n return [s.strip() for v in rows]" [scan])
+    , law "changing-arg" (spwa_rules "def f(s: str, rows):\n return [s.count(v) for v in rows]" [])
+    , law "return" (spwa_rules "def f(s: str, rows):\n for v in rows:\n  return s.strip()" [])
+    , law "while" (spwa_rules "def f(s: str, rows):\n while s.strip():\n  pass" [scan])
+    , law "prefix" (spwa_rules "def f(xs: bytes, ends):\n return [xs[0:i] for i in ends]" [prefix])
+    , law "membership" (spwa_rules "def f(keys: list, xs):\n return [x not in set(keys) for x in xs]" [build])
+    , law "alias" (spwa_rules "def f(keys: list, xs):\n a = keys\n for x in xs:\n  a.clear()\n  ok = x in set(keys)" [])
+    , law "dynamic" (spwa_rules "exec(src)\ndef f(keys: list, xs):\n return [x in list(keys) for x in xs]" [])
+    , law "literal" (spwa_literal "text = 'Å'; values = [1] + ['x']" "[1, 'x']" "PROVEN")
+    , law "comment" (spwa_literal "values = ([1, # keep\r\n]+[2])" "" "PROVEN")
+    , law "repeat" spwa_twice
+    , law "ambiguous" (spwa_unlocated "def f(s: str, xs):\n for x in xs: g(s.strip()); return s.strip()")
+    , law "field" (spwa_literal "msg = f'result={[1]+[2]}'" "[1, 2]" "PROVEN")
+    , law "debug" (spwa_literal "msg = f'{[1]+[2]=}'" "" "HIGH CONFIDENCE")
+    , law "nested-debug" (spwa_literal "msg = f\"{f'{[1]+[2]}'=}\"" "" "HIGH CONFIDENCE")
+    ];
