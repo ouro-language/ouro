@@ -7,15 +7,47 @@ $env:PATH = ''
 $base = '_build/results/syntax/cases'
 $utf8 = [Text.UTF8Encoding]::new($false, $true)
 $inventory = (Get-Item -LiteralPath "$base/inventory").FullName
-$link = New-Item -ItemType Junction -Path "$inventory/unsafe-link" -Target "$inventory/std"
+$target = [IO.Path]::Combine($inventory, 'std')
+$client = '_build/bin/ouro-suite-syntax.exe'
+$missing = "$base/inventory-no-link"
+& $client --out $missing --part inventory-links 1> "$missing.out" 2> "$missing.err"
+if ($LASTEXITCODE -ne 1 -or (Get-Item "$missing.out").Length -ne 0 -or
+    ![string]::Equals([IO.File]::ReadAllText("$missing.err", $utf8).Replace([Environment]::NewLine, [string][char]10),
+        ("NATIVE_SYNTAX_SUITE: FAIL expected inventory junction" + [char]10), [StringComparison]::Ordinal)) {
+    throw 'Inventory link probe accepted a missing junction'
+}
+
+function Assert-InventoryJunction([string]$Path, [string]$Target) {
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.LinkType -cne 'Junction' -or !($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        ![string]::Equals($item.ResolveLinkTarget($false).FullName, $Target, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Unexpected inventory junction or target'
+    }
+}
+
+$probe = "$base/inventory-links"
+$link = New-Item -ItemType Junction -Path "$inventory/unsafe-link" -Target $target
 try {
-    foreach ($scope in $link.FullName, $inventory) {
-        $leaf = if ($scope -ceq $inventory) { 'tree' } else { 'link' }
-        $out = "$base/$leaf.stdout"
-        $err = "$base/$leaf.stderr"
-        & _build/bin/ouro-quality-inputs.exe strict include $inventory $scope 1> $out 2> $err
-        if ($LASTEXITCODE -ne 1 -or (Get-Item $out).Length -ne 0 -or (Get-Item $err).Length -eq 0) {
-            throw "Expected a complete refusal of $scope without partial output"
+    Assert-InventoryJunction $link.FullName $target
+    & $client --out $probe --part inventory-links 1> "$probe.out" 2> "$probe.err"
+    $status = $LASTEXITCODE
+    # Retain the original observer paths even when a child fails a limit.
+    foreach ($leaf in 'link','tree') {
+        foreach ($stream in 'out','err') {
+            $file = "$probe/$leaf.$stream"
+            if ([IO.File]::Exists($file)) { [IO.File]::Copy($file, "$base/$leaf.std$stream") }
+        }
+    }
+    Assert-InventoryJunction $link.FullName $target
+    if ($status -ne 0 -or (Get-Item "$probe.err").Length -ne 0 -or
+        ![Linq.Enumerable]::SequenceEqual([IO.File]::ReadAllBytes("$probe.out"),
+            $utf8.GetBytes("NATIVE_SYNTAX_SUITE: PASS part=inventory-links" + [char]10))) {
+        throw 'Bounded inventory link probes failed'
+    }
+    foreach ($leaf in 'link','tree') {
+        if (![Linq.Enumerable]::SequenceEqual([IO.File]::ReadAllBytes("$probe/$leaf.status"), $utf8.GetBytes('1')) -or
+            (Get-Item "$base/$leaf.stdout").Length -ne 0 -or (Get-Item "$base/$leaf.stderr").Length -eq 0) {
+            throw "Expected a complete refusal of $leaf without partial output"
         }
     }
 } finally {
