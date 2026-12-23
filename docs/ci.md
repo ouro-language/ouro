@@ -1292,6 +1292,10 @@ The [expression parser](../tools/structural/python_expression.ouro)
 uses those same primary expressions with unary, binary and boolean
 operators, comparisons and conditional expressions. It preserves
 parentheses around nested boolean expressions and comparison chains.
+[Nine checks](../tests/native_structural_python_named_tests.ouro)
+cover assignment expressions in conditions and delimited items. Their
+targets must be names. The parser rejects assignments inside formatted
+string fields and requires parentheses in comprehension elements.
 The [formatted string parser](../tools/structural/python_formatted.ouro)
 uses the scanner's field boundaries to parse nested expressions, escaped
 braces and conversions. Adjacent strings share a single sequence of

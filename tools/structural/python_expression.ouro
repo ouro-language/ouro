@@ -48,6 +48,8 @@ private def stexpr_primary (item : STTok) (rest : List STTok) (term : STPyPrimar
         else next pending outer remaining
       end in
     if notb separator then take_step term ops else
+    if str_eq word ":" && any STPyOperator (fun op => if let STPyBind _ _ := op then True else False) ops then
+      STExprError "parenthesize assignment in Python key or slice" else
     if let Just pair := st_op_reduce 0 term ops then
       let (MkPair value remaining) := pair in take_step value remaining
     else STExprError "missing Python operand";
@@ -65,7 +67,15 @@ private def stexpr_starred_item (frames : List STPyPrimaryFrame) : Bool :=
       else False
     else False;
 
-private def stexpr_step (nested : List STTok -> Either STPythonScanError STPythonValue)
+-- Only the first token of a condition or a plain delimited item may
+-- bind a name. A keyword value, slice or starred argument needs a group.
+private def stexpr_bind_here (condition : Bool) (frames : List STPyPrimaryFrame) : Bool :=
+    if let Cons top _ := frames then
+      let (STPriFrame _ _ _ part) := top in
+      if let STPriPlain := part then True else False
+    else condition;
+
+private def stexpr_step (condition : Bool) (nested : List STTok -> Either STPythonScanError STPythonValue)
     (item : STTok) (rest : List STTok) (term : STPyPrimaryHead)
     (frames : List STPyPrimaryFrame) (ops : List STPyOperator) (outer : List (List STPyOperator))
     : STPyExpressionStep :=
@@ -74,9 +84,17 @@ private def stexpr_step (nested : List STTok -> Either STPythonScanError STPytho
     let primary := stexpr_primary item rest term frames ops in
     match term with
     | STPriEmpty =>
-      let quoted (token : STTok) := str_contains (st_tok_value token) "'" || str_contains (st_tok_value token) "\"" in
+      if str_eq following ":=" then
+        if st_python_name word && nullb STPyOperator ops && stexpr_bind_here condition frames then
+          STExprNext term frames [STPyBind (st_tok_line item) word] outer (tail STTok rest)
+        else STExprError "invalid Python assignment expression"
+      else let quoted (token : STTok) := str_contains (st_tok_value token) "'" || str_contains (st_tok_value token) "\"" in
       if str_eq word "lambda" then
-        let allowed := if let Cons op _ := ops then (if let STPyAlternative _ _ _ := op then True else False) else True in
+        let allowed := if let Cons op _ := ops then (match op with
+          | STPyAlternative _ _ _ | STPyBind _ _ => True
+          | STPyCondition _ _ | STPyBinary _ _ _ _ | STPyPrefix _ _ _ => False
+          | STPyComparison _ _ _ _ | STPyBooleanChain _ _ _ _ => False
+          end) else True in
         if notb allowed || stexpr_starred_item frames then STExprError "unexpected Python lambda" else
         if let Just parsed := st_python_lambda nested item rest then
           let (MkPair value remaining) := parsed in STExprNext value frames ops outer remaining
@@ -84,7 +102,12 @@ private def stexpr_step (nested : List STTok -> Either STPythonScanError STPytho
       else if quoted item then
         let (MkPair more remaining) := span STTok quoted rest in
         if st_python_fstring word || any STTok (fun t => st_python_fstring (st_tok_value t)) more then
-          if let Just value := st_python_joined nested item more then
+          -- The formatted-string subset still excludes assignment in fields.
+          let field (tokens : List STTok) :=
+            if any STTok (fun t => str_eq (st_tok_value t) ":=") tokens then
+              Left STPythonScanError STPythonValue (MkSTPythonScanError (st_tok_start item) "assignment in Python field")
+            else nested tokens in
+          if let Just value := st_python_joined field item more then
             let head_value := STPriHead (st_tok_line item) (st_python_token_end_line (last STTok item more)) value in
             STExprNext head_value frames ops outer remaining
           else STExprError "invalid or unsupported Python formatted string"
@@ -117,7 +140,7 @@ private def stexpr_result (term : STPyPrimaryHead) (ops : List STPyOperator) : M
       else bad
     else bad;
 
-private def stexpr_read (nested : List STTok -> Either STPythonScanError STPythonValue)
+private def stexpr_read (condition : Bool) (nested : List STTok -> Either STPythonScanError STPythonValue)
     (tokens : List STTok) : Either STPythonScanError STPythonValue :=
     let bad := Left STPythonScanError STPythonValue in
     let fail (at : Nat) (reason : String) := bad (MkSTPythonScanError at reason) in
@@ -141,7 +164,7 @@ private def stexpr_read (nested : List STTok -> Either STPythonScanError STPytho
             match group with
             | STGenInvalid => fail (st_tok_start item) "invalid or unsupported Python generator"
             | STGenRead value remaining => read next remaining value frames ops outer
-            | STGenPlain => match stexpr_step nested item rest term frames ops outer with
+            | STGenPlain => match stexpr_step condition nested item rest term frames ops outer with
               | STExprError reason => fail (st_tok_start item) reason
               | STExprNext value pending stack parents remaining => read next remaining value pending stack parents
               end
@@ -152,9 +175,15 @@ private def stexpr_read (nested : List STTok -> Either STPythonScanError STPytho
 
 -- Replacement fields and generator components recurse with strictly
 -- less depth. Scanning and the final AST walk retain their own limits.
-def st_python_expression (tokens : List STTok) : Either STPythonScanError STPythonValue :=
-    (fix parse (depth : Nat) (items : List STTok) : Either STPythonScanError STPythonValue :=
+private def stexpr_parse (condition : Bool) (tokens : List STTok) : Either STPythonScanError STPythonValue :=
+    (fix parse (depth : Nat) (allow : Bool) (items : List STTok) : Either STPythonScanError STPythonValue :=
       match depth with
       | Z => Left STPythonScanError STPythonValue (MkSTPythonScanError 0 "Python expression depth limit")
-      | S next => stexpr_read (fun (child : List STTok) => parse next child) items
-      end) json_max_depth tokens;
+      | S next => stexpr_read allow (fun (child : List STTok) => parse next False child) items
+      end) json_max_depth condition tokens;
+
+def st_python_expression (tokens : List STTok) : Either STPythonScanError STPythonValue :=
+    stexpr_parse False tokens;
+
+def st_python_condition (tokens : List STTok) : Maybe STPythonValue :=
+    if let Right value := stexpr_parse True tokens then Just STPythonValue value else Nothing STPythonValue;
