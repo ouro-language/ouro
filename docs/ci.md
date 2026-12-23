@@ -804,6 +804,16 @@ ordered output and rejects saved native recipes until their replay is
 available. The hosted Anvil checks still cover the other layers, shrinking
 and the complete report.
 
+The [Anvil surface client](../tests/native_anvil_surface_tests.ouro)
+prints the ordered PR cases with `--plan` and extracts eight groups of
+source items with `--inventory`. Development builds compare both outputs
+with the hosted reference. Run
+`ouro-suite-anvil-surface.exe --report _build/ci/smith-pr/report.json`
+from the repository root to check the recorded surface coverage against
+the PR seed sequence, cases, declared strategies and exceptions.
+The hosted gate still owns generation, provenance, strategy freshness
+and the overall verdict.
+
 The [production runner](../tests/native_analyze_production.ouro) checks
 the strict and all-family selections on Windows. The
 [acceptance job](../.github/scripts/native-analyze-production.ps1) locks

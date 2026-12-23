@@ -1,0 +1,95 @@
+-- Only surface completeness, never a replacement for generation, tool
+-- execution, strategy drift checks or provenance verification.
+import "native_anvil_surface_model.ouro", "../tools/selftest_fs.ouro";
+
+private def nas_plan_count : Nat := 256;
+
+private def nas_plan_laws (plan : List String) : Bool :=
+    let bad := JObj [qr_jnum "a" 0, qr_jbool "z" True, MkPair String Json "b" (JNum "1.0")] in
+    eq_nat (length String plan) nas_plan_count &&
+      eq_nat (length String (nas_sorted_unique nas_mutations)) 108 &&
+      str_eq (head String "" plan) "0/surface-1" &&
+      str_eq (nth String "" 109 plan) "1/surface-2" &&
+      str_eq (last String "" plan) "39/surface-40" &&
+      list_eq String str_eq (nas_case_problems [] JNull) ["surface seed case coverage is missing"] &&
+      nullb String (nas_case_problems ["a"] (JObj [qr_jnum "a" 1])) &&
+      list_eq String str_eq (nas_case_problems ["g", "f", "e", "d", "c", "a", "h"] bad)
+        ["surface seed cases missing (6): c, d, e, f, g", "surface seed cases unexpected (2): b, z",
+         "surface seed cases invalid count (3): a, b, z"];
+
+private def nas_strategy_laws : Bool :=
+    let source := JObj [qr_jarr "expr" (qr_str_items ["A", "B", "C", "D", "E"])] in
+    let declared := JObj [qr_jobj "items" [qr_jobj "expr"
+      [qr_jstr "A" "feature:form:x", qr_jstr "B" "property:y", qr_jstr "C" "negative:z"]],
+      qr_jobj "exceptions" [qr_jstr "expr:D" "internal"],
+      qr_jarr "generator_features" (qr_str_items ["form:x", "f", "f"])] in
+    let observed := JObj [qr_jobj "features" [qr_jnum "form:x" 2, qr_jnum "f" 0],
+      qr_jobj "negative_kinds" [qr_jnum "z" 1]] in
+    list_eq String str_eq (nas_compare source declared observed)
+      ["surface expr:B strategy property:y was not exercised",
+       "surface expr:E has no strategy or explicit exception",
+       "surface generator feature f was not exercised"];
+
+private def nas_inventory_laws : Bool :=
+    let text := str_join "\n" ["-- inductive X | A : X;", "inductive XY := | B : XY;",
+      "\"escaped \\\" inductive X := | C : X;\"", "inductive X := | P : X -- | D : X",
+      "| Q_1 : X | P : X;", "inductive Z := | G : Z;"] in
+    let observed := nas_constructors (nas_mask text) "X" in
+    let labels := nas_diagnostics "code >= 13 && code <= 14 \"OURO-DO-2\" \"OURO-do-2\"" in
+    list_eq String str_eq (fromMaybe (List String) [] observed) ["P", "Q_1", "P"] &&
+      (if let Nothing := nas_constructors (nas_mask text) "Missing" then True else False) &&
+      list_eq String str_eq labels ["CErr code=1", "CErr code=10", "CErr code=11", "CErr code=12",
+        "CErr code=13", "CErr code=14", "CErr code=2", "CErr code=3", "OURO-DO-2"] &&
+      list_eq String str_eq (nas_lints "MkWarnText \"OURO-LINT12\" \"shadow-x\"") ["shadow-x"];
+
+private def nas_fail (reason : String) : IO Unit := do eprintln reason; exit 1
+
+private def nas_read (path : String) : IO String :=
+    do let! raw := selftest_fs_read "ANVIL_SURFACE: " path;
+       io_pure String (str_replace (str_replace raw "\r\n" "\n") "\r" "\n")
+
+private def nas_json (path : String) : IO Json :=
+    do let! text := nas_read path;
+       match qr_parse_object text with
+       | Nothing => do nas_fail (str_concat "invalid Anvil JSON: " path); io_pure Json JNull
+       | Just value => io_pure Json value
+       end
+
+private def nas_source : IO Json :=
+    do let! ast := nas_read "compiler/ast.ouro";
+       let! analyzer := nas_read "tools/analyze/ast.ouro";
+       let! token := nas_read "compiler/token.ouro";
+       let! diagnostic := nas_read "runtime/frontend_link.c";
+       let! lint := nas_read "tools/lint_host.ouro";
+       match nas_inventory ast analyzer token diagnostic lint with
+       | Left cause => match cause with
+         | AnvilMissingInductive name path =>
+           do nas_fail (str_cat4 "cannot extract " name " from " path); io_pure Json JNull
+         end
+       | Right inventory => io_pure Json inventory
+       end
+
+private def nas_check (path : String) : IO Unit :=
+    do let! source := nas_source;
+       let! registry := nas_json "quality/smith/strategies.json";
+       let! contract := nas_json "quality/smith/diagnostic_contract.json";
+       let! report := nas_json path;
+       if notb (nas_registry registry contract) then nas_fail "invalid Anvil surface registry"
+       else
+         let problems := nas_report source registry report in
+         if nullb String problems then println "ANVIL_SURFACE_COVERAGE: PASS"
+         else nas_fail (str_join "\n" problems)
+
+-- @entry main
+def main : IO Unit :=
+    do let! args := argv;
+       let words := tail String args in
+       if list_eq String str_eq words ["--self-test"] then
+         (if nas_plan_laws nas_plan && nas_strategy_laws && nas_inventory_laws then println "ANVIL_SURFACE_LAWS: PASS"
+          else nas_fail "ANVIL_SURFACE_LAWS: FAIL")
+       else if list_eq String str_eq words ["--inventory"] then
+         (do let! source := nas_source; println (json_print source))
+       else if list_eq String str_eq words ["--plan"] then println (json_print (JArr (qr_str_items nas_plan)))
+       else if eq_nat (length String words) 2 && str_eq (head String "" words) "--report"
+         then nas_check (nth String "" 1 words)
+       else do eprintln "usage: anvil-surface --self-test | --inventory | --plan | --report FILE"; exit 2
