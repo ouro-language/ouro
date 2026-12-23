@@ -1,6 +1,7 @@
 -- Advisory surfaces retain ordered evidence, caller provenance and exact
 -- identities. Missing Python AST records are failures, never empty scans.
-import "../tools/structural/surface.ouro", "../tools/structural/symbols.ouro",
+import "../tools/structural/python_source.ouro", "../tools/structural/python_references.ouro",
+  "../tools/structural/references.ouro", "../tools/structural/surface.ouro", "../tools/structural/symbols.ouro",
   "../tools/structural/reach_index.ouro", "../tools/quality/json_report.ouro",
   "../std/collections.ouro", "../std/text.ouro", "../std/json.ouro";
 
@@ -81,6 +82,42 @@ private def sft_ast : Bool :=
         str_eq (json_print (qr_get_or doc "line" JNull)) "2" && sft_items doc "knobs" ["BUILD_DIR", "OLD_DIR"]) rows
     else False;
 
+private def sft_source (source : String) (verify : List Json -> Bool) : Bool :=
+    if let Right file := st_python_source_file "a.py" source then
+      let info := STPythonSourceFile_analysis file in
+      let symbols := STSourceReferences_declarations (STPythonSourceAnalysis_refs info) in
+      if let Right rows := st_surface_with_python symbols (st_source_ref_index []) (STPythonSourceFile_surface file) then
+        nullb String (STPythonSourceAnalysis_issues info) && verify rows
+      else False
+    else False;
+
+private def sft_owners : Bool :=
+    let text := "MODE = 1\nclass Box:\n    async def get(self): return cat(a(), b())\ndef f(): return run()\nx = top()" in
+    if let Right file := st_python_source_file "a.py" text then
+      let owners := STPythonSourceFile_surface file in
+      let labels := map STPythonSurface String STPythonSurface_key owners in
+      let lines := map STPythonSurface Nat STPythonSurface_line owners in
+      let calls := concat_map STPythonSurface STSurfaceCall STPythonSurface_calls owners in
+      list_eq String str_eq labels ["a.py#f","a.py#Box.get","a.py#<module>"] &&
+        list_eq Nat eq_nat lines [4,3,1] &&
+        list_eq String str_eq (map STSurfaceCall String STSurfaceCall_callee calls) ["run","cat","a","b","top"]
+    else False;
+
+private def sft_repeated : Bool :=
+    let text := "def f(): return os.getenv('X',os.getenv('Y')), os.environ.get('X',os.getenv('Y'))" in
+    sft_source text (fun rows => eq_nat (length Json rows) 2 &&
+      all Json (fun item => sft_row item "STRUCT_CONFIG_ALIAS_CHAIN" "fd661811cebeb6d423d5") rows);
+
+private def sft_refusal : Bool :=
+    let bad := "def f(): return os.getenv('\\ud800',os.getenv('F'))" in
+    let invalid := if let Left cause := st_python_source_file "a.py" "def f(: pass" then
+      (if let STPySourceParse _ := cause then True else False) else False in
+    let isolated := if let Left cause := st_python_source_file "../a.py" "pass" then
+      (if let STPySourceReference _ := cause then True else False) else False in
+    if let Left cause := st_python_source_file "a.py" bad then
+      if let STPySourceCall key := cause then invalid && isolated && str_eq key "a.py#f" else False
+    else False;
+
 private def sft_reject (facts : List STPythonSurface) (reason : String) : Bool :=
     if let Left why := st_surface_with_python [sft_python] (st_source_ref_index []) facts then
       str_eq (st_error_message why) reason else False;
@@ -98,6 +135,14 @@ def st_surface_laws : List (Pair String Bool) :=
     , law "shell" sft_shell
     , law "shell-identifier" (sft_run "scripts/run.sh" "a=\"${1BAD:-${OLD}} ${X:=${Y}}\"" [] (nullb Json))
     , law "ast" sft_ast
+    , law "source" (sft_source "def config():\n    return os.environ.get('BUILD_DIR',os.getenv('OLD_DIR'))"
+        (sft_one "STRUCT_CONFIG_ALIAS_CHAIN" "b43d6d3bc658c80f3ea1" (fun doc =>
+          str_eq (json_print (qr_get_or doc "line" JNull)) "2" && sft_items doc "knobs" ["BUILD_DIR","OLD_DIR"])))
+    , law "source-owners" sft_owners
+    , law "source-repetition" sft_repeated
+    , law "source-arguments" (sft_source "os.getenv('A',default=os.getenv('B'))\nos.getenv(v,os.getenv('B'))"
+        (nullb Json))
+    , law "source-refusal" sft_refusal
     , law "no-ast" (sft_reject [] missing)
     , law "wrong-ast" (sft_reject [MkSTPythonSurface "a.py#other" 1 []] missing)
     , law "extra-ast" (sft_reject [sft_fact [], sft_fact []] "unexpected Python surface AST evidence")

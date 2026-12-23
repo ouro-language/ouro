@@ -1,0 +1,84 @@
+-- Parse once and derive declaration, comment and call evidence from the
+-- same source. Keep every positional call in breadth-first order, even
+-- when the callee or its first argument is not a literal.
+import "python_ast.ouro", "python_module.ouro", "python_module_parse.ouro", "python_scan.ouro",
+  "python_references.ouro", "references.ouro", "surface.ouro", "symbols.ouro",
+  "../../std/collections.ouro", "../../std/stringx.ouro";
+
+inductive STPythonSourceError : Type :=
+  | STPySourceParse : STPythonScanError -> STPythonSourceError
+  | STPySourceReference : STPythonReferenceError -> STPythonSourceError
+  | STPySourceCall : String -> STPythonSourceError
+  | STPySourceOwners : STPythonSourceError;
+
+record STPythonSourceFile : Type where
+    tree : STPythonValue;
+    analysis : STPythonSourceAnalysis;
+    surface : List STPythonSurface;
+end;
+
+-- A surrogate cannot be represented in the UTF-8 knob names consumed by
+-- the reporting layer. Reject this projection instead of losing a string.
+private def stsrc_argument (args : List STPythonValue) : Maybe (Maybe String) :=
+    let first := head STPythonValue STPyMissing args in
+    let absent := Just (Maybe String) (Nothing String) in
+    if notb (stpa_is first "Constant") then absent else
+    let value := stpa_field first "value" in
+    if let STPyString text := value then Just (Maybe String) (Just String text)
+    else if let STPyCodepoints _ := value then Nothing (Maybe String) else absent;
+
+private def stsrc_call (node : STPythonValue) : Maybe STSurfaceCall :=
+    let fail := Nothing STSurfaceCall in
+    if let STPyLocated line _ _ _ := node then
+      let args := stpa_list node "args" in
+      let name (call : STPythonValue) := stpa_name (stpa_field call "func") in
+      if let Just first := stsrc_argument args then
+        let outer := MkSTSurfaceCall line (name node) first in
+        let inner := nth STPythonValue STPyMissing 1 args in
+        if notb (stpa_is inner "Call") then Just STSurfaceCall (outer (Nothing (Pair String (Maybe String)))) else
+        if let Just key := stsrc_argument (stpa_list inner "args") then
+          let second := MkPair String (Maybe String) (name inner) key in
+          Just STSurfaceCall (outer (Just (Pair String (Maybe String)) second))
+        else fail
+      else fail
+    else fail;
+
+private def stsrc_owner (symbol : STSymbol) (roots : List STPythonValue) : Maybe STPythonSurface :=
+    let fail := Nothing STPythonSurface in
+    if let Just nodes := stpa_walk roots then
+      let calls := filter STPythonValue (fun item => stpa_is item "Call") nodes in
+      if let Just values := list_traverse_maybe STPythonValue STSurfaceCall stsrc_call calls then
+        Just STPythonSurface (MkSTPythonSurface (st_symbol_key symbol) (STSymbol_line symbol) values)
+      else fail
+    else fail;
+
+private def stsrc_file (tree : STPythonValue) (analysis : STPythonSourceAnalysis)
+    (roots : List (List STPythonValue)) : Either STPythonSourceError STPythonSourceFile :=
+    let fail := Left STPythonSourceError STPythonSourceFile in
+    let refs := STPythonSourceAnalysis_refs analysis in
+    let owned (symbol : STSymbol) := notb (elem String str_eq (STSymbol_kind symbol) ["config","mode"]) in
+    let symbols := filter STSymbol owned (STSourceReferences_declarations refs) in
+    (fix scan (pending : List STSymbol) (trees : List (List STPythonValue)) (rev : List STPythonSurface)
+        : Either STPythonSourceError STPythonSourceFile :=
+      match pending with
+      | Nil => if notb (nullb (List STPythonValue) trees) then fail STPySourceOwners else
+          Right STPythonSourceError STPythonSourceFile (MkSTPythonSourceFile tree analysis (reverse_lin STPythonSurface rev))
+      | Cons item rest =>
+          if let Cons values more := trees then
+            if let Just fact := stsrc_owner item values then scan rest more (Cons STPythonSurface fact rev)
+            else fail (STPySourceCall (st_symbol_key item))
+          else fail STPySourceOwners
+      end) symbols roots [];
+
+def st_python_source_file (path source : String) : Either STPythonSourceError STPythonSourceFile :=
+    let fail := Left STPythonSourceError STPythonSourceFile in
+    match st_python_parse_module source with
+    | Left cause => fail (STPySourceParse cause)
+    | Right tree => match st_python_module_inventory path source tree with
+      | Left cause => fail (STPySourceReference (STPyReferenceModule cause))
+      | Right inventory => match st_python_inventory_analysis path source inventory with
+        | Left cause => fail (STPySourceReference cause)
+        | Right analysis => stsrc_file tree analysis (st_python_owner_roots tree inventory)
+        end
+      end
+    end;

@@ -1371,7 +1371,14 @@ uses names and attributes from the supplied tree and checks which
 declaration owns each annotation.
 [Eighteen tests](../tests/native_structural_python_module_tests.ouro)
 cover ordering, positions, references, classification and refusal.
-Python still parses the source and computes the blocking fingerprints.
+The [source reader](../tools/structural/python_source.ouro) derives
+references and configuration calls from one parsed file. Each function
+owns its complete subtree. The module owns the remaining top-level
+statements outside classes and functions.
+[Five source checks](../tests/native_structural_surface_tests.ouro)
+cover nested defaults, repeated calls, argument positions and refusals.
+The mandatory hosted check still parses the source and computes the
+blocking fingerprints.
 The [replay](../tools/structural/python_control_replay.ouro) scans all
 production Python sources in the checked Git inventory, including files
 with no reported findings. It merges repeated evidence and compares the
