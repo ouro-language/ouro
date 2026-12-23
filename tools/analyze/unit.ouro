@@ -424,13 +424,13 @@ private def unit_parse_with_profile (profile : Bool) (fuel : Nat)
         end
     end;
 
-def unit_of_source_with_profile (profile : Bool) (src : String) : Pair AnalysisUnit Bool :=
+private def unit_parse_reserving (reserved : RecReg) (profile : Bool) (src : String) : Pair AnalysisUnit Bool :=
     let codes : List Nat := prim_string_to_char_codes src in
     let (MkPair aliases imported) := preprocess_imports_reg empty_imp_reg codes in
     match imported with
     | ImpErr _ _ => MkPair AnalysisUnit Bool (UnitRejected "preprocess-import") False
     | ImpOk prepared =>
-        let (MkPair _ tagged) := preprocess_records_reg (Nil Nat) aliases empty_rec_reg prepared in
+        let (MkPair _ tagged) := preprocess_records_reg (Nil Nat) aliases reserved prepared in
         let (MkPair _ result) := tagged in
         match result with
         | PrepErr _ _ => MkPair AnalysisUnit Bool (UnitRejected "preprocess-record") False
@@ -438,6 +438,142 @@ def unit_of_source_with_profile (profile : Bool) (src : String) : Pair AnalysisU
             unit_parse_with_profile profile (unit_fuel (prim_string_length src)) codes expanded
         end
       end;
+
+def unit_of_source_with_profile (profile : Bool) (src : String) : Pair AnalysisUnit Bool :=
+    unit_parse_reserving empty_rec_reg profile src;
+
+-- Enumerate only names the record expander can allocate, from its own fresh
+-- name supply. A matching spelling is a candidate, never proof of origin.
+private def unit_update_candidates (st : InternState) (discards : List Nat) : List Nat :=
+    let search := source_lookup_id (unit_intern_ids st) in
+    (fix collect (remaining : List Nat) (used : List (List Nat)) : List Nat :=
+      match remaining with
+      | Nil => []
+      | Cons _ rest => match fresh_update_name [] used with
+          | Nothing => []
+          | Just name => match search name with
+              | Nothing => []
+              | Just id => Cons Nat id (collect rest (Cons (List Nat) name used))
+              end
+          end
+      end) discards [];
+
+-- Destructuring uses the same fresh-name supply as an update. Distinguish
+-- them with the frontend's brace and local binding rules. If both are
+-- present, changing a nested update can also rename the destructured value.
+-- Keep the original naming analysis in that ambiguous case.
+private def unit_plain_update (codes : List Nat) : Bool :=
+    (fix scan (fuel : Nat) (input : List Nat) (prior update : Bool) : Bool :=
+      match fuel with
+      | Z => False
+      | S left => match input with
+      | Nil => update
+      | Cons byte rest =>
+          if source_is_comment_after_head byte rest then scan left (source_skip_line rest) False update
+          else if source_is_literal_start_after_head prior byte rest then
+            scan left (source_skip_literal input) False update
+          else if source_is_ident_start byte then
+            let (MkPair word after) := source_take_ident input in
+            let destructure := if source_bytes_equal word w_let_p then
+              source_starts [ch_lbrace_p] (skip_ws_p after) else False in
+            if destructure then False else scan left after True update
+          else if andb (notb update) (eqNat byte ch_lbrace_p) then
+            let found := match matching_brace input with
+              | Nothing => False
+              | Just block => let (MkPair body _) := block in
+                  let inner := strip_braces body in
+                  match record_trailing_lambda_parts inner with
+                  | Just _ => False
+                  | Nothing => if top_starts_record_field inner then False else top_has_with inner
+                  end
+              end in
+            scan left rest False found
+          else scan left rest (source_is_ident_char byte) update
+      end
+      end) (S (length Nat codes)) codes False False;
+
+-- Only record updates consult the third field of RecReg when choosing
+-- temporaries. Reserve the existing spellings to distinguish those bindings
+-- from handwritten ones, even in the same definition. Retain all original
+-- diagnostics if the additional naming view cannot be constructed.
+private def unit_reserved_naming (src : String) (st : InternState) (discards : List Nat)
+    : Maybe (Pair AnalysisUnit (List Nat)) :=
+    let names := map Nat (List Nat) (unit_name_codes st) discards in
+    let reserved := MkRecReg Z [] names [] in
+    let (MkPair view _) := unit_parse_reserving reserved False src in
+    match view with
+    | UnitRejected _ => Nothing (Pair AnalysisUnit (List Nat))
+    | MkAnalysisUnit scoped _ _ _ _ =>
+        let search := source_lookup_id (unit_intern_ids scoped) in
+        let authored := filter_map (List Nat) Nat search names in
+        Just (Pair AnalysisUnit (List Nat)) (MkPair AnalysisUnit (List Nat) view authored)
+    end;
+
+def unit_naming_view (src : String) (unit : AnalysisUnit) (st : InternState) (discards : List Nat)
+    : Maybe (Pair AnalysisUnit (List Nat)) :=
+    let unchanged := Nothing (Pair AnalysisUnit (List Nat)) in
+    if notb (prim_string_contains src "{") then unchanged
+    else if notb (prim_string_contains src "with") then unchanged
+    else match unit_update_candidates st discards with
+    | Nil => unchanged
+    | Cons first rest =>
+        let candidates := Cons Nat first rest in
+        let codes := prim_string_to_char_codes src in
+        if notb (unit_plain_update codes) then unchanged
+        else if meta_requested codes ||
+            any Nat (fun (id : Nat) => prim_string_contains src (unit_name st id)) candidates then
+          unit_reserved_naming src st discards
+        else
+          -- A fresh name introduced by an update and absent throughout the
+          -- original source cannot denote an authored binder.
+          let authored := filter Nat (fun (id : Nat) => notb (elem Nat eqNat id candidates)) discards in
+          Just (Pair AnalysisUnit (List Nat)) (MkPair AnalysisUnit (List Nat) unit authored)
+    end;
+
+-- #eval and #assert generate private value declarations. Inspect only the
+-- output intervals that the static expansion itself marks as generated.
+-- Handwritten names, including names surrounding an inline #eval, stay live.
+private def unit_static_helpers (before expanded : List Nat) (mapping : OriginalSourceMap)
+    : List (List Nat) :=
+    let (OriginalSourceMapOf _ regions) := mapping in
+    let helpers (region : OriginalRegion) : List (List Nat) :=
+      let (OriginalRegionOf interval source) := region in
+      let (MkPair first past) := interval in
+      if let OriginalParent parent := source then
+        let (OriginalEnvelopeOf _ generated) := parent in
+        if generated then
+          let fragment := take Nat (sub past first) (drop Nat first expanded) in
+          let (MkPair names _) := record_source_names True False fragment in
+          filter (List Nat) (fun (name : List Nat) => notb (source_ident_used name before)) names
+        else []
+      else [] in
+    concat_map OriginalRegion (List Nat) helpers regions;
+
+def unit_static_ids (src : String) (st : InternState) : List Nat :=
+    if notb (orb (prim_string_contains src "#eval") (prim_string_contains src "#assert")) then []
+    else
+      let codes := prim_string_to_char_codes src in
+      let (MkPair _ imported) := preprocess_imports_reg empty_imp_reg codes in
+      if let ImpOk prepared := imported then
+        let stage : Pair (Pair RecReg PrepResult) (Either SourceOriginError (Maybe OriginalSourceMap)) :=
+          meta_expand_declarations empty_rec_reg prepared in
+        let (MkPair declarations _) := stage in
+        let (MkPair reg input) := declarations in
+        if let PrepOk before := input then
+          let (MkPair output origin) := meta_static True reg before in
+          let (MkPair _ result) := output in
+          if let PrepOk expanded := result then
+            if let Right captured := origin then
+              if let Just mapping := captured then
+                let names := unit_static_helpers before expanded mapping in
+                let lookup_id := source_lookup_id (unit_intern_ids st) in
+                filter_map (List Nat) Nat (fun (name : List Nat) =>
+                  if source_ident_used name codes then Nothing Nat else lookup_id name) names
+              else []
+            else []
+          else []
+        else []
+      else [];
 
 def unit_of_source (src : String) : AnalysisUnit :=
     fst AnalysisUnit Bool (unit_of_source_with_profile False src);
