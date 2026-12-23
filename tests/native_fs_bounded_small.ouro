@@ -1,0 +1,192 @@
+-- Ordered public probe and source-owned call cases in fs_read_suite.py.
+-- The Windows observer owns the symbolic link and the no-share handle.
+import "native_fs_bounded_observation.ouro", "../runtime/platform/windows_x64.ouro";
+
+inductive NativeBoundedInput : Type :=
+  | NfbAbsent : NativeBoundedInput
+  | NfbBytes : String -> String -> String -> NativeBoundedInput;
+
+inductive NativeBoundedCase : Type :=
+  | NfbCase : String -> String -> List String -> Nat -> String -> String -> NativeBoundedInput -> NativeBoundedCase;
+
+private def nfbs_unicode : String := "каталог 漢字 🧪";
+private def nfbs_limits : ProcessCaptureLimits :=
+    ProcessCaptureLimitsOf nfb_timeout nfb_mib 1 native_sibling_capture_bytes native_sibling_capture_bytes;
+
+private def nfbs_cases (files probe calls : String) : List NativeBoundedCase :=
+    let path := nfb_child files in
+    let tiny := path "binary.bin" in
+    let large := path "chunk.bin" in
+    let unicode := nfb_child (path nfbs_unicode) "путь пробелы.bin" in
+    let binary := str_of_codes [65, 0, 255] in
+    let changed := str_of_codes [65, 0, 255, 128, 10, 13, 90] in
+    let recovered := str_of_codes [85, 0, 254] in
+    let chunk := str_snoc (nfb_expand 8 nfb_block) 255 in
+    let usage := "usage: native-fs-bounded-probe PATH BYTE_CAP\n" in
+    let same (file body : String) := NfbBytes file body body in
+    let ordinary := same tiny binary in
+    let read (name file cap body : String) := NfbCase name probe [file, cap] 0 body "" (same file body) in
+    let refuse (name file cap message : String) := NfbCase name probe [file, cap] 1 "" message in
+    let update (name mode filename before after : String) :=
+      let file := path filename in NfbCase name calls [mode, file] 0 after "" (NfbBytes file before after) in
+    [ read "empty-zero" (path "empty.bin") "0" ""
+    , read "binary-exact" tiny "3" binary
+    , read "binary-high-cap" tiny "18446744073709551616" binary
+    , refuse "binary-zero-cap" tiny "0" "bounded file read: size 3 exceeds byte cap 0\n" ordinary
+    , refuse "binary-short-cap" tiny "2" "bounded file read: size 3 exceeds byte cap 2\n" ordinary
+    , read "chunk-exact" large "65537" chunk
+    , refuse "chunk-short-cap" large "65536" "bounded file read: size 65537 exceeds byte cap 65536\n" (same large chunk)
+    , read "unicode-path" unicode "7" changed
+    , refuse "missing-file" (path "missing.bin") "3" "bounded file read: open OS status=2\n" NfbAbsent
+    , refuse "directory" (path "directory") "3" "bounded file read: open OS status=5\n" NfbAbsent
+    , refuse "final-reparse" (path "reparse.bin") "3" "bounded file read: directory or final reparse point\n"
+        (same (path "reparse-target.bin") binary)
+    , refuse "locked-file" tiny "3" "bounded file read: open OS status=32\n" ordinary
+    , refuse "empty-path" "" "0" "bounded file read: empty or NUL-containing path\n" NfbAbsent
+    , NfbCase "nul-path" calls ["nul", tiny] 0 "" "" ordinary
+    , NfbCase "malformed-utf8-path" calls ["utf8", tiny] 0 "" "" ordinary
+    , update "deferred-action" "deferred" "deferred.bin" binary changed
+    , update "reused-action" "reuse" "reuse.bin" "first" changed
+    , update "recovery" "recovery" "recovery.bin" binary recovered
+    , read "read-after-refusal" tiny "3" binary
+    , NfbCase "invalid-cap" probe [tiny, "-1"] 2 "" usage ordinary
+    , NfbCase "extra-argument" probe [tiny, "3", "extra"] 2 "" usage ordinary
+    , NfbCase "unknown-source-mode" calls ["unknown", tiny] 99 "" "" ordinary
+    ];
+
+private def nfbs_link (files : String) : IO Unit := match! fs_kind_checked (nfb_child files "reparse.bin") with
+    | Left cause => nman_fail nfb_tag (fs_error_message cause)
+    | Right kind => if let FsUnsafeEntry := (kind : FsPathKind) then io_unit else nman_fail nfb_tag "missing reparse fixture"
+    end;
+
+private def nfbs_wait_count : Nat := 3000;
+
+-- A directory is an atomic signal. Never reuse an earlier handshake.
+private def nfbs_wait (out signal : String) : IO Unit :=
+    let path := nfb_child out signal in
+    (fix poll (remaining : Nat) : IO Unit :=
+      match remaining with
+      | Z => nman_fail nfb_tag (str_concat "timeout waiting for " signal)
+      | S rest => match! fs_kind_checked path with
+        | Left cause => nman_fail nfb_tag (fs_error_message cause)
+        | Right kind => match (kind : FsPathKind) with
+          | FsDirectory => io_unit
+          | FsPathUnavailable => do windows_capture_sleep (u32_literal 10); poll rest
+          | FsRegularFile | FsUnsafeEntry => nman_fail nfb_tag path
+          end
+        end
+      end) nfbs_wait_count;
+
+private def nfbs_signal (out request reply : String) : IO Unit :=
+    do nfb_absent (nfb_child out reply);
+       nman_mkdir nfb_tag (nfb_child out request);
+       nfbs_wait out reply
+
+private def nfbs_before (name : String) (input : NativeBoundedInput) : IO Json :=
+    match input with
+    | NfbAbsent => io_pure Json JNull
+    | NfbBytes file before _ =>
+        do if str_eq name "final-reparse" then io_unit else
+             selftest_fs_require (nman_prefix nfb_tag) (fs_write_checked file before);
+           let! digest := nfb_digest file before;
+           io_pure Json (JStr digest)
+    end
+
+private def nfbs_after (input : NativeBoundedInput) : IO Json :=
+    match input with
+    | NfbAbsent => io_pure Json JNull
+    | NfbBytes file _ after =>
+        do let! digest := nfb_digest file after;
+           io_pure Json (JStr digest)
+    end
+
+-- Only a verified chunk can have this length. Construct its hexadecimal
+-- representation from 256-byte leaves instead of a 65537-deep fold.
+private def nfbs_hex (text : String) : String :=
+    if eq_nat (str_len text) (S n65536) && prim_string_eq text (str_snoc (nfb_expand 8 nfb_block) 255)
+    then str_concat (nfb_expand 8 (hex_encode_str nfb_block)) "ff"
+    else hex_encode_str text;
+
+private def nfbs_checked (input : NativeBoundedInput) : IO (Pair Bool Json) :=
+    match input with
+    | NfbAbsent => io_pure (Pair Bool Json) (MkPair Bool Json True JNull)
+    | NfbBytes file _ after => nfb_postcheck file after
+    end;
+
+-- For unchanged fixtures the verified before digest is authoritative.
+-- Only the three source-owned update cases expect different final bytes.
+private def nfbs_planned (name : String) (before : Json) : Json :=
+    if str_eq name "deferred-action" || str_eq name "reused-action" then
+      JStr "4d3b6538316f4ce836c9274fd6d782c2e4e9c9e5fb2e3029174d1edcda7fa25c"
+    else if str_eq name "recovery" then
+      JStr "07eb2736a78a7636c862e831ce7800eafb10b9350baa53933e634fcef7a2c9ac"
+    else before;
+
+-- Split a partial chunk into bounded leaves. A malformed response beyond
+-- this suite's maximum still has its complete binary stream in the job.
+private def nfbs_actual (actual expected : String) : Json :=
+    let encode := fix parts (depth : Nat) (text : String) : String :=
+      match depth with
+      | Z => hex_encode_str text
+      | S rest =>
+          let size := str_len text in
+          let mid := half size in
+          if leb_nat size n256 then hex_encode_str text else
+            str_concat (parts rest (str_slice text 0 mid)) (parts rest (str_slice text mid (sub size mid)))
+      end in
+    if prim_string_eq actual expected then JStr (nfbs_hex expected)
+    else if leb_nat (str_len actual) (S n65536) then JStr (encode 9 actual)
+    else JNull;
+
+private def nfbs_run (root out : String) (recheck : Unit -> IO Unit)
+    (progress : NativeBoundedProgress) (item : NativeBoundedCase) : IO NativeBoundedProgress :=
+    let (NfbCase name app args code output errors input) := item in
+    let lock := str_eq name "locked-file" in
+    let folder := nfb_child (nfb_child out "raw") name in
+    let path := match input with | NfbAbsent => JNull | NfbBytes file _ _ => JStr file end in
+    do recheck MkUnit;
+       let! before := nfbs_before name input;
+       if lock then nfbs_signal out "lock-ready" "lock-held" else io_unit;
+       let! observed := nfb_capture nfbs_limits root out folder name app args;
+       if lock then nfbs_signal out "lock-done" "lock-closed" else io_unit;
+       let! measured := nfbs_checked input;
+       let (MkPair verified after) := measured in
+       let planned := nfbs_planned name before in
+       let ok := verified && str_eq (json_print after) (json_print planned) && nfb_accepted observed code output errors in
+       let fields : List (Pair String Json) :=
+            [ nuser_field "stdout_hex" (nfbs_actual (NativeAnvilObservation_output observed) output)
+            , nuser_field "stderr_hex" (nfbs_actual (NativeAnvilObservation_errors observed) errors)
+            , qr_jstr "expected_stdout_hex" (nfbs_hex output), qr_jstr "expected_stderr_hex" (nfbs_hex errors)
+            , nuser_field "input_path" path, nuser_field "input_sha256_before" before
+            , nuser_field "input_sha256_after" after, nuser_field "expected_input_sha256_after" planned ] in
+       let row := JObj (append (Pair String Json) (nfb_outcome name root (Cons String app args) code ok observed) fields) in
+       do let! next := nfb_step progress False ok name row;
+          println (str_concat "FS_BOUNDED_OK " name);
+          io_pure NativeBoundedProgress next
+
+private def nfbs_recheck (out : String) (item : NativeBoundedCase) : IO Unit :=
+    let (NfbCase name _ _ _ output errors input) := item in
+    let folder := nfb_child (nfb_child out "raw") name in
+    do let! _checked := nfbs_after input;
+       nman_expect nfb_tag (nfb_child folder "stdout.bin") output;
+       nman_expect nfb_tag (nfb_child folder "stderr.bin") errors
+
+def native_fs_bounded_verify_small (out probe calls : String) : IO Unit :=
+    let files := nfb_child out "files" in
+    do nfbs_link files;
+       nfb_absent (nfb_child files "missing.bin");
+       nfb_directory (nfb_child files "directory");
+       io_foreach NativeBoundedCase (nfbs_recheck out) (nfbs_cases files probe calls)
+
+def native_fs_bounded_small (root out probe calls : String) (recheck : Unit -> IO Unit)
+    (progress : NativeBoundedProgress) : IO NativeBoundedProgress :=
+    let files := nfb_child out "files" in
+    let cases := nfbs_cases files probe calls in
+    do nfb_directory files;
+       nfbs_link files;
+       nfb_absent (nfb_child files "missing.bin");
+       io_foreach String (fun (signal : String) => nfb_absent (nfb_child out signal))
+         ["lock-ready", "lock-held", "lock-done", "lock-closed"];
+       io_foreach String (fun (folder : String) => nman_mkdir nfb_tag (nfb_child files folder)) ["directory", nfbs_unicode];
+       nman_mkdir nfb_tag (nfb_child out "raw");
+       io_fold NativeBoundedCase NativeBoundedProgress (nfbs_run root out recheck) progress cases

@@ -856,6 +856,20 @@ covers 149 CLI argument cases, 53 process capture results, 16 bounded
 read laws and three cleanup faults. Each fault must print its own marker
 and exit with code 73. The live process and disk probes remain separate.
 
+The [disk supervisor](../tests/native_fs_bounded_run.ouro) checks 22
+small cases and two reads of a 31 MiB plus one byte fixture. Windows
+creates a symbolic link and holds an exclusive file handle during the
+locked read. One Windows Job limits the entire tree to one CPU and
+3072 MiB for 300 seconds. Each child also has a 30 second limit. The large
+cases allow exactly 32505857 bytes of stdout. Other streams keep the
+16 MiB limit. The supervisor records raw streams and a partial report
+after each attempt under `_build/results/source-laws/bounded/`. A failed
+or incomplete report fails the job. The Windows step independently
+checks the ordered arguments, input hashes, exit codes and streams.
+The artifact records the symbolic link and target before and after the
+run and omits the link itself. The assembly receipt
+binds the tested images to the development run and its hosted producer.
+
 The [projection client](../tests/native_analyze_projection.ouro) checks
 18 import and 38 API header cases on LF and CRLF inputs. It compares
 the staged bytes and exported signatures, including fingerprints and

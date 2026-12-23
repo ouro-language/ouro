@@ -1,0 +1,177 @@
+-- Binary observations and exact whole-file checks shared by the public
+-- bounded read probe and source-owned call tests. Raw streams stay binary.
+import "native_anvil_process.ouro", "../tools/native_release_hash_windows.ouro";
+
+def nfb_tag : String := "NATIVE_FS_BOUNDED";
+def nfb_mib : Nat := 3072;
+def nfb_timeout : Nat := 30000;
+
+def nfb_require : Bool -> String -> IO Unit := nman_require nfb_tag;
+
+def nfb_directory (path : String) : IO Unit := match! fs_kind_checked path with
+    | Left cause => nman_fail nfb_tag (fs_error_message cause)
+    | Right kind => if let FsDirectory := (kind : FsPathKind) then io_unit else nman_fail nfb_tag path
+    end;
+
+def nfb_absent (path : String) : IO Unit := match! fs_kind_checked path with
+    | Left cause => nman_fail nfb_tag (fs_error_message cause)
+    | Right kind => if let FsPathUnavailable := (kind : FsPathKind) then io_unit else nman_fail nfb_tag path
+    end;
+
+-- Repeated bytes 0..255, built by doubling packed strings rather than
+-- allocating one list cell per byte of an entire transfer.
+def nfb_block : String :=
+    (fix make (n : Nat) (tail : List Nat) : String :=
+      match n with
+      | Z => str_of_codes tail
+      | S k => make k (Cons Nat k tail)
+      end) (pow_nat 2 8) [];
+
+def nfb_expand : Nat -> String -> String :=
+    fix expand (n : Nat) (body : String) : String :=
+      match n with
+      | Z => body
+      | S k => expand k (str_concat body body)
+      end;
+
+private def nfb_locked (path expected : String) (size : Nat) : IO (Either String Unit) :=
+    match! fs_read_checked path with
+    | Left cause => io_pure (Either String Unit) (Left String Unit (fs_error_message cause))
+    | Right body => io_pure (Either String Unit)
+        (if eq_nat size (str_len expected) && prim_string_eq body expected then Right String Unit MkUnit
+         else Left String Unit (str_concat "changed raw bytes " path))
+    end;
+
+def nfb_digest (path expected : String) : IO String :=
+    match! native_release_hash_file_windows path (str_len expected) (nfb_locked path expected) with
+    | Left cause => do nman_fail nfb_tag cause; io_pure String ""
+    | Right actual => io_pure String actual
+    end
+
+def nfb_verify (path expected digest : String) : IO String :=
+    do let! actual := nfb_digest path expected;
+       nfb_require (str_eq actual digest) (str_concat "changed digest " path);
+       io_pure String actual
+
+-- Match Python's WindowsPath spelling in argv and report paths; the
+-- repository root used by nasr_launch otherwise contains forward slashes.
+def nfb_host (path : String) : String := str_replace path "/" "\\";
+
+def nfb_child (folder name : String) : String := str_cat3 folder "\\" name;
+
+private def nfb_save (folder name bytes : String) : IO Unit :=
+    selftest_fs_require (nman_prefix nfb_tag) (fs_write_checked (nfb_child folder name) bytes);
+
+-- The result streams are bytes. In particular stdout contains NUL and FF
+-- and cannot be passed to a JSON string encoder. Store paths alongside the
+-- Job Object observation, including the capture failure on timeout.
+private def nfb_record (limits : ProcessCaptureLimits) (out folder name root : String) (words : List String) (elapsed : Nat)
+    (observed : NativeAnvilObservation) : IO Unit :=
+    let fields := native_capture_fields_with_limits limits words elapsed observed in
+    let keep (field : Pair String Json) :=
+      let key := fst String Json field in notb (str_eq key "stdout" || str_eq key "stderr") in
+    let paths : List (Pair String Json) := [qr_jstr "cwd" root, qr_jstr "stdout_path" (nfb_child folder "stdout.bin"),
+                  qr_jstr "stderr_path" (nfb_child folder "stderr.bin")] in
+    let job := JObj (append (Pair String Json) paths (filter (Pair String Json) keep fields)) in
+    do nfb_save folder "stdout.bin" (NativeAnvilObservation_output observed);
+       nfb_save folder "stderr.bin" (NativeAnvilObservation_errors observed);
+       nman_write nfb_tag (nfb_child out (str_concat name ".job.json")) (str_concat (json_print job) "\n")
+
+def nfb_accepted (observed : NativeAnvilObservation) (expected : Nat) (output errors : String) : Bool :=
+    let (MkNativeAnvilObservation capture message code peak stdout stderr) := observed in
+    match code with
+    | Nothing => False
+    | Just rc => match peak with
+      | Nothing => False
+      | Just measured => str_eq capture "ok" && str_null message && eq_nat rc expected &&
+          ltb_nat 0 measured && leb_nat measured (mul nfb_mib (pow_nat 2 20)) &&
+          prim_string_eq stdout output && prim_string_eq stderr errors
+      end
+    end;
+
+def nfb_capture (limits : ProcessCaptureLimits) (root out folder name app : String)
+    (args : List String) : IO NativeAnvilObservation :=
+    do nman_mkdir nfb_tag folder;
+       let! start := nasr_time nfb_tag;
+       let! observed := native_capture_bounded limits root (command_spec app args);
+       let! stop := nasr_time nfb_tag;
+       nfb_record limits out folder name root (Cons String app args) (sub stop start) observed;
+       nfb_require (leb_nat start stop) "child clock";
+       io_pure NativeAnvilObservation observed
+
+-- Always keep the verified digest on the success path. On a mismatch
+-- obtain a separate diagnostic digest without turning failure into success.
+def nfb_postcheck (path expected : String) : IO (Pair Bool Json) :=
+    match! native_release_hash_file_windows path (str_len expected) (nfb_locked path expected) with
+    | Right actual => io_pure (Pair Bool Json) (MkPair Bool Json True (JStr actual))
+    | Left _ =>
+        match! native_release_hash_file_windows path (pow_nat 2 26)
+          (fun (_ : Nat) => io_pure (Either String Unit) (Right String Unit MkUnit)) with
+        | Left _ => io_pure (Pair Bool Json) (MkPair Bool Json False JNull)
+        | Right actual => io_pure (Pair Bool Json) (MkPair Bool Json False (JStr actual))
+        end
+    end;
+
+def nfb_outcome (name root : String) (words : List String) (code : Nat) (ok : Bool)
+    (observed : NativeAnvilObservation) : List (Pair String Json) :=
+    let timeout := str_eq (NativeAnvilObservation_capture observed) "process_capture_timeout" in
+    let status := if timeout then "timeout" else if ok then "pass" else "fail" in
+    let rc := if let Just n := NativeAnvilObservation_code observed then JNum (str_of_nat n) else JNull in
+    let fields : List (Pair String Json) := [qr_jstr "name" name, qr_jstr "status" status, qr_jarr "argv" (qr_str_items words),
+                   qr_jstr "cwd" root, nuser_field "exit" rc, qr_jnum "expected_exit" code] in
+    if timeout then append (Pair String Json) fields [qr_jnum "timeout_s" 30] else fields;
+
+def nfb_codec : JsonCodecLimits :=
+    MkJsonCodecLimits native_sibling_capture_bytes json_max_depth (pow_nat 2 20)
+        native_sibling_capture_bytes 64 n65536 (pow_nat 2 28);
+
+private def nfb_encode (item : Json) : IO String :=
+    match json_print_checked nfb_codec item with
+    | Left _ => do nman_fail nfb_tag "invalid runtime report"; io_pure String ""
+    | Right bytes => io_pure String (str_of_codes bytes)
+    end;
+
+-- Cache checked JSON fragments; the 256 KiB chunk row is never encoded
+-- again for subsequent checkpoints. Keep the structured rows for the
+-- full checked encoder on final publication, after all artifact rechecks.
+inductive NativeBoundedProgress : Type :=
+  | NfbProgress : String -> String -> String -> String -> List Json -> List Json -> NativeBoundedProgress;
+
+private def nfb_publish (path text : String) : IO Unit :=
+    let next := str_concat path ".next" in
+    do nfb_absent next;
+       nman_write nfb_tag next text;
+       selftest_fs_require (nman_prefix nfb_tag) (fs_rename_checked next path);
+       nman_expect nfb_tag path text
+
+private def nfb_incomplete (inputs checks large : String) : String :=
+    let head := str_cat3 "{\"kind\":\"ouro.fs-bounded-runtime.v1\",\"complete\":false,\"inputs\":" inputs ",\"checks\":[" in
+    str_cat4 head checks "],\"large_checks\":[" (str_concat large "]}\n");
+
+private def nfb_append (prefix item : String) : String :=
+    if str_null prefix then item else str_cat3 prefix "," item;
+
+def nfb_begin (path : String) (inputs : Json) : IO NativeBoundedProgress :=
+    do let! receipt := nfb_encode inputs;
+       nfb_publish path (nfb_incomplete receipt "" "");
+       io_pure NativeBoundedProgress (NfbProgress path receipt "" "" [] [])
+
+def nfb_step (progress : NativeBoundedProgress) (big ok : Bool) (name : String) (row : Json) : IO NativeBoundedProgress :=
+    let (NfbProgress path receipt checks large rows giants) := progress in
+    do let! item := nfb_encode row;
+       let small := if big then checks else nfb_append checks item in
+       let huge := if big then nfb_append large item else large in
+       do nfb_publish path (nfb_incomplete receipt small huge);
+          nfb_require ok name;
+          io_pure NativeBoundedProgress (NfbProgress path receipt small huge
+              (if big then rows else Cons Json row rows) (if big then Cons Json row giants else giants))
+
+def nfb_finish (progress : NativeBoundedProgress) (inputs : Json) : IO Unit :=
+    let (NfbProgress path _ _ _ rows giants) := progress in
+    let checks := reverse_lin Json rows in
+    let large := reverse_lin Json giants in
+    let report := JObj [qr_jstr "kind" "ouro.fs-bounded-runtime.v1", qr_jbool "complete" True,
+                         nuser_field "inputs" inputs, qr_jarr "checks" checks, qr_jarr "large_checks" large] in
+    do nfb_require (eq_nat (length Json checks) 22 && eq_nat (length Json large) 2) "incomplete runtime checks";
+       let! text := nfb_encode report;
+       nfb_publish path (str_concat text "\n")
