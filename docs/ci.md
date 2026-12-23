@@ -801,8 +801,15 @@ limit and a 16 MiB cap per stream. The job fails on incomplete captures,
 missing observations or findings. A separate [corpus check](../tools/ci_gate/native_anvil_corpus.ouro)
 runs all 55 retained laws under the Anvil limits. It requires the complete
 ordered output and rejects saved native recipes until their replay is
-available. The hosted Anvil checks still cover the other layers, shrinking
-and the complete report.
+available. After reporting a failure the [native reducer](../tools/ci_gate/native_anvil_kernel_shrink.ouro)
+tries smaller definition counts and depths, preserving the seed and
+failure identity. The PR, kernel and nightly profiles allow 40, 60 and
+200 trials respectively. The installed client writes each attempt and
+the minimum under a fresh `_build/results/anvil-kernel-shrink-*` directory.
+[Reducer tests](../tests/native_anvil_kernel_shrink_tests.ouro) cover
+budget exhaustion, unrelated failures and missing captures. These
+diagnostics do not replace the generator-bound replay recipe. Hosted
+Anvil still produces the complete report.
 
 The [Anvil surface client](../tests/native_anvil_surface_tests.ouro)
 prints the ordered PR cases with `--plan` and extracts eight groups of

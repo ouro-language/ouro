@@ -42,6 +42,12 @@ try {
     $plan = Get-Content $seeds -Raw | ConvertFrom-Json
     $pr = $plan.profiles.pr
     if ($plan.kind -cne 'ouro.smith-seeds.v1' -or $pr.seeds -ne 40) { throw 'Unexpected Anvil PR profile' }
+    foreach ($entry in @{ pr = 40; kernel = 60; nightly = 200 }.GetEnumerator()) {
+        $limit = $plan.profiles.($entry.Key).shrink_budget
+        if (($limit -isnot [long] -and $limit -isnot [int]) -or $limit -ne $entry.Value) {
+            throw "Unexpected Anvil shrink budget for $($entry.Key)"
+        }
+    }
     $env:PATH = ''
     ./.github/scripts/native-streams.ps1 -Program $program -Log "$log-self" `
         -Words @('--self-test') -ExitCode 0 -StderrText '' -StdoutText "NATIVE_ANVIL_KERNEL: PASS`n"
