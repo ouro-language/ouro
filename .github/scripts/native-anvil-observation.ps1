@@ -18,6 +18,11 @@ function Confirm-Bytes([string] $File, [AllowEmptyString()][string] $Text) {
 }
 
 function Confirm-Observation($Dir, $Cwd, $Name, [string[]] $Words, [int] $Code, [int] $Entries = 3) {
+    return Confirm-ObservationWithin $Dir $Cwd $Name $Words $Code $Entries 20000
+}
+
+function Confirm-ObservationWithin($Dir, $Cwd, $Name, [string[]] $Words, [int] $Code,
+    [int] $Entries, [ValidateSet(20000,120000,180000)][int] $TimeoutMs) {
     Confirm-Folder $Dir $Entries
     $info = Get-Content -LiteralPath "$Dir/observation.json" -Raw | ConvertFrom-Json -AsHashtable
     foreach ($field in 'exit_code','elapsed_ms','timeout_ms','memory_mib','cpu_count','stdout_limit','stderr_limit','peak_bytes') {
@@ -27,7 +32,7 @@ function Confirm-Observation($Dir, $Cwd, $Name, [string[]] $Words, [int] $Code, 
         $info.argv -isnot [array] -or $info.argv.Count -ne $Words.Count -or
         $info.cwd.Replace('\','/') -ine $Cwd.Replace('\','/') -or $info.exit_code -ne $Code -or
         $info.status -cne 'ok' -or $info.capture_status -cne 'ok' -or $info.capture_message -cne '' -or
-        $info.timeout_ms -ne 20000 -or $info.memory_mib -ne 2048 -or $info.cpu_count -ne 1 -or
+        $info.timeout_ms -ne $TimeoutMs -or $info.memory_mib -ne 2048 -or $info.cpu_count -ne 1 -or
         $info.stdout_limit -ne 16777216 -or $info.stderr_limit -ne 16777216 -or
         $info.elapsed_ms -lt 0 -or $info.peak_status -cne 'measured' -or
         $info.peak_bytes -le 0 -or $info.peak_bytes -gt 2GB -or

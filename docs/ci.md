@@ -859,6 +859,13 @@ runs and the example with a local open must produce identical checked
 programs. The observer retains all five commands,
 inputs and snapshots under `_build/anvil_import_modules/`.
 
+The [user test client](../tests/native_anvil_user_runner.ouro) builds
+a passing and a failing program. It checks both outputs, runs the test
+driver, and verifies discovery, an empty directory, a literal Unicode
+file name and golden file failures. It keeps the original per-command
+limits of 20, 120 or 180 seconds and records all ten observations under
+`_build/anvil_user_runner/`.
+
 The [missing golden test](../tests/native_anvil_missing_golden.ouro)
 runs the formatter, fixer and documentation self-tests in separate
 directories. Each has a readable source and no golden file. Each worker
@@ -1163,7 +1170,12 @@ takes a supplied syntax tree for a synchronous or asynchronous function.
 It computes local names, operations, references, calls and wrapper status.
 [Seven checks](../tests/native_structural_python_normalization_tests.ouro)
 cover name binding, nested scopes, traversal order and invalid nodes.
-Python still parses the source and computes the blocking fingerprints.
+The [module analysis](../tools/structural/python_module.ouro) checks
+source locations and projects functions, methods, configuration settings
+and the module body into the same declaration order as the reference.
+[Eight tests](../tests/native_structural_python_module_tests.ouro)
+cover source positions, ordering, rejection and resolution. Python still
+parses the source and computes the blocking fingerprints.
 The [replay](../tools/structural/python_control_replay.ouro) scans all
 production Python sources in the checked Git inventory, including files
 with no reported findings. It merges repeated evidence and compares the
