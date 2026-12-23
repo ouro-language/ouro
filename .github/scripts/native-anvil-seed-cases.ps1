@@ -9,8 +9,10 @@ Set-StrictMode -Version Latest
 $locks = [Collections.Generic.List[IO.FileStream]]::new()
 $hashes = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
 $runner = '_build/bin/ouro-suite-anvil-run.exe'
-$images = @($runner, '_build/bin/ouro-suite-anvil-positive.exe', '_build/bin/ouro-anvil-check.exe',
+$images = @($runner, '_build/bin/coil.exe', '_build/bin/ouro-native-build.exe',
+    '_build/bin/ouro-suite-anvil-positive.exe', '_build/bin/ouro-anvil-check.exe',
     '_build/bin/ouro-lint.exe', '_build/bin/ouro-fmt.exe', '_build/bin/ouro-fix.exe', '_build/bin/ouro-lint-style.exe',
+    '_build/bin/ouro-test.exe', '_build/bin/ouro-suite-anvil-status.exe',
     '_build/bin/ouro-clippy-grade-firewall.exe', '_build/bin/ouro-clippy-structural.exe')
 $root = $PWD.Path.Replace('\','/')
 $receipt = '_build/seed-inputs/accepted-tools-surface/runtime-images/build.json'
@@ -39,11 +41,29 @@ function Import-AnvilGroup([string] $Archive, [string] $Group) {
     Protect-Tree $dest
 }
 
+function Confirm-IOReplay([string] $Base, $Build) {
+    $rows = $Build.io
+    if ($rows -isnot [array] -or $rows.Count -ne 2 -or
+        $Build.io_inputs -cne '09ee12c2b54e7fb36aa4689c955768a6bc66dafed5f8e12c63b3f06da77e2123') {
+        throw 'Unexpected runtime_io replay inventory'
+    }
+    Confirm-Source "$Base/inputs.json" $Build.io_inputs
+    $cases = @(@{name='main';seed=1;units=86}, @{name='helper';seed=1;units=69})
+    foreach ($i in 0,1) { Confirm-Build $Base $rows[$i] $cases[$i] }
+    Confirm-Source "$Base/bin/process helper.exe" $rows[1].image.sha256
+    Confirm-Source "$Base/results/stdin.bin" 'a77109e8e1c5c40c6e041418910bf5a2b67b7c91cc099a6516c1eff5cfa06b6a'
+    Confirm-Source "$Base/bin/stdin-expected.bin" '9f8db6f07d3c8dd4027ca04fcb9ac7ffac37340ae3cc1e20e03923b7151df4dd'
+}
+
 function Confirm-ReplayPrograms([string[]] $Sections) {
     Confirm-Source $receipt $env:RUNTIME_DIGEST
     $build = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json -AsHashtable
     foreach ($section in $Sections) {
         $base = "_build/anvil_$section"
+        if ($section -ceq 'io') {
+            Confirm-IOReplay $base $build
+            continue
+        }
         $rows = $build[$section]
         $field = switch ($section) { forms { 'form_inputs' } recipes { 'recipe_inputs' } default { $section + '_inputs' } }
         $count = switch ($section) { forms { 41 } saved { 2 } recipes { 2 } library { 9 } frontend { 3 }
@@ -89,11 +109,12 @@ function Confirm-ReplayImages {
     Confirm-Source '_build/anvil_regressions_check/inputs.json' $env:REPLAY_NEGATIVES
 }
 
-function Invoke-RecipeCoverage([ValidateSet('library','frontend')] [string] $Section, [string] $Expected) {
+function Invoke-RecipeCoverage([ValidateSet('library','frontend','io')] [string] $Section, [string] $Expected) {
     Import-AnvilGroup '_build/seed-inputs/accepted-tools-surface' "anvil_$Section"
     Confirm-ReplayPrograms @($Section)
     $prefix = "_build/results/anvil-$Section-coverage"
-    & $runner --recipe-coverage $root $Section 1> "$prefix.json" 2> "$prefix.err"
+    $group = if ($Section -ceq 'io') { 'runtime_io' } else { $Section }
+    & $runner --recipe-coverage $root $group 1> "$prefix.json" 2> "$prefix.err"
     if ($LASTEXITCODE -ne 0) { throw "Anvil $Section coverage failed with code $LASTEXITCODE" }
     Confirm-Bytes "$prefix.err" ''
     if ((Get-Digest "$prefix.json") -cne $Expected) { throw "Wrong Anvil $Section coverage" }
@@ -111,6 +132,40 @@ function Invoke-EditorCoverage {
     if ($LASTEXITCODE -ne 0) { throw "Anvil editor coverage failed with code $LASTEXITCODE" }
     Confirm-Bytes "$prefix.err" ''
     if ((Get-Digest "$prefix.json") -cne $env:EDITOR_COVERAGE) { throw 'Wrong Anvil editor coverage' }
+}
+
+function Confirm-ContractPrograms {
+    Confirm-Source $receipt $env:RUNTIME_DIGEST
+    $build = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json -AsHashtable
+    if ($build.depth_inputs -cnotmatch '^[0-9a-f]{64}$' -or
+        $build.depth -isnot [array] -or $build.depth.Count -ne 1) {
+        throw 'Unexpected depth replay receipt'
+    }
+    Confirm-Source '_build/anvil_depth/inputs.json' $build.depth_inputs
+    Confirm-Build '_build/anvil_depth' $build.depth[0] @{ name = 'backend_depth'; seed = 1; units = 20 }
+    # The three checker controls are copies of the helper. Normal manifest
+    # captures continue to use ouro-test from the verified bin directory.
+    $test = Get-Digest '_build/bin/ouro-test.exe'
+    $helper = Get-Digest '_build/bin/ouro-suite-anvil-status.exe'
+    foreach ($case in 'status-139','status-2','status-0') {
+        $bin = "_build/anvil_manifest_status/$case"
+        Confirm-Source "$bin/ouro-test.exe" $test
+        Confirm-Source "$bin/coil.exe" $helper
+    }
+}
+
+function Invoke-ContractCoverage {
+    foreach ($section in 'manifest','manifest_status','depth','depth_frontend') {
+        Import-AnvilGroup '_build/seed-inputs/accepted-tools-surface' "anvil_$section"
+    }
+    Confirm-Source '_build/anvil_manifest/inputs.json' $env:SURFACE_MANIFEST
+    Confirm-ContractPrograms
+    $prefix = '_build/results/anvil-contract-coverage'
+    & $runner --contract-coverage $root 1> "$prefix.json" 2> "$prefix.err"
+    if ($LASTEXITCODE -ne 0) { throw "Anvil contract coverage failed with code $LASTEXITCODE" }
+    Confirm-Bytes "$prefix.err" ''
+    if ((Get-Digest "$prefix.json") -cne $env:CONTRACT_COVERAGE) { throw 'Wrong Anvil contract coverage' }
+    Confirm-ContractPrograms
 }
 
 function Confirm-SeedImages {
@@ -190,7 +245,9 @@ try {
     Confirm-ReplayImages
     Invoke-RecipeCoverage library $env:LIBRARY_COVERAGE
     Invoke-RecipeCoverage frontend $env:FRONTEND_COVERAGE
+    Invoke-RecipeCoverage io $env:IO_COVERAGE
     Invoke-EditorCoverage
+    Invoke-ContractCoverage
     foreach ($file in $hashes.Keys) {
         if ((Get-Digest $file) -cne $hashes[$file]) { throw "Changed Anvil input $file" }
     }

@@ -139,6 +139,13 @@ function Invoke-AnvilIO($Inventory) {
     $window = Get-Content -LiteralPath "$results/window.json" -Raw | ConvertFrom-Json -AsHashtable
     Confirm-IOValues $row $window $oracle.expected_values $before $after
     Confirm-IOFiles $bin $oracle.expected_files $window.link_first
+    # The artifact transport can drop empty directories. Preserve this
+    # observation separately, after the live directory check succeeds.
+    if (!$window.link_first) {
+        [IO.File]::WriteAllText("$results/workspace-empty.txt", "workspace-unsafe empty`n")
+        Lock-ClientFile $locks "$results/workspace-empty.txt"
+        Confirm-Bytes "$results/workspace-empty.txt" "workspace-unsafe empty`n"
+    }
     foreach ($i in 0,1) { Confirm-Build $out $rows[$i] $cases[$i] }
     if ((Get-Digest $echo) -cne (Get-Digest "$bin/helper.exe")) { throw 'Changed runtime_io process helper' }
     Write-Host 'Verified Anvil runtime_io execution and all 66 named values'

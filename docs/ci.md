@@ -880,11 +880,28 @@ program in the requested group. The observer checks the build records
 and compares each report with the generator's counts. These groups add
 runtime properties without increasing the seed or typed-check counts.
 
+The [runtime IO report](../tests/native_anvil_io_coverage.ouro) checks
+both the typed check and the IO program. It verifies the source files,
+arguments, limits, stdin bytes, clock window, 66 protocol values and
+final files. The observer binds both images and the helper copy to
+their build records. If the junction check leaves an empty directory,
+the live observer records that result before artifact upload. Replay
+requires this record even when the archive omits the directory. The
+report credits 14 features and 71 properties. It excludes C emission,
+native compilation, C helper compilation and junction creation.
+
 The [editor report](../tests/native_anvil_editor_coverage.ouro) verifies
 70 process records for 51 text tool cases and seven clean lint cases.
 Replay checks the captured streams, inputs and final files. Only live
 execution can inspect intermediate files before the formatter replaces
 them. The observer compares the report with the counts from both recipes.
+
+The [contract report](../tests/native_anvil_contract_coverage.ouro)
+checks 16 manifest runs, the frontend depth check and the depth program's
+execution. Ten manifest runs must produce ordered reports and six must
+leave no output directory. The observer verifies the copied status tools
+and the depth program's build record. These 18 observations contribute
+30 properties and two features without adding any seed cases.
 
 The [saved checker regressions](../tests/native_anvil_regressions.ouro)
 run separately with `ouro-suite-anvil-run.exe --regressions-check`.

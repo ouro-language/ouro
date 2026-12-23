@@ -1,0 +1,125 @@
+-- The depth program has a separate checked source and PE. The manifest
+-- recipe records sixteen processes but only ten reports. A malformed
+-- table must fail before producing any result directory.
+import "native_anvil_depth.ouro", "native_anvil_manifest.ouro", "native_anvil_manifest_model.ouro",
+  "native_anvil_manifest_status_model.ouro", "native_anvil_replay.ouro", "native_anvil_seed_cases.ouro",
+  "native_anvil_seed_coverage.ouro", "native_anvil_surface_model.ouro", "native_anvil_positive_model.ouro",
+  "native_check_manifest_support.ouro", "../tools/ci_gate/native_anvil_client.ouro",
+  "../tools/quality/json_report.ouro", "../tools/test/manifest.ouro",
+  "../std/collections.ouro", "../std/io.ouro", "../std/jsonx.ouro", "../std/pathx.ouro", "../std/stringx.ouro";
+
+private def nacc_tag : String := "NATIVE_ANVIL_CONTRACT_COVERAGE";
+
+private def nacc_check : Bool -> String -> IO Unit := nman_require nacc_tag;
+
+private def nacc_work : String := "_build/anvil_manifest";
+private def nacc_dir : String := fs_child "_build" nams_case;
+
+private def nacc_reported (item : AnvilManifestCase) : Bool := AnvilManifestCase_code item < 2;
+
+private def nacc_required (item : AnvilManifestCase) : List String :=
+    let name := AnvilManifestCase_name item in
+    let command := str_concat "manifest-" name in
+    if nacc_reported item then [command,str_concat "manifest-report-" name] else [command];
+
+private def nacc_table (item : AnvilManifestCase) : Maybe String :=
+    let table := namc_text item (AnvilManifestCase_table item) in
+    let (MkPair rows errors) := manifest_parse ["SMITH."] table in
+    let ordered := map AnvilManifestRow String AnvilManifestRow_key (AnvilManifestCase_rows item) in
+    if nacc_reported item && nullb String errors && nullb String (manifest_selected_issues rows) &&
+        list_eq String str_eq (map ManifestRow String manifest_row_id rows) ordered
+    then Just String (manifest_rows_text rows) else Nothing String;
+
+private def nacc_report_files (item : AnvilManifestCase) : IO Unit :=
+    let name := AnvilManifestCase_name item in
+    let out := fs_child nacc_dir name in
+    let log (row : AnvilManifestRow) := str_concat (AnvilManifestRow_key row) ".out" in
+    let logs := map AnvilManifestRow String log (AnvilManifestCase_rows item) in
+    match nacc_table item with
+    | Nothing => nman_fail nacc_tag (str_concat "manifest plan " name)
+    | Just text =>
+        do nasc_dir out (append String ["manifest-report.json","rows.tsv"] logs);
+           nasc_expect (fs_child out "rows.tsv") text
+    end;
+
+private def nacc_program (root name : String) : IO String :=
+    let worker := "ouro-test.exe" in
+    if let Just _ := nams_status name then
+      let bin := nams_dir "_build" name in
+      do nasc_dir bin ["coil.exe",worker];
+         nasc_file (fs_child bin "coil.exe");
+         nasc_file (fs_child bin worker);
+         io_pure String (path_join [root,bin,worker])
+    else io_pure String (nasc_tool root worker);
+
+private def nacc_manifest (root : String) (item : AnvilManifestCase) : IO Unit :=
+    let name := AnvilManifestCase_name item in
+    let logs := path_join [nacc_work,"results",name] in
+    let cwd := fs_child root nacc_dir in
+    let judge (observed : NativeAnvilObservation) := namc_issue item (native_anvil_process observed) in
+    do let! program := nacc_program root name;
+       let words := Cons String program (namc_words cwd name) in
+       do nasc_process logs cwd (str_concat "manifest-" name) words [] judge;
+          namc_verify_at nacc_tag nacc_dir cwd item;
+          if nacc_reported item then nacc_report_files item else io_unit
+
+private def nacc_manifests (root : String) : IO Unit :=
+    let names := map AnvilManifestCase String AnvilManifestCase_name namc_plan in
+    let reports := map AnvilManifestCase String AnvilManifestCase_name (filter AnvilManifestCase nacc_reported namc_plan) in
+    let tables := map String String (fun (name : String) => str_concat name ".tsv") names in
+    do nasc_dir nacc_work ["cases","hosted","inputs.json","results"];
+       nasc_dir (fs_child nacc_work "cases") [path_basename nams_case];
+       nasc_dir (fs_child nacc_work "hosted") tables;
+       nasc_dir (fs_child nacc_work "results") names;
+       nasc_dir nacc_dir (flatten String [["good.ouro","bad.ouro"],tables,reports]);
+       nasc_dir "_build/anvil_manifest_status" ["status-139","status-2","status-0"];
+       namc_materialize nacc_tag False "_build" 1;
+       io_foreach AnvilManifestCase (nacc_manifest root) namc_plan
+
+private def nacc_depth (root : String) : IO (List String) :=
+    let front := "_build/anvil_depth_frontend" in
+    let cwd := fs_child root front in
+    let target := fs_child cwd "main.checked" in
+    let args : List String := ["check",fs_child cwd "main.ouro","999999","--emit-checked-program",target] in
+    do nasc_dir front ["main.ouro","main.checked","check"];
+       nasc_expect (fs_child front "main.ouro") (nadp_source 1);
+       let! checks := nasc_frontend_step root front "check" "anvil-check.exe" args (NapChecked target (Nothing String));
+       let! _ := nasc_core front "main";
+       narv_images root "_build/anvil_depth" (nadp_inputs 1) [nadp_case 1];
+       io_pure (List String) (Cons String "backend-depth-reference" checks)
+
+private def nacc_render (depth : List String) : Json :=
+    let props := append String depth (concat_map AnvilManifestCase String nacc_required namc_plan) in
+    let names := map AnvilManifestCase String AnvilManifestCase_name namc_plan in
+    let features := nscov_histogram ["backend:non-tail-depth","manifest:integrity"] in
+    let coverage := JObj [qr_jobj "seed_cases" [],MkPair String Json "features" features,
+      qr_jobj "negative_kinds" [], MkPair String Json "properties" (nscov_histogram props)] in
+    JObj [qr_jstr "kind" "ouro.anvil-pr-contract-coverage.v1",qr_jstr "profile" "pr",qr_jnum "seed" 1,
+      qr_jarr "manifest" (qr_str_items names),qr_jnum "processes" (add 2 (length String names)),
+      qr_jnum "cases" 0,qr_jnum "positive_checks" 0,qr_jnum "negative_checks" 0,
+      qr_jnum "property_checks" (length String props),MkPair String Json "coverage" coverage,
+      qr_jarr "excluded_properties" [JStr "emit-c",JStr "native-compile"]];
+
+private def nacc_publish (root : String) (_registry : Json) (_ordered : List AnvilNegative) : IO Unit :=
+    do nacc_check (namc_laws && nadp_laws) "invalid manifest or depth plan";
+       nacc_manifests root;
+       let! checks := nacc_depth root;
+       nacc_check (eq_nat (length String checks) 4) "incomplete backend depth checks";
+       println (json_print (nacc_render checks))
+
+def nacc_run (root : String) : IO Unit := nasc_verified root (nacc_publish root);
+
+def nacc_laws : Bool :=
+    let plan := nacc_render ["core-emitted","core-protocol","accepts-typed-source","backend-depth-reference"] in
+    let coverage := qr_obj plan "coverage" in
+    let value (obj : Json) (key : String) := fromMaybe Nat 0 (jsonx_get_nat obj key) in
+    let props := value (qr_obj coverage "properties") in
+    let valid (item : AnvilManifestCase) :=
+      if let Just text := nacc_table item then nacc_reported item && notb (str_null text)
+      else notb (nacc_reported item) in
+    all AnvilManifestCase valid namc_plan && eq_nat (value plan "processes") 18 &&
+      eq_nat (value plan "property_checks") 30 && eq_nat (props "manifest-duplicate") 1 &&
+      eq_nat (props "manifest-report-duplicate") 0 && eq_nat (props "manifest-report-ordered-partial") 1 &&
+      eq_nat (props "manifest-status-139") 1 && eq_nat (props "manifest-report-status-139") 1 &&
+      eq_nat (props "backend-depth-reference") 1 && eq_nat (props "emit-c") 0 &&
+      eq_nat (value (qr_obj coverage "features") "backend:non-tail-depth") 1;

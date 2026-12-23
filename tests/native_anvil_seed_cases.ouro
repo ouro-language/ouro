@@ -12,7 +12,7 @@ private def nasc_tag : String := "NATIVE_ANVIL_SEED_CASES";
 
 private def nasc_require : Bool -> String -> IO Unit := nman_require nasc_tag;
 
-private def nasc_directory (path : String) : IO Unit :=
+def nasc_directory (path : String) : IO Unit :=
     match! fs_kind_checked path with
     | Left cause => nman_fail nasc_tag (fs_error_message cause)
     | Right kind => if let FsDirectory := kind then io_unit else nman_fail nasc_tag path
@@ -33,7 +33,7 @@ def nasc_file (path : String) : IO Unit :=
     | Right kind => if let FsRegularFile := kind then io_unit else nman_fail nasc_tag path
     end;
 
-private def nasc_read (path : String) : IO String :=
+def nasc_read (path : String) : IO String :=
     do nasc_file path;
        selftest_fs_read (nman_prefix nasc_tag) path
 
@@ -41,45 +41,52 @@ def nasc_expect (path text : String) : IO Unit :=
     do nasc_file path;
        nman_expect nasc_tag path text
 
-private def nasc_receipt (name cwd : String) (words : List String) (elapsed : Nat)
+private def nasc_receipt (limits : ProcessCaptureLimits) (name cwd : String) (words : List String) (elapsed : Nat)
     (observed : NativeAnvilObservation) : String :=
     let fields : List (Pair String Json) :=
       [qr_jstr "case" name, qr_jstr "cwd" cwd, qr_jbool "pass" True, qr_jstr "failure" ""] in
     str_concat (json_print (JObj (append (Pair String Json) fields
-      (native_anvil_capture_fields words elapsed observed)))) "\n";
+      (native_capture_fields_with_limits limits words elapsed observed)))) "\n";
 
 -- Rebuild the complete record using the two independent raw streams and
 -- the declared invocation. The three measured numbers must round-trip as
 -- numbers. Reject extra or duplicate keys, unsuccessful captures and
 -- unmeasured peaks even when the recorded pass flag is true.
-private def nasc_capture (name cwd : String) (words : List String) (raw output errors : String)
+private def nasc_capture (limits : ProcessCaptureLimits) (duration : Maybe Nat)
+    (name cwd : String) (words : List String) (raw output errors : String)
     : Maybe NativeAnvilObservation :=
     let row := jsonx_parse_or_null raw in
     let number (field : String) := fromMaybe Nat 0 (jsonx_get_nat row field) in
     let peak := number "peak_bytes" in
+    let elapsed := fromMaybe Nat (number "elapsed_ms") duration in
     let observed := MkNativeAnvilObservation "ok" "" (Just Nat (number "exit_code")) (Just Nat peak) output errors in
-    let (ProcessCaptureLimitsOf _ memory _ out_cap err_cap) := native_anvil_limits in
+    let (ProcessCaptureLimitsOf _ memory _ out_cap err_cap) := limits in
     if notb (eq_nat peak 0) && leb_nat peak (mul memory (mul nasc_kib nasc_kib)) &&
        leb_nat (str_len output) out_cap && leb_nat (str_len errors) err_cap &&
-       str_eq raw (nasc_receipt name cwd words (number "elapsed_ms") observed) &&
+       str_eq raw (nasc_receipt limits name cwd words elapsed observed) &&
        (if let NativeAnvilExit _ _ _ := native_anvil_process observed then True else False)
     then Just NativeAnvilObservation observed else Nothing NativeAnvilObservation;
 
 private def nasc_streams : List String := ["stdout.bin", "stderr.bin", "observation.json"];
 
-def nasc_process (dir cwd name : String) (words extra : List String)
+def nasc_process_with_limits (limits : ProcessCaptureLimits) (duration : Maybe Nat)
+    (dir cwd name : String) (words extra : List String)
     (judge : NativeAnvilObservation -> String) : IO Unit :=
     let read (leaf : String) := nasc_read (fs_child dir leaf) in
     do nasc_dir dir (append String nasc_streams extra);
        let! output := read "stdout.bin";
        let! errors := read "stderr.bin";
        let! raw := read "observation.json";
-       match nasc_capture name cwd words raw output errors with
+       match nasc_capture limits duration name cwd words raw output errors with
        | Nothing => nman_fail nasc_tag (str_concat "process " dir)
        | Just observed =>
            let issue := judge observed in
            nasc_require (str_null issue) (str_cat3 dir " " issue)
        end
+
+def nasc_process (dir cwd name : String) (words extra : List String)
+    (judge : NativeAnvilObservation -> String) : IO Unit :=
+    nasc_process_with_limits native_anvil_limits (Nothing Nat) dir cwd name words extra judge;
 
 def nasc_tool (root worker : String) : String :=
     str_replace (str_cat3 root "/_build/bin/" worker) "/" "\\";
@@ -269,12 +276,15 @@ def nasc_coverage (root : String) : IO Unit := nasc_replay True root;
 def nasc_seed_laws : Bool :=
     let words : List String := ["compiler","source"] in
     let observation := MkNativeAnvilObservation "ok" "" (Just Nat 1) (Just Nat 128) "ok" "bad" in
-    let raw := nasc_receipt "check" "dir" words 10 observation in
+    let raw := nasc_receipt native_anvil_limits "check" "dir" words 10 observation in
     let accepts (args : List String) (text : String) :=
-      if let Just _ := nasc_capture "check" "dir" args text "ok" "bad" then True else False in
+      if let Just _ := nasc_capture native_anvil_limits (Nothing Nat) "check" "dir" args text "ok" "bad" then True else False in
+    let duration (elapsed : Nat) :=
+      if let Just _ := nasc_capture native_anvil_limits (Just Nat elapsed) "check" "dir" words raw "ok" "bad"
+      then True else False in
     let changed (key value : String) := notb (accepts words (str_replace raw key value)) in
     nscov_laws && nasc_root "D:/a/ouro/ouro" && notb (nasc_root "C:/../bad") && notb (nasc_root "C:relative") &&
-      accepts words raw && notb (accepts ["compiler"] raw) && changed "\"pass\":true" "\"pass\":false" &&
+      duration 10 && notb (duration 11) && accepts words raw && notb (accepts ["compiler"] raw) && changed "\"pass\":true" "\"pass\":false" &&
       changed "\"elapsed_ms\":10" "\"elapsed_ms\":\"10\"" && changed "\"exit_code\":1" "\"exit_code\":null" &&
       changed "\"peak_bytes\":128" "\"peak_bytes\":0" && changed "\"stdout\":\"ok\"" "\"stdout\":\"BAD\"" &&
       changed "\"status\":\"ok\"" "\"status\":\"timeout\"";
