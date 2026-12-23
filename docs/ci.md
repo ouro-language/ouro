@@ -1439,8 +1439,16 @@ Unsupported syntax or ambiguous source locations stop the analysis.
 [work tests](../tests/native_structural_python_work_analysis_tests.ouro)
 and [project tests](../tests/native_structural_python_project_tests.ouro)
 cover these operations and their rejection paths. Supplied projects have
-no repository fixture exclusions. The mandatory hosted check still scans
-the Git inventory, applies the repository manifests and validates the report.
+no repository fixture exclusions.
+
+For repository inputs, `st_inventory_project` checks the ordered paths
+against the full set of supplied files. It recomputes both generated
+source hashes and derives [fixture boundaries](../tools/structural/project_boundaries.ouro)
+from the manifests. A negative lexical fixture must fail to lex. Source
+files and the same six text formats as the hosted scan contribute name
+references. Other files, including binary archives, contribute only their
+paths to the inventory digest. The mandatory hosted check still reads
+the Git checkout and validates the production report.
 
 The [replay](../tools/structural/python_control_replay.ouro) scans all
 production Python sources in the checked Git inventory, including files
