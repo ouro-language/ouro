@@ -1,0 +1,93 @@
+-- Only the caller captures the public Shed subprocess. Both modes use the
+-- same checked report model and store the exact child streams before review.
+import "native_clippy_grade_policy.ouro", "native_clippy_grade_io.ouro", "../tools/native_sibling.ouro";
+
+inductive NativeGradeReview : Type :=
+  | NativeGradeRegular : NativeGradeReview
+  | NativeGradeExact : NativeGradeReview
+  | NativeGradeRejection : String -> NativeGradeReview;
+
+def native_grade_review (rules : NativeGradeRules) (mode : NativeGradeReview) (scan : NativeGradeScan)
+    (child : ProcResult) : IO Unit :=
+    let base := NativeGradeScan_base scan in
+    let report := str_concat base ".json" in
+    let details := str_concat base ".sarif" in
+    match mode with
+    | NativeGradeRejection reason =>
+        do native_grade_require (native_grade_extra_refusal reason child) (str_concat "wrong refusal " base);
+           native_grade_absent report;
+           native_grade_absent details;
+           println (str_concat "NATIVE_GRADE_REJECT_OK " base)
+    | NativeGradeRegular | NativeGradeExact =>
+        let check := if let NativeGradeExact := mode then native_grade_extra_check else native_grade_scan_check in
+        do let! doc := native_grade_input report;
+           let! sarif := native_grade_input details;
+           match check rules scan child doc sarif with
+           | Left cause => native_grade_require False (str_cat3 base " " cause)
+           | Right _ => println (str_concat "NATIVE_GRADE_OK " base)
+           end
+    end;
+
+private def ngpi_units (entry : Pair String (List String)) : IO Unit :=
+    let (MkPair root units) := entry in
+    match! native_sibling_capture (native_sibling_limits (900 * 1000)) "coil.exe" ["collect", root] "" with
+    | Left cause => native_grade_require False (native_sibling_error_message cause)
+    | Right result =>
+        native_grade_require (proc_ok result && str_null (proc_stderr result)
+          && str_eq (proc_stdout result) (str_concat (str_join "\n" units) "\n")) (str_concat "changed policy graph " root)
+    end;
+
+private def ngpi_copy (write : Bool) (pair : Pair String String) : IO Unit :=
+    let (MkPair source target) := pair in
+    do let! original := native_grade_input source;
+       if write then native_grade_store target original
+       else do let! observed := native_grade_input target;
+               native_grade_require (str_eq original observed) (str_concat "changed policy copy " target)
+
+private def ngpi_negative_inputs (out : String) : IO Unit :=
+    let root := fs_child out "source-policy" in
+    do native_grade_absent (fs_child root "missing.ouro");
+       match! fs_list_checked (fs_child root "empty") with
+       | Left error => native_grade_require False (fs_error_message error)
+       | Right names => native_grade_require (nullb String names) "unexpected source in empty policy scope"
+       end
+
+private def ngpi_run (create : String -> IO Unit) (materialize : Bool -> NativeGradeItem -> IO Unit)
+    (invoke : NativeGradeReview -> NativeGradeScan -> IO Unit) (plan : NativeGradeExtra) (guard : IO Unit) : IO Unit :=
+    let reject (row : Pair NativeGradeScan String) :=
+      let (MkPair scan reason) := row in invoke (NativeGradeRejection reason) scan in
+    let files (write : Bool) : IO Unit :=
+      do io_foreach (Pair String String) (ngpi_copy write) (NativeGradeExtra_copies plan);
+         io_foreach NativeGradeItem (materialize write) (NativeGradeExtra_files plan) in
+    do io_foreach String create (NativeGradeExtra_directories plan);
+       files True;
+       io_foreach NativeGradeScan (invoke NativeGradeExact) (NativeGradeExtra_scans plan);
+       guard;
+       io_foreach (Pair NativeGradeScan String) reject (NativeGradeExtra_refusals plan);
+       guard;
+       files False
+
+def native_grade_run_policy (repo out raw : String) (rules : NativeGradeRules)
+    (create : String -> IO Unit) (directory : String -> IO Unit) (materialize : Bool -> NativeGradeItem -> IO Unit)
+    (invoke : NativeGradeReview -> NativeGradeScan -> IO Unit) : IO Unit :=
+    match native_grade_frontend_policy repo out raw rules with
+    | Left cause => native_grade_require False cause
+    | Right front =>
+        match native_grade_source_policy repo out rules with
+        | Left cause => native_grade_require False cause
+        | Right sources =>
+            let expected (plan : NativeGradeExtra) (scans failures : Nat) :=
+              eq_nat (length NativeGradeScan (NativeGradeExtra_scans plan)) scans &&
+                eq_nat (length (Pair NativeGradeScan String) (NativeGradeExtra_refusals plan)) failures in
+            let guard : IO Unit :=
+              do directory (fs_child out "source-policy/empty");
+                 ngpi_negative_inputs out in
+            do native_grade_require (expected front 12 0 && expected sources 15 3) "incomplete policy scan inventory";
+               io_foreach String directory ["_build", "std", "runtime"];
+               native_grade_absent out;
+               io_foreach (Pair String (List String)) ngpi_units native_grade_source_units;
+               create out;
+               ngpi_run create materialize invoke front io_unit;
+               ngpi_run create materialize invoke sources guard
+        end
+    end;

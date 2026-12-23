@@ -873,6 +873,19 @@ negative fixtures, 153 clean cases and the project warning mode. The runner
 requires all 117 expected rule matches, verifies the complete JSON and SARIF
 reports against stdout and checks that the inputs are unchanged. The job
 archives the four output files for each of the eleven invocations.
+The same job checks 12 frontend failures, 15 source policy cases and
+three invalid source selections in a separate workspace.
+
+Two Windows jobs cover the rest of the grade fixtures in parallel.
+The [precision client](../tests/native_clippy_precision.ouro) starts a new
+structural worker for each of 270 semantic cases, six alias cases and five
+runtime import cases. The job checks four reports and 562 output streams.
+The [argument and registry client](../tests/native_clippy_closed_run.ouro)
+checks eight malformed command lines and 53 registry and output cases.
+It isolates the registry under a private root, exercises 16 mutations and
+requires the worker to reject a finding with an unregistered rule.
+Both jobs check their binaries against the assembly receipt and retain
+their reports and output streams under `_build/results`.
 
 The Windows development job runs the [Clippy probes](../tests/native_clippy_probes.ouro)
 against 44 structural fixtures and the grade invariants. It checks the

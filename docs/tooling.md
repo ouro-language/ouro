@@ -1009,6 +1009,20 @@ from the checked revision. The suite creates a private directory, copies
 the standard library and runtime and writes the fixtures with Windows line
 endings. Keep the checkout and working directory stable until it finishes.
 Each scan retains its JSON, SARIF, stdout and stderr alongside the fixtures.
+Run the same client with `--policy --out _build/NEW_DIR --structural-sha256 SHA256`
+and the digest of [the structural fixtures](../quality/fixtures/clippy_grade/structural.json)
+to exercise frontend and source policy. Use a new directory for each run.
+
+Run `ouro-suite-clippy-precision.exe --out _build/NEW_DIR` with
+`ouro-clippy-structural.exe` beside it for all 281 cases. To isolate one
+group, put `--precision-only` or `--runtime-imports-only` before `--out`.
+The [argument and registry checks](../.github/scripts/native-clippy-closed.ps1)
+run `ouro-suite-clippy-closed.exe` twice, first with `--arguments` and then
+with `--registry`. The latter uses a private `OURO_ROOT` to keep malformed
+registries outside the checkout's rule directory. Both invocations require
+the same output path and the SHA-256 digests of the fixture manifest and
+[rule registry](../quality/clippy_grade_rules.json). Each client also accepts
+`--self-test` to check its fixture model without launching a worker.
 
 The sample and compiler suites use the repository root as the working
 directory and require a fresh `cases` subdirectory under the chosen output.

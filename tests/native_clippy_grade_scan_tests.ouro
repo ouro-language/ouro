@@ -1,6 +1,6 @@
 -- Exercise the checked decoder and the same CLI projections as the live run.
 -- The live invocation below runs separately from these model checks.
-import "native_clippy_grade_scan.ouro", "../tools/selftest_fs.ouro";
+import "native_clippy_grade_policy.ouro", "native_clippy_grade_scan.ouro", "../tools/selftest_fs.ouro";
 
 private def ngst_report (rules : NativeGradeRules) (scan : NativeGradeScan) (rows : ShedRows)
     : Either String ShedRows :=
@@ -118,10 +118,72 @@ private def ngst_one (rules : NativeGradeRules) (scan : NativeGradeScan) : IO Un
         else do eprintln (str_concat "GRADE_SCAN_NEGATIVE_FAIL " base); exit 1
     end;
 
+-- Policy checks reuse the same fixture rows and worker wire format. Even a
+-- coherent report with an additional registered diagnostic must fail.
+private def ngst_extra (rules : NativeGradeRules) (scan : NativeGradeScan) : Bool :=
+    let rows := ngst_rows rules scan in
+    let plan := NativeGradeScan_plan scan in
+    let profile := ShedPlan_profile plan in
+    let path := head String "" (ShedPlan_files plan) in
+    let extra := qr_mk_clip rules profile "OURO-CLIPPY-REDUNDANT-001" (MkQrPlace path 1 1) "fixture" "" in
+    let added := MkShedRows (qr_sort_findings (Cons QrFinding extra (ShedRows_findings rows))) [] in
+    let accepts (sample : ShedRows) :=
+      let child := MkProcResult (shed_status plan sample) (native_grade_scan_stdout scan sample) "" in
+      match native_grade_extra_check rules scan child (qr_dumps (shed_report plan sample))
+        (qr_dumps (shed_sarif plan sample)) with
+      | Left _ => False
+      | Right checked => native_grade_same_diagnostics sample checked
+      end in
+    accepts rows && notb (accepts added) && notb (native_grade_extra_rows scan added)
+      && (match ShedRows_findings rows with
+          | Nil => eq_nat (shed_status plan rows) 0
+          | Cons row rest => nullb QrFinding rest && eq_nat (shed_status plan rows) 1
+              && notb (native_grade_extra_rows scan (MkShedRows [qr_with_mark row (Just String "line:1")] []))
+              && notb (accepts shed_empty_rows)
+          end);
+
+private def ngst_rejected (item : Pair NativeGradeScan String) : Bool :=
+    let (MkPair scan reason) := item in
+    let words := native_grade_scan_words scan in
+    let checked := native_grade_extra_refusal reason in
+    let inventory := str_eq reason "native quality inventory failed" in
+    let warns := str_eq (last String "" words) "--warn-only" in
+    (if inventory then warns else notb warns)
+      && checked (MkProcResult 1 "" reason) && notb (checked (MkProcResult 0 "" reason))
+      && notb (checked (MkProcResult 1 "stale" reason)) && notb (checked (MkProcResult 1 "" "wrong failure"));
+
+private def ngst_policies (repo out raw : String) (rules : NativeGradeRules) : Bool :=
+    let frontend (body : String) := native_grade_frontend_policy repo out body rules in
+    let invalid (body : String) := if let Left _ := frontend body then True else False in
+    match frontend raw, native_grade_source_policy repo out rules with
+    | Right first, Right second =>
+        let front := NativeGradeExtra_scans first in
+        let sources := NativeGradeExtra_scans second in
+        let failures := NativeGradeExtra_refusals second in
+        let profiles : List String := ["strict", "release", "project"] in
+        let expected := append String profiles profiles in
+        eq_nat (length NativeGradeItem (NativeGradeExtra_files first)) 4
+          && list_eq String str_eq (map NativeGradeScan String
+            (fun (scan : NativeGradeScan) => ShedPlan_profile (NativeGradeScan_plan scan)) front)
+            (append String expected expected)
+          && eq_nat (length NativeGradeItem (NativeGradeExtra_files second)) 19
+          && eq_nat (length (Pair String String) (NativeGradeExtra_copies second)) 6
+          && eq_nat (length NativeGradeScan sources) 15 && eq_nat (length (Pair NativeGradeScan String) failures) 3
+          && all NativeGradeScan (ngst_extra rules) (append NativeGradeScan front sources)
+          && all (Pair NativeGradeScan String) ngst_rejected failures
+          && invalid "{}" && invalid (str_replace raw "malformed-definition" "../escape")
+          && invalid (str_replace raw "malformed-token" "malformed-definition")
+          && (if let Left _ := native_grade_source_policy repo "_build/../outside" rules then True else False)
+    | Left _, Left _ => False
+    | Left _, Right _ => False
+    | Right _, Left _ => False
+    end;
+
 def native_grade_scan_test : IO Unit :=
     let repo := "C:/checkout" in
     let out := "_build/grade" in
     do let! raw := selftest_fs_read "grade " native_grade_manifest;
+       let! structural := selftest_fs_read "grade " native_grade_structural_manifest;
        let! inventory := selftest_fs_read "rules " "quality/clippy_grade_rules.json";
        match native_grade_files raw, native_grade_rules inventory with
        | Right items, Right rules =>
@@ -129,7 +191,7 @@ def native_grade_scan_test : IO Unit :=
            | Left cause => do eprintln cause; exit 1
            | Right scans =>
                if eq_nat (length NativeGradeScan scans) 11 && eq_nat (length (Pair String QrClippy) rules) 127
-                 && eq_nat (length String (cg_families rules)) 8
+                 && eq_nat (length String (cg_families rules)) 8 && ngst_policies repo out structural rules
                  && (if let Left _ := native_grade_rules "{}" then True else False)
                  && (if let Left _ := native_grade_scans repo out (tail NativeGradeItem items) rules
                      then True else False) then

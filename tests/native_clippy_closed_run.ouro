@@ -1,0 +1,161 @@
+-- @entry main
+-- The invoker holds the receipt, three images, grade manifest and rule
+-- registry read-locked. Only the second process inherits the private root.
+import "native_clippy_closed.ouro", "native_clippy_closed_tests.ouro",
+  "native_clippy_grade_io.ouro", "native_clippy_grade_model.ouro",
+  "native_clippy_grade_capture.ouro", "../tools/native_sibling.ouro", "../tools/selftest_fs.ouro",
+  "../tools/native_release_hash_windows.ouro", "../tools/native_release_model.ouro",
+  "../std/fs.ouro", "../std/fs_create.ouro", "../std/fs_bounded.ouro", "../std/args.ouro",
+  "../std/pathx.ouro", "../std/listx.ouro", "../std/processx.ouro";
+
+private def nccr_rules : String := "quality/clippy_grade_rules.json";
+
+private def nccr_create (folder : String) : IO Unit :=
+    do native_grade_ancestor (path_dirname folder);
+       native_grade_absent folder;
+       match! fs_create_dir_exclusive_checked folder with
+       | Left cause => native_grade_require False (fs_create_dir_error_message cause)
+       | Right _ => native_grade_ancestor folder
+       end
+
+private def nccr_same (path text : String) : IO Unit :=
+    do let! actual := native_grade_input path;
+       native_grade_require (str_eq text actual) (str_concat "changed Clippy input " path)
+
+private def nccr_locked (path text : String) (size : Nat) : IO (Either String Unit) :=
+    do nccr_same path text;
+       io_pure (Either String Unit) (if eq_nat size (str_len text) then Right String Unit MkUnit
+         else Left String Unit (str_concat "changed file size " path))
+
+private def nccr_read (path : String) : IO String :=
+    match! fs_read_bounded_checked native_grade_limit path with
+    | Left cause => do native_grade_require False (fs_bounded_read_error_message cause); io_pure String ""
+    | Right text => io_pure String text
+    end;
+
+private def nccr_bind (path expected : String) : IO String :=
+    do let! raw := nccr_read path;
+       match! native_release_hash_file_windows path native_grade_limit (nccr_locked path raw) with
+       | Left cause => do native_grade_require False cause; io_pure String ""
+       | Right digest =>
+           do native_grade_require (str_eq digest expected) (str_concat "incorrect digest " path);
+              io_pure String raw
+       end
+
+private def nccr_before (item : NativeClosedCase) : IO Unit :=
+    match NativeClosedCase_expectation item with
+    | NativeClosedOutput path => nccr_create path
+    | NativeClosedEmission report => do native_grade_absent report;
+        native_grade_absent (fs_child (path_dirname report) "missing-rule.sarif")
+    | NativeClosedArguments | NativeClosedRegistry | NativeClosedControl => io_unit
+    end;
+
+private def nccr_run (work : String) (item : NativeClosedCase) : IO Unit :=
+    let label := NativeClosedCase_label item in
+    let base := fs_child work label in
+    let limits := native_sibling_limits (1800 * 1000) in
+    do io_foreach String native_grade_absent
+         [str_concat base ".stdout", str_concat base ".stderr", str_concat base ".status"];
+       nccr_before item;
+       match! native_sibling_capture limits "ouro-clippy-grade-firewall.exe" (native_closed_words item) "" with
+       | Left error => native_grade_failed base error
+       | Right child =>
+           do native_grade_streams base (proc_stdout child) (proc_stderr child);
+              native_grade_store (str_concat base ".status") (str_concat (str_of_nat (proc_code child)) "\n");
+              let! doc := if let NativeClosedEmission report := NativeClosedCase_expectation item then
+                native_grade_input report else io_pure String "";
+              native_grade_require (native_closed_check item child doc) (str_concat "failed case " label);
+              println (str_concat "NATIVE_CLOSED_OK " label)
+       end
+
+-- Retain each mutation in the private workspace. Move the previous input
+-- away after its final reader exits, so no file is ever written twice.
+private def nccr_batch (work root : String) (batch : NativeClosedBatch) : IO Unit :=
+    let (MkNativeClosedBatch name text cases) := batch in
+    let registry := fs_child root nccr_rules in
+    let probe := fs_child root "probe.ouro" in
+    let saved := fs_child work (str_cat3 "rules-" name ".json") in
+    do native_grade_ancestor root;
+       native_grade_store registry text;
+       nccr_same probe native_closed_probe;
+       io_foreach NativeClosedCase (nccr_run work) cases;
+       native_grade_ancestor root;
+       native_grade_ancestor (fs_child root "quality");
+       nccr_same probe native_closed_probe;
+       nccr_same registry text;
+       if str_eq name "missing-rule" then io_unit
+       else do native_grade_absent saved;
+               selftest_fs_require native_grade_prefix (fs_rename_checked registry saved);
+               native_grade_absent registry;
+               nccr_same saved text
+
+private def nccr_registry (work root raw : String) : IO Unit :=
+    match native_closed_batches work raw with
+    | Left cause => native_grade_require False cause
+    | Right batches =>
+        do native_grade_require (native_closed_model_check batches) "unexpected registry plan";
+           nccr_create root;
+           nccr_create (fs_child root "quality");
+           native_grade_store (fs_child root "probe.ouro") native_closed_probe;
+           io_foreach NativeClosedBatch (nccr_batch work root) batches
+    end;
+
+private def nccr_phase (registry : Bool) (out work root raw : String) : IO Unit :=
+    if registry then
+      do native_grade_ancestor out;
+         native_grade_ancestor work;
+         nccr_registry work root raw
+    else do nccr_create out;
+            nccr_create work;
+            io_foreach NativeClosedCase (nccr_run work) native_closed_arguments
+
+private def nccr_live (registry : Bool) (out manifest rules : String) : IO Unit :=
+    do let! path := env_or "PATH" "";
+       let! stable := env_or "OURO_REPRODUCIBLE" "";
+       let! current := prim_fs_realpath ".";
+       let! configured := env_or "OURO_ROOT" "";
+       let repo := path_from_host current in
+       let work := fs_child (fs_child repo out) "fail-closed" in
+       let root := if registry then fs_child work "registry-root" else repo in
+       do native_grade_require (str_null path && str_eq stable "1") "expected reproducible run with empty PATH";
+          native_grade_require (path_is_abs repo && str_eq configured root) "unexpected OURO_ROOT";
+          io_foreach String native_grade_ancestor ["_build", "quality", "quality/fixtures", "quality/fixtures/clippy_grade"];
+          let! baseline := nccr_bind native_grade_manifest manifest;
+          let! raw := nccr_bind nccr_rules rules;
+          nccr_phase registry out work root raw;
+          nccr_same native_grade_manifest baseline;
+          nccr_same nccr_rules raw;
+          println (if registry then "NATIVE_CLIPPY_CLOSED: PASS registry=53 mutations=16"
+                   else "NATIVE_CLIPPY_CLOSED: PASS arguments=8")
+
+private def nccr_reject (raw : String) : Bool :=
+    if let Left _ := native_closed_batches "bad" raw then True else False;
+
+private def nccr_self : IO Unit :=
+    do native_grade_ancestor "quality";
+       let! raw := nccr_read nccr_rules;
+       match native_closed_batches "C:/model with spaces/fail-closed" raw with
+       | Left cause => native_grade_require False cause
+       | Right batches =>
+           do native_grade_require (native_closed_model_check batches &&
+                all String nccr_reject ["{", "[]", "{}", "{\"rules\":[],\"rules\":[]}"]) "self-test";
+              println "NATIVE_CLIPPY_CLOSED_SELFTEST: PASS cases=61 registries=18"
+       end
+
+def main : IO Unit :=
+    do let! words := argv;
+       let args := tail String words in
+       let mode := head String "" args in
+       let out := path_from_host (nth String "" 2 args) in
+       let manifest := nth String "" 4 args in
+       let rules := nth String "" 6 args in
+       let registry := str_eq mode "--registry" in
+       if list_eq String str_eq args ["--self-test"] then nccr_self
+       else if eq_nat (length String args) 7 && (registry || str_eq mode "--arguments") &&
+          str_eq (nth String "" 1 args) "--out" && native_grade_output_valid out &&
+          str_eq (nth String "" 3 args) "--manifest-sha256" && native_release_digest_valid manifest &&
+          str_eq (nth String "" 5 args) "--registry-sha256" && native_release_digest_valid rules then
+         nccr_live registry out manifest rules
+       else do eprintln (str_concat "usage: native_clippy_closed --self-test | (--arguments|--registry) "
+                  "--out _build/NEW_DIR --manifest-sha256 SHA256 --registry-sha256 SHA256");
+               exit 2

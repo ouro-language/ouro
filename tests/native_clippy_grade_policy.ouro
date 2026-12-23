@@ -1,0 +1,187 @@
+-- Extra public Shed scans. The supervisor binds structural.json and the
+-- imported sources to the checkout before constructing either plan.
+import "native_clippy_grade_scan.ouro";
+
+def native_grade_structural_manifest : String := "quality/fixtures/clippy_grade/structural.json";
+
+-- Directories are relative to the checkout, in parent-first creation order.
+-- Copies use original checkout bytes. Only the generated text receives CRLF.
+record NativeGradeExtra : Type where
+    directories : List String;
+    copies : List (Pair String String);
+    files : List NativeGradeItem;
+    scans : List NativeGradeScan;
+    refusals : List (Pair NativeGradeScan String);
+end;
+
+private def ngp_file (path body : String) (codes : List String) : NativeGradeItem :=
+    NativeGradeItemOf path (str_replace body "\n" (str_of_codes [13, 10])) codes;
+
+private def ngp_request (repo source : String) (rules : NativeGradeRules)
+    (base profile scope : String) (items : List NativeGradeItem) : NativeGradeScan :=
+    let files := map NativeGradeItem String native_grade_path items in
+    let count := length (Pair String QrClippy) rules in
+    let families := length String (cg_families rules) in
+    let plan := MkShedPlan files [scope] (qr_rel repo source) profile (str_eq profile "project") count families in
+    let clean := all NativeGradeItem (fun (item : NativeGradeItem) =>
+      let (NativeGradeItemOf _ _ codes) := item in nullb String codes) items in
+    MkNativeGradeScan (if clean then NativeGradeGood else NativeGradeBad) base source items plan;
+
+private def ngp_frontend : String := "OURO-CLIPPY-FRONTEND-001";
+
+private def ngp_frontend_names : List String :=
+    ["malformed-definition", "malformed-token", "unterminated-string", "partial-unit-followed-by-error"];
+
+private def ngp_row (row : Json) : Bool :=
+    let source := qr_str_or row "source" "" in
+    eq_nat (length String (jsonx_object_keys row)) 4 && notb (str_null source)
+      && notb (str_contains source (str_of_codes [0])) && notb (str_contains source (str_of_codes [13]))
+      && (match qr_get_or row "expect" JNull with
+          | JArr expected => nullb Json expected
+          | JNull | JBool _ | JNum _ | JStr _ | JObj _ => False
+          end);
+
+private def ngp_frontend_plan (repo out : String) (rules : NativeGradeRules)
+    (doc : Json) : Either String NativeGradeExtra :=
+    let group := fs_child out "frontend-policy" in
+    let rows := qr_arr doc "cases" in
+    let kind (row : Json) := qr_str_or row "kind" "" in
+    let selected := filter Json (fun (row : Json) => str_eq (kind row) "frontend-error") rows in
+    let name (row : Json) := qr_str_or row "name" "" in
+    let valid := eq_nat (length String (jsonx_object_keys doc)) 2
+      && str_eq (qr_str_or doc "kind" "") "ouro.clippy-structural-fixtures.v1"
+      && eq_nat (length Json rows) 44
+      && all Json (fun (row : Json) => elem String str_eq (kind row) ["facts", "frontend-error"]) rows
+      && list_eq String str_eq (map Json String name selected) ngp_frontend_names
+      && all Json ngp_row selected in
+    if notb valid then Left String NativeGradeExtra "incomplete frontend policy inventory"
+    else
+      let files := map Json NativeGradeItem (fun (row : Json) =>
+        ngp_file (fs_child group (str_concat (name row) ".ouro")) (qr_str_or row "source" "") [ngp_frontend]) selected in
+      let requests (item : NativeGradeItem) :=
+        let path := native_grade_path item in
+        let stem := str_take path (str_len path - 5) in
+        map String NativeGradeScan (fun (profile : String) =>
+          ngp_request repo repo rules (str_cat3 stem "-" profile) profile path [item]) ["strict", "release", "project"] in
+      Right String NativeGradeExtra
+        (MkNativeGradeExtra [group] [] files (concat_map NativeGradeItem NativeGradeScan requests files) []);
+
+def native_grade_frontend_policy (repo out raw : String) (rules : NativeGradeRules)
+    : Either String NativeGradeExtra :=
+    let cap := native_grade_limit in
+    let limits := MkJsonCodecLimits cap 12 4096 8192 32 256 (mul cap 64) in
+    if notb (native_grade_output_valid out) then Left String NativeGradeExtra "unsafe frontend policy root"
+    else match parse_json_checked limits raw with
+      | Left _ => Left String NativeGradeExtra "invalid structural fixture JSON"
+      | Right doc => ngp_frontend_plan repo out rules doc
+      end;
+
+-- Ordered import closure of std/string_prims.ouro and runtime/native_types.ouro.
+-- The supervisor compares both collected graphs before exclusive copying.
+def native_grade_source_units : List (Pair String (List String)) :=
+    [ MkPair String (List String) "std/string_prims.ouro"
+        ["std/types.ouro", "std/prelude.ouro", "std/data.ouro", "std/string_prims.ouro"]
+    , MkPair String (List String) "runtime/native_types.ouro"
+        ["std/types.ouro", "runtime/word_u64.ouro", "runtime/native_types.ouro"] ];
+
+private def ngp_targets : List String :=
+    ["samples/examples/io.ouro", "demo/private/generated_demo.ouro", "workflow.ouro"];
+
+private def ngp_layers : List String := ["std", "tools/moved", "compiler/kernel", "samples"];
+
+private def ngp_import (path : String) : String := str_cat3 "import \"" path "\";\n";
+
+private def ngp_runtime : String :=
+    str_join "" [ngp_import "string_prims.ouro", ngp_import "../runtime/native_types.ouro",
+      "def IO (A : Type) : Type := Runtime A;\n",
+      "def io_pure (A : Type) (value : A) : IO A := runtime_pure A value;\n",
+      "def prim_proc_exec (command : String) (arguments : List String) : IO Nat :=\n",
+      "    io_pure Nat 0;\n",
+      "intrinsic renamed_read : String -> Runtime String := \"ouro.fs.read_file\";\n"];
+
+private def ngp_fs : String :=
+    str_join "" [
+      "def fs_read (path : String) : IO String := renamed_read path;\n",
+      "def fs_write (path : String) (text : String) : IO Unit := io_pure Unit MkUnit;\n",
+      "def fs_copy (source_path : String) (target : String) : IO Unit := io_pure Unit MkUnit;\n",
+      "def fs_exists (path : String) : IO Bool := io_pure Bool True;\n",
+      "def fs_append_checked (path : String) (text : String) : IO Unit := io_pure Unit MkUnit;\n",
+      "def fs_mkdir_p_checked (path : String) : IO Unit := io_pure Unit MkUnit;\n",
+      "def fs_list_checked (path : String) : IO (List String) := io_pure (List String) ([] : List String);\n",
+      "def fs_copy_checked (source_path : String) (target : String) : IO Unit := io_pure Unit MkUnit;\n",
+      "def fs_rename_checked (source_path : String) (target : String) : IO Unit := io_pure Unit MkUnit;\n",
+      "def fs_read_checked (path : String) : IO String := renamed_read path;\n",
+      "def fs_write_checked (path : String) (text : String) : IO Unit := io_pure Unit MkUnit;\n"];
+
+private def ngp_probes (root : String) : List NativeGradeItem :=
+    let probe (target layer : String) :=
+      let name := str_concat (path_stem target) "_probe.ouro" in
+      let prefix := if str_contains layer "/" then "../../" else "../" in
+      let link := if path_under layer target then path_relative layer target else str_concat prefix target in
+      ngp_file (path_join [root, layer, name])
+        (str_concat (ngp_import link) "def keep (T : Type) (value : T) : T := value;\n") [] in
+    let probes := concat_map String NativeGradeItem (fun (target : String) =>
+      map String NativeGradeItem (probe target) ngp_layers) ngp_targets in
+    let boundary := "def raw_boundary (path : String) : Runtime String := renamed_read path;\n" in
+    append NativeGradeItem probes
+      [ ngp_file (fs_child root "std/fs.ouro") (str_cat3 (ngp_import "runtime.ouro") ngp_fs boundary) []
+      , ngp_file (fs_child root "tools/copied/std/fs.ouro")
+          (str_concat (ngp_import "../../../std/runtime.ouro") boundary) ["OURO-CLIPPY-CHECKED-001"]
+      , ngp_file (fs_child root "tools/local_fs_read.ouro") (str_cat3 (ngp_import "../std/string_prims.ouro")
+          "def fs_read (path : String) : String := path;\n" "def keep (path : String) : String := fs_read path;\n") [] ];
+
+private def ngp_refusals (out root : String) (request : String -> String -> String -> List NativeGradeItem -> NativeGradeScan)
+    : List (Pair NativeGradeScan String) :=
+    let rejected (label profile scope reason : String) :=
+      MkPair NativeGradeScan String (request (fs_child out label) profile scope []) reason in
+    [ rejected "outside-source-root" "strict" "std/fs.ouro" "outside the declared source root"
+    , rejected "missing.ouro" "project" (fs_child root "missing.ouro") "native quality inventory failed"
+    , rejected "empty" "project" (fs_child root "empty") "native quality inventory failed" ];
+
+def native_grade_source_policy (repo out : String) (rules : NativeGradeRules) : Either String NativeGradeExtra :=
+    if notb (native_grade_output_valid out) then Left String NativeGradeExtra "unsafe source policy root"
+    else
+      let root := fs_child out "source-policy" in
+      let request := ngp_request repo (fs_child (qr_norm_path repo) root) rules in
+      let units := nub String str_eq (concat_map (Pair String (List String)) String
+        (fun (pair : Pair String (List String)) => let (MkPair _ names) := pair in names) native_grade_source_units) in
+      let copies := map String (Pair String String) (fun (name : String) => MkPair String String name (fs_child root name)) units in
+      let dirs := map String String (fs_child root) ["std", "runtime", "samples", "samples/examples", "demo",
+        "demo/private", "tools", "tools/moved", "compiler", "compiler/kernel", "tools/copied", "tools/copied/std", "empty"] in
+      let targets := map String NativeGradeItem (fun (target : String) =>
+        ngp_file (fs_child root target) "def surface_identity (T : Type) (x : T) : T := x;\n" []) ngp_targets in
+      let support := snoc NativeGradeItem targets (ngp_file (fs_child root "std/runtime.ouro") ngp_runtime []) in
+      let probes := ngp_probes root in
+      let checks := map NativeGradeItem NativeGradeScan (fun (item : NativeGradeItem) =>
+        let path := native_grade_path item in request (str_take path (str_len path - 5)) "strict" path [item]) probes in
+      Right String NativeGradeExtra (MkNativeGradeExtra (Cons String root dirs) copies
+        (append NativeGradeItem support probes) checks (ngp_refusals out root request));
+
+-- The grade scanner validates both complete documents, the registry, child
+-- exit, streams, visible IDs and locations. These cases additionally require
+-- exact ordered IDs, including the absence of suppressed or extra findings.
+def native_grade_extra_rows (scan : NativeGradeScan) (rows : ShedRows) : Bool :=
+    let findings := ShedRows_findings rows in
+    match NativeGradeScan_items scan with
+    | Nil => False
+    | Cons item rest =>
+      let (NativeGradeItemOf _ _ codes) := item in
+      nullb NativeGradeItem rest && list_eq String str_eq codes (map QrFinding String qr_find_code findings)
+        && all QrFinding qr_finding_unmarked findings
+        && (if elem String str_eq ngp_frontend codes then
+          notb (shed_passed rows) && eq_nat (shed_blocking rows) 1 &&
+            all QrFinding (fun (row : QrFinding) => str_eq (qr_find_level row) "fatal") findings
+          else True)
+    end;
+
+def native_grade_extra_check (rules : NativeGradeRules) (scan : NativeGradeScan) (child : ProcResult)
+    (report sarif : String) : Either String ShedRows :=
+    match native_grade_scan_check rules scan child report sarif with
+    | Left cause => Left String ShedRows cause
+    | Right rows => if native_grade_extra_rows scan rows then Right String ShedRows rows
+        else Left String ShedRows "unexpected policy diagnostics"
+    end;
+
+def native_grade_extra_refusal (reason : String) (child : ProcResult) : Bool :=
+    eq_nat (proc_code child) 1 && str_null (proc_stdout child) && notb (str_null reason)
+      && str_contains (proc_stderr child) reason;
