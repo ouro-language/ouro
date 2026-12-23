@@ -930,6 +930,15 @@ same 20 second, 2048 MiB and one CPU limits. The development job keeps
 the manifests, sources, executables and observations under
 `_build/anvil_library/`.
 
+The [runtime I/O client](../tests/native_anvil_io_runner.ouro) checks
+argument boundaries, environment variables, a binary stream containing
+NUL bytes, file effects and nested process results. The native run uses
+a second Ouro program to echo arguments and return the requested status.
+The host test keeps its C helper. The Windows observer compares both
+input graphs, executable hashes and direct imports. It retains the raw
+streams and the result of a separate source check with fuel 999999
+under `_build/anvil_io/`.
+
 For the first PR seed, the [forms client](../tests/native_anvil_form_runtime.ouro)
 checks 41 standalone language examples. It runs the checker before and
 after formatting, compares both snapshots and requires a second formatting

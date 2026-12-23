@@ -1,0 +1,183 @@
+-- Anvil PR runtime_io. Assembly owns the PE receipts and the Windows
+-- junction. The runner never creates, traverses or cleans up that link.
+import "native_anvil_io_protocol.ouro", "native_anvil_io_plan.ouro", "native_anvil_process.ouro",
+  "native_check_manifest_support.ouro", "../std/fs_walk.ouro", "../std/processx.ouro",
+  "../std/stringx.ouro", "../tools/quality/json_report.ouro";
+
+private def naio_kind (tag path : String) (want : FsPathKind) : IO Unit :=
+    match! fs_kind_checked path with
+    | Left cause => nman_fail tag (fs_error_message cause)
+    | Right actual =>
+        let ok := match want with
+          | FsDirectory => if let FsDirectory := actual then True else False
+          | FsRegularFile => if let FsRegularFile := actual then True else False
+          | FsUnsafeEntry => if let FsUnsafeEntry := actual then True else False
+          | FsPathUnavailable => if let FsPathUnavailable := actual then True else False
+          end in
+        nman_require tag ok (str_concat "unexpected path kind: " path)
+    end;
+
+private def naio_names (tag path : String) (want : List String) : IO (List String) :=
+    do naio_kind tag path FsDirectory;
+       match! fs_list_checked path with
+       | Left cause => do nman_fail tag (fs_error_message cause); io_pure (List String) []
+       | Right names =>
+           do nman_require tag (list_eq String str_eq (str_sort names) (str_sort want))
+                (str_concat "unexpected inventory: " path);
+              io_pure (List String) names
+       end
+
+private def naio_expect (tag path text : String) : IO Unit :=
+    do naio_kind tag path FsRegularFile;
+       nman_expect tag path text
+
+private def naio_inputs (tag work : String) (plan : List AnvilIOAction) (create : Bool) : IO Unit :=
+    let src := fs_child work "src" in
+    let write := if create then nman_write tag else naio_expect tag in
+    let manifest := naio_manifest 1 (naio_expected plan) in
+    let directory (path : String) := if create then nman_mkdir tag path else naio_kind tag path FsDirectory in
+    do directory work;
+       directory src;
+       write (fs_child src "main.ouro") (naio_source plan);
+       write (fs_child src "helper.ouro") naio_helper;
+       write (fs_child work "inputs.json") manifest;
+       let! _names := naio_names tag src ["main.ouro", "helper.ouro"];
+       io_unit
+
+private def naio_env_check (tag : String) : IO Unit :=
+    do let! present := prim_env_get "OURO_SMITH_VALUE";
+       let! missing := prim_env_get "OURO_SMITH_ABSENT";
+       nman_require tag (str_eq (present ?? "") (naio_env 1)) "io-env-value";
+       if let Nothing := missing then io_unit else nman_fail tag "io-env-absent"
+
+-- fsx_remove_tree_checked stops at the first unsafe entry. Files preceding
+-- the junction in the actual directory enumeration have already been removed.
+private def naio_workspace (tag bin : String) (regular : Bool) : IO Bool :=
+    let outside := fs_child bin "workspace-outside" in
+    let unsafe := fs_child bin "workspace-unsafe" in
+    let entries : List String := if regular then ["regular.txt", "link"] else ["link"] in
+    do let! _outside := naio_names tag outside ["sentinel.txt"];
+       naio_expect tag (fs_child outside "sentinel.txt") (naio_sentinel 1);
+       let! names := naio_names tag unsafe entries;
+       naio_kind tag (fs_child unsafe "link") FsUnsafeEntry;
+       if regular then naio_expect tag (fs_child unsafe "regular.txt") "ordinary file" else io_unit;
+       naio_kind tag (fs_child bin "workspace-rejected-copy") FsPathUnavailable;
+       io_pure Bool (str_eq (head String "" names) "link")
+
+private def naio_images (tag bin : String) (after : Bool) : IO Unit :=
+    let files : List String := ["main.exe", "helper.exe", "process helper.exe"] in
+    let others : List String := ["workspace-outside", "workspace-unsafe"] in
+    let extra : List String := if after then ["data", "stdin-expected.bin"] else [] in
+    do let! _names := naio_names tag bin (flatten String [files, others, extra]);
+       io_foreach String (fun (name : String) => naio_kind tag (fs_child bin name) FsRegularFile) files
+
+private def naio_data (tag bin : String) : IO Unit :=
+    let dir := fs_child bin "data" in
+    let files := naio_files 1 in
+    let path (row : Pair String String) := fs_child dir (fst String String row) in
+    do naio_kind tag dir FsDirectory;
+       let! walked := fs_walk_checked dir;
+       match walked with
+       | FsWalkComplete names =>
+           do nman_require tag (list_eq String str_eq (str_sort names)
+                (str_sort (map (Pair String String) String path files))) "io-filesystem-state";
+              io_foreach (Pair String String) (fun (row : Pair String String) =>
+                naio_expect tag (path row) (snd String String row)) files
+       | FsWalkTruncated _ | FsWalkUnreadable _ | FsWalkUnsafe _ => nman_fail tag (fs_walk_message walked)
+       end
+
+private def naio_issue (expected : List (Pair String String)) (start stop : Nat)
+    (observed : NativeAnvilObservation) : String :=
+    match native_anvil_process observed with
+    | NativeAnvilStopped category _ _ => str_concat "capture " category
+    | NativeAnvilExit code output errors =>
+        if notb (eq_nat code 0) || notb (str_null errors) ||
+          notb (str_null (NativeAnvilObservation_message observed)) then "io-run"
+        else naio_protocol expected start stop output
+    end;
+
+private def naio_execute (tag work : String) (plan : List AnvilIOAction) : IO Unit :=
+    let bin := fs_child work "bin" in
+    let results := fs_child work "results" in
+    let command := command_spec (fs_child bin "main.exe") naio_args in
+    let expected := naio_expected_input 1 in
+    let input := naio_stdin 1 expected in
+    let reference := fs_child bin "stdin-expected.bin" in
+    let stream := fs_child results "stdin.bin" in
+    do naio_env_check tag;
+       naio_images tag bin False;
+       let! regular := naio_workspace tag bin True;
+       nman_mkdir tag results;
+       nman_write tag stream input;
+       nman_write tag reference expected;
+       let! start := nasr_time tag;
+       let! observed := native_capture_bounded_input native_anvil_limits bin command input;
+       let! stop := nasr_time tag;
+       let issue := naio_issue (naio_expected plan) start stop observed in
+       let window := JObj [qr_jnum "start_ms" start, qr_jnum "stop_ms" stop, qr_jbool "link_first" regular] in
+       do nasr_save tag bin results "runtime_io" command (sub stop start) observed issue;
+          nman_write tag (fs_child results "window.json") (str_concat (json_print window) "\n");
+          nman_require tag (str_null issue) issue;
+          naio_images tag bin True;
+          let! _after := naio_workspace tag bin regular;
+          naio_expect tag reference expected;
+          naio_expect tag stream input;
+          naio_data tag bin;
+          naio_inputs tag work plan False
+
+def naio_batch (tag root : String) (generate : Bool) : IO Unit :=
+    let work := fs_child root "_build/anvil_io" in
+    let plan := naio_plan 1 in
+    do nman_require tag naio_laws "io-protocol laws";
+       naio_inputs tag work plan generate;
+       if generate then println "ANVIL_IO_PREPARED runtime_io"
+       else do naio_execute tag work plan;
+               println "ANVIL_IO_OK runtime_io"
+
+-- As in run.accepts(..., artifact=False), use the full build deadline for
+-- the typed check only. The IO executable still has the normal PR budget.
+def naio_workers : List String := ["coil.exe", "ouro-native-build.exe"];
+
+private def naio_check_limits : ProcessCaptureLimits :=
+    let (ProcessCaptureLimitsOf _ memory workers stdout stderr) := native_anvil_limits in
+    ProcessCaptureLimitsOf (mul (mul 15 60) (mul 10 100)) memory workers stdout stderr;
+
+private def naio_check_issue (actual : NativeAnvilProcess) : String :=
+    match actual with
+    | NativeAnvilStopped category _ _ => str_concat "capture " category
+    | NativeAnvilExit code output _ =>
+        if eq_nat code 0 && str_contains output "CHECK_OK" then "" else "accepts-typed-source"
+    end;
+
+def naio_check_laws : Bool :=
+    let (ProcessCaptureLimitsOf timeout _ _ _ _) := naio_check_limits in
+    let (ProcessCaptureLimitsOf usual _ _ _ _) := native_anvil_limits in
+    let stopped (category : String) := str_eq
+      (naio_check_issue (NativeAnvilStopped category "None" "")) (str_concat "capture " category) in
+    eq_nat timeout (mul 45 usual) && str_null (naio_check_issue (NativeAnvilExit 0 "CHECK_OK\n" "")) &&
+    str_eq (naio_check_issue (NativeAnvilExit 1 "CHECK_OK\n" "")) "accepts-typed-source" &&
+    str_eq (naio_check_issue (NativeAnvilExit 0 "" "CHECK_OK\n")) "accepts-typed-source" &&
+    all String stopped ["timeout", "spawn-error", "memory", "output-limit"];
+
+def naio_check (tag image root : String) : IO Unit :=
+    let work := fs_child root "_build/anvil_io" in
+    let src := fs_child work "src" in
+    let logs := fs_child work "check" in
+    let plan := naio_plan 1 in
+    let args : List String := ["check", fs_child src "main.ouro", "999999"] in
+    match native_sibling_command image "coil.exe" args with
+    | Left cause => nman_fail tag (native_sibling_error_message cause)
+    | Right command =>
+        do nman_require tag naio_check_laws "io-check laws";
+           naio_inputs tag work plan False;
+           nman_mkdir tag logs;
+           let! start := nasr_time tag;
+           let! observed := native_capture_bounded naio_check_limits src command;
+           let! stop := nasr_time tag;
+           let issue := if ltb_nat stop start then "process clock reversed" else
+             naio_check_issue (native_anvil_process observed) in
+           do nasr_save_with_limits naio_check_limits tag src logs "io-check" command (sub stop start) observed issue;
+              nman_require tag (str_null issue) issue;
+              naio_inputs tag work plan False;
+              println "ANVIL_IO_CHECKED runtime_io"
+    end;

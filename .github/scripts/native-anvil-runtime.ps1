@@ -23,6 +23,7 @@ function Get-Digest([string] $File) {
 }
 
 . ./.github/scripts/native-anvil-observation.ps1
+. ./.github/scripts/native-anvil-io.ps1
 
 function Confirm-Source([string] $Path, [string] $Digest) {
     if (!$hashes.ContainsKey($Path)) {
@@ -81,10 +82,21 @@ function Confirm-Build([string] $Out, $Row, $Case) {
     }
     $pe = $Row.image
     Confirm-Source $image $pe.sha256
-    if ($pe.machine -cne 'x86_64' -or $pe.imports -isnot [array] -or $pe.imports.Count -ne 1 -or
-        $pe.imports[0] -cne 'kernel32.dll' -or $pe.bytes -ne (Get-Item -LiteralPath $image).Length -or
+    $libraries = if ($Out -ceq '_build/anvil_io' -and $name -ceq 'main') {
+        'advapi32.dll','bcrypt.dll','kernel32.dll','shell32.dll'
+    } elseif ($Out -ceq '_build/anvil_io' -and $name -ceq 'helper') {
+        'kernel32.dll','shell32.dll'
+    } else { ,@('kernel32.dll') }
+    if ($pe.machine -cne 'x86_64' -or $pe.imports -isnot [array] -or $pe.imports.Count -ne $libraries.Count -or
+        $pe.bytes -ne (Get-Item -LiteralPath $image).Length -or
         $pe.sha256 -cne (Get-Digest $image)) {
         throw "Wrong executable for $name"
+    }
+    for ($i = 0; $i -lt $libraries.Count; $i++) {
+        $lib = $pe.imports[$i]
+        if ($lib -isnot [string] -or !$lib.Equals($libraries[$i], [StringComparison]::Ordinal)) {
+            throw "Wrong runtime import for $name at $i"
+        }
     }
 }
 
@@ -337,7 +349,8 @@ function Invoke-Batch($Section, $Program, $Label, $Rows, $Digest, [int] $Count, 
 }
 
 try {
-    $images = @($client, $runner, $fixer, '_build/bin/ouro-fix-check.exe', $checker, $fmt, $lint, '_build/bin/ouro-lint-style.exe',
+    $images = @('_build/bin/coil.exe','_build/bin/ouro-native-build.exe',
+        $client, $runner, $fixer, '_build/bin/ouro-fix-check.exe', $checker, $fmt, $lint, '_build/bin/ouro-lint-style.exe',
         '_build/bin/ouro-clippy-grade-firewall.exe', '_build/bin/ouro-clippy-structural.exe')
     Confirm-ClientInputs $locks $images 'quality/smith/seeds.json'
     Lock-ClientFile $locks 'quality/smith/strategies.json'
@@ -347,7 +360,7 @@ try {
     foreach ($file in Get-ChildItem -LiteralPath $saved -Force) {
         Lock-ClientFile $locks $file.FullName
     }
-    Confirm-Folder $bundle 7
+    Confirm-Folder $bundle 8
     Lock-ClientFile $locks $receipt
     if ((Get-Digest $receipt) -cne $env:RUNTIME_DIGEST -or (Test-Path -LiteralPath $front) -or
         (Test-Path -LiteralPath $fixerFront) -or (Test-Path -LiteralPath $formsFront)) {
@@ -370,13 +383,15 @@ try {
     Invoke-Batch fixer $client FIXER $build.fixer $build.fixer_inputs 1 13
     Invoke-Batch forms $client FORMS $build.forms $build.form_inputs 41 205
     Invoke-Batch library $runner LIBRARY $build.library $build.library_inputs 9 9
+    Invoke-AnvilIO $build
+    Invoke-AnvilIOCheck
     Confirm-Folder $bundle 1
     Confirm-Folder $saved 13
     foreach ($path in $hashes.Keys) {
         if ((Get-Digest $path) -cne $hashes[$path]) { throw "Input changed during execution $path" }
     }
     if ((Get-Digest $receipt) -cne $env:RUNTIME_DIGEST) { throw 'Anvil runtime receipt changed during execution' }
-    Write-Host 'Verified 95 development builds, 95 Windows runtime observations and 190 frontend checks'
+    Write-Host 'Verified 97 development builds, 96 Windows runtime observations and 191 frontend checks'
 } finally {
     foreach ($handle in $locks) { $handle.Dispose() }
 }
