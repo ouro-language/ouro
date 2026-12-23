@@ -1039,6 +1039,12 @@ The client writes one JSON line per seed with the command, limits,
 captured streams and verdict. The last line summarizes kernel coverage.
 A finding or an incomplete run fails the command.
 
+For the retained Anvil corpus, place `ouro-suite-retained.exe` beside
+the client and run `ouro-suite-anvil-kernel.exe --corpus` with the same
+empty `PATH`. This checks the 55 retained laws and reports their coverage.
+The saved recipe directory `quality/smith/corpus/native` must be absent
+or empty. Use the hosted Anvil runner for saved recipe replay.
+
 Run `ouro-suite-analyze-production.exe --self-test` to check the report
 decoder and rejection policy. For a live sweep, use the repository root,
 an empty `PATH` and the verified client and `ouro-analyze-drive.exe` in

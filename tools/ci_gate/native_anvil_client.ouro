@@ -59,67 +59,95 @@ def native_anvil_process (observed : NativeAnvilObservation) : NativeAnvilProces
 private def nac_number (value : Maybe Nat) : Json :=
     match value with | Nothing => JNull | Just n => JNum (str_of_nat n) end;
 
-private def nac_failure (result : NativeAnvilResult) : Pair String Json :=
-    match result with
-    | Right _ => qr_jnull "failure"
-    | Left cause => let (MkNativeAnvilFailure prop classification detail) := cause in
-        qr_jobj "failure" [qr_jstr "prop" prop, qr_jstr "classification" classification, qr_jstr "detail" detail]
-    end;
+def native_anvil_failure_json (cause : NativeAnvilFailure) : Json :=
+    let (MkNativeAnvilFailure prop classification detail) := cause in
+    JObj [qr_jstr "prop" prop, qr_jstr "classification" classification, qr_jstr "detail" detail];
 
-def native_anvil_row (item : NativeAnvilCase) (program : String) (elapsed : Nat)
-    (observed : NativeAnvilObservation) (result : NativeAnvilResult) : Json :=
+def native_anvil_capture_fields (words : List String) (elapsed : Nat) (observed : NativeAnvilObservation)
+    : List (Pair String Json) :=
     let (MkNativeAnvilObservation capture message code peak output errors) := observed in
     let (ProcessCaptureLimitsOf timeout memory cpu out_cap err_cap) := native_anvil_limits in
-    let words := Cons String program (native_anvil_kernel_arguments item) in
-    JObj [qr_jstr "profile" (NativeAnvilCase_profile item), qr_jnum "seed" (NativeAnvilCase_seed item),
-      qr_jarr "argv" (qr_str_items words), qr_jstr "capture_status" capture, qr_jstr "capture_message" message,
+    [qr_jarr "argv" (qr_str_items words), qr_jstr "capture_status" capture, qr_jstr "capture_message" message,
       qr_jstr "status" (nac_status capture code errors), MkPair String Json "exit_code" (nac_number code),
       qr_jnum "elapsed_ms" elapsed, MkPair String Json "peak_bytes" (nac_number peak),
       qr_jstr "peak_status" (if let Just _ := peak then "measured" else "unavailable"),
       qr_jnum "timeout_ms" timeout, qr_jnum "memory_mib" memory, qr_jnum "cpu_count" cpu,
       qr_jnum "stdout_limit" out_cap, qr_jnum "stderr_limit" err_cap,
-      qr_jstr "stdout" output, qr_jstr "stderr" errors, nac_failure result];
+      qr_jstr "stdout" output, qr_jstr "stderr" errors];
 
-private def nac_fail (reason : String) : IO Unit := do eprintln (str_concat "NATIVE_ANVIL_KERNEL: FAIL " reason); exit 1
+def native_anvil_row (item : NativeAnvilCase) (program : String) (elapsed : Nat)
+    (observed : NativeAnvilObservation) (result : NativeAnvilResult) : Json :=
+    let words := Cons String program (native_anvil_kernel_arguments item) in
+    let failure := match result with | Right _ => JNull | Left cause => native_anvil_failure_json cause end in
+    JObj (flatten (Pair String Json)
+      [[qr_jstr "profile" (NativeAnvilCase_profile item), qr_jnum "seed" (NativeAnvilCase_seed item)],
+       native_anvil_capture_fields words elapsed observed, [MkPair String Json "failure" failure]]);
+
+def native_anvil_abort (reason : String) : IO Unit :=
+    do eprintln (str_concat "NATIVE_ANVIL_KERNEL: FAIL " reason); exit 1
+
+inductive NativeAnvilProgram : Type :=
+  | NativeAnvilSmith : NativeAnvilCase -> NativeAnvilProgram
+  | NativeAnvilRetained : NativeAnvilProgram;
+
+inductive NativeAnvilInvocation : Type :=
+  | NativeAnvilMeasured : String -> Nat -> NativeAnvilObservation -> NativeAnvilInvocation;
+
+def native_anvil_invoke (image : String) (role : NativeAnvilProgram) : IO (Either String NativeAnvilInvocation) :=
+    let fail (message : String) :=
+      io_pure (Either String NativeAnvilInvocation) (Left String NativeAnvilInvocation message) in
+    let request := match role with
+      | NativeAnvilSmith item => native_sibling_command image native_anvil_image (native_anvil_kernel_arguments item)
+      | NativeAnvilRetained => native_sibling_command image "ouro-suite-retained.exe" []
+      end in
+    match request with
+    | Left cause => fail (native_sibling_error_message cause)
+    | Right command => match! time_now_nat with
+      | Nothing => fail "missing process clock"
+      | Just start =>
+          do let! reply := process_run_spec_captured_bounded_with_input native_anvil_limits command "";
+             let observed := native_anvil_observe reply in
+             match! time_now_nat with
+             | Nothing => fail "missing process clock"
+             | Just stop => if ltb_nat stop start then fail "process clock reversed" else
+                 io_pure (Either String NativeAnvilInvocation) (Right String NativeAnvilInvocation
+                   (NativeAnvilMeasured (command_program command) (sub stop start) observed))
+             end
+      end
+    end;
 
 private def nac_finish (progress : NativeAnvilProgress) : IO Unit :=
     match native_anvil_kernel_finish progress with
-    | Left reason => nac_fail reason
+    | Left reason => native_anvil_abort reason
     | Right summary => do println (json_print summary);
-        if native_anvil_kernel_complete progress then io_unit else nac_fail "findings or incomplete coverage"
+        if native_anvil_kernel_complete progress then io_unit else native_anvil_abort "findings or incomplete coverage"
     end;
 
 private def nac_run (image : String) : List NativeAnvilCase -> NativeAnvilProgress -> IO Unit :=
     fix run (cases : List NativeAnvilCase) (progress : NativeAnvilProgress) : IO Unit :=
     match cases with
     | Nil => nac_finish progress
-    | Cons item rest =>
-      match native_sibling_command image native_anvil_image (native_anvil_kernel_arguments item) with
-      | Left cause => nac_fail (native_sibling_error_message cause)
-      | Right command => match! time_now_nat with
-        | Nothing => nac_fail "missing process clock"
-        | Just start =>
-            do let! reply := process_run_spec_captured_bounded_with_input native_anvil_limits command "";
-               let observed := native_anvil_observe reply in
-               match! time_now_nat with
-               | Nothing => nac_fail "missing process clock"
-               | Just stop => if ltb_nat stop start then nac_fail "process clock reversed" else
-                   match native_anvil_kernel_record progress item (native_anvil_process observed) with
-                   | Left reason => nac_fail reason
-                   | Right row =>
-                       let (MkPair updated result) := row in
-                       let json := native_anvil_row item (command_program command) (sub stop start) observed result in
-                       do println (json_print json); run rest updated
-                   end
-               end
-        end
+    | Cons item rest => match! native_anvil_invoke image (NativeAnvilSmith item) with
+      | Left cause => native_anvil_abort cause
+      | Right measured =>
+          let (NativeAnvilMeasured program elapsed observed) := measured in
+          match native_anvil_kernel_record progress item (native_anvil_process observed) with
+          | Left reason => native_anvil_abort reason
+          | Right row =>
+              let (MkPair updated result) := row in
+              let json := native_anvil_row item program elapsed observed result in
+              do println (json_print json); run rest updated
+          end
       end
     end;
 
-def native_anvil_kernel_run (progress : NativeAnvilProgress) : IO Unit :=
+def native_anvil_with_image (run : String -> IO Unit) : IO Unit :=
     do let! search := env_or "PATH" "";
-       if notb (str_null search) then nac_fail "expected an empty PATH"
+       if notb (str_null search) then native_anvil_abort "expected an empty PATH"
        else match! executable_path_checked with
-       | Left cause => nac_fail (executable_path_error_message cause)
-       | Right image => nac_run image (NativeAnvilProgress_pending progress) progress
+       | Left cause => native_anvil_abort (executable_path_error_message cause)
+       | Right image => run image
        end
+
+def native_anvil_kernel_run (progress : NativeAnvilProgress) : IO Unit :=
+    native_anvil_with_image (fun (image : String) => nac_run image (NativeAnvilProgress_pending progress) progress);
