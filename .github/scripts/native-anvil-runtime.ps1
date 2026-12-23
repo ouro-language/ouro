@@ -154,10 +154,11 @@ function Confirm-SavedFrontend($Case, [bool] $Form) {
         $source = (Get-Item -LiteralPath "$dir/$stem.ouro").FullName
         $code = if ($step -ceq 'fmt-check-dirty') { 1 } else { 0 }
         if ($step -ceq 'check' -or $step -ceq 'form-format-core' -or $step -clike '*-core-equality') {
-            $snap = if ($step -ceq 'form-format-core') { 'formatted' } else { $stem }
-            $file = (Get-Item -LiteralPath "$dir/$snap.checked").FullName
+            $file = (Get-Item -LiteralPath "$dir/$stem.checked").FullName
             $words = @((Get-Item $checker).FullName, 'check', $source, '999999', '--emit-checked-program', $file)
-            $core = [IO.File]::ReadAllText($file).Replace("`r`n","`n").Replace("`r","`n")
+            $snapshot = if ($Form -and $step -ceq 'check') { "$dir/original.checked" } else { $file }
+            Lock-ClientFile $locks $snapshot
+            $core = [IO.File]::ReadAllText($snapshot).Replace("`r`n","`n").Replace("`r","`n")
             if ($step -ceq 'check') { $original = $core }
             if (!$core.StartsWith("ouro.checked-program.v1`n") -or $core -cne $original) {
                 throw "Changed saved core for $step"
