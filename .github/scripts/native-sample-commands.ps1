@@ -3,7 +3,10 @@
 # nor the other samples need these programs on PATH.
 $ErrorActionPreference = 'Stop'
 $root = (Get-Item -LiteralPath .).FullName
-$stage = Join-Path $root '_build/bin/sample-commands'
+# MSYS2 derives the mounted /bin and /tmp from the runtime DLL's path.
+# A flat bin/sample-commands directory shadows the staged script under /bin.
+$prefix = Join-Path $root '_build/bin/sample-commands'
+$stage = Join-Path $prefix 'usr/bin'
 $git = (Get-Command git.exe -CommandType Application -TotalCount 1 -ErrorAction Stop).Source
 $exec = & $git --exec-path
 if ($LASTEXITCODE -ne 0 -or ![IO.Path]::IsPathFullyQualified($exec)) {
@@ -21,7 +24,8 @@ foreach ($bin in $bins) {
 }
 if (!$tools) { throw 'Install the MSYS2 echo, sh and runtime together before running the samples' }
 
-New-Item -ItemType Directory -Path $stage | Out-Null
+New-Item -ItemType Directory -Path $prefix | Out-Null
+New-Item -ItemType Directory -Path $stage, "$prefix/tmp" | Out-Null
 New-Item -ItemType Directory -Path "$stage/samples/bioinformatics", "$stage/_build/bioinformatics" | Out-Null
 $script = 'samples/bioinformatics/fixture_tool.sh'
 $inputs = [ordered]@{
@@ -42,4 +46,32 @@ foreach ($name in $inputs.Keys) {
         throw "Sample command fixture changed during preparation ($name)"
     }
     [pscustomobject]@{ source = $source; path = $target; sha256 = $digest }
+}
+
+# Exercise the exact staged shell and relative script before compiling the shards.
+$info = [Diagnostics.ProcessStartInfo]::new()
+$info.FileName = Join-Path $stage 'sh'
+$info.WorkingDirectory = $stage
+$info.UseShellExecute = $false
+$info.CreateNoWindow = $true
+$info.Environment['PATH'] = ''
+$info.RedirectStandardInput = $true
+$info.RedirectStandardOutput = $true
+$info.RedirectStandardError = $true
+foreach ($word in $script, 'no-output', 'unused') { $info.ArgumentList.Add($word) }
+$child = [Diagnostics.Process]::Start($info)
+try {
+    $child.StandardInput.Close()
+    $output = $child.StandardOutput.ReadToEndAsync()
+    $errors = $child.StandardError.ReadToEndAsync()
+    if (!$child.WaitForExit(30000)) {
+        $child.Kill($true)
+        throw 'Staged shell timed out reading the sample script'
+    }
+    if ($child.ExitCode -ne 0 -or $errors.Result.Length -or
+        $output.Result -cne "fixture completed without output`n") {
+        throw "Staged shell failed to read the sample script (exit $($child.ExitCode)) $($errors.Result)"
+    }
+} finally {
+    $child.Dispose()
 }

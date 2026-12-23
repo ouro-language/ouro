@@ -1035,8 +1035,10 @@ Three Windows examples launch standalone POSIX commands. With the test
 clients installed in `_build/bin`, run
 [`./.github/scripts/native-sample-commands.ps1`](../.github/scripts/native-sample-commands.ps1)
 once from PowerShell in a fresh checkout. It copies `echo` and `sh` from
-Git for Windows or MSYS2 into `sample-commands` beside `ouro-test.exe`.
-Only those three example executables use this directory. The explicit
+Git for Windows or MSYS2 into `sample-commands/usr/bin` beside `ouro-test.exe`.
+The script creates a private MSYS2 tree with a `tmp` directory and checks
+that the shell can read the relative fixture with an empty PATH. Only the
+three example executables use this working directory. The explicit
 Windows application names have no extension. The compiler and checks
 still run from the checkout root.
 

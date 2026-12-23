@@ -717,7 +717,9 @@ code and phase, the matching file and declaration excerpt on stderr.
 For three examples that invoke external commands, the job
 [stages](../.github/scripts/native-sample-commands.ps1) the installed
 MSYS2 `echo`, `sh`, supporting libraries and the tracked fixture script
-in a separate working directory. It records SHA-256 digests and checks
+in a separate MSYS2 tree. It runs the shell in `sample-commands/usr/bin`
+with an empty PATH and requires the expected fixture output before
+starting any shard. It records SHA-256 digests and checks
 the originals and copies after execution. The search path stays empty.
 
 The Windows API job checks all exported members and verifies the full
