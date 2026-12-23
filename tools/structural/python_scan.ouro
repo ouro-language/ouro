@@ -364,48 +364,60 @@ private def stpf_step (s : String) (p active : Nat) (mode : STPyFormatMode)
     | STPFSuffix convert => trivia (fun q => stpf_suffix s q active convert rest rev)
     end;
 
-private def stpf_scan (s : String) (start at outer : Nat) : Maybe (Pair Nat (List String)) :=
-    let bad := Nothing (Pair Nat (List String)) in
+-- Record original comment starts while the same lexer consumes them.
+-- A hash in text or a format specifier is literal, even inside a field.
+private inductive STPyFormatRead : Type :=
+  | STPFRead : Nat -> List String -> List Nat -> STPyFormatRead;
+
+private def stpf_scan (s : String) (start at outer : Nat) (comments : List Nat) : Maybe STPyFormatRead :=
+    let bad := Nothing STPyFormatRead in
     let size := str_len s in
-    (fix scan (fuel : Nat) (state : STPyFormatStep) : Maybe (Pair Nat (List String)) :=
+    (fix scan (fuel : Nat) (state : STPyFormatStep) (marks : List Nat) : Maybe STPyFormatRead :=
       match state with
       | STPFInvalid => bad
       | STPFAt p active stack rev => match stack with
-        | Nil => Just (Pair Nat (List String)) (MkPair Nat (List String) p (reverse_lin String rev))
+        | Nil => Just STPyFormatRead (STPFRead p (reverse_lin String rev) marks)
         | Cons mode rest => match fuel with
           | Z => bad
           | S next => if size <= p then bad else
             let after := stpf_step s p active mode rest rev in
-            if elem Nat eq_nat (prim_string_byte_at s p) [40,91,123] && notb (stpf_within_limit outer after)
-            then bad else scan next after
+            let byte := prim_string_byte_at s p in
+            let note := eq_nat byte 35 && (if let STPFText _ _ _ := mode then False else True) in
+            if elem Nat eq_nat byte [40,91,123] && notb (stpf_within_limit outer after)
+            then bad else scan next after (if note then Cons Nat p marks else marks)
           end
         end
-      end) (size - start) (stpf_open s start at 0 [] []);
+      end) (size - start) (stpf_open s start at 0 [] []) comments;
 
 def st_python_field_tokens (word : String) : Maybe (List String) :=
     let at := stpf_quote word 0 in
     if eq_nat at 0 then Just (List String) [] else
     match stps_byte_error word with
     | Just _ => Nothing (List String)
-    | Nothing => match stpf_scan word 0 at 0 with
+    | Nothing => match stpf_scan word 0 at 0 [] with
       | Nothing => Nothing (List String)
-      | Just pair => let (MkPair stop words) := pair in
+      | Just pair => let (STPFRead stop words _) := pair in
         if eq_nat stop (str_len word) then Just (List String) words else Nothing (List String)
       end
     end;
 
-private def stpf_position (s : String) (start at row base outer : Nat) : Maybe STPyPosition :=
-    match stpf_scan s start at outer with
-    | Nothing => Nothing STPyPosition
-    | Just pair => let (MkPair stop _) := pair in
-      (fix lines (fuel p line bol : Nat) : Maybe STPyPosition :=
-        match fuel with
-        | Z => Just STPyPosition (STPyAt stop line bol)
-        | S next => if stop <= p then Just STPyPosition (STPyAt stop line bol)
-          else if stps_nl (prim_string_byte_at s p) then
-            let after := stps_next_line s p in lines next after (S line) after
-          else lines next (p + 1) line bol
-        end) (stop - start) start row base
+private def stpf_position (s : String) (start at row base outer : Nat) (marks : List Nat)
+    : Pair (Maybe STPyPosition) (List Nat) :=
+    let result := MkPair (Maybe STPyPosition) (List Nat) in
+    match stpf_scan s start at outer marks with
+    | Nothing => result (Nothing STPyPosition) marks
+    | Just pair => let (STPFRead stop _ comments) := pair in
+      let finish (line bol : Nat) := Just STPyPosition (STPyAt stop line bol) in
+      let position :=
+        (fix lines (fuel p line bol : Nat) : Maybe STPyPosition :=
+          match fuel with
+          | Z => finish line bol
+          | S next => if stop <= p then finish line bol
+            else if stps_nl (prim_string_byte_at s p) then
+              let after := stps_next_line s p in lines next after (S line) after
+            else lines next (p + 1) line bol
+          end) (stop - start) start row base in
+      result position comments
     end;
 
 -- Python compares indentation with tab sizes eight and one. Empty physical
@@ -433,46 +445,54 @@ private def stps_finish (source : String) (base : Nat) (tokens : List STTok) (re
         indent alt (map STTok String st_tok_value ordered)) rev
     end;
 
-private def stps_logical (source : String) : Either STPythonScanError (List STPythonStatement) :=
-    let fail (at : Nat) (message : String) := Left STPythonScanError (List STPythonStatement)
+record STPythonInventory : Type where
+    statements : List STPythonStatement;
+    comment_starts : List Nat;
+end;
+
+private def stps_logical (source : String) : Either STPythonScanError STPythonInventory :=
+    let fail (at : Nat) (message : String) := Left STPythonScanError STPythonInventory
       (MkSTPythonScanError at message) in
     let size := str_len source in
     let byte := prim_string_byte_at source in
     (fix step (fuel p line bol base : Nat) (stack : List Nat) (tokens : List STTok)
-        (rev : List STPythonStatement) : Either STPythonScanError (List STPythonStatement) :=
+        (rev : List STPythonStatement) (comments : List Nat) : Either STPythonScanError STPythonInventory :=
       match fuel with
       | Z => fail p "Python scanner exhausted"
       | S next => if size <= p then
-          if nullb Nat stack then Right STPythonScanError (List STPythonStatement)
-            (reverse_lin STPythonStatement (stps_finish source base tokens rev))
+          if nullb Nat stack then Right STPythonScanError STPythonInventory
+            (MkSTPythonInventory (reverse_lin STPythonStatement (stps_finish source base tokens rev))
+              (reverse_lin Nat comments))
           else fail p "unclosed delimiter"
         else let c := byte p in
-          if stps_space c then step next (stps_run source p stps_space) line bol base stack tokens rev
+          if stps_space c then step next (stps_run source p stps_space) line bol base stack tokens rev comments
           else if eq_nat c 35 then
             step next (stps_run source p (fun n => notb (stps_nl n))) line bol base stack tokens rev
+              (Cons Nat p comments)
           else if stps_nl c then
             let after := stps_next_line source p in
-            if nullb Nat stack then step next after (add 1 line) after after [] [] (stps_finish source base tokens rev)
-            else step next after (add 1 line) after base stack tokens rev
+            if nullb Nat stack then step next after (add 1 line) after after [] [] (stps_finish source base tokens rev) comments
+            else step next after (add 1 line) after base stack tokens rev comments
           else if eq_nat c 92 then
             let after := stps_next_line source (add 1 p) in
-            if stps_nl (byte (add 1 p)) && after < size then step next after (add 1 line) after base stack tokens rev
+            if stps_nl (byte (add 1 p)) && after < size then step next after (add 1 line) after base stack tokens rev comments
             else fail p "invalid line continuation"
           else match stps_brackets c stack with
             | Nothing => fail p "unmatched delimiter"
             | Just pending =>
               let at := stpf_quote source p in
-              let found := if p < at then stpf_position source p at line bol (length Nat stack)
-                else stps_word source p line bol in
+              let (MkPair found marks) := if p < at then
+                  stpf_position source p at line bol (length Nat stack) comments
+                else MkPair (Maybe STPyPosition) (List Nat) (stps_word source p line bol) comments in
               match found with
               | Nothing => fail p (if p < at then "invalid formatted string" else "unterminated string")
               | Just position => let (STPyAt stop current start) := position in
                 let token := MkSTTok (str_slice source p (stop - p)) p stop line in
                 step next stop current start (if nullb STTok tokens then bol else base)
-                  pending (Cons STTok token tokens) rev
+                  pending (Cons STTok token tokens) rev marks
               end
             end
-      end) (add 1 size) 0 1 0 0 [] [] [];
+      end) (add 1 size) 0 1 0 0 [] [] [] [];
 
 def st_py_keyword (words : List String) : String :=
     let first := head String "" words in
@@ -544,15 +564,21 @@ private def stps_layout (rows : List STPythonStatement) : Maybe STPythonScanErro
         end
       end) rows [MkPair Nat Nat 0 0] False 0;
 
-def st_python_scan (source : String) : Either STPythonScanError (List STPythonStatement) :=
-    let fail := Left STPythonScanError (List STPythonStatement) in
+def st_python_inventory (source : String) : Either STPythonScanError STPythonInventory :=
+    let fail := Left STPythonScanError STPythonInventory in
     match stps_byte_error source with
     | Just cause => fail cause
     | Nothing => match stps_logical source with
       | Left cause => fail cause
-      | Right rows => match stps_layout rows with
+      | Right rows => match stps_layout (STPythonInventory_statements rows) with
         | Just cause => fail cause
-        | Nothing => Right STPythonScanError (List STPythonStatement) rows
+        | Nothing => Right STPythonScanError STPythonInventory rows
         end
       end
+    end;
+
+def st_python_scan (source : String) : Either STPythonScanError (List STPythonStatement) :=
+    match st_python_inventory source with
+    | Left cause => Left STPythonScanError (List STPythonStatement) cause
+    | Right result => Right STPythonScanError (List STPythonStatement) (STPythonInventory_statements result)
     end;

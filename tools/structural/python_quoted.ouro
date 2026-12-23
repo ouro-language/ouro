@@ -1,0 +1,131 @@
+-- Read plain string and bytes tokens from the structural Python scanner.
+-- Preserve bytes until after adjacent tokens have been concatenated.
+import "python_ast.ouro", "python_scan.ouro", "../quality/text.ouro", "../../std/utf8_scalar.ouro",
+  "../../std/char.ouro", "../../std/stringx.ouro", "../../std/collections.ouro";
+
+private def stpq_ascii (c : Nat) : Bool := c < qt_n128;
+
+private def stpq_repr (bytes : List Nat) : String :=
+    let quote := if elem Nat eq_nat 39 bytes && notb (elem Nat eq_nat 34 bytes) then 34 else 39 in
+    let render (c : Nat) : List Nat :=
+      if eq_nat c quote || eq_nat c 92 then [92,c]
+      else if eq_nat c 9 then [92,116]
+      else if eq_nat c 10 then [92,110]
+      else if eq_nat c 13 then [92,114]
+      else if 32 <= c && c < 127 then [c]
+      else [92,120,hex_digit (div_nat c 16),hex_digit (mod_nat c 16)] in
+    let codes := foldl Nat (List Nat)
+      (fun (rev : List Nat) (c : Nat) => rev_append Nat (render c) rev) [quote,98] bytes in
+    str_of_codes (reverse_lin Nat (Cons Nat quote codes));
+
+private def stpq_hex (source : String) (start width : Nat) : Maybe Nat :=
+    (fix scan (fuel pos acc : Nat) : Maybe Nat := match fuel with
+     | Z => Just Nat acc
+     | S next => let c := prim_string_byte_at source pos in
+       if is_hex c then scan next (S pos) (add (mul acc 16) (digit_val c)) else Nothing Nat
+     end) width start 0;
+
+private def stpq_simple (c : Nat) : Maybe Nat :=
+    if eq_nat c 39 || eq_nat c 34 || eq_nat c 92 then Just Nat c else
+    if eq_nat c 97 then Just Nat 7 else if eq_nat c 98 then Just Nat 8 else
+    if eq_nat c 102 then Just Nat 12 else if eq_nat c 110 then Just Nat 10 else
+    if eq_nat c 114 then Just Nat 13 else if eq_nat c 116 then Just Nat 9 else
+    if eq_nat c 118 then Just Nat 11 else Nothing Nat;
+
+inductive STPyQuotedStep : Type :=
+  | STPQStop : STPyQuotedStep
+  | STPQEmit : Nat -> List Nat -> STPyQuotedStep;
+
+private def stpq_numeric (binary : Bool) (pos code : Nat) : STPyQuotedStep :=
+    if binary then STPQEmit pos [mod_nat code qt_n256]
+    else if code < stpa_codepoint_limit then STPQEmit pos [code] else STPQStop;
+
+private def stpq_escape (source : String) (binary : Bool) (pos : Nat) : STPyQuotedStep :=
+    let byte := prim_string_byte_at source in
+    let c := byte pos in
+    let after := S pos in
+    if eq_nat c 10 then STPQEmit after [] else
+    if let Just code := stpq_simple c then STPQEmit after [code] else
+    if between 48 55 c then
+      (fix octal (fuel index acc : Nat) : STPyQuotedStep := match fuel with
+       | Z => stpq_numeric binary index acc
+       | S next => let digit := byte index in
+         if between 48 55 digit then octal next (S index) (add (mul 8 acc) (digit_val digit))
+         else stpq_numeric binary index acc
+       end) 2 after (digit_val c)
+    else if eq_nat c 120 || (notb binary && (eq_nat c 117 || eq_nat c 85)) then
+      let width := if eq_nat c 120 then 2 else if eq_nat c 117 then 4 else 8 in
+      if let Just value := stpq_hex source after width then stpq_numeric binary (add after width) value
+      else STPQStop
+    else if notb binary && eq_nat c 78 then STPQStop
+    else STPQEmit pos [92];
+
+private def stpq_decode (source : String) (binary raw : Bool) : Maybe (List Nat) :=
+    let size := str_len source in
+    let miss := Nothing (List Nat) in
+    (fix scan (fuel pos : Nat) (rev : List Nat) : Maybe (List Nat) :=
+      if eq_nat pos size then Just (List Nat) (reverse_lin Nat rev) else
+      match fuel with
+      | Z => miss
+      | S next =>
+        let c := prim_string_byte_at source pos in
+        if notb raw && eq_nat c 92 then
+          match stpq_escape source binary (S pos) with
+          | STPQStop => miss
+          | STPQEmit after codes => scan next after (rev_append Nat codes rev)
+          end
+        else if c < qt_n128 then scan next (S pos) (Cons Nat c rev)
+        else scan next (add pos (qt_utf8_len c)) (Cons Nat (qt_utf8_decode_at source pos) rev)
+      end) size 0 [];
+
+-- Reject the whole token on invalid UTF-8, an unclosed quote, or extra
+-- text. Named Unicode escapes require a name database and fail closed.
+private def stpq_token (word : String) : Maybe (Pair Bool (List Nat)) :=
+    let miss := Nothing (Pair Bool (List Nat)) in
+    let quote (i : Nat) := let c := prim_string_byte_at word i in eq_nat c 39 || eq_nat c 34 in
+    let start := if quote 0 then 0 else if quote 1 then 1 else 2 in
+    let prefix := str_lower (str_take word start) in
+    let binary := str_contains prefix "b" in
+    if notb (quote start && elem String str_eq prefix ["","r","u","b","br","rb"]) then miss else
+    match st_python_scan word with
+    | Left _ => miss
+    | Right rows =>
+      if let Cons row rest := rows then
+        if notb (nullb STPythonStatement rest && list_eq String str_eq (STPythonStatement_words row) [word])
+          then miss else
+        let text := str_drop word start in
+        let width := if str_starts text "'''" || str_starts text "\"\"\"" then 3 else 1 in
+        let body := str_slice text width (sub (str_len text) (mul 2 width)) in
+        let normalized := str_replace (str_replace body "\r\n" "\n") "\r" "\n" in
+        if binary && notb (all Nat stpq_ascii (str_codes normalized)) then miss else
+        if let Just value := stpq_decode normalized binary (str_contains prefix "r") then
+          Just (Pair Bool (List Nat)) (MkPair Bool (List Nat) binary value)
+        else miss
+      else miss
+    end;
+
+private def stpq_output (binary : Bool) (codes : List Nat) : STPythonValue :=
+    if binary then STPyBytes (stpq_repr codes)
+    else if any Nat stpa_surrogate codes then STPyCodepoints codes
+    else let rev := foldl Nat (List Nat)
+           (fun (acc : List Nat) (c : Nat) =>
+              if c < qt_n128 then Cons Nat c acc else rev_append Nat (utf8_scalar_bytes c) acc) [] codes in
+         STPyString (str_of_codes (reverse_lin Nat rev));
+
+def st_python_quoted (words : List String) : Maybe STPythonValue :=
+    let miss := Nothing STPythonValue in
+    let collect : List String -> Bool -> List Nat -> Maybe STPythonValue :=
+      fix collect (rest : List String) (binary : Bool) (rev : List Nat) : Maybe STPythonValue :=
+        match rest with
+        | Nil => Just STPythonValue (stpq_output binary (reverse_lin Nat rev))
+        | Cons word tail_words =>
+          if let Just pair := stpq_token word then
+            let (MkPair kind value) := pair in
+            if (if binary then kind else notb kind) then collect tail_words binary (rev_append Nat value rev) else miss
+          else miss
+        end in
+    if let Cons word rest := words then
+      if let Just pair := stpq_token word then
+        let (MkPair binary value) := pair in collect rest binary (reverse_lin Nat value)
+      else miss
+    else miss;

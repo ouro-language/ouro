@@ -1,7 +1,9 @@
 -- Module order, metadata and source positions are independent of the
 -- canonical function body used to compare definitions.
-import "native_structural_python_fixtures.ouro", "../tools/structural/python_ast.ouro",
-  "../tools/structural/python_module.ouro",
+import "native_structural_python_fixtures.ouro",
+  "../tools/structural/python_comments.ouro", "../tools/structural/python_references.ouro",
+  "../tools/structural/classify.ouro", "../tools/structural/references.ouro", "../tools/quality/json_report.ouro",
+  "../tools/structural/python_ast.ouro", "../tools/structural/python_module.ouro",
   "../tools/structural/python_module_lines.ouro", "../tools/structural/python_normalization.ouro",
   "../tools/structural/python_convergence.ouro", "../tools/structural/python_bindings.ouro",
   "../tools/structural/symbols.ouro", "../std/collections.ouro", "../std/json.ouro", "../std/stringx.ouro";
@@ -125,8 +127,66 @@ private def spm_resolver : Bool :=
       else False
     else False;
 
+private def spm_comment_text (comment : STPythonComment) : String :=
+    let (MkSTPythonComment line column start stop text) := comment in
+    str_join "|" [str_of_nat line,str_of_nat column,str_of_nat start,str_of_nat stop,text];
+
+private def spm_comments (source : String) (expected : List String) : Bool :=
+    if let Right comments := st_python_comments source then
+      list_eq String str_eq (map STPythonComment String spm_comment_text comments) expected
+    else False;
+
+private def spm_comment_bad (source : String) : Bool :=
+    if let Left _ := st_python_comments source then True else False;
+
+private def spm_dynamic : Bool :=
+    let source := "def _hidden(): pass\ndef _kept(): return api.call(_kept)\n\"_hid\" \"den\" # _kept\nb\"_kept\"\n" in
+    let attr := STPyNode "Attribute" [st_fixture_field "value" (st_fixture_name "api" "Load"),
+      st_fixture_field "attr" (STPyString "call"),st_fixture_field "ctx" (STPyNode "Load" [])] in
+    let call := STPyNode "Call" [st_fixture_field "func" attr,
+      spm_list "args" [st_fixture_name "_kept" "Load"],spm_list "keywords" []] in
+    let body := STPyNode "Return" [st_fixture_field "value" call] in
+    let literal (value : STPythonValue) := STPyNode "Expr" [st_fixture_field "value"
+      (STPyNode "Constant" [st_fixture_field "value" value,st_fixture_field "kind" STPyNone])] in
+    let tree := spm_module [spm_def "_hidden" 1,spm_at 2 2 (spm_fn "_kept" [body]),
+      literal (STPyString "_hidden"),literal (STPyBytes "b'_kept'")] in
+    if let Right result := st_python_module_analysis "p.py" source tree then
+      let refs := STPythonSourceAnalysis_refs result in
+      let rows := STPythonSourceAnalysis_declarations result in
+      let names (items : List STSymbol) := map STSymbol String STSymbol_name (filter STSymbol STSymbol_public items) in
+      let visible := names (STSourceReferences_declarations refs) in
+      nullb String (STPythonSourceAnalysis_issues result) && nullb String (STSourceReferences_runtime refs) &&
+        list_eq String str_eq (STSourceReferences_names refs) ["_hidden","_kept","api","call"] &&
+        list_eq String str_eq visible ["_hidden","<module>"] &&
+        list_eq String str_eq visible (names (map STPythonDeclaration STSymbol STPythonDeclaration_symbol rows))
+    else False;
+
+private def spm_attached (source : String) (line : Nat) (expected : List String) : Bool :=
+    let tree := spm_module [spm_def "f" line] in
+    if let Right report := st_python_module_analysis "p.py" source tree then
+      list_eq String str_eq expected (STPythonSourceAnalysis_issues report)
+    else False;
+
+private def spm_policy : Bool :=
+    let rule := "STRUCT_DUPLICATE_IMPLEMENTATION" in
+    let marker := JObj [qr_jstr "rule" rule,qr_jstr "category" "independent-oracle",
+      qr_jarr "related" [JStr "p.py#g"],qr_jstr "reason" "Reference implementations check both formats."] in
+    let source := str_cat3 "# ouro-structural: " (json_print marker) "\ndef f(): pass\ndef g(): pass\n" in
+    let tree := spm_module [spm_def "f" 2,spm_def "g" 3] in
+    let row := JObj [qr_jstr "id" "a",qr_jstr "rule_id" rule,
+      qr_jarr "members" [JStr "p.py#g",JStr "p.py#f"],qr_jnull "classification"] in
+    if let Right report := st_python_module_analysis "p.py" source tree then
+      let symbols := STSourceReferences_declarations (STPythonSourceAnalysis_refs report) in
+      let (MkPair result errors) := st_classify [row] symbols in
+      let (MkPair _ stale) := st_classify [] symbols in
+      nullb String errors && nullb String (STPythonSourceAnalysis_issues report) &&
+        str_eq (qr_str_or (qr_obj (head Json JNull result) "classification") "at" "") "p.py#f" &&
+        list_eq String str_eq stale [str_concat "p.py#f: stale classification for " rule]
+    else False;
+
 def st_python_module_laws : List (Pair String Bool) :=
     let law (label : String) := MkPair String Bool (str_concat "structural/python-module-" label) in
+    let issue : List String := ["p.py: every structural classification must attach to exactly one declaration"] in
     [ law "order" spm_order
     , law "synthetic" spm_synthetic
     , law "classification" spm_metadata
@@ -135,4 +195,15 @@ def st_python_module_laws : List (Pair String Bool) :=
     , law "invalid-locations" spm_coordinates
     , law "refusal" spm_refusals
     , law "resolver" spm_resolver
+    , law "comment-columns" (spm_comments "π = \"# no\"  # yes\r\n# last" ["1|12|13|18|# yes","2|0|20|26|# last"])
+    , law "comment-triple" (spm_comments "value='''# not\n# here''' # okay\n" ["2|10|25|31|# okay"])
+    , law "comment-nested" (spm_comments "f\"\"\"{f'{read() # old()\n}'}\"\"\" # end\n"
+        ["1|15|15|22|# old()","2|7|30|35|# end"])
+    , law "comment-suffix" (spm_comments "f\"{x= #suffix\n}\"" ["1|6|6|13|#suffix"])
+    , law "comment-format" (spm_comments "f\"{x:#x}\"" [])
+    , law "comment-refusal" (all String spm_comment_bad ["x=( # a", "x='", "v=1\r# ambiguous\n"])
+    , law "dynamic" spm_dynamic
+    , law "attached" (spm_attached "# ouro-structural: {\"x\":\"ouro-structural:\"}\ndef f(): pass\n" 2 [])
+    , law "detached" (spm_attached "# ouro-structural: {}\n\ndef f(): pass\n" 3 issue)
+    , law "policy" spm_policy
     ];

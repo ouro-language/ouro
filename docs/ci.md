@@ -866,6 +866,13 @@ file name and golden file failures. It keeps the original per-command
 limits of 20, 120 or 180 seconds and records all ten observations under
 `_build/anvil_user_runner/`.
 
+The [text tools client](../tests/native_anvil_text.ouro) runs the
+47 fixer cases in separate processes, including the five that need a
+second module. For four formatter cases it compares the preview, the
+original check, a second preview and the check after writing the first
+preview. The [observer](../.github/scripts/native-anvil-text.ps1) checks
+the 51 inputs and all 63 results under `_build/anvil_text/`.
+
 The [missing golden test](../tests/native_anvil_missing_golden.ouro)
 runs the formatter, fixer and documentation self-tests in separate
 directories. Each has a readable source and no golden file. Each worker
@@ -1182,9 +1189,19 @@ cover name binding, nested scopes, traversal order and invalid nodes.
 The [module analysis](../tools/structural/python_module.ouro) checks
 source locations and projects functions, methods, configuration settings
 and the module body into the same declaration order as the reference.
-[Eight tests](../tests/native_structural_python_module_tests.ouro)
-cover source positions, ordering, rejection and resolution. Python still
-parses the source and computes the blocking fingerprints.
+The [literal decoder](../tools/structural/python_quoted.ouro) joins plain
+string and byte tokens. It preserves surrogate escapes as code points.
+[Nine tests](../tests/native_structural_python_quoted_tests.ouro) cover
+these values, malformed tokens and rejection of formatted strings and
+named Unicode escapes.
+The [comment scanner](../tools/structural/python_comments.ouro) keeps
+byte offsets and character columns. It rejects ambiguous comments after
+a bare carriage return. The [reference analysis](../tools/structural/python_references.ouro)
+uses names and attributes from the supplied tree and checks which
+declaration owns each annotation.
+[Eighteen tests](../tests/native_structural_python_module_tests.ouro)
+cover ordering, positions, references, classification and refusal.
+Python still parses the source and computes the blocking fingerprints.
 The [replay](../tools/structural/python_control_replay.ouro) scans all
 production Python sources in the checked Git inventory, including files
 with no reported findings. It merges repeated evidence and compares the
