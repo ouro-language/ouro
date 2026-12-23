@@ -36,24 +36,48 @@ private def stfmt_tokens (source : String) (offset line : Nat) : Maybe (List STT
       else reject
     else reject;
 
--- Debug syntax and format specifications need additional AST nodes.
 -- A conversion may be followed by whitespace or a comment in the field.
-private def stfmt_conversion (word : String) (cut close : Nat) : Maybe String :=
+private def stfmt_conversion (word : String) (cut marker : Nat) : Maybe String :=
     let byte := prim_string_byte_at word in
-    if notb (eq_nat (byte close) 125) then Nothing String else
-    if eq_nat cut close then Just String "-1"
+    if eq_nat cut marker then Just String "-1"
     else if eq_nat (byte cut) 33 && elem Nat eq_nat (byte (cut + 1)) [97,114,115] then
       Just String (str_of_nat (byte (cut + 1)))
     else Nothing String;
 
+-- A plain format specification is a JoinedStr, including an empty one.
+-- Nested fields, escapes and physical line breaks require their own
+-- tokenizer semantics. Never treat them as verbatim format text.
+private def stfmt_spec (word : String) (marker line : Nat) : Maybe (Pair Nat STPythonValue) :=
+    let byte := prim_string_byte_at word in
+    let finish (stop : Nat) (spec : STPythonValue) :=
+      Just (Pair Nat STPythonValue) (MkPair Nat STPythonValue stop spec) in
+    let reject := Nothing (Pair Nat STPythonValue) in
+    if eq_nat (byte marker) 125 then finish marker STPyNone else
+    if notb (eq_nat (byte marker) 58) then reject else
+    let start := S marker in
+    (fix scan (fuel pos : Nat) : Maybe (Pair Nat STPythonValue) :=
+      match fuel with
+      | Z => reject
+      | S rest =>
+        let c := byte pos in
+        if eq_nat c 125 then
+          let field := MkPair String STPythonValue in
+          let text := str_slice word start (pos - start) in
+          let part := STPyLocated line line "Constant" [field "value" (STPyString text),field "kind" STPyNone] in
+          let values := if str_null text then Nil STPythonValue else singleton STPythonValue part in
+          finish pos (STPyLocated line line "JoinedStr" [field "values" (STPyList values)])
+        else if elem Nat eq_nat c [123,92,10,13] then reject
+        else scan rest (S pos)
+      end) (str_len word - start) start;
+
 private def stfmt_value (parse : List STTok -> Either STPythonScanError STPythonValue)
-    (source : String) (offset line stop : Nat) (conversion : String) : Maybe STPythonValue :=
+    (source : String) (offset line stop : Nat) (conversion : String) (spec : STPythonValue) : Maybe STPythonValue :=
     let reject := Nothing STPythonValue in
     if let Just tokens := stfmt_tokens source offset line then
       if let Right value := parse tokens then
         let field := MkPair String STPythonValue in
         Just STPythonValue (STPyLocated line stop "FormattedValue"
-          [field "value" value,field "conversion" (STPyNumber conversion),field "format_spec" STPyNone])
+          [field "value" value,field "conversion" (STPyNumber conversion),field "format_spec" spec])
       else reject
     else reject;
 
@@ -64,19 +88,22 @@ def st_python_formatted (parse : List STTok -> Either STPythonScanError STPython
     if let Just ranges := st_python_format_ranges word then
       let (MkSTPythonFormatRanges raw start stop fields) := ranges in
       (fix scan (pending : List STPyFormatField) (pos line : Nat) (rev : List STPythonValue) : Maybe STPythonValue :=
-        let (STPFField left cut close) := head STPyFormatField (STPFField stop stop stop) pending in
+        let (STPFField left cut marker) := head STPyFormatField (STPFField stop stop stop) pending in
         if let Just prefix := stfmt_text (str_slice word pos (left - pos)) raw line rev then
           let (MkPair row values) := prefix in
           match pending with
           | Nil => Just STPythonValue (STPyLocated first row "JoinedStr"
               [MkPair String STPythonValue "values" (STPyList (reverse_lin STPythonValue values))])
           | Cons _ rest =>
-            if let Just conversion := stfmt_conversion word cut close then
+            if let Just conversion := stfmt_conversion word cut marker then
               let source := str_slice word (left + 1) (cut - (left + 1)) in
-              let text := str_slice word left (close - left) in
+              let text := str_slice word left (marker - left) in
               let last_line := row + str_count (stfmt_normal text) "\n" in
-              if let Just node := stfmt_value parse source (base + left) row last_line conversion then
-                scan rest (S close) last_line (Cons STPythonValue node values)
+              if let Just suffix := stfmt_spec word marker last_line then
+                let (MkPair close spec) := suffix in
+                if let Just node := stfmt_value parse source (base + left) row last_line conversion spec then
+                  scan rest (S close) last_line (Cons STPythonValue node values)
+                else reject
               else reject
             else reject
           end
