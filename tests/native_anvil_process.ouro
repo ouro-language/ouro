@@ -1,0 +1,85 @@
+-- Shared bounded Anvil subprocesses. Keep the actual working directory
+-- distinct from the artifact directory for multi-command positive cases.
+import "native_check_manifest_support.ouro", "../tools/ci_gate/native_anvil_client.ouro",
+  "../tools/analyze/native_request.ouro", "../std/executable.ouro", "../std/fs_create.ouro", "../std/report.ouro";
+
+def nasr_time (tag : String) : IO Nat := match! time_now_nat with
+    | Nothing => do nman_fail tag "missing process clock"; io_pure Nat 0
+    | Just n => io_pure Nat n
+    end;
+
+def nasr_capture (dir : String) (command : CommandSpec) : IO NativeAnvilObservation :=
+    match! process_run_spec_captured_bounded_at native_anvil_limits dir command with
+    | Right result => io_pure NativeAnvilObservation
+        (native_anvil_observe (Right ProcessCaptureError ProcessCaptureResult result))
+    | Left cause => match cause with
+      | ProcessDirectoryCapture error => io_pure NativeAnvilObservation
+          (native_anvil_observe (Left ProcessCaptureError ProcessCaptureResult error))
+      | ProcessInvalidDirectory _ => io_pure NativeAnvilObservation
+          (MkNativeAnvilObservation "invalid-directory" (process_directory_error_message cause)
+            (Nothing Nat) (Nothing Nat) "" "")
+      end
+    end;
+
+def nasr_observation (tag dir artifacts name : String) (command : CommandSpec) (elapsed : Nat)
+    (observed : NativeAnvilObservation) (issue : String) : IO Unit :=
+    let words := Cons String (command_program command) (command_args command) in
+    let fields : List (Pair String Json) := [qr_jstr "case" name, qr_jstr "cwd" dir, qr_jbool "pass" (str_null issue),
+                   qr_jstr "failure" issue] in
+    let row := JObj (append (Pair String Json) fields (native_anvil_capture_fields words elapsed observed)) in
+    do nman_write tag (fs_child artifacts "stdout.bin") (NativeAnvilObservation_output observed);
+       nman_write tag (fs_child artifacts "stderr.bin") (NativeAnvilObservation_errors observed);
+       nman_write tag (fs_child artifacts "observation.json") (str_concat (json_print row) "\n");
+       nman_require tag (str_null issue) (str_cat3 name " " issue)
+
+private def nasr_refuse (tag key : String) : IO Unit := match! prim_env_get key with
+    | Nothing => io_unit
+    | Just _ => nman_fail tag (str_concat "refused override " key)
+    end;
+
+private def nasr_sibling (tag image name : String) : IO Unit :=
+    match native_sibling_path image name with
+    | Nothing => nman_fail tag "missing executable directory"
+    | Just path => match! fs_kind_checked path with
+      | Left cause => nman_fail tag (fs_error_message cause)
+      | Right kind => if let FsRegularFile := (kind : FsPathKind) then io_unit
+          else nman_fail tag (str_concat "missing or unsafe sibling " name)
+      end
+    end;
+
+private def nasr_verify_root (tag root : String) : IO Unit :=
+    match! prim_env_get "OURO_ROOT" with
+    | Nothing => io_unit
+    | Just configured => match! native_analyze_root_directory configured with
+      | Left cause => nman_fail tag (native_analyze_root_error_message cause)
+      | Right target => nman_require tag (str_eq root target) "OURO_ROOT must match cwd"
+      end
+    end;
+
+private def nasr_root (tag image : String) (names : List String) (ready : String -> String -> IO Unit) : IO Unit :=
+    match! native_analyze_root_directory "." with
+    | Left cause => nman_fail tag (native_analyze_root_error_message cause)
+    | Right root => match! native_analyze_repo_root root with
+      | Left cause => nman_fail tag (native_analyze_root_error_message cause)
+      | Right repo => match! fs_kind_checked "_build" with
+        | Left cause => nman_fail tag (fs_error_message cause)
+        | Right kind => if let FsDirectory := (kind : FsPathKind) then
+            do nman_require tag (str_eq root repo) "expected repository root";
+               nasr_verify_root tag root;
+               io_foreach String (nasr_sibling tag image) names;
+               ready image root
+          else nman_fail tag "unsafe build directory"
+        end
+      end
+    end;
+
+def nasr_launch (tag : String) (names : List String) (ready : String -> String -> IO Unit) : IO Unit :=
+    do io_foreach String (nasr_refuse tag) ["OURO_LINT_STYLE_EXE", "OURO_LINT_SEMANTIC_EXE",
+         "OURO_CI_LINT_STAGE", "OURO_CI_LINT_SUBSHARD"];
+       match! native_cli_read_test_hosted_override with
+       | Just key => nman_fail tag (str_concat "refused override " key)
+       | Nothing => match! executable_path_checked with
+         | Left cause => nman_fail tag (executable_path_error_message cause)
+         | Right image => nasr_root tag image names ready
+         end
+       end
