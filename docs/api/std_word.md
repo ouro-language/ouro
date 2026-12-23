@@ -40,6 +40,8 @@ def add32 : Nat -> Nat -> Nat
 def shl32 : Nat -> Nat -> Nat
 ```
 
+A zero shift keeps the full natural. Nonzero left shifts discard high bits. A right shift of a wide value can still produce a wide result.
+
 ## def shr32
 
 ```ouro
@@ -51,6 +53,8 @@ def shr32 : Nat -> Nat -> Nat
 ```ouro
 def rotr32 : Nat -> Nat -> Nat
 ```
+
+For words the shift counts use just their low five bits. Negating the count in U32 gives the complementary count, also for multiples of 32.
 
 ## def not32
 

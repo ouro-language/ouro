@@ -1,14 +1,14 @@
 -- Word32 bit operations on natural numbers.
 
 import "natx.ouro";
+import "../runtime/native_types.ouro" as Machine exposing
+  (U32, u8_literal, u8_to_u32, u32_literal, u32_from_nat, u32_shift_left, u32_sub);
 
-def n32 : Nat := mul 16 2;
+def n32 : Nat := 32;
 
-private def word32_radix : Nat := mul 16 16;
+private def word32_radix : Nat := 256;
 
-private def word32_half : Nat := mul word32_radix word32_radix;
-
-private def word32_modulus : Nat := mul word32_half word32_half;
+private def word32_half : Nat := 65536;
 
 private def word32_reduce (n bound : Nat) : Nat :=
     if ltb_nat n bound then n else mod_nat n bound;
@@ -26,64 +26,70 @@ private def word32_factor (n : Nat) : Nat :=
     let lower := if mid then mul scaled word32_radix else scaled in
     if hi then mul lower word32_half else lower;
 
--- Visit the bits from highest to lowest so each operand loses a set bit
--- with one subtraction. After each step the remainder is below that weight.
-private def word32_weights : List Nat :=
-    (fix go (fuel : Nat) (weight : Nat) (weights : List Nat) : List Nat := match fuel with
-      | Z => weights
-      | S rest => go rest (add weight weight) (Cons Nat weight weights)
-      end) n32 1 (Nil Nat);
+-- Convert each operand to its low 32 bits before the operation.
+-- Conversion back to Nat treats the result as unsigned.
+private intrinsic word32_nat : U32 -> Nat := "ouro.u32.to_nat.bits";
+private intrinsic word32_xor : U32 -> U32 -> U32 := "ouro.u32.xor";
+private intrinsic word32_and : U32 -> U32 -> U32 := "ouro.u32.and";
+private intrinsic word32_or : U32 -> U32 -> U32 := "ouro.u32.or";
 
-private def word32_bitwise (keep : Bool -> Bool -> Bool) (a b : Nat) : Nat :=
-    (fix go (weights : List Nat) (choose : Bool -> Bool -> Bool) (x y acc : Nat) : Nat := match weights with
-      | Nil => acc
-      | Cons weight rest =>
-          let x_set : Bool := geb_nat x weight in
-          let y_set : Bool := geb_nat y weight in
-          go rest choose (if x_set then sub x weight else x) (if y_set then sub y weight else y)
-            (if choose x_set y_set then add acc weight else acc)
-      end) word32_weights keep (word32_reduce a word32_modulus) (word32_reduce b word32_modulus) Z;
+def xor32 : Nat -> Nat -> Nat := fun a b =>
+    word32_nat (word32_xor (u32_literal a) (u32_literal b));
 
-def xor32 : Nat -> Nat -> Nat := word32_bitwise (fun x y => if x then notb y else y);
+def and32 : Nat -> Nat -> Nat := fun a b =>
+    word32_nat (word32_and (u32_literal a) (u32_literal b));
 
-def and32 : Nat -> Nat -> Nat := word32_bitwise andb;
+def or32 : Nat -> Nat -> Nat := fun a b =>
+    word32_nat (word32_or (u32_literal a) (u32_literal b));
 
-def or32 : Nat -> Nat -> Nat := word32_bitwise orb;
+private intrinsic word32_add : U32 -> U32 -> U32 := "ouro.u32.add.wrap";
+private intrinsic word32_shr : U32 -> U32 -> U32 := "ouro.u32.shr";
 
 def add32 : Nat -> Nat -> Nat := fun a b =>
-    let sum := add a b in
-    if ltb_nat sum word32_modulus then sum else word32_reduce (sub sum word32_modulus) word32_modulus;
+    word32_nat (word32_add (u32_literal a) (u32_literal b));
 
+-- A zero shift keeps the full natural. Nonzero left shifts discard
+-- high bits. A right shift of a wide value can still produce a wide result.
 def shl32 : Nat -> Nat -> Nat := fun a k =>
-    let n : Nat := word32_reduce k n32 in
-    match n with | Z => a | S _ => mod_nat (mul a (word32_factor n)) word32_modulus end;
+    if eq_nat (word32_reduce k n32) 0 then a
+    else word32_nat (u32_shift_left (u32_literal a) (u32_literal k));
 
 def shr32 : Nat -> Nat -> Nat := fun a k =>
-    let n : Nat := word32_reduce k n32 in
-    match n with | Z => a | S _ => div_nat a (word32_factor n) end;
+    match u32_from_nat a with
+    | Just x => word32_nat (word32_shr x (u32_literal k))
+    | Nothing => let n := word32_reduce k n32 in if eq_nat n 0 then a else div_nat a (word32_factor n)
+    end;
 
+-- For words the shift counts use just their low five bits. Negating
+-- the count in U32 gives the complementary count, also for multiples of 32.
 def rotr32 : Nat -> Nat -> Nat := fun a k =>
-    let n : Nat := word32_reduce k n32 in
-    -- For a single word, the two parts occupy disjoint bit ranges.
-    -- A wider natural can contribute overlapping high bits after the shift.
-    if eq_nat n 0 then word32_reduce a word32_modulus
-    else if ltb_nat a word32_modulus then
-      let (MkPair high low) := divmod_nat a (word32_factor n) in
-      add high (mul low (word32_factor (sub n32 n)))
-    else or32(shr32 a n, shl32(a, sub n32 n));
+    match u32_from_nat a with
+    | Just x =>
+        let shift := u32_literal k in
+        word32_nat (word32_or (word32_shr x shift) (u32_shift_left x (u32_sub (u32_literal 0) shift)))
+    | Nothing =>
+        let n : Nat := word32_reduce k n32 in
+        if eq_nat n 0 then word32_nat (u32_literal a)
+        else or32(shr32 a n, shl32(a, sub n32 n))
+    end;
 
-def not32 (n : Nat) : Nat := sub (sub word32_modulus 1) (word32_reduce n word32_modulus);
+def not32 (n : Nat) : Nat := word32_nat (u32_sub (u32_sub (u32_literal 0) (u32_literal 1)) (u32_literal n));
 
 def w32_mask8 : Nat := 255;
 
-private def word32_byte (n : Nat) : Nat := word32_reduce n word32_radix;
+-- Each input contributes its low byte, even for an unbounded Nat.
+private def word32_lane (x : Nat) : U32 := u8_to_u32 (u8_literal x);
 
 def w32_of_bytes (a : Nat) (b : Nat) (c : Nat) (d : Nat) : Nat :=
-    let first := add (mul (word32_byte a) word32_radix) (word32_byte b) in
-    let second := add (mul (word32_byte c) word32_radix) (word32_byte d) in
-    add (mul first word32_half) second;
+    let first := word32_or (u32_shift_left (u32_literal a) (u32_literal 24))
+      (u32_shift_left (word32_lane b) (u32_literal 16)) in
+    let second := word32_or (u32_shift_left (word32_lane c) (u32_literal 8)) (word32_lane d) in
+    word32_nat (word32_or first second);
 
-def w32_b0 (w : Nat) : Nat := word32_byte (div_nat w (mul word32_half word32_radix));
-def w32_b1 (w : Nat) : Nat := word32_byte (div_nat w word32_half);
-def w32_b2 (w : Nat) : Nat := word32_byte (div_nat w word32_radix);
-def w32_b3 (w : Nat) : Nat := word32_byte w;
+private def word32_byte (w n : Nat) : Nat :=
+    word32_nat (word32_and (word32_shr (u32_literal w) (u32_literal n)) (u32_literal w32_mask8));
+
+def w32_b0 (w : Nat) : Nat := word32_byte w 24;
+def w32_b1 (w : Nat) : Nat := word32_byte w 16;
+def w32_b2 (w : Nat) : Nat := word32_byte w 8;
+def w32_b3 (w : Nat) : Nat := word32_nat (word32_lane w);

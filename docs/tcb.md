@@ -499,6 +499,16 @@ source-owned getter and verifies the installed wrapper. Only the in-place
 hook resolves the private getter. Export aliases require public declarations.
 The SHA-256 algorithm and its inputs stay in Ouro.
 
+The [word library](../std/word.ouro) uses existing `U32` primitives.
+It narrows literals to their low bits for bitwise operations
+and byte packing. A zero shift keeps the original natural number. A
+nonzero right shift on a wider input still uses natural number division.
+The [digest implementation](../std/crypto.ouro) stores the standard
+constants as bytes and derives their hexadecimal text on request.
+[Regression checks](../tests/quality_crypto_regressions.ouro) cover
+wide values, shift counts, byte order and both constant tables. These
+library changes add no primitive or platform dependency.
+
 The C-host synthesis worker uses the same private getter checks for
 `synthesis_cached_packet`. Each multi-file probe or substitution borrows
 its inputs for one call. The existing three-argument allocation scope
