@@ -1,0 +1,120 @@
+name: Isolate Windows sample command failures
+
+on:
+  push:
+    branches: [ native-selfhost ]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  commands:
+    if: ${{ contains(github.event.head_commit.message, '[p8-commands]') }}
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51225340308
+          name: accepted-tools-samples
+          path: _build/previous
+      - name: Compare staged shell and three pinned clients with PATH empty
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $fixtures = @(./.github/scripts/native-sample-commands.ps1)
+          $source = ($fixtures | Where-Object { [IO.Path]::GetFileName($_.path) -ceq 'sh' }).source
+          $stage = (Get-Item _build/bin/sample-commands).FullName
+          $script = 'samples/bioinformatics/fixture_tool.sh'
+          $clients = @(
+            @(2,'examples/workflow_process_runner','d6598148be2eb344ecd66205f2e2607103e9f959d07095ad8c2db14dd535fe37'),
+            @(1,'bioinformatics/variant_calling','c8211c8b5d1e95eba182046aad4802a9b7515e7b8b0f620d9a3a32edb022e3b2'),
+            @(4,'bioinformatics/hela_rnaseq','aedd11b780a1bcbfe03cb5b3a08ba8a9e583a3ef98cb79cd0e2c271659da5d66')
+          )
+          function Confirm-Digest($file,$hash) {
+            if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $hash) { throw "Unverified $file" }
+          }
+          function Invoke-Probe($image, $argv, $cwd, $expected) {
+            $info = [Diagnostics.ProcessStartInfo]::new()
+            $info.FileName = $image
+            $info.WorkingDirectory = $cwd
+            $info.CreateNoWindow = $true
+            $info.UseShellExecute = $false
+            $info.RedirectStandardInput = $true
+            $info.RedirectStandardOutput = $true
+            $info.RedirectStandardError = $true
+            foreach ($word in $argv) { $info.ArgumentList.Add($word) }
+            $p = [Diagnostics.Process]::Start($info)
+            $p.StandardInput.Close()
+            $out = $p.StandardOutput.ReadToEndAsync()
+            $err = $p.StandardError.ReadToEndAsync()
+            if (!$p.WaitForExit(30000)) { $p.Kill($true); throw "Timed out $image" }
+            $ok = $p.ExitCode -eq 0 -and !$err.Result -and $out.Result.Replace("`r`n","`n") -ceq $expected.Replace("`r`n","`n")
+            Write-Host "$image exit=$($p.ExitCode) matches=$ok stderr=$($err.Result) stdout=$($out.Result.Substring(0,[Math]::Min(100,$out.Result.Length)))"
+            $p.Dispose()
+            return $ok
+          }
+          function Test-Clients($cwd) {
+            $passed = $true
+            foreach ($row in $clients) {
+              $name = $row[1].Replace('/','_')
+              $image = (Get-Item "_build/previous/results/samples/$($row[0])/cases/samples_$name.exe").FullName
+              Confirm-Digest $image $row[2]
+              $want = [IO.File]::ReadAllText((Get-Item "samples/$($row[1]).golden").FullName)
+              if (!(Invoke-Probe $image @() $cwd $want)) { $passed = $false }
+              Confirm-Digest $image $row[2]
+            }
+            return $passed
+          }
+          Confirm-Digest "$stage/$script" '0616e84cfeb6e12f000acb9e0f40740185d61b81174df63eddd0044e0651de51'
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class ShellProbe {
+              [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+              static extern bool CreateProcessW(string app, string line, IntPtr pa, IntPtr ta,
+                  bool handles, uint flags, IntPtr env, string cwd, byte[] startup, [Out] IntPtr[] process);
+              [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr handle, uint timeout);
+              [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr handle, out uint code);
+              [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+              public static string Run() {
+                  byte[] startup = new byte[104]; startup[0] = 104;
+                  IntPtr[] process = new IntPtr[3];
+                  if (!CreateProcessW("sh", "\"sh\" \"-c\" \"exit 19\"", IntPtr.Zero, IntPtr.Zero,
+                      false, 0x08000000, IntPtr.Zero, null, startup, process))
+                      return "CreateProcessW error=" + Marshal.GetLastWin32Error();
+                  try {
+                      uint code;
+                      if (WaitForSingleObject(process[0], 10000) != 0 || !GetExitCodeProcess(process[0], out code))
+                          throw new Exception("Cannot observe the shell");
+                      return "CreateProcessW exit=" + code;
+                  } finally { CloseHandle(process[0]); CloseHandle(process[1]); }
+              }
+          }
+          '@
+          $env:PATH = ''
+          [Environment]::CurrentDirectory = $stage
+          Write-Host "Baseline $([ShellProbe]::Run())"
+          $baseline = Test-Clients $stage
+          foreach ($image in @($source,"$stage/sh","$stage/sh.exe")) {
+            if ($image -eq "$stage/sh.exe" -and ![IO.File]::Exists($image)) { [IO.File]::Copy($source,$image) }
+            try {
+              Invoke-Probe $image @('-c','echo OK') $stage "OK`n"
+              Invoke-Probe $image @($script,'no-output','dummy') $stage "fixture completed without output`n"
+            } catch { Write-Host $_.Exception.Message }
+          }
+          Write-Host "With sh.exe $([ShellProbe]::Run())"
+          $withExe = Test-Clients $stage
+          $bash = Join-Path (Split-Path $source) 'bash.exe'
+          if ([IO.File]::Exists($bash) -and ![IO.File]::Exists("$stage/bash.exe")) {
+            [IO.File]::Copy($bash,"$stage/bash.exe")
+          }
+          Write-Host "With bash.exe $([ShellProbe]::Run())"
+          $withBash = Test-Clients $stage
+          Write-Host "baseline=$baseline withExe=$withExe withBash=$withBash"
+          if (!$baseline) { throw 'Baseline failed the sample output checks' }
