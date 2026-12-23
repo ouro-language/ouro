@@ -970,8 +970,15 @@ builds generate the full report on Linux and recheck it against Git on
 Windows. The Windows verifier replays the lexical fixtures with the
 [native extractor](../tools/structural/symbols.ouro). It removes each
 reported exemption in memory, then [reconstructs the exemptions](../tools/structural/classification_inputs.ouro)
-from the files that own them. The full repository scan and the existing
-blocking suite still run through the hosted implementation.
+from the files that own them.
+
+The native tests include [three exception rules](../tools/structural/python_fallback.ouro)
+and [literal boolean conditions](../tools/structural/python_branches.ouro)
+for Python. The rules consume typed observations in AST traversal order.
+They check the owning symbol, source positions and available token counts
+before deriving findings. The observations alone cannot prove that the
+parser included every source construct. Python still owns AST extraction,
+the full repository scan and the blocking suite.
 
 The [quality laws](../tests/native_quality_suite.ouro)
 run the five checked input, diagnostic and semantic programs.
