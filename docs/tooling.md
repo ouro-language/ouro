@@ -1024,6 +1024,12 @@ the same output path and the SHA-256 digests of the fixture manifest and
 [rule registry](../quality/clippy_grade_rules.json). Each client also accepts
 `--self-test` to check its fixture model without launching a worker.
 
+Use `ouro-suite-clippy-summary.exe --self-test` to check the phase order
+and report decoder. The [Windows runner](../.github/scripts/native-clippy-summary.ps1)
+binds each group to its checkout, receipt and fixture manifest, then
+collects the four sealed journals in a fresh workspace. Find the combined
+report and per-phase timings in `_build/quality/clippy-grade-suite`.
+
 The sample and compiler suites use the repository root as the working
 directory and require a fresh `cases` subdirectory under the chosen output.
 For samples, the runner first compares the default listing and both

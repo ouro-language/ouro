@@ -1,0 +1,120 @@
+-- Journal order is strict within a single job. Separate runners have no
+-- shared clock, so combine their phases in a fixed order instead of sorting
+-- wall timestamps from different machines.
+import "../tools/quality/json_report.ouro", "../std/text.ouro", "../std/listx.ouro",
+  "../std/stringx.ouro", "../std/collections.ouro";
+
+def clippy_summary_groups : List String := ["quality", "firewall", "precision", "clippy"];
+
+def clippy_summary_external : List String := ["shard-reports", "validate-rules", "native-shards"];
+
+def clippy_summary_names (group : String) : List String :=
+    if str_eq group "quality" then append String
+      ["structural-facts", "list-proof-groups", "semantic-laws"] clippy_summary_external
+    else if str_eq group "firewall" then
+      ["load-manifest", "materialize-fixtures", "suppression-policy", "bad-fixtures", "good-fixtures",
+       "warn-only-smoke", "frontend-policy", "source-policy"]
+    else if str_eq group "precision" then ["semantic-precision", "alias-scope", "runtime-imports"]
+    else if str_eq group "clippy" then ["fail-closed"] else [];
+
+def clippy_summary_header (group revision digest : String) : String :=
+    str_concat (str_join "\t" ["clippy", group, revision, digest]) "\n";
+
+record ClippySummary : Type where
+    phases : List Json;
+    failures : List String;
+end;
+
+def clippy_summary_error (reason : String) : ClippySummary := MkClippySummary [] [reason];
+
+def clippy_summary_merge (parts : List ClippySummary) : ClippySummary :=
+    MkClippySummary (concat_map ClippySummary Json ClippySummary_phases parts)
+      (concat_map ClippySummary String ClippySummary_failures parts);
+
+private record NcsEvent : Type where
+    phase : String;
+    status : String;
+    stamp : Nat;
+end;
+
+private def ncs_event (line : String) : Maybe NcsEvent :=
+    let fields := str_split line 9 in
+    let name := head String "" fields in
+    let status := nth String "" 1 fields in
+    let stamp := nth String "" 2 fields in
+    let reject := Nothing NcsEvent in
+    if eq_nat (length String fields) 3 && eq_nat (str_len stamp) 13 then
+      match str_parse_nat stamp with
+      | Nothing => reject
+      | Just value => if str_eq (str_of_nat value) stamp then Just NcsEvent (MkNcsEvent name status value)
+        else reject
+      end
+    else reject;
+
+private def ncs_seconds (key : String) (ms : Nat) : Pair String Json :=
+    let raw := str_of_nat ms in
+    let width := str_len raw in
+    let digits := if leb_nat 4 width then raw else str_concat (str_take "000" (4 - width)) raw in
+    let cut := str_len digits - 3 in
+    MkPair String Json key (JNum (str_cat3 (str_take digits cut) "." (str_drop digits cut)));
+
+private def ncs_row (events : List NcsEvent) (name : String) : ClippySummary :=
+    let selected := filter NcsEvent (fun (item : NcsEvent) => str_eq (NcsEvent_phase item) name) events in
+    let reject := clippy_summary_error (str_concat "missing or invalid phase " name) in
+    match selected with | Nil => reject
+    | Cons first rest =>
+        let start := NcsEvent_stamp first in
+        let fields : List (Pair String Json) := [qr_jstr "phase" name, ncs_seconds "started_at_unix_s" start] in
+        if notb (str_eq (NcsEvent_status first) "start") then reject
+        else match rest with
+        | Nil => MkClippySummary [JObj (Cons (Pair String Json) (qr_jstr "status" "running") fields)]
+            [str_concat "interrupted phase " name]
+        | Cons final more =>
+            let stop := NcsEvent_stamp final in
+            if nullb NcsEvent more && str_eq (NcsEvent_status final) "completed" && leb_nat start stop
+            then MkClippySummary [JObj (append (Pair String Json) fields
+              [qr_jstr "status" "completed", ncs_seconds "elapsed_s" (stop - start),
+               ncs_seconds "finished_at_unix_s" stop])] []
+            else reject
+        end
+    end;
+
+private def ncs_ordered : List NcsEvent -> Nat -> Bool :=
+    fix check (events : List NcsEvent) (last_ms : Nat) : Bool :=
+      match events with | Nil => True | Cons first rest =>
+          leb_nat last_ms (NcsEvent_stamp first) && check rest (NcsEvent_stamp first)
+      end;
+
+-- A completed operation can return failing tests, just as in PhaseTimings.
+-- Keep every individual failure even when more than one group fails.
+def clippy_summary_decode (group revision digest text : String) : ClippySummary :=
+    let header := clippy_summary_header group revision digest in
+    let reject := clippy_summary_error (str_concat "wrong or missing input for " group) in
+    if notb (elem String str_eq group clippy_summary_groups && str_starts text header && str_ends text "\n") then reject
+    else
+      let lines := str_lines (str_drop (str_take text (str_len text - 1)) (str_len header)) in
+      let outcome := last String "" lines in
+      let records := init String lines in
+      let is_note (s : String) := str_starts s "! " in
+      let notes := map String String (fun (s : String) => str_cat3 group " " (str_drop s 2))
+        (filter String is_note records) in
+      let raw := filter String (fun (s : String) => notb (is_note s)) records in
+      let events := filter_map String NcsEvent ncs_event raw in
+      let names := clippy_summary_names group in
+      let expected := concat_map String String (fun (name : String) => [name, name]) names in
+      let ordered := eq_nat (length String raw) (length NcsEvent events) &&
+        list_eq String str_eq expected (map NcsEvent String NcsEvent_phase events) && ncs_ordered events 0 in
+      let shape : List String := if ordered then [] else [str_concat "incomplete or unordered phases " group] in
+      let status : List String := if str_eq outcome "pass" then [] else [str_concat "failed group " group] in
+      let rows := clippy_summary_merge (map String ClippySummary (ncs_row events) names) in
+      clippy_summary_merge [rows, MkClippySummary [] notes, MkClippySummary [] shape, MkClippySummary [] status];
+
+def clippy_summary_pass (result : ClippySummary) : Bool := nullb String (ClippySummary_failures result);
+
+def clippy_summary_timings (result : ClippySummary) : String :=
+    qr_dumps (JObj [qr_jstr "kind" "ouro.clippy-grade-timings.v1", qr_jarr "phases" (ClippySummary_phases result)]);
+
+def clippy_summary_report (bad good : Nat) (result : ClippySummary) : String :=
+    qr_dumps (JObj [qr_jstr "kind" "ouro.clippy-grade-suite-report.v1", qr_jbool "pass" (clippy_summary_pass result),
+      qr_jnum "bad_count" bad, qr_jnum "good_count" good, qr_jarr "failures" (map String Json JStr
+        (ClippySummary_failures result))]);

@@ -1,6 +1,7 @@
 -- @entry main
 -- A fixed sibling and a fresh process for every one-shot precision case.
 -- The invoker holds the two images, manifest and registry under read locks.
+import "native_clippy_timing.ouro";
 import "native_clippy_precision_tests.ouro", "native_clippy_grade_io.ouro",
   "../tools/native_capture_streams.ouro", "../tools/native_sibling.ouro",
   "../std/args.ouro", "../std/fs_create.ouro";
@@ -50,8 +51,14 @@ private def nprec_step (dir : String) (rules : NativeGradeRules) (batch : NprecB
        let! observed := nprec_observe rules batch item (fs_child dir name) before;
        let! after := native_grade_input path;
        let result := if str_eq before after then observed else MkNprecResult [] "changed precision fixture" in
-       let status := if nprec_pass result then ": OK" else str_concat ": FAIL " (NprecResult_failure result) in
-       do println (str_cat3 "SEMANTIC_PRECISION " name status);
+       let passed := nprec_pass result in
+       let status := if passed then ": OK" else str_concat ": FAIL " (NprecResult_failure result) in
+       -- Keep the journal bounded even if every case returns an unexpected
+       -- proof list. The original, full reason remains in the per-case report.
+       let detail := if leb_nat (str_len status) 160 then status else ": FAIL see results.json" in
+       do let! _recorded := if passed then io_unit
+            else clippy_clock_note "precision" (str_cat3 (NprecBatch_output batch) "/" (str_concat name detail));
+          println (str_cat3 "SEMANTIC_PRECISION " name status);
           io_pure (List Json) (Cons Json (nprec_row item result) rev)
 
 private def nprec_run (out : String) (rules : NativeGradeRules) (previous : Bool)
@@ -62,6 +69,18 @@ private def nprec_run (out : String) (rules : NativeGradeRules) (previous : Bool
        let report := nprec_report (reverse_lin Json rev) in
        do native_grade_store (fs_child dir "results.json") (qr_dumps report);
           io_pure Bool (previous && qr_bool_or report "pass" False)
+
+private def nprec_timed (out : String) (rules : NativeGradeRules) (previous : Bool)
+    (batch : NprecBatch) : IO Bool :=
+    let path := NprecBatch_output batch in
+    let run := nprec_run out rules previous batch in
+    if str_eq path "semantic-precision" then clippy_timed Bool "precision" "semantic-precision" run
+    else if str_starts path "alias-scope/" then clippy_timed Bool "precision" "alias-scope" run
+    else if str_starts path "runtime-imports/actual/" then
+      do clippy_clock_mark "precision" "start" "runtime-imports"; run
+    else do let! ok := run;
+            clippy_clock_mark "precision" "completed" "runtime-imports";
+            io_pure Bool ok
 
 private def nprec_layout (out : String) (mode : NprecMode) : IO Unit :=
     let imports : List String := ["runtime-imports", "runtime-imports/actual", "runtime-imports/fixtures"] in
@@ -92,7 +111,7 @@ private def nprec_live (out : String) (mode : NprecMode) (rules : NativeGradeRul
     do let! path := env_or "PATH" "";
        native_grade_require (str_null path) "expected empty PATH for structural worker";
        nprec_layout out mode;
-       io_fold NprecBatch Bool (nprec_run out rules) True groups
+       io_fold NprecBatch Bool (nprec_timed out rules) True groups
 
 private def nprec_manifest_for (mode : NprecMode) : IO String :=
     if let NprecImports := mode then io_pure String "" else native_grade_input nprec_manifest;

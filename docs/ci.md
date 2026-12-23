@@ -887,6 +887,13 @@ requires the worker to reject a finding with an unregistered rule.
 Both jobs check their binaries against the assembly receipt and retain
 their reports and output streams under `_build/results`.
 
+The development workflow records 18 Clippy phases across four Windows
+jobs. The [native collector](../tests/native_clippy_summary.ouro) checks
+each journal against the revision, tool receipt and fixture manifest.
+Missing or corrupt journals fail the check. The `clippy-grade-summary`
+artifact contains the journals, `suite.json` and `timings.json`. Durations
+measure individual phases inside each job. Several phases run concurrently.
+
 The Windows development job runs the [Clippy probes](../tests/native_clippy_probes.ouro)
 against 44 structural fixtures and the grade invariants. It checks the
 ordered proof groups, contracts, resources, lifetime, precision and
