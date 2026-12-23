@@ -39,6 +39,25 @@ function Get-AnvilCorpusLayout {
 
 try {
     Confirm-ClientInputs $locks @($program, $worker, $retained) $seeds
+    # Keep the kernel inventory, its sources and its external owners
+    # stable through the final comparison with the observed coverage.
+    foreach ($path in @(
+        'compiler/core.ouro'
+        'compiler/file_check_model.ouro'
+        'compiler/primitive_model.ouro'
+        'tests/compiler_smith_negative.ouro'
+        'quality/smith/strategies.json'
+        'scripts/frontend_host_suite.py'
+        'tests/compiler_file_read_status_binding_tests.ouro'
+        'tests/compiler_http_binding_tests.ouro'
+        'tests/compiler_module_tests.ouro'
+        'tests/compiler_primitive_binding_tests.ouro'
+        'tests/compiler_primitive_registry_tests.ouro'
+        'tests/compiler_process_bounded_registry_tests.ouro'
+        'tests/compiler_result_tests.ouro'
+        'tests/compiler_string_auth_tests.ouro'
+        'tests/compiler_string_nf_tests.ouro'
+    )) { Lock-ClientFile $locks $path }
     $plan = Get-Content $seeds -Raw | ConvertFrom-Json
     $pr = $plan.profiles.pr
     if ($plan.kind -cne 'ouro.smith-seeds.v1' -or $pr.seeds -ne 40) { throw 'Unexpected Anvil PR profile' }

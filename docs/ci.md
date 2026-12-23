@@ -796,6 +796,11 @@ runs the 40 PR seeds separately on Windows. The
 [acceptance job](../.github/scripts/native-anvil-kernel.ps1) locks all three
 images, the receipt and the [seed plan](../quality/smith/seeds.json).
 It checks the argument order, process results and coverage totals.
+The [kernel inventory](../tests/native_anvil_kernel_inventory.ouro)
+compares seven constructor groups, negative cases and the declared
+external owners with the [strategy registry](../quality/smith/strategies.json).
+The native client checks the observed features, negative kinds and
+properties before a successful profile exits.
 Each child has one CPU, a 20-second timeout, a 2048 MiB Windows job
 limit and a 16 MiB cap per stream. The job fails on incomplete captures,
 missing observations or findings. A separate [corpus check](../tools/ci_gate/native_anvil_corpus.ouro)
