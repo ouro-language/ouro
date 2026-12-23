@@ -990,6 +990,16 @@ The report and SARIF paths must differ. The coordinator partitions the
 selected files according to `OURO_CLIPPY_JOBS` (one to four) and scheduler
 limits. It runs each partition in turn, checks the worker's file inventory,
 findings and exit status, then writes both reports in stable order.
+If a worker times out or exceeds its memory budget, the coordinator
+forwards its captured output and diagnostics before reporting failure.
+A failed inventory query keeps its incomplete JSON private and forwards
+the diagnostics.
+
+The [Shed CLI test](../tests/native_shed_cli_tests.ouro) runs the same four
+sources with one, two and four partitions. It checks that an out-of-scope
+file prevents publication, a redundant binding produces the expected
+diagnostic, and the complete JSON and SARIF reports stay byte-identical.
+It also runs semantic lint on two clean sources.
 
 The sample and compiler suites use the repository root as the working
 directory and require a fresh `cases` subdirectory under the chosen output.
