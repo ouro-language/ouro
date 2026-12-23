@@ -1,0 +1,178 @@
+-- Only names of direct Call nodes enter the exception rules. In particular
+-- obj().walk() contributes both "obj" and ".walk", and xs[0]() contributes
+-- the empty name. Keep occurrences, including duplicates, in lexical order.
+import "python_suites.ouro", "../../std/stringx.ouro";
+
+private def stpc_reserved (word : String) : Bool :=
+    elem String str_eq word ["and","as","assert","async","await","break","class","continue","def",
+      "del","elif","else","except","finally","for","from","global","if","import","in","is",
+      "lambda","nonlocal","not","or","pass","raise","return","try","while","with","yield"];
+
+private def stpc_name (word : String) : Bool :=
+    let byte := str_head word in
+    (st_name_first byte || 128 <= byte) && notb (stpc_reserved word) &&
+      notb (str_contains word "'" || str_contains word "\"");
+
+-- Canonical singleton aliases in the Unicode Letterlike Symbols block.
+-- This is not a full NFKC implementation. Consumers must still verify names
+-- against the owner's call inventory before making any rule decision.
+private def stpc_canonical (word : String) : String :=
+    str_replace (str_replace (str_replace word "Ω" "Ω") "K" "K") "Å" "Å";
+
+private def stpc_path (prior : List String) : String :=
+    (fix scan (words parts : List String) : String :=
+      match words with
+      | Nil => str_join "." (Cons String "" parts)
+      | Cons word more =>
+        if notb (stpc_name word) then str_join "." (Cons String "" parts) else
+        let now := Cons String (stpc_canonical word) parts in
+        match more with
+        | Nil => str_join "." now
+        | Cons dot rest => if str_eq dot "." then scan rest now else str_join "." now
+        end
+      end) prior [];
+
+-- Parentheses around a name or dotted reference disappear in the AST.
+-- A call returning a callable, by contrast, has an empty ast_name.
+private def stpc_group (inside : List String) : String :=
+    (fix seek (rest parts : List String) (want_name : Bool) : String :=
+      match rest with
+      | Nil => ""
+      | Cons word more =>
+        if str_eq word "(" then
+          let prefix := head String "" more in
+          if want_name || stpc_name prefix || elem String str_eq prefix [")","]","}"]
+          then "" else str_join "." parts
+        else if want_name then
+          if stpc_name word then seek more (Cons String (stpc_canonical word) parts) False else ""
+        else if str_eq word "." then seek more parts True else ""
+      end) inside [] True;
+
+private def stpc_call (prior : List String) : Maybe String :=
+    let word := head String "" prior in
+    let before := nth String "" 1 prior in
+    if str_eq before "def" || str_eq before "class" then Nothing String
+    else if stpc_name word then Just String (stpc_path prior)
+    else if str_eq word ")" then Just String (stpc_group (tail String prior))
+    else if elem String str_eq word ["]","}"] ||
+        str_contains word "'" || str_contains word "\"" then Just String ""
+    else Nothing String;
+
+private def stpc_fstring (word : String) : Bool :=
+    let first := str_lower (str_slice word 0 3) in
+    any String (fun prefix => str_starts first prefix)
+      ["f'","f\"","fr'","fr\"","rf'","rf\""];
+
+-- Extract balanced replacement fields, not literal braces or literal text
+-- that resembles a call. Strings inside a field can contain literal braces.
+private def stpc_fields (s : String) : Maybe (List String) :=
+    let size := str_len s in
+    let byte := prim_string_byte_at s in
+    (fix scan (fuel p depth start quote : Nat) (rev : List String) : Maybe (List String) :=
+      match fuel with
+      | Z => Nothing (List String)
+      | S next => if size <= p then
+          if eq_nat depth 0 then Just (List String) (reverse_lin String rev) else Nothing (List String)
+        else let c := byte p in
+          if eq_nat depth 0 then
+            if (eq_nat c 123 || eq_nat c 125) && eq_nat c (byte (p + 1)) then
+              scan next (p + 2) 0 0 0 rev
+            else if eq_nat c 123 then scan next (p + 1) 1 (p + 1) 0 rev
+            else if eq_nat c 125 then Nothing (List String)
+            else scan next (p + 1) 0 0 0 rev
+          else if notb (eq_nat quote 0) then
+            if eq_nat c 92 then scan next (p + 2) depth start quote rev
+            else scan next (p + 1) depth start (if eq_nat c quote then 0 else quote) rev
+          else if eq_nat c 34 || eq_nat c 39 then scan next (p + 1) depth start c rev
+          else if eq_nat c 123 then scan next (p + 1) (depth + 1) start 0 rev
+          else if eq_nat c 125 then
+            if eq_nat depth 1 then
+              let field := str_trim (str_slice s start (p - start)) in
+              if str_null field then Nothing (List String)
+              else scan next (p + 1) 0 0 0 (Cons String field rev)
+            else scan next (p + 1) (depth - 1) start 0 rev
+          else scan next (p + 1) depth start 0 rev
+      end) (size + 1) 0 0 0 0 [];
+
+private def stpc_collect (words : List String) (nested : Bool) : Maybe (List String) :=
+    (fix scan (rest prior rev : List String) : Maybe (List String) :=
+      match rest with
+      | Nil => Just (List String) (reverse_lin String rev)
+      | Cons word more =>
+        let next := Cons String word prior in
+        if str_eq word "(" then
+          match stpc_call prior with
+          | Nothing => scan more next rev
+          | Just name => scan more next (Cons String name rev)
+          end
+        else if nested && stpc_fstring word then Nothing (List String)
+        else scan more next rev
+      end) words [] [];
+
+-- Only replacement fields in the format section are executable. A format
+-- specifier such as :legacy() contains no call, whereas :{width()} does.
+private def stpc_format (s : String) : Maybe (List String) :=
+    let byte := prim_string_byte_at s in
+    let size := str_len s in
+    (fix scan (fuel p depth quote : Nat) : Maybe (List String) := match fuel with
+      | Z => Nothing (List String)
+      | S next => if size <= p then Just (List String) [s] else
+        let c := byte p in
+        if notb (eq_nat quote 0) then
+          if eq_nat c 92 then scan next (p + 2) depth quote
+          else scan next (p + 1) depth (if eq_nat c quote then 0 else quote)
+        else if eq_nat c 34 || eq_nat c 39 then scan next (p + 1) depth c
+        else if eq_nat c 58 && eq_nat depth 0 then
+          match stpc_fields (str_slice s (p + 1) (size - (p + 1))) with
+          | Nothing => Nothing (List String)
+          | Just fields => Just (List String) (Cons String (str_slice s 0 p) fields)
+          end
+        else scan next (p + 1) (st_py_depth (str_slice s p 1) depth) 0
+      end) (size + 1) 0 0 0;
+
+private def stpc_flat_fields (fields : List String) : Maybe (List String) :=
+    (fix expand (pending rev : List String) : Maybe (List String) := match pending with
+      | Nil => Just (List String) (reverse_lin String rev)
+      | Cons code rest => match stpc_format code with
+        | Nothing => Nothing (List String)
+        | Just pieces => expand rest (rev_append String pieces rev)
+        end
+      end) fields [];
+
+private def stpc_interpolated (fields : List String) : Maybe (List String) :=
+    match stpc_flat_fields fields with
+    | Nothing => Nothing (List String)
+    | Just pieces => (fix scan (pending rev : List String) : Maybe (List String) := match pending with
+      | Nil => Just (List String) (reverse_lin String rev)
+      | Cons code rest =>
+        match st_python_scan (str_cat3 "(" code ")") with
+        | Left _ => Nothing (List String)
+        | Right rows =>
+          let words := concat_map STPythonStatement String STPythonStatement_words rows in
+          match stpc_collect words True with
+          | Nothing => Nothing (List String)
+          | Just calls => scan rest (rev_append String calls rev)
+          end
+        end
+      end) pieces []
+    end;
+
+def st_python_calls (words : List String) : Maybe (List String) :=
+    let outer := stpc_collect words False in
+    match outer with
+    | Nothing => Nothing (List String)
+    | Just direct =>
+      (fix strings (rest rev : List String) : Maybe (List String) :=
+        match rest with
+        | Nil => Just (List String) (append String direct (reverse_lin String rev))
+        | Cons word tail =>
+          if notb (stpc_fstring word) then strings tail rev else
+          match stpc_fields word with
+          | Nothing => Nothing (List String)
+          | Just fields => match stpc_interpolated fields with
+            | Nothing => Nothing (List String)
+            | Just calls => strings tail (rev_append String calls rev)
+            end
+          end
+        end) words []
+    end;

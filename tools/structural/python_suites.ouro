@@ -1,0 +1,91 @@
+-- Lexical suites are converted to Python statement depths. An elif is
+-- an If in the preceding orelse. ExceptHandler and match_case introduce
+-- an extra node, whereas else and finally introduce no AST node.
+import "python_scan.ouro", "../quality/order.ouro";
+
+record STPyRow : Type where
+    source : STPythonStatement;
+    keyword : String;
+    depth : Nat;
+    module_row : Bool;
+    header : List String;
+    inline_body : List String;
+end;
+
+def st_py_row_indent (row : STPyRow) : Nat := STPythonStatement_indent (STPyRow_source row);
+
+def st_py_row_line (row : STPyRow) : Nat := STPythonStatement_line (STPyRow_source row);
+
+private def stpsuite_allowed (key prior : String) : Bool :=
+    if str_eq key "elif" then elem String str_eq prior ["if","elif"]
+    else if str_eq key "except" then elem String str_eq prior ["try","except"]
+    else if str_eq key "else" then elem String str_eq prior ["if","elif","while","for","except"]
+    else if str_eq key "finally" then elem String str_eq prior ["try","except","else"]
+    else True;
+
+private def stpsuite_depth (key : String) (sibling : List STPyRow) : Nat :=
+    match sibling with
+    | Nil => 0
+    | Cons row _ =>
+      let depth := STPyRow_depth row in
+      if str_eq key "elif" then S depth
+      else if str_eq key "except" then if str_eq (STPyRow_keyword row) "try" then S depth else depth
+      else if str_eq (STPyRow_keyword row) "except" then depth - 1 else depth
+    end;
+
+private def stpsuite_key (words : List String) : String :=
+    let word := st_py_keyword words in
+    if st_py_compound word then word else "";
+
+private def stpsuite_handlers (key : String) (words : List String) (siblings : List STPyRow) : Bool :=
+    match siblings with
+    | Nil => True
+    | Cons row _ =>
+      if str_eq key "except" && str_eq (STPyRow_keyword row) "except" then
+        let prior := STPyRow_header row in
+        let starred (parts : List String) := str_eq (nth String "" 1 parts) "*" in
+        notb (nullb String (tail String prior)) &&
+          (if starred prior then starred words else notb (starred words))
+      else True
+    end;
+
+private def stpsuite_row (line : STPythonStatement) (stack : List STPyRow) : Either STPythonScanError STPyRow :=
+    let indent := STPythonStatement_indent line in
+    let words := STPythonStatement_words line in
+    let (MkPair sibling parents) := span STPyRow (fun row => eq_nat indent (st_py_row_indent row)) stack in
+    let prior := match sibling with | Nil => "" | Cons x _ => STPyRow_keyword x end in
+    let header := st_py_header words in
+    let key := match header with | Nothing => "" | Just _ => stpsuite_key words end in
+    let parts := fromMaybe (Pair (List String) (List String))
+      (MkPair (List String) (List String) words []) header in
+    if notb (stpsuite_allowed key prior && stpsuite_handlers key words sibling) then
+      Left STPythonScanError STPyRow (MkSTPythonScanError (STPythonStatement_start line) "orphan suite")
+    else
+      let level := if elem String str_eq key ["elif","else","except","finally"] then
+          stpsuite_depth key sibling
+        else match parents with | Nil => 0 | Cons outer _ => S (STPyRow_depth outer) end in
+      let top := match parents with
+        | Nil => notb (elem String str_eq key ["def","class"])
+        | Cons outer _ => STPyRow_module_row outer
+        end in
+      let (MkPair first rest) := parts in
+      Right STPythonScanError STPyRow (MkSTPyRow line key level top first rest);
+
+def st_python_suites (statements : List STPythonStatement) : Either STPythonScanError (List STPyRow) :=
+    (fix scan (pending : List STPythonStatement) (parents rev : List STPyRow)
+        : Either STPythonScanError (List STPyRow) := match pending with
+      | Nil => Right STPythonScanError (List STPyRow) (reverse_lin STPyRow rev)
+      | Cons line more =>
+        let indent := STPythonStatement_indent line in
+        let outer := drop_while STPyRow (fun row => indent < st_py_row_indent row) parents in
+        match stpsuite_row line outer with
+        | Left issue => Left STPythonScanError (List STPyRow) issue
+        | Right row =>
+          let active := drop_while STPyRow (fun item => eq_nat indent (st_py_row_indent item)) outer in
+          scan more (Cons STPyRow row active) (Cons STPyRow row rev)
+        end
+      end) statements [] [];
+
+def st_py_row_le (a b : STPyRow) : Bool :=
+    if eq_nat (STPyRow_depth a) (STPyRow_depth b) then st_py_row_line a <= st_py_row_line b
+    else STPyRow_depth a < STPyRow_depth b;

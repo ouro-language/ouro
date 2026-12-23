@@ -1007,11 +1007,14 @@ from the files that own them.
 
 The native tests include [three exception rules](../tools/structural/python_fallback.ouro)
 and [literal boolean conditions](../tools/structural/python_branches.ouro)
-for Python. The rules consume typed observations in AST traversal order.
-They check the owning symbol, source positions and available token counts
-before deriving findings. The observations alone cannot prove that the
-parser included every source construct. Python still owns AST extraction,
-the full repository scan and the blocking suite.
+for Python. A [source reader](../tools/structural/python_control.ouro)
+extracts conditionals, exception handlers and calls from UTF-8 bytes.
+[Thirty cases](../tests/native_structural_python_control_tests.ouro)
+cover source positions, continuations, nested suites, f-strings and
+malformed input. The rules check each supplied owner and its token counts.
+They sort and deduplicate the affected call names. The reader does not
+validate the full Python grammar or infer all owners. Python still owns
+AST extraction, the full repository scan and the blocking suite.
 
 The [quality laws](../tests/native_quality_suite.ouro)
 run the five checked input, diagnostic and semantic programs.

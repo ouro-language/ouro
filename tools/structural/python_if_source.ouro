@@ -1,0 +1,107 @@
+-- Preserve the AST distinction between a literal bool, a numeric constant,
+-- and an expression. In particular signs, commas and f-strings are syntax
+-- and cannot make an expression into a Constant(bool).
+import "python_suites.ouro", "python_branches.ouro", "../../std/text.ouro";
+
+private def stpi_unwrap (words : List String) : List String :=
+    (fix scan (fuel : Nat) (rest : List String) : List String := match fuel with
+      | Z => rest
+      | S next => if str_eq (head String "" rest) "(" && str_eq (last String "" rest) ")" then
+          let middle := init String (tail String rest) in
+          let balanced := (fix inside (xs : List String) (depth : Nat) : Bool := match xs with
+            | Nil => eq_nat depth 0
+            | Cons x more => if str_eq x ")" && eq_nat depth 0 then False
+              else inside more (st_py_depth x depth)
+            end) middle 0 in
+          if balanced then scan next middle else rest
+        else rest
+      end) (length String words) words;
+
+private def stpi_radix (s : String) (base : Nat) : Maybe STIfTest :=
+    let chars := str_codes (str_slice s 2 (str_len s - 2)) in
+    if nullb Nat chars then Nothing STIfTest else
+    (fix walk (rest : List Nat) (acc : Nat) : Maybe STIfTest :=
+      match rest with
+      | Nil => Just STIfTest (STIfConstant (JNum (str_of_nat acc)))
+      | Cons c more =>
+        let value := if st_is_digit c then c - 48 else if 97 <= c && c <= 102 then c - 87 else base in
+        if value < base then walk more (base * acc + value) else Nothing STIfTest
+      end) chars 0;
+
+private def stpi_max_decimal_exponent : Nat := 308;
+
+private def stpi_number (words : List String) : Maybe STIfTest :=
+    let text := str_lower (str_replace (str_join "" words) "_" "") in
+    let size := str_len text in
+    if str_eq text "..." || str_ends text "j" then Just STIfTest STIfOpaqueConstant
+    else if str_starts text "0x" then stpi_radix text 16
+    else if str_starts text "0o" then stpi_radix text 8
+    else if str_starts text "0b" then stpi_radix text 2
+    else let number := if str_starts text "." then str_concat "0" text
+           else if str_ends text "." then str_concat text "0" else text in
+      if json_number_valid number then
+        let exponent := last String "" (str_split number 101) in
+        if str_contains number "e" && notb (str_starts exponent "-") &&
+            stpi_max_decimal_exponent < fromMaybe Nat 0 (str_parse_nat (str_replace exponent "+" ""))
+          then Just STIfTest STIfOpaqueConstant
+        else Just STIfTest (STIfConstant (JNum number))
+      else if size < 2 then Nothing STIfTest else Just STIfTest STIfExpression;
+
+private def stpi_quoted (word : String) : Bool :=
+    str_contains word "\"" || str_contains word "'";
+
+-- Python permits a lone escaped surrogate. Such a value has no
+-- representable JSON scalar in the source fact protocol.
+private def stpi_surrogate (text : String) : Bool :=
+    let prefix := str_lower (str_slice text 0 4) in
+    let digit := prim_string_byte_at prefix 3 in
+    eq_nat (str_len text) 6 && str_starts text "\\ud" &&
+      ((56 <= digit && digit <= 57) || (97 <= digit && digit <= 102)) &&
+      is_hex (prim_string_byte_at text 4) && is_hex (prim_string_byte_at text 5);
+
+private def stpi_string (word : String) : Maybe STIfTest :=
+    let lower := str_lower (str_slice word 0 2) in
+    if str_starts lower "f" || str_eq lower "rf" then Just STIfTest STIfExpression
+    else if str_starts lower "b" || str_eq lower "rb" then Just STIfTest STIfOpaqueConstant
+    else
+      let raw := str_starts lower "r" in
+      let body := if raw || str_starts lower "u" then str_tail word else word in
+      let edge := if str_starts body "'''" || str_starts body "\"\"\"" then 3 else 1 in
+      let text := str_slice body edge (str_len body - 2 * edge) in
+      if notb raw && stpi_surrogate text then Just STIfTest STIfOpaqueConstant
+      else if raw || notb (str_contains text "\\") then Just STIfTest (STIfConstant (JStr text))
+      else match parse_json body with
+        | Just parsed => Just STIfTest (STIfConstant parsed)
+        | Nothing => Nothing STIfTest
+        end;
+
+private def stpi_strings (words : List String) : Maybe STIfTest :=
+    (fix walk (rest rev : List String) : Maybe STIfTest :=
+      match rest with
+      | Nil => Just STIfTest (STIfConstant (JStr (str_join "" (reverse_lin String rev))))
+      | Cons word more => match stpi_string word with
+        | Nothing => Nothing STIfTest
+        | Just test => match test with
+          | STIfExpression => Just STIfTest STIfExpression
+          | STIfOpaqueConstant => Just STIfTest STIfOpaqueConstant
+          | STIfConstant literal => if let JStr value := literal then walk more (Cons String value rev)
+            else Nothing STIfTest
+          end
+        end
+      end) words [];
+
+def st_python_if_at (row : STPyRow) : Either STPythonScanError STPythonIf :=
+    let words := stpi_unwrap (tail String (STPyRow_header row)) in
+    let equal (text : String) := list_eq String str_eq words [text] in
+    let first := head String "" words in
+    let test := if equal "True" then Just STIfTest (STIfConstant (JBool True))
+      else if equal "False" then Just STIfTest (STIfConstant (JBool False))
+      else if equal "None" then Just STIfTest (STIfConstant JNull)
+      else if stpi_quoted first && all String stpi_quoted words then stpi_strings words
+      else if st_is_digit (str_head first) || str_eq first "." then stpi_number words
+      else Just STIfTest STIfExpression in
+    match test with
+    | Nothing => Left STPythonScanError STPythonIf
+        (MkSTPythonScanError (STPythonStatement_start (STPyRow_source row)) "unsupported literal test")
+    | Just found => Right STPythonScanError STPythonIf (MkSTPythonIf (st_py_row_line row) found)
+    end;

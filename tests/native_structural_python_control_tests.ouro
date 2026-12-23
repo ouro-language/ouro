@@ -1,0 +1,100 @@
+-- Source-to-finding checks. No supplied If/Try records, only the same
+-- symbol boundaries and inventories consumed by both structural rules.
+import "../tools/structural/python_control.ouro", "../tools/quality/json_report.ouro",
+  "../std/collections.ouro";
+
+private def spct_module (calls : List String) : STSymbol :=
+    MkSTSymbol "m.py" "<module>" 1 32 "py" "module" [] [] [] calls True "" [] [] [] [] False;
+
+private def spct_error (source reason : String) (offset : Nat) : Bool :=
+    match st_python_control source with
+    | Left issue => eq_nat (STPythonScanError_offset issue) offset &&
+        str_eq (STPythonScanError_reason issue) reason
+    | Right _ => False
+    end;
+
+private def spct_key (finding : Json) : String :=
+    str_cat3 (qr_str_or finding "rule_id" "") "@"
+      (json_print (qr_get_or (qr_obj finding "evidence") "line" JNull));
+
+private def spct_fallback (source : String) (calls expected : List String) : Bool :=
+    let owner := spct_module calls in
+    match st_python_control source with
+    | Left _ => False
+    | Right index => match st_fallback_with_python [owner] [st_python_source_fallback index owner] with
+      | Left _ => False
+      | Right found => list_eq String str_eq (map Json String spct_key found) expected
+      end
+    end;
+
+private def spct_if (source : String) (expected : List String) : Bool :=
+    let owner := spct_module [] in
+    let field (item : STPythonIf) :=
+      let (MkSTPythonIf line cond) := item in
+      let value := match cond with
+        | STIfExpression => "expr" | STIfOpaqueConstant => "opaque"
+        | STIfConstant literal => json_print literal
+        end in
+      str_cat3 (str_of_nat line) "=" value in
+    match st_python_control source with
+    | Left _ => False
+    | Right index => list_eq String str_eq expected (map STPythonIf String field
+        (STPythonBranches_branches (st_python_source_branches index owner)))
+    end;
+
+private def spct_positions : Bool :=
+    match st_python_scan "# π\r\nif True:\r\n\tα()\r\n" with
+    | Left _ => False
+    | Right rows => match rows with
+      | Nil => False
+      | Cons first rest => match rest with
+        | Nil => False
+        | Cons body more =>
+          eq_nat (STPythonStatement_start first) 6 && eq_nat (STPythonStatement_line first) 2 &&
+          eq_nat (STPythonStatement_start body) 17 && eq_nat (STPythonStatement_stop body) 21 &&
+          eq_nat (STPythonStatement_column body) 1 && eq_nat (STPythonStatement_indent body) 8 &&
+          eq_nat (STPythonStatement_alternate body) 1 && nullb STPythonStatement more
+        end
+      end
+    end;
+
+def st_python_control_laws : List (Pair String Bool) :=
+    let law (name : String) := MkPair String Bool (str_concat "structural/python-control-" name) in
+    let walk := "try:\n    root.walk(path)\nexcept OSError:\n    " in
+    let calls : List String := ["root.walk", "os.listdir"] in
+    [ law "coordinates" spct_positions
+    , law "continued" (spct_if "if (\n # comment\n False\n): pass\r\nif \\\n True: pass" ["1=false","5=true"])
+    , law "boolean" (spct_if "if 1: a()\nif 0: a()\nif (False): b()\nif True: c()" ["1=1","2=0","3=false","4=true"])
+    , law "strings" (spct_if "x = r'''if True:\nexcept: pass'''\n# if False\nif 'True': pass" ["4=\"True\""])
+    , law "breadth" (spct_if "if True:\n if x: a()\nelif True: b()\nif False: c()"
+        ["1=true","4=false","2=expr","3=true"])
+    , law "other" (spct_if "x = [a for a in b if True]\nx = a if False else b\nif True and False: pass" ["3=expr"])
+    , law "owners" (spct_if "def run():\n if True: pass\nclass C:\n if x: pass\nif False: pass" ["5=false"])
+    , law "bare" (spct_fallback "try: a()\nexcept: pass; pass" ["a"] ["STRUCT_SILENT_FALLBACK@2"])
+    , law "typed" (spct_fallback "try: a()\nexcept ValueError: pass" ["a"] [])
+    , law "legacy" (spct_fallback "try: a()\nexcept: old.β()" ["a","old.β"] ["STRUCT_LEGACY_FALLBACK@2"])
+    , law "retry" (spct_fallback (str_concat walk "os.listdir(path)") calls ["STRUCT_PARALLEL_BACKEND_FALLBACK@3"])
+    , law "raise" (spct_fallback (str_concat walk "os.listdir(path)\n    if fail: raise") calls [])
+    , law "outside" (spct_fallback "try: a()\nexcept OSError: pass\nelse: old()\nfinally: legacy()" ["a"] [])
+    , law "star" (spct_fallback "try: a()\nexcept* OSError: old()" ["a","old"] [])
+    , law "nested" (spct_fallback "try:\n try: a()\n except: pass\nexcept: pass"
+        ["a"] ["STRUCT_SILENT_FALLBACK@4","STRUCT_SILENT_FALLBACK@3"])
+    , law "format-text" (spct_fallback "try: a()\nexcept: print(f'{x:legacy()}')" ["a","print"] [])
+    , law "format-value" (spct_fallback "try: a()\nexcept: print(f'{x:{old()}}')"
+        ["a","print","old"] ["STRUCT_LEGACY_FALLBACK@2"])
+    , law "grouped-call" (spct_fallback "try: (root.walk)(path)\nexcept: os.listdir(path)"
+        calls ["STRUCT_PARALLEL_BACKEND_FALLBACK@2"])
+    , law "canonical-alias" (spct_fallback "try: a()\nexcept: read_KOMPAT()"
+        ["a","read_KOMPAT"] [])
+    , law "lone-surrogate" (spct_if "if \"\\ud800\": pass" ["1=opaque"])
+    , law "mixed" (spct_error "try: a()\nexcept* E: b()\nexcept E: c()" "orphan suite" 24)
+    , law "orphan" (spct_error "except: pass" "orphan suite" 0)
+    , law "missing-handler" (spct_error "try: a()" "try without except or finally" 0)
+    , law "missing-body" (spct_error "if a:\n# nothing" "missing suite" 0)
+    , law "wrong-dedent" (spct_error "if a:\n  f()\n g()" "inconsistent indentation" 13)
+    , law "ambiguous-tab" (spct_error "if a:\n\tf()\n        g()" "inconsistent indentation" 19)
+    , law "closer" (spct_error "if (x]: a()" "unmatched delimiter" 5)
+    , law "unclosed" (spct_error "if (x" "unclosed delimiter" 5)
+    , law "quote" (spct_error "x='bad" "unterminated string" 2)
+    , law "continuation" (spct_error "x=\\ " "invalid line continuation" 2)
+    ];
