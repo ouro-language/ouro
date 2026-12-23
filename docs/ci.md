@@ -668,6 +668,14 @@ repository checks and one compiler test shard. Repository inventory checks
 receive the absolute path of Git through `OURO_REPO_GIT`. The Windows
 job clears PATH before running these checks.
 
+The [release preflight verifier](../tests/native_release_preflight.ouro)
+checks the source manifest and report against the checkout revision and
+extension version. It reads the three output files and both captured
+streams, recomputes the digests and rejects extra files or stale results.
+The [package fixture](../tests/native_release_package_cli_tests.ouro)
+verifies the first archive, rejects the partial update and requires a new
+checksum digest after the report and archive have both changed.
+
 For the [editor suite](../tests/native_lsp_suite.ouro), pass a fresh
 directory to `--out` and set `OURO_ROOT` to its absolute `workspace` child.
 The client creates the workspace, checks unsaved documents, formatting,

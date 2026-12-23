@@ -1223,6 +1223,20 @@ version in a release manifest, writes the report and `SHA256SUMS`, then
 rechecks the files. Add `--expect-tag TAG` to require a matching tag and a
 clean checkout. This command neither creates a tag nor publishes anything.
 
+For an independent check on Windows, use the test clients with a clean
+checkout and PowerShell 7.4 or newer. Capture the streams on the first
+run in a fresh directory. Pass the expected commit from the checkout.
+
+```powershell
+$revision = & $git rev-parse HEAD
+$dir = "_build/preflight"
+coil toolchain release-check --git $git --out $dir 1> "$dir.log" 2> "$dir.err"
+if ($LASTEXITCODE -ne 0) { throw "Release check failed" }
+ouro-suite-assemble.exe --verify-check-laws
+if ($LASTEXITCODE -ne 0) { throw "Preflight tests failed" }
+ouro-suite-assemble.exe --verify-check $dir --source-sha $revision
+```
+
 To replay a captured candidate decision, obtain the source revision and
 SHA-256 of the observation from a trusted observer. Pass both independently
 of the file in the immutable input directory.
