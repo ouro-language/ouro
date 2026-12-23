@@ -8,57 +8,96 @@ private def stpc_reserved (word : String) : Bool :=
       "del","elif","else","except","finally","for","from","global","if","import","in","is",
       "lambda","nonlocal","not","or","pass","raise","return","try","while","with","yield"];
 
-private def stpc_name (word : String) : Bool :=
+def st_python_name_token (word : String) : Bool :=
     let byte := str_head word in
     (st_name_first byte || 128 <= byte) && notb (stpc_reserved word) &&
       notb (str_contains word "'" || str_contains word "\"");
 
--- Canonical singleton aliases in the Unicode Letterlike Symbols block.
--- This is not a full NFKC implementation. Consumers must still verify names
--- against the owner's call inventory before making any rule decision.
-private def stpc_canonical (word : String) : String :=
+-- Only admit identifier ranges with stable spelling under Python's
+-- normalization, plus the three singleton aliases below. Source bytes
+-- have already passed UTF-8 validation. A quoted word is not an identifier.
+def st_python_supported_spelling (word : String) : Bool :=
+    let byte := prim_string_byte_at word in
+    let size := str_len word in
+    (fix scan (fuel p : Nat) : Bool := match fuel with
+      | Z => True
+      | S next => if size <= p then True else
+        let first := byte p in
+        if eq_nat first 39 || eq_nat first 34 then True
+        else if first < 128 then scan next (add 1 p)
+        else let second := byte (p + 1) in
+          if eq_nat first 195 || (eq_nat first 206 && 136 <= second) ||
+              (eq_nat first 207 && second <= 142) || eq_nat first 208 || eq_nat first 209
+          then scan next (p + 2)
+          else if (eq_nat first 228 && 184 <= second) || (229 <= first && first <= 233) ||
+              elem String str_eq (str_slice word p 3) ["Ω","K","Å"] then scan next (p + 3)
+          else False
+      end) size 0;
+
+def st_python_identifier_name (word : String) : String :=
     str_replace (str_replace (str_replace word "Ω" "Ω") "K" "K") "Å" "Å";
 
-private def stpc_path (prior : List String) : String :=
-    (fix scan (words parts : List String) : String :=
-      match words with
-      | Nil => str_join "." (Cons String "" parts)
-      | Cons word more =>
-        if notb (stpc_name word) then str_join "." (Cons String "" parts) else
-        let now := Cons String (stpc_canonical word) parts in
-        match more with
-        | Nil => str_join "." now
-        | Cons dot rest => if str_eq dot "." then scan rest now else str_join "." now
+-- A closing parenthesis belongs either to grouping around a primary, or
+-- to an earlier call. A call returning a callable has an empty ast_name.
+private def stpc_callable (word : String) : Bool :=
+    st_python_name_token word || st_is_digit (str_head word) || elem String str_eq word [")","]","}"] ||
+      str_contains word "'" || str_contains word "\"";
+
+-- An infix operator outside the nested brackets makes the group an
+-- expression. In particular (f or (legacy)) is not a call to legacy.
+def st_python_primary (words : List String) : Bool :=
+    (fix scan (parts : List String) (level : Nat) : Bool :=
+      match parts with
+      | Nil => True
+      | Cons x rest =>
+        if eq_nat level 0 && notb (stpc_callable x || elem String str_eq x [".","(","[","{"])
+        then False else scan rest (st_py_depth x level)
+      end) words 0;
+
+private def stpc_group (inside : List String) : List String :=
+    (fix scan (pending chunk : List String) (depth : Nat) : List String :=
+      match pending with
+      | Nil => []
+      | Cons x rest =>
+        if str_eq x "(" && eq_nat depth 0 then
+          if stpc_callable (head String "" rest) || notb (st_python_primary chunk) then [] else chunk
+        else let level := if str_eq x ")" then S depth else if str_eq x "(" then depth - 1 else depth in
+          scan rest (Cons String x chunk) level
+      end) inside [] 0;
+
+private def stpc_target (size : Nat) (prior : List String) : String :=
+    let indirect (suffix : List String) := str_join "." (Cons String "" suffix) in
+    (fix scan (fuel : Nat) (words parts fallback : List String) (grouped : Bool) : String :=
+      match fuel with
+      | Z => indirect fallback
+      | S next => match words with
+        | Nil => indirect parts
+        | Cons word more =>
+          if str_eq word ")" then
+            let inside := reverse_lin String (stpc_group more) in
+            scan next inside parts parts True
+          else if notb (st_python_name_token word) || elem String str_eq word ["True","False","None"]
+            then indirect parts
+          else let now := Cons String (st_python_identifier_name word) parts in
+            match more with
+            | Nil => str_join "." now
+            | Cons dot rest => if str_eq dot "." then scan next rest now fallback grouped
+                else if grouped then indirect fallback else str_join "." now
+            end
         end
-      end) prior [];
+      end) size prior [] [] False;
 
--- Parentheses around a name or dotted reference disappear in the AST.
--- A call returning a callable, by contrast, has an empty ast_name.
-private def stpc_group (inside : List String) : String :=
-    (fix seek (rest parts : List String) (want_name : Bool) : String :=
-      match rest with
-      | Nil => ""
-      | Cons word more =>
-        if str_eq word "(" then
-          let prefix := head String "" more in
-          if want_name || stpc_name prefix || elem String str_eq prefix [")","]","}"]
-          then "" else str_join "." parts
-        else if want_name then
-          if stpc_name word then seek more (Cons String (stpc_canonical word) parts) False else ""
-        else if str_eq word "." then seek more parts True else ""
-      end) inside [] True;
-
-private def stpc_call (prior : List String) : Maybe String :=
+private def stpc_call (size : Nat) (prior : List String) : Maybe String :=
     let word := head String "" prior in
     let before := nth String "" 1 prior in
     if str_eq before "def" || str_eq before "class" then Nothing String
-    else if stpc_name word then Just String (stpc_path prior)
-    else if str_eq word ")" then Just String (stpc_group (tail String prior))
-    else if elem String str_eq word ["]","}"] ||
-        str_contains word "'" || str_contains word "\"" then Just String ""
+    else if str_eq word "." && (str_eq before "." || st_is_digit (str_head before)) then Just String ""
+    else if stpc_callable word then Just String (stpc_target size prior)
     else Nothing String;
 
 private def stpc_fstring (word : String) : Bool :=
+    let c := str_head word in
+    if notb (eq_nat c 70 || eq_nat c 102 || eq_nat c 82 || eq_nat c 114) then False else
     let first := str_lower (str_slice word 0 3) in
     any String (fun prefix => str_starts first prefix)
       ["f'","f\"","fr'","fr\"","rf'","rf\""];
@@ -95,17 +134,18 @@ private def stpc_fields (s : String) : Maybe (List String) :=
       end) (size + 1) 0 0 0 0 [];
 
 private def stpc_collect (words : List String) (nested : Bool) : Maybe (List String) :=
+    let size := length String words in
     (fix scan (rest prior rev : List String) : Maybe (List String) :=
       match rest with
       | Nil => Just (List String) (reverse_lin String rev)
       | Cons word more =>
         let next := Cons String word prior in
         if str_eq word "(" then
-          match stpc_call prior with
+          match stpc_call size prior with
           | Nothing => scan more next rev
           | Just name => scan more next (Cons String name rev)
           end
-        else if nested && stpc_fstring word then Nothing (List String)
+        else if notb (st_python_supported_spelling word) || (nested && stpc_fstring word) then Nothing (List String)
         else scan more next rev
       end) words [] [];
 
@@ -176,3 +216,14 @@ def st_python_calls (words : List String) : Maybe (List String) :=
           end
         end) words []
     end;
+
+-- A class pattern is not a call. Only the guard and suite of a case
+-- can contain calls. The soft keyword match is also a legal callable.
+def st_python_row_calls (row : STPyRow) : Maybe (List String) :=
+    let key := STPyRow_keyword row in
+    let words := STPythonStatement_words (STPyRow_source row) in
+    if str_eq key "match" then st_python_calls (tail String words)
+    else if str_eq key "case" then
+      let guard := drop_while String (fun s => notb (str_eq s "if")) (STPyRow_header row) in
+      st_python_calls (append String guard (Cons String ":" (STPyRow_inline_body row)))
+    else st_python_calls words;

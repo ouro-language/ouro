@@ -1023,12 +1023,16 @@ The native tests include [three exception rules](../tools/structural/python_fall
 and [literal boolean conditions](../tools/structural/python_branches.ouro)
 for Python. A [source reader](../tools/structural/python_control.ouro)
 extracts conditionals, exception handlers and calls from UTF-8 bytes.
-[Thirty cases](../tests/native_structural_python_control_tests.ouro)
-cover source positions, continuations, nested suites, f-strings and
-malformed input. The rules check each supplied owner and its token counts.
-They sort and deduplicate the affected call names. The reader does not
-validate the full Python grammar or infer all owners. Python still owns
-AST extraction, the full repository scan and the blocking suite.
+The [scope reader](../tools/structural/python_owners.ouro) identifies
+module functions, direct methods, test methods and the module body.
+These [four checks](../tools/structural/python_control_file.ouro)
+take a path and source text. They sort and deduplicate the affected
+call names. [Thirty-seven checks](../tests/native_structural_python_control_tests.ouro)
+cover source positions, continuations, nested suites, f-strings,
+indirect calls and malformed input. [Fourteen more](../tests/native_structural_python_owner_tests.ouro)
+exercise scope and declaration errors. The reader does not validate
+the full Python grammar or preserve the order of every nested call.
+Python still owns the full AST, marker classification and blocking suite.
 
 The [quality laws](../tests/native_quality_suite.ouro)
 run the five checked input, diagnostic and semantic programs.

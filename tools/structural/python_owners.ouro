@@ -1,0 +1,181 @@
+-- Only project scope and evidence needed by the four control rules.
+-- Do not feed this restricted inventory to fingerprint or reference checks.
+import "python_calls.ouro", "../quality/order.ouro";
+
+record STPythonOwner : Type where
+    name : String;
+    line : Nat;
+    last_line : Nat;
+    kind : String;
+    public : Bool;
+    tokens : List String;
+    calls : List String;
+end;
+
+record STPyScope : Type where
+    depth : Nat;
+    parent_line : Nat;
+    owner : STPythonOwner;
+end;
+
+private def stpo_order (a b : STPyScope) : Bool :=
+    if eq_nat (STPyScope_depth a) (STPyScope_depth b)
+    then STPyScope_parent_line a <= STPyScope_parent_line b
+    else STPyScope_depth a < STPyScope_depth b;
+
+private def stpo_nl (s : String) : String := str_replace (str_replace s "\r\n" "\n") "\r" "\n";
+
+-- The synthetic module uses len(source.splitlines()). AST positions on
+-- definitions count only ordinary physical lines, including inside strings.
+private def stpo_module_end (s : String) : Nat :=
+    let separators : List (List Nat) := [[11],[12],[28],[29],[30],[194,133],[226,128,168],[226,128,169]] in
+    let normalized := foldl (List Nat) String
+      (fun text codes => str_replace text (str_of_codes codes) "\n") (stpo_nl s) separators in
+    if str_null normalized then 0 else
+      length String (str_lines normalized) - (if str_ends normalized "\n" then 1 else 0);
+
+private def stpo_end (source : String) (row : STPyRow) : Nat :=
+    let line := STPyRow_source row in
+    let begin := STPythonStatement_start line in
+    let body := str_slice source begin (STPythonStatement_stop line - begin) in
+    st_py_row_line row + (length String (str_lines (stpo_nl body)) - 1);
+
+private def stpo_decorator (row : STPyRow) : Bool :=
+    str_eq (head String "" (STPyRow_header row)) "@";
+
+private def stpo_name (row : STPyRow) : String :=
+    let words := STPyRow_header row in
+    let offset := if str_eq (head String "" words) "async" then 2 else 1 in
+    st_python_identifier_name (nth String "" offset words);
+
+private def stpo_test_base (words : List String) : Bool :=
+    let base := st_python_unwrap words in
+    let rev := reverse_lin String base in
+    str_eq (st_python_identifier_name (head String "" rev)) "TestCase" &&
+      (nullb String (tail String rev) || str_eq (nth String "" 1 rev) ".") &&
+      st_python_primary base;
+
+private def stpo_test_class (row : STPyRow) : Bool :=
+    let suffix := drop_while String (fun w => notb (str_eq w "(")) (STPyRow_header row) in
+    (fix scan (pending chunk : List String) (depth : Nat) (keyword : Bool) : Bool :=
+      match pending with
+      | Nil => False
+      | Cons x rest =>
+        if eq_nat depth 0 && (str_eq x "," || str_eq x ")") then
+          if notb keyword && stpo_test_base (reverse_lin String chunk) then True
+          else scan rest [] 0 False
+        else scan rest (Cons String x chunk) (st_py_depth x depth)
+          (keyword || (eq_nat depth 0 && str_eq x "="))
+      end) (tail String suffix) [] 0 False;
+
+private def stpo_tag (row : STPyRow) (rest : List STPyRow) : String :=
+    let key := STPyRow_keyword row in
+    if str_eq key "if" || str_eq key "elif" then "If"
+    else if str_eq key "except" then "ExceptHandler"
+    else if str_eq key "try" then
+      let level := st_py_row_indent row in
+      let suffix := drop_while STPyRow (fun other => level < st_py_row_indent other) rest in
+      let next := head STPyRow row suffix in
+      if str_eq (nth String "" 1 (STPyRow_header next)) "*" then "TryStar" else "Try"
+    else "";
+
+private def stpo_tokens (rows : List STPyRow) : List String :=
+    let ordered := (fix scan (pending : List STPyRow) (rev : List (Pair STPyRow String))
+        : List (Pair STPyRow String) :=
+      match pending with
+      | Nil => quality_sort (Pair STPyRow String) (fun a b =>
+          st_py_row_le (fst STPyRow String a) (fst STPyRow String b)) rev
+      | Cons row rest =>
+        let tag := stpo_tag row rest in
+        if str_null tag then scan rest rev
+        else scan rest (Cons (Pair STPyRow String) (MkPair STPyRow String row tag) rev)
+      end) rows [] in
+    map (Pair STPyRow String) String (snd STPyRow String) ordered;
+
+private def stpo_calls (rows : List STPyRow) : Either STPythonScanError (List String) :=
+    (fix scan (pending : List STPyRow) (rev : List String) : Either STPythonScanError (List String) :=
+      match pending with
+      | Nil => Right STPythonScanError (List String) (reverse_lin String rev)
+      | Cons row rest => match st_python_row_calls row with
+        | Nothing => Left STPythonScanError (List String) (MkSTPythonScanError
+            (STPythonStatement_start (STPyRow_source row)) "unsupported Python call expression")
+        | Just names => scan rest (rev_append String names rev)
+        end
+      end) rows [];
+
+private def stpo_definition (source : String) (row parent : STPyRow)
+    (decorators body : List STPyRow) : Either STPythonScanError STPyScope :=
+    let name := stpo_name row in
+    let method := str_eq (STPyRow_keyword parent) "class" in
+    let qualified := if method then str_cat3 (stpo_name parent) "." name else name in
+    let kind := if method && str_starts name "test_" && stpo_test_class parent then "test" else "def" in
+    let visible := method || notb (str_starts name "_" && nullb STPyRow decorators) in
+    let rows := rev_append STPyRow decorators (Cons STPyRow row body) in
+    match stpo_calls rows with
+    | Left issue => Left STPythonScanError STPyScope issue
+    | Right calls =>
+      let owner := MkSTPythonOwner qualified (st_py_row_line row) (stpo_end source (last STPyRow row body))
+        kind visible (stpo_tokens body) calls in
+      Right STPythonScanError STPyScope (MkSTPyScope
+        (if method then S (STPyRow_depth parent) else 0) (if method then st_py_row_line parent else 0) owner)
+    end;
+
+private def stpo_module (source : String) (rows : List STPyRow) : Either STPythonScanError STPythonOwner :=
+    let keep (row : STPyRow) := STPyRow_module_row row &&
+      notb (eq_nat (st_py_row_indent row) 0 && stpo_decorator row) in
+    match stpo_calls (filter STPyRow keep rows) with
+    | Left cause => Left STPythonScanError STPythonOwner cause
+    | Right calls => Right STPythonScanError STPythonOwner
+        (MkSTPythonOwner "<module>" 1 (stpo_module_end source) "module" True [] calls)
+    end;
+
+private def stpo_valid_header (row : STPyRow) (rest : List STPyRow) : Bool :=
+    let words := STPyRow_header row in
+    let key := STPyRow_keyword row in
+    if stpo_decorator row then match rest with
+      | Nil => False
+      | Cons next _ => notb (nullb String (tail String words)) &&
+          eq_nat (st_py_row_indent row) (st_py_row_indent next) &&
+          (stpo_decorator next || elem String str_eq (STPyRow_keyword next) ["class","def"])
+      end
+    else if str_eq key "class" || str_eq key "def" then
+      let offset := if str_eq (head String "" words) "async" then 2 else 1 in
+      let after := nth String "" (S offset) words in
+      let valid := str_eq after "(" || (str_eq key "class" && str_null after) in
+      let name := stpo_name row in
+      valid && all String st_python_supported_spelling words &&
+        st_python_name_token name && notb (elem String str_eq name ["True","False","None"])
+    else True;
+
+-- Direct members of the module precede direct methods of classes in
+-- breadth-first class order. Nested methods can also belong to a containing
+-- function. Never discard equal names or replace an earlier occurrence.
+def st_python_owners (source : String) (rows : List STPyRow) : Either STPythonScanError (List STPythonOwner) :=
+    let fail := Left STPythonScanError (List STPythonOwner) in
+    (fix scan (remaining parents decorators : List STPyRow) (rev : List STPyScope)
+        : Either STPythonScanError (List STPythonOwner) :=
+      match remaining with
+      | Nil => match stpo_module source rows with
+        | Left issue => fail issue
+        | Right top =>
+          let ordered := quality_sort STPyScope stpo_order (reverse_lin STPyScope rev) in
+          Right STPythonScanError (List STPythonOwner)
+            (append STPythonOwner (map STPyScope STPythonOwner STPyScope_owner ordered) [top])
+        end
+      | Cons row rest =>
+        let level := st_py_row_indent row in
+        let outer := drop_while STPyRow (fun x => level <= st_py_row_indent x) parents in
+        let parent := head STPyRow row outer in
+        let active := Cons STPyRow row outer in
+        if notb (stpo_valid_header row rest) then fail (MkSTPythonScanError
+          (STPythonStatement_start (STPyRow_source row)) "invalid or unsupported Python declaration")
+        else if stpo_decorator row then scan rest active (Cons STPyRow row decorators) rev
+        else if str_eq (STPyRow_keyword row) "def" &&
+            (eq_nat level 0 || str_eq (STPyRow_keyword parent) "class") then
+          let body := take_while STPyRow (fun x => level < st_py_row_indent x) rest in
+          match stpo_definition source row parent decorators body with
+          | Left issue => fail issue
+          | Right found => scan rest active [] (Cons STPyScope found rev)
+          end
+        else scan rest active [] rev
+      end) rows [] [] [];

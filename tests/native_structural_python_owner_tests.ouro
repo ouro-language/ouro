@@ -1,0 +1,77 @@
+-- Only the path and Python source enter these checks. Neither the scope
+-- metadata nor a list of expected calls is supplied to the producer.
+import "../tools/structural/python_control_file.ouro", "../tools/quality/json_report.ouro",
+  "../std/collections.ouro";
+
+private def spon_owner (o : STPythonOwner) : String :=
+    let (MkSTPythonOwner name start stop kind visible tags calls) := o in
+    str_join "|" [name,str_of_nat start,str_of_nat stop,kind,if visible then "yes" else "no",
+      str_join "," tags,str_join "," calls];
+
+private def spon_finding (item : Json) : String :=
+    let number (v : Json) := json_print (qr_get_or v "line" JNull) in
+    str_join "|" [qr_str_or item "rule_id" "", qr_str_or item "symbol" "", number item,
+      number (qr_obj item "evidence")];
+
+private def spon_case (source : String) (owners branches fallbacks : List String) : Bool :=
+    match st_python_control_file "sample.py" source with
+    | Left _ => False
+    | Right result =>
+      let (MkSTPythonControlResult symbols tests blocks) := result in
+      list_eq String str_eq owners (map STPythonOwner String spon_owner symbols) &&
+      list_eq String str_eq branches (map Json String spon_finding tests) &&
+      list_eq String str_eq fallbacks (map Json String spon_finding blocks)
+    end;
+
+private def spon_error (source message : String) : Bool :=
+    match st_python_control_file "sample.py" source with
+    | Left error => str_eq message (st_python_control_error error)
+    | Right _ => False
+    end;
+
+private def spon_overlap : Bool :=
+    let source := str_join "\n" ["def top():"," class Inner:", "  def run(self):",
+      "   try: open()", "   except: pass", "class Outer:", " def before(self): pass", "top()"] in
+    spon_case source
+      ["top|1|5|def|yes|Try,ExceptHandler|open","Outer.before|7|7|def|yes||",
+       "Inner.run|3|5|def|yes|Try,ExceptHandler|open","<module>|1|8|module|yes||top"] []
+      ["STRUCT_SILENT_FALLBACK|top|1|5","STRUCT_SILENT_FALLBACK|Inner.run|3|5"];
+
+private def spon_class : Bool :=
+    let source := str_join "\n" ["class U(A, unittest.TestCase):"," @mark()",
+      " async def test_x(self):","  if False: await q()", "class V(metaclass=pkg.TestCase):",
+      " def test_y(self): pass", "class W(A if ok else pkg.TestCase):"," def test_z(self): pass"] in
+    spon_case source
+      ["U.test_x|3|4|test|yes|If|mark,q","V.test_y|6|6|def|yes||","W.test_z|8|8|def|yes||",
+       "<module>|1|8|module|yes||"] ["STRUCT_UNREACHABLE_BRANCH|U.test_x|3|4"] [];
+
+def st_python_owner_laws : List (Pair String Bool) :=
+    let law (name : String) := MkPair String Bool (str_concat "structural/python-owner-" name) in
+    let header := "0: invalid or unsupported Python declaration" in
+    [ law "empty" (spon_case "" ["<module>|1|0|module|yes||"] [] [])
+    , law "nested-classes" spon_overlap
+    , law "class-bases" spon_class
+    , law "definitions" (spon_case
+        "@wrap()\r\nasync def _a(x=q()):\r\n return '''α\r\nβ'''\r\n# tail\r\ndef _a(): pass\r\n"
+        ["_a|2|4|def|yes||wrap,q","_a|6|6|def|no||","<module>|1|6|module|yes||"] [] [])
+    , law "module" (spon_case
+        "@dec()\nclass C:\n if False: x()\nif flag:\n def hidden():\n  if True: y()"
+        ["<module>|1|6|module|yes||y"] ["STRUCT_UNREACHABLE_BRANCH|<module>|1|6"] [])
+    , law "star" (spon_case
+        "def f():\n try: call()\n except* A: old()\n except* B: pass"
+        ["f|1|4|def|yes|TryStar,ExceptHandler,ExceptHandler|call,old","<module>|1|4|module|yes||"] [] [])
+    , law "patterns" (spon_case
+        "match (value):\n case {'x': C()} if guard(): run()\nmatch(); case()"
+        ["<module>|1|3|module|yes||guard,run,match,case"] [] [])
+    , law "unicode" (spon_case
+        "def α():\n try: ((api).walk)()\n except: os.scandir()"
+        ["α|1|3|def|yes|Try,ExceptHandler|api.walk,os.scandir","<module>|1|3|module|yes||"] []
+        ["STRUCT_PARALLEL_BACKEND_FALLBACK|α|1|3"])
+    , law "nested-group" (spon_case "try: x()\nexcept: ((old))()"
+        ["<module>|1|2|module|yes||x,old"] [] ["STRUCT_LEGACY_FALLBACK|<module>|1|2"])
+    , law "class-alias" (spon_error "class ＴestCase:\n def run(): pass" header)
+    , law "missing-name" (spon_error "def (): pass" header)
+    , law "orphan-decorator" (spon_error "@dec()\nx()" header)
+    , law "missing-definition" (spon_error "@dec()" header)
+    , law "unsupported-spelling" (spon_error "try: x()\nexcept: ｏｌｄ()" "9: unsupported Python call expression")
+    ];
