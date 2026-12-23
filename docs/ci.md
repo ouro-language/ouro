@@ -859,6 +859,14 @@ runs and the example with a local open must produce identical checked
 programs. The observer retains all five commands,
 inputs and snapshots under `_build/anvil_import_modules/`.
 
+The [module cache test](../tests/native_anvil_cache_run.ouro) checks a
+two-module project with an empty cache, a warm cache, caching disabled
+and a changed dependency. The [worker](../tests/native_anvil_cache_main.ouro)
+uses the bytes of the reference cache script in the tool digest without
+executing the script. The [observer](../.github/scripts/native-anvil-cache.ps1)
+checks the keys, reports and checked programs across the four runs.
+The job retains the results under `_build/anvil_module_cache/`.
+
 The [user test client](../tests/native_anvil_user_runner.ouro) builds
 a passing and a failing program. It checks both outputs, runs the test
 driver, and verifies discovery, an empty directory, a literal Unicode

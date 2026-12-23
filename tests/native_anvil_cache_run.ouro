@@ -1,0 +1,104 @@
+-- PR module_cache. The parent invokes four phases at 1,4,1,4 jobs.
+-- Keep checker runs after --no-cache and after changing the leaf.
+import "native_anvil_cache_view.ouro", "native_anvil_cache_commands.ouro",
+  "native_anvil_process.ouro", "native_anvil_imports.ouro", "native_anvil_surface_model.ouro";
+
+private def namr_verify (label : String) (initial : Maybe Json) (doc : Json) : String :=
+    match initial with
+    | Nothing => if str_eq label "cold" then "" else "module-cache-missing-base"
+    | Just cold => if namv_equal label cold doc then "" else
+      if str_eq label "changed" then "module-cache-dependency-invalidation" else "module-cache-parity"
+    end;
+
+private def namr_previous (tag dir label : String) (initial : Maybe Json) : IO Json :=
+    do let! raw := selftest_fs_read (nman_prefix tag) (namc_report_path dir label);
+       match namv_parse label raw with
+       | Nothing => do nman_fail tag (str_concat "invalid report " label); io_pure Json JNull
+       | Just doc => let issue := namr_verify label initial doc in
+           do nman_require tag (str_null issue) issue;
+              io_pure Json doc
+       end
+
+private def namr_judge (label path : String) (initial : Maybe Json) (observed : NativeAnvilObservation) : IO String :=
+    let issue := str_concat "module-cache-" label in
+    match native_anvil_process observed with
+    | NativeAnvilStopped category _ _ => io_pure String (str_concat "capture " category)
+    | NativeAnvilExit code output errors =>
+      if notb (eq_nat code 0 && str_null errors && str_eq output (str_cat3 "ANVIL_CACHE_OK " label "\n"))
+      then io_pure String issue else
+      match! fs_read_checked path with
+      | Left _ => io_pure String issue
+      | Right raw => io_pure String (match namv_parse label raw with
+          | Nothing => issue
+          | Just doc => namr_verify label initial doc
+          end)
+      end
+    end;
+
+private def namr_run (tag label image work jobs : String) (initial : Maybe Json) : IO Unit :=
+    let dir := fs_child work "case" in
+    let report := namc_report_path dir label in
+    match! fs_kind_checked report with
+    | Left cause => nman_fail tag (fs_error_message cause)
+    | Right kind => if let FsPathUnavailable := (kind : FsPathKind) then
+        nai_run tag image work jobs "ouro-anvil-cache.exe" label (namc_args dir label)
+          (namr_judge label report initial)
+      else nman_fail tag "reused module report"
+    end;
+
+private def namr_prepare (tag work dir : String) (seed : Nat) : IO Unit :=
+    let cache := namc_cache dir in
+    let bank := fs_child cache "selfhost-modules" in
+    let inputs := namv_inventory seed in
+    let folders := map String String (fs_child dir) ["cold","warm","disabled"] in
+    do io_foreach String (nman_mkdir tag) [work,dir,cache,bank,fs_child bank "direct",fs_child bank "closure"];
+       io_foreach String (nman_mkdir tag) folders;
+       nman_write tag (fs_child work "inputs.json") inputs;
+       io_foreach (Pair String String) (nman_materialize tag dir True) (namv_cases seed False)
+
+private def namr_phase (tag label image work jobs : String) (seed : Nat) : IO Unit :=
+    let dir := fs_child work "case" in
+    let manifest := fs_child work "inputs.json" in
+    let inventory := namv_inventory seed in
+    let sources (changed : Bool) :=
+      io_foreach (Pair String String) (nman_materialize tag dir False) (namv_cases seed changed) in
+    let check (name : String) (earlier : Maybe String) :=
+      nai_module_check tag image work jobs name "root" "leaf.ouro" (namv_core earlier) in
+    let cold := str_eq label "cold" in
+    let changed := str_eq label "changed" in
+    let run := namr_run tag label image work jobs in
+    let exercise (_ : Unit) : IO Unit :=
+       if cold then run (Nothing Json) else
+         do let! first := namr_previous tag dir "cold" (Nothing Json);
+            let initial := Just Json first in
+            if str_eq label "warm" then run initial else
+              do let! _warm := namr_previous tag dir "warm" initial;
+                 if changed then
+                   do let! _disabled := namr_previous tag dir "disabled" initial;
+                      check "before" (Nothing String);
+                      sources False;
+                      let! previous := selftest_fs_read (nman_prefix tag) (fs_child work "before/program.checked");
+                      nman_write tag (fs_child dir "leaf.ouro") (namv_leaf seed True);
+                      sources True;
+                      run initial;
+                      sources True;
+                      check "after" (Just String previous)
+                 else run initial in
+    do if cold then namr_prepare tag work dir seed else io_unit;
+       nman_expect tag manifest inventory;
+       sources False;
+       exercise MkUnit;
+       sources changed;
+       nman_expect tag manifest inventory
+
+def namr_batch (tag label image root : String) : IO Unit :=
+    let seed := nth Nat 0 0 nas_seeds in
+    let work := fs_child root "_build/anvil_module_cache" in
+    let count := if str_eq label "changed" then "3" else "1" in
+    do let! config := selftest_fs_read (nman_prefix tag) "quality/smith/seeds.json";
+       let! jobs := env_or "OURO_JOBS" "";
+       let! frontend := env_or "OURO_FRONTEND_JOBS" "";
+       nman_require tag (nas_pr_seed_plan (jsonx_parse_or_null config) seed) "Anvil cache seed";
+       nman_require tag (namv_jobs label jobs frontend) "cache job settings";
+       namr_phase tag label image work (str_cat4 jobs "\n" frontend "\n") seed;
+       println (str_cat4 "ANVIL_MODULE_CACHE: PASS phase=" label " processes=" count)
