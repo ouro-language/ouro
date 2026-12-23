@@ -4,6 +4,31 @@ import "native_release_model.ouro", "native_release_io.ouro", "quality/order.our
   "../std/collections.ouro", "../std/fs.ouro", "../std/pathx.ouro",
   "../std/io.ouro", "../std/process.ouro", "../std/stringx.ouro";
 
+inductive NativeReleaseSourceError : Type :=
+  | ReleaseInvalidIndex : NativeReleaseSourceError
+  | ReleaseEmptyIndex : NativeReleaseSourceError
+  | ReleaseGitRecordLimit : NativeReleaseSourceError
+  | ReleaseInvalidSourcePath : NativeReleaseSourceError
+  | ReleaseSourcePathLimit : NativeReleaseSourceError
+  | ReleaseGitStreamInvalid : NativeReleaseSourceError
+  | ReleaseSourceConflict : NativeReleaseSourceError
+  | ReleaseSourceLimit : NativeReleaseSourceError
+  | ReleaseEmptyCheckout : NativeReleaseSourceError
+  | ReleaseMissingInput : String -> NativeReleaseSourceError;
+
+def native_release_source_error_message (cause : NativeReleaseSourceError) : String := match cause with
+    | ReleaseInvalidIndex => "invalid or unsafe Git index entry"
+    | ReleaseEmptyIndex => "empty Git index"
+    | ReleaseGitRecordLimit => "too many Git records"
+    | ReleaseInvalidSourcePath => "invalid release source path"
+    | ReleaseSourcePathLimit => "release source path too long"
+    | ReleaseGitStreamInvalid => "truncated or oversized Git records"
+    | ReleaseSourceConflict => "conflicting release source paths"
+    | ReleaseSourceLimit => "too many release sources"
+    | ReleaseEmptyCheckout => "empty repository inventory"
+    | ReleaseMissingInput name => str_concat "missing required release input: " name
+    end;
+
 def native_release_pr_required : List String :=
     [ "README.md", "CONTRIBUTING.md", "SECURITY.md", "docs/stability.md", "docs/releasing.md",
       "Ouro.seal", "editors/vscode/package.json", "editors/vscode/package-lock.json",
@@ -25,8 +50,8 @@ private def release_object_id (digest : String) : Bool :=
 
 -- Only ordinary, merged files may reach the selection filter. In particular
 -- a tracked symlink is rejected even when its name would otherwise be ignored.
-private def release_index_path (entry : String) : Either String String :=
-    let invalid := Left String String "invalid or unsafe Git index entry" in
+private def release_index_path (entry : String) : Either NativeReleaseSourceError String :=
+    let invalid := Left NativeReleaseSourceError String ReleaseInvalidIndex in
     match str_index entry "\t" with
     | Nothing => invalid
     | Just at =>
@@ -35,38 +60,39 @@ private def release_index_path (entry : String) : Either String String :=
       if all Bool (fun (ok : Bool) => ok)
           [ eq_nat (length String metadata) 3, elem String str_eq (field 0) ["100644","100755"],
             release_object_id (field 1), str_eq (field 2) "0" ] then
-        Right String String (str_drop entry (S at))
+        Right NativeReleaseSourceError String (str_drop entry (S at))
       else invalid
     end;
 
 private def release_source_cap : Nat := pow_nat 2 13;
 private def release_stream_cap : Nat := pow_nat 2 21;
 
-private def release_git_rows (select : String -> Bool) (tracked : Bool) (text : String) : Either String (List String) :=
-    let bad := Left String (List String) in
+private def release_git_rows (select : String -> Bool) (tracked : Bool) (text : String)
+    : Either NativeReleaseSourceError (List String) :=
+    let bad := Left NativeReleaseSourceError (List String) in
     let nul := str_of_codes [0] in
     let size := str_len text in
     if str_null text then
-      if tracked then bad "empty Git index" else Right String (List String) []
+      if tracked then bad ReleaseEmptyIndex else Right NativeReleaseSourceError (List String) []
     else if andb (leb_nat size release_stream_cap) (str_ends text nul) then
       let body := str_take text (sub size 1) in
-      (fix collect (rows : List String) (left : Nat) (rev : List String) : Either String (List String) :=
+      (fix collect (rows : List String) (left : Nat) (rev : List String) : Either NativeReleaseSourceError (List String) :=
         match rows with
-        | Nil => Right String (List String) rev
+        | Nil => Right NativeReleaseSourceError (List String) rev
         | Cons row rest => match left with
-          | Z => bad "too many Git records"
-          | S budget => match (if tracked then release_index_path row else Right String String row) with
+          | Z => bad ReleaseGitRecordLimit
+          | S budget => match (if tracked then release_index_path row else Right NativeReleaseSourceError String row) with
             | Left error => bad error
             | Right name =>
               if leb_nat (str_len name) (pow_nat 2 12) then
                 if native_release_path_valid name then
                   collect rest budget (if select name then Cons String name rev else rev)
-                else bad "invalid release source path"
-              else bad "release source path too long"
+                else bad ReleaseInvalidSourcePath
+              else bad ReleaseSourcePathLimit
             end
           end
         end) (str_split body 0) release_source_cap (Nil String)
-    else bad "truncated or oversized Git records";
+    else bad ReleaseGitStreamInvalid;
 
 -- Add a final slash to make folded file/child collisions adjacent in the
 -- sorted sequence even when another name such as a.b is present.
@@ -81,8 +107,8 @@ private def release_source_distinct (names : List String) : Bool :=
       end) (quality_sort String prim_string_le keys);
 
 private def source_inventory (select : String -> Bool) (required_paths : List String)
-    (tracked others : String) : Either String (List String) :=
-    let bad := Left String (List String) in
+    (tracked others : String) : Either NativeReleaseSourceError (List String) :=
+    let bad := Left NativeReleaseSourceError (List String) in
     match release_git_rows select True tracked with
     | Left error => bad error
     | Right known => match release_git_rows select False others with
@@ -93,28 +119,30 @@ private def source_inventory (select : String -> Bool) (required_paths : List St
           if release_source_distinct files then
             match find String (fun (required : String) => notb (elem String str_eq required files))
                 required_paths with
-            | Just missing => bad (str_concat "missing required release input: " missing)
-            | Nothing => Right String (List String) (quality_sort String prim_string_le files)
+            | Just missing => bad (ReleaseMissingInput missing)
+            | Nothing => Right NativeReleaseSourceError (List String) (quality_sort String prim_string_le files)
             end
-          else bad "conflicting release source paths"
-        else bad "too many release sources"
+          else bad ReleaseSourceConflict
+        else bad ReleaseSourceLimit
       end
     end;
 
-def native_release_git_inventory : String -> String -> Either String (List String) :=
+def native_release_git_inventory : String -> String -> Either NativeReleaseSourceError (List String) :=
     source_inventory native_release_source_selected native_release_pr_required;
 
 -- Structural checks cover every Git input, including names omitted by
 -- release packaging. Retain the same path, index and file-kind guards.
-def native_checkout_git_inventory (tracked others : String) : Either String (List String) :=
+def native_checkout_git_inventory (tracked others : String) : Either NativeReleaseSourceError (List String) :=
     match source_inventory (fun (_ : String) => True) [] tracked others with
-    | Left reason => Left String (List String) reason
-    | Right names => if nullb String names then Left String (List String) "empty repository inventory"
-        else Right String (List String) names
+    | Left reason => Left NativeReleaseSourceError (List String) reason
+    | Right names => if nullb String names then Left NativeReleaseSourceError (List String) ReleaseEmptyCheckout
+        else Right NativeReleaseSourceError (List String) names
     end;
 
+def release_git_ms_per_second : Nat := 1000;
+
 private def release_git_query (root git : String) (tracked : Bool) : IO (Either String String) :=
-    let limits := process_capture_default_limits (mul 60 1000) release_stream_cap (pow_nat 2 16) in
+    let limits := process_capture_default_limits (mul 60 release_git_ms_per_second) release_stream_cap (pow_nat 2 16) in
     let arguments : List String := if tracked then
       ["-c", "core.fsmonitor=false", "ls-files", "--cached", "--stage", "-z"]
       else ["-c", "core.fsmonitor=false", "ls-files", "--others", "--exclude-standard", "-z"] in
@@ -154,14 +182,14 @@ private def release_source_files (root : String) : List String -> IO (Either Str
       end
     end;
 
-private def release_source_collect (inventory : String -> String -> Either String (List String))
+private def release_source_collect (inventory : String -> String -> Either NativeReleaseSourceError (List String))
     (root git : String) : IO (Either String (List String)) :=
     match! release_git_query root git True with
     | Left error => release_fail (List String) error
     | Right tracked => match! release_git_query root git False with
       | Left error => release_fail (List String) error
       | Right others => match inventory tracked others with
-        | Left error => release_fail (List String) error
+        | Left error => release_fail (List String) (native_release_source_error_message error)
         | Right names => match! release_source_files root names with
           | Left error => release_fail (List String) error
           | Right _ => release_ok (List String) names
@@ -170,7 +198,7 @@ private def release_source_collect (inventory : String -> String -> Either Strin
       end
     end;
 
-private def source_names_checked (inventory : String -> String -> Either String (List String))
+private def source_names_checked (inventory : String -> String -> Either NativeReleaseSourceError (List String))
     (root git : String) : IO (Either String (List String)) :=
     let bad := release_fail (List String) in
     if native_release_git_valid git then match! fs_kind_checked git with

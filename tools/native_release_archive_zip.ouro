@@ -1,7 +1,7 @@
 -- Read-only verification of the deterministic ZIP profile from
 -- scripts/release_package.py. Every name, mode and file comes from the
 -- independent release inputs in packer order. No path is opened by this code.
-import "native_release_archive_deflate.ouro", "native_release_model.ouro",
+import "native_release_archive_error.ouro", "native_release_archive_deflate.ouro", "native_release_model.ouro",
   "quality/order.ouro", "../std/listx.ouro", "../std/string.ouro", "../runtime/native_types.ouro";
 import "../runtime/word_u64_ops.ouro" as Wide exposing (u64_xor, u64_and, u64_equal);
 
@@ -25,15 +25,15 @@ private def archive_crc_bits (polynomial : U64) (word : U64) : U64 :=
 
 -- Only read these fields after checking their complete enclosing header.
 private def archive_zip_u16 (image : String) (at : Nat) : Nat :=
-    add (prim_string_byte_at image at) (mul 256 (prim_string_byte_at image (S at)));
+    add (prim_string_byte_at image at) (mul archive_byte_radix (prim_string_byte_at image (S at)));
 
 private def archive_zip_u32 (image : String) (at : Nat) : Nat :=
-    add (archive_zip_u16 image at) (mul (mul 256 256) (archive_zip_u16 image (add at 2)));
+    add (archive_zip_u16 image at) (mul (mul archive_byte_radix archive_byte_radix) (archive_zip_u16 image (add at 2)));
 
 -- Generate one packed 256-entry table from the reflected polynomial.
 -- Sharing it across members keeps the inner loop independent of file count.
 private def archive_crc_table : String :=
-    let value := add 32 (mul 256 (add 131 (mul 256 (add 184 (mul 256 237))))) in
+    let value := add 32 (mul archive_byte_radix (add 131 (mul archive_byte_radix (add 184 (mul archive_byte_radix 237))))) in
     match u32_from_nat value with
     | Nothing => ""
     | Just poly =>
@@ -51,13 +51,13 @@ private def archive_crc_table : String :=
               byte word (u32_literal 16), byte word (u32_literal 24)] in
             generate rest (S index) (Cons String row rev)
           end
-        end) 256 0 (Nil String)
+        end) archive_byte_radix 0 (Nil String)
     end;
 
 private def archive_crc_state (table content : String) : Maybe U64 :=
     let mask := u32_to_u64 (u32_sub (u32_literal 0) (u32_literal 1)) in
     let low := u32_to_u64 (u32_literal 255) in
-    if eq_nat (str_len table) (mul 4 256) then
+    if eq_nat (str_len table) (mul 4 archive_byte_radix) then
       (fix check (left index : Nat) (state : U64) : Maybe U64 := match left with
         | Z => Just U64 (Wide.u64_xor state mask)
         | S rest => match u32_from_nat (prim_string_byte_at content index) with
@@ -76,12 +76,13 @@ private def archive_crc_state (table content : String) : Maybe U64 :=
 
 -- The writer and verifier use the same polynomial and keep conversion
 -- failures distinct from CRC zero, the checksum of an empty file.
-def native_release_archive_crc32_value : String -> Maybe Nat :=
-    let table := archive_crc_table in
+private def archive_crc_function (table : String) : String -> Maybe Nat :=
     fun (content : String) => match archive_crc_state table content with
       | Nothing => Nothing Nat
       | Just state => Just Nat (archive_crc_nat (u64_to_u32 state))
       end;
+
+def native_release_archive_crc32_value : String -> Maybe Nat := archive_crc_function archive_crc_table;
 
 private def archive_crc_matches (table content : String) (expected : Nat) : Bool :=
     match u32_from_nat expected with
@@ -100,8 +101,11 @@ def archive_zip_file_cap : Nat := pow_nat 2 27;
 def archive_zip_member_cap : Nat := pow_nat 2 13;
 def archive_zip_name_cap : Nat := pow_nat 2 12;
 
+def archive_mode_regular : Nat := 420;
+def archive_mode_executable : Nat := 493;
+
 private def archive_zip_mode (mode : Nat) : Bool :=
-    orb (eq_nat mode (add 256 164)) (eq_nat mode (add 256 237));
+    orb (eq_nat mode archive_mode_regular) (eq_nat mode archive_mode_executable);
 
 -- Comparing adjacent sorted keys with a terminal slash rejects both
 -- duplicate names and file/directory conflicts, even with intervening dots.
@@ -166,14 +170,13 @@ private def archive_zip_headers (image name : String) (mode size local central :
       , prim_string_eq name (str_slice image (add local 30) name_size)
       , prim_string_eq name (str_slice image (add central 46) name_size) ];
 
-private def archive_zip_files (image prefix : String) (directory stop : Nat)
-    : List NativeReleaseArchiveMember -> Nat -> Nat -> Either String Unit :=
-    let bad := Left String Unit in
-    let table := archive_crc_table in
-    fix compare (entries : List NativeReleaseArchiveMember) (local central : Nat) : Either String Unit :=
+private def archive_zip_files (table image prefix : String) (directory stop : Nat)
+    : List NativeReleaseArchiveMember -> Nat -> Nat -> Either NativeArchiveError Unit :=
+    let bad := Left NativeArchiveError Unit in
+    fix compare (entries : List NativeReleaseArchiveMember) (local central : Nat) : Either NativeArchiveError Unit :=
       match entries with
-      | Nil => if andb (eq_nat local directory) (eq_nat central stop) then Right String Unit MkUnit
-          else bad "unaccounted ZIP data"
+      | Nil => if andb (eq_nat local directory) (eq_nat central stop) then Right NativeArchiveError Unit MkUnit
+          else bad ArchiveZipTrailingData
       | Cons member rest =>
         let (NativeReleaseArchiveMemberOf path mode bytes) := member in
         let name := str_cat3 prefix "/" path in
@@ -187,18 +190,18 @@ private def archive_zip_files (image prefix : String) (directory stop : Nat)
             if leb_nat next directory then
               if native_release_archive_deflate_matches (str_slice image payload compressed) bytes then
                 if archive_crc_matches table bytes (archive_zip_u32 image (add central 16))
-                  then compare rest next following else bad (str_concat "ZIP CRC mismatch: " path)
-              else bad (str_concat "invalid DEFLATE or content mismatch: " path)
-            else bad (str_concat "invalid ZIP extent: " path)
-          else bad (str_concat "unexpected ZIP entry: " path)
-        else bad "truncated ZIP entry"
+                  then compare rest next following else bad (ArchiveZipCrcMismatch path)
+              else bad (ArchiveDeflateMismatch path)
+            else bad (ArchiveZipExtent path)
+          else bad (ArchiveZipEntry path)
+        else bad ArchiveZipTruncated
       end;
 
 def native_release_archive_zip_checked (prefix : String)
-    (expected : List NativeReleaseArchiveMember) (image : String) : Either String Unit :=
+    (expected : List NativeReleaseArchiveMember) (image : String) : Either NativeArchiveError Unit :=
     let size := str_len image in
     let count := length NativeReleaseArchiveMember (take NativeReleaseArchiveMember (S archive_zip_member_cap) expected) in
-    let bad := Left String Unit in
+    let bad := Left NativeArchiveError Unit in
     if andb (andb (leb_nat 22 size) (leb_nat size archive_zip_size_cap))
         (andb (andb (ltb_nat 0 count) (leb_nat count archive_zip_member_cap))
           (leb_nat (str_len prefix) archive_zip_name_cap)) then
@@ -214,8 +217,9 @@ def native_release_archive_zip_checked (prefix : String)
         , eq_nat (add directory span) stop ] in
       if end_ok then
         if andb (native_release_path_valid prefix) (notb (str_contains prefix "/")) then
-          if native_release_archive_inventory_valid expected then archive_zip_files image prefix directory stop expected 0 directory
-          else bad "invalid ZIP inventory"
-        else bad "invalid ZIP release prefix"
-      else bad "invalid ZIP directory"
-    else bad "empty or oversized ZIP inputs";
+          if native_release_archive_inventory_valid expected then
+            archive_zip_files archive_crc_table image prefix directory stop expected 0 directory
+          else bad ArchiveZipInventory
+        else bad ArchiveZipPrefix
+      else bad ArchiveZipDirectory
+    else bad ArchiveZipInputs;
