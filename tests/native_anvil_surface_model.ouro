@@ -87,33 +87,61 @@ private def nas_exercised (coverage : Json) (group name : String) : Bool :=
     | Just count => if let JNum value := count then str_is_digits value && notb (str_eq value "0") else False
     end;
 
-private def nas_item (mapping exceptions coverage : Json) (family : String) (item : Json) : List String :=
+private def nas_item (mapping exceptions : Json) (coverage : Maybe Json) (family : String) (item : Json) : List String :=
     let name := fromMaybe String "" (qr_as_str item) in
     let qualified := str_cat3 family ":" name in
     let strategy := qr_str_or mapping name "" in
     if str_null strategy then
       (if str_null (qr_str_or exceptions qualified "") then
         [str_cat3 "surface " qualified " has no strategy or explicit exception"] else [])
-    else if nas_exercised coverage (nas_group (str_before strategy ":")) (str_after strategy ":") then ([] : List String)
-    else [str_join "" ["surface ", qualified, " strategy ", strategy, " was not exercised"]];
+    else match coverage with
+      | Nothing => []
+      | Just observed =>
+          if nas_exercised observed (nas_group (str_before strategy ":")) (str_after strategy ":") then []
+          else [str_join "" ["surface ", qualified, " strategy ", strategy, " was not exercised"]]
+      end;
 
-def nas_compare (source declared coverage : Json) : List String :=
+-- inventory.compare checks the same owners before a run. Missing
+-- coverage in a submitted report still takes the Just JNull path.
+def nas_ownership (source declared : Json) (coverage : Maybe Json) : List String :=
     let items := qr_obj declared "items" in
     let exceptions := qr_obj declared "exceptions" in
     let family (key : String) : List String := concat_map Json String
       (nas_item (qr_obj items key) exceptions coverage key) (qr_arr source key) in
-    let check_feature (value : Json) : List String :=
-      let name := fromMaybe String "" (qr_as_str value) in
-      if nas_exercised coverage "features" name then ([] : List String)
-      else [str_cat3 "surface generator feature " name " was not exercised"] in
-    nas_sorted_unique (append String (concat_map String String family (jsonx_object_keys source))
-      (concat_map Json String check_feature (qr_arr declared "generator_features")));
+    let owners := concat_map String String family (jsonx_object_keys source) in
+    match coverage with
+    | Nothing => nas_sorted_unique owners
+    | Just observed =>
+        let check_feature (value : Json) : List String :=
+          let name := fromMaybe String "" (qr_as_str value) in
+          if nas_exercised observed "features" name then ([] : List String)
+          else [str_cat3 "surface generator feature " name " was not exercised"] in
+        nas_sorted_unique (append String owners (concat_map Json String check_feature
+          (qr_arr declared "generator_features")))
+    end;
+
+def nas_compare (source declared coverage : Json) : List String :=
+    nas_ownership source declared (Just Json coverage);
+
+-- JSON accessors select the first matching field. Reject an ambiguous
+-- owner before comparing the selected surface and negative strategies.
+private def nas_unique (value : Json) : Bool :=
+    let names := jsonx_object_keys value in
+    qr_is_obj value && eq_nat (length String names) (length String (nas_sorted_unique names));
+
+def nas_registry_header (registry : Json) : Bool :=
+    let layers := qr_get_or registry "layers" JNull in
+    let declared := qr_get_or layers "surface" JNull in
+    let items := qr_get_or declared "items" JNull in
+    str_eq (qr_str_or registry "kind" "") "ouro.smith-strategies.v2" &&
+      all Json nas_unique [registry, layers, declared, items, qr_get_or declared "exceptions" JNull] &&
+      all String (fun (key : String) => nas_unique (qr_get_or items key JNull)) (jsonx_object_keys items);
 
 def nas_registry (registry contract : Json) : Bool :=
     let declared := qr_obj (qr_obj registry "layers") "surface" in
     let negatives := qr_obj declared "negative_strategies" in
     let expected := quality_sort String str_le nas_mutations in
-    str_eq (qr_str_or registry "kind" "") "ouro.smith-strategies.v2" &&
+    nas_registry_header registry && nas_unique contract &&
       str_eq (qr_str_or contract "kind" "") "ouro.smith-diagnostic-contract.v1" &&
       list_eq String str_eq expected (quality_sort String str_le (jsonx_object_keys negatives)) &&
       str_eq (qr_dumps negatives) (qr_dumps (qr_obj contract "mutations")) &&

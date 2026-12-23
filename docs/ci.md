@@ -818,14 +818,21 @@ Anvil still produces the complete report.
 
 The [Anvil surface client](../tests/native_anvil_surface_tests.ouro)
 prints the ordered PR cases with `--plan` and extracts eight groups of
-source items with `--inventory`. Development builds compare both outputs
-with the hosted reference. Run
+source items with `--inventory`. Each item must have a strategy or a
+documented exception, even before execution. Development builds compare
+both outputs with the hosted reference. Run
 `ouro-suite-anvil-surface.exe --report _build/ci/smith-pr/report.json`
 from the repository root to check the recorded surface coverage against
 the PR seed sequence, cases, declared strategies and exceptions.
 
 The [negative input generator](../tests/native_anvil_surface_negative.ouro)
-prints 216 cases with `--negative-inputs`. Development builds compare each
+prints 216 cases with `--negative-inputs`. It checks the full surface
+layer of the [strategy registry](../quality/smith/strategies.json) against
+the [native policy](../tests/native_anvil_surface_policy.ouro) and the
+[diagnostic owners](../tests/native_anvil_surface_strategies.ouro).
+The native templates must also match the
+[diagnostic contract](../quality/smith/diagnostic_contract.json).
+Development builds compare each
 program, dependency list, target tool, fuel and diagnostic list with the
 hosted PR generator. The [native runner](../tests/native_anvil_surface_run.ouro)
 executes the 170 compiler cases with the [checker](../tests/native_anvil_surface_check.ouro)
@@ -838,8 +845,8 @@ and `_build/anvil_lint/`. The [observer](../.github/scripts/native-anvil-run.ps1
 checks each source and dependency byte for byte, the working directory,
 fuel, ordered arguments, raw output and diagnostic against the case.
 It also checks the nine saved compiler rejections. The hosted gate
-still checks provenance and
-strategy freshness and determines the overall verdict.
+still verifies provenance and strategy freshness independently and
+determines the overall verdict.
 
 In the development workflow the [seed report](../tests/native_anvil_seed_cases.ouro)
 joins the check, lint and surface archives from the same run. Its
