@@ -72,9 +72,13 @@ def responses(stream):
     return output
 
 
+def language_server_source(seed):
+    name = f"symbol{seed}"
+    return name, PRELUDE + f"-- Hover contract for {name}.\ndef {name} (n : Nat)\n    : Nat := S n;\ndef usage : Nat := {name} Z;\n"
+
+
 def language_server(run, directory):
-    name = f"symbol{run.seed}"
-    source = PRELUDE + f"-- Hover contract for {name}.\ndef {name} (n : Nat)\n    : Nat := S n;\ndef usage : Nat := {name} Z;\n"
+    name, source = language_server_source(run.seed)
     path = write(directory / "symbols.ouro", source)
     uri = path.as_uri()
     lines = source.splitlines()
@@ -111,10 +115,17 @@ def language_server(run, directory):
     run.require(replies[5].get("result", "missing") is None, "lsp-shutdown", None, replies[5])
 
 
+def fixer_sources(seed):
+    original = PRELUDE + f"def result : Nat := let unused : Nat := {seed % 5} in S Z;\n"
+    expected = PRELUDE + "def result : Nat := S Z;\n"
+    dirty = PRELUDE + "def result : Nat := S Z;;\n"
+    return original, dirty, expected
+
+
 def fixer(run, directory):
     # Semantic proposals require a preservation certificate before publication.
     # Keep the proposal visible while preview/write preserve the exact source.
-    original = PRELUDE + f"def result : Nat := let unused : Nat := {run.seed % 5} in S Z;\n"
+    original, dirty, expected = fixer_sources(run.seed)
     path = write(directory / "fixable.ouro", original)
     run.accepts(path)
     checked = run.command([run.tool("ouro-fix"), "--check", path], directory, "fix-check-dirty")
@@ -132,8 +143,7 @@ def fixer(run, directory):
 
     # Certified syntax edits still have to change the file, become clean and
     # preserve a result known independently of both the compiler and fixer.
-    expected = PRELUDE + "def result : Nat := S Z;\n"
-    write(path, PRELUDE + "def result : Nat := S Z;;\n")
+    write(path, dirty)
     rejected, _ = run.check(path, artifact=False)
     run.require(rejected.returncode == 1 and "CErr code=10 det=102" in rejected.stderr,
                 "fix-syntax-rejected", "parser rejects the extra separator", run.output(rejected))

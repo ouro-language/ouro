@@ -845,6 +845,14 @@ The [Windows observer](../.github/scripts/native-anvil-documentation.ps1)
 checks each argument, stream and memory reading. The workflow retains
 the evidence under `_build/anvil_documentation/`.
 
+The [language server case](../tests/native_anvil_lsp.ouro) sends eight
+framed messages to `ouro-lsp.exe` for the first PR seed. The test checks
+the handshake, empty diagnostics, hover text, definition location,
+document symbols and shutdown. The [observer](../.github/scripts/native-anvil-lsp.ps1)
+holds the server and its native snapshot checker open and checks both
+wire streams. The job keeps the source, inputs, request and response
+bytes and process record under `_build/anvil_lsp/`.
+
 The [positive client](../tests/native_anvil_positive.ouro) generates all
 40 PR programs, including their formatting and naming variants. Development
 builds compare the complete inputs to the reference generator. Each case
@@ -882,6 +890,19 @@ executions keep the 20 second, 2048 MiB and one CPU limits. The
 ordered input graphs, build records and raw outputs under a single
 receipt digest. The job retains `_build/anvil_saved/`,
 `_build/anvil_saved_frontend/` and `_build/anvil_recipes/`.
+
+The [fixer case](../tests/native_anvil_fixer.ouro) exercises the first
+PR seed with twelve frontend commands and one runtime program.
+A dead binding needs review, so preview and `--write` must preserve the
+source and the proposal must still block `--check`. The test then adds
+an extra semicolon. It requires the parser to reject the file without
+emitting a checked program. It writes the certified preview, checks the
+new snapshot and verifies idempotence, a clean lint result and the exact
+runtime output `S Z : Nat` followed by LF. The development job compares
+the three source versions with the hosted recipe and binds the corrected
+body to the executable. It retains the process records and both checked
+programs in `_build/anvil_fixer_frontend/` and the executable and its
+inputs and output in `_build/anvil_fixer/`.
 
 On failure the [minimizer](../tests/native_anvil_minimize.ouro) tries
 up to 40 [smaller inputs](../tests/native_anvil_shrink.ouro) from the

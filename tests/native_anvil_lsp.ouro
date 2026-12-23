@@ -1,0 +1,63 @@
+-- Run the PR language_server recipe in a clean workspace. The LSP worker
+-- opens its native snapshot checker as a sibling. Both images are held
+-- by the observer throughout the session.
+import "native_anvil_lsp_model.ouro", "native_anvil_surface_model.ouro", "native_anvil_process.ouro",
+  "../std/fs.ouro", "../std/processx.ouro";
+
+-- The Anvil process view normalizes CRLF. Validate the original byte stream
+-- because the wire length and the canonical frame headers are significant.
+private def nalsp_issue (rows : List (Json -> Bool)) (observed : NativeAnvilObservation) : String :=
+    match native_anvil_process observed with
+    | NativeAnvilStopped category _ _ => str_concat "lsp-session " category
+    | NativeAnvilExit code _ _ =>
+      if eq_nat code 0 && str_null (NativeAnvilObservation_message observed) &&
+        str_null (NativeAnvilObservation_errors observed) then nalsp_wire rows (NativeAnvilObservation_output observed)
+      else "lsp-session"
+    end;
+
+private def nalsp_run (tag image dir : String) (seed : Nat) (manifest : String) : IO Unit :=
+    let (MkPair source session) := nalsp_session dir seed in
+    let (MkPair input rows) := session in
+    let label := "lsp-session" in
+    let logs := fs_child dir label in
+    let path := fs_child dir "symbols.ouro" in
+    let packets := fs_child logs "stdin.bin" in
+    let inputs := nalsp_inputs seed source in
+    match native_sibling_command image "ouro-lsp.exe" [] with
+    | Left cause => nman_fail tag (native_sibling_error_message cause)
+    | Right command =>
+      do nman_mkdir tag logs;
+         nman_write tag manifest inputs;
+         nman_write tag path source;
+         nman_write tag packets input;
+         let! start := nasr_time tag;
+         let! observed := native_capture_bounded_input native_anvil_limits dir command input;
+         let! stop := nasr_time tag;
+         let issue := if ltb_nat stop start then "process clock reversed" else nalsp_issue rows observed in
+         do nasr_observation tag dir logs label command (sub stop start) observed issue;
+            nman_expect tag path source;
+            nman_expect tag packets input;
+            nman_expect tag manifest inputs
+    end;
+
+def nalsp_batch (tag image root : String) : IO Unit :=
+    let seed := nth Nat 0 0 nas_seeds in
+    let work := fs_child root "_build/anvil_lsp" in
+    let dir := fs_child work (str_cat3 "surface-" (str_of_nat seed) "-language_server") in
+    let registry := "quality/smith/seeds.json" in
+    do let! raw := selftest_fs_read (nman_prefix tag) registry;
+       nman_require tag (nas_pr_seed_plan (jsonx_parse_or_null raw) seed) "Anvil LSP plan";
+       nman_mkdir tag work;
+       nman_mkdir tag dir;
+       nalsp_run tag image dir seed (fs_child work "inputs.json");
+       nman_expect tag registry raw;
+       println "ANVIL_LSP: PASS cases=1 processes=1"
+
+def nalsp_laws : Bool :=
+    let wire := rpc_send_json (rpc_result (json_num 1) JNull) in
+    let check := nalsp_issue [lsp_suite_value 1 JNull] in
+    let valid (code : Nat) (output errors : String) :=
+      str_null (check (MkNativeAnvilObservation "ok" "" (Just Nat code) (Nothing Nat) output errors)) in
+    let stopped := MkNativeAnvilObservation "process_capture_timeout" "" (Nothing Nat) (Nothing Nat) wire "" in
+    nalsp_wire_laws && valid 0 wire "" && notb (valid 1 wire "") && notb (valid 0 wire "unexpected") &&
+      notb (valid 0 (str_replace wire "\r\n" "\n") "") && str_eq (check stopped) "lsp-session timeout";

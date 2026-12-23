@@ -27,6 +27,7 @@ jobs:
       surface_negatives: ${{ steps.sources.outputs.surface_negatives }}
       surface_positives: ${{ steps.sources.outputs.surface_positives }}
       surface_documentation: ${{ steps.sources.outputs.surface_documentation }}
+      surface_lsp: ${{ steps.sources.outputs.surface_lsp }}
     steps:
       - name: Checkout the requested revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -54,7 +55,7 @@ jobs:
           python3 -B - >> "$GITHUB_OUTPUT" <<'PY'
           import hashlib, json, sys
           sys.path.insert(0, "scripts")
-          from ourosmith.surface import doc_contract, gen, inventory as surface
+          from ourosmith.surface import doc_contract, gen, inventory as surface, tools
           from analyze_production_suite import DEFAULT_POLICY, ROOT, SWEEPS, load_policy, source_snapshot
           from analyze_bounded import parse_analyzer_args
           from repo_support import sha256_file
@@ -100,8 +101,10 @@ jobs:
           doc_source, page, signature, prose = doc_contract.program(doc_seed, "../../../std/prelude.ouro")
           documentation = dict(recipe="documentation", seed=doc_seed, source=doc_source,
                                expected_markdown=page, signature=signature, prose=prose)
+          _, lsp_source = tools.language_server_source(doc_seed)
+          lsp = dict(recipe="language_server", seed=doc_seed, source=lsp_source)
           for key, value in (("surface_plan", plan), ("surface_inventory", surface.inventory()),
-                             ("surface_documentation", documentation),
+                             ("surface_documentation", documentation), ("surface_lsp", lsp),
                              ("surface_negatives", negatives), ("surface_positives", positives)):
               text = json.dumps(value, separators=(",", ":"), ensure_ascii=False) + "\n"
               print(key + "=" + hashlib.sha256(text.encode()).hexdigest())
@@ -119,7 +122,7 @@ jobs:
           retention-days: 7
 
   runtime-images:
-    name: Build 40 Anvil PR programs and four saved regressions with P
+    name: Build 40 Anvil PR programs, the fixer case and four saved regressions with P
     needs: dev-producer
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -154,7 +157,7 @@ jobs:
           from native_selfhost import emission_argv, inputs, inspect, require, sha256_file
           from ourosmith.limits import run_limited_bytes
           from ourosmith.host import BUILD_TIMEOUT_S
-          from ourosmith.surface import forms, gen
+          from ourosmith.surface import forms, gen, tools
           from ourosmith.surface.corpus import validate_input
           from ourosmith.surface.library import FAMILIES
 
@@ -254,7 +257,16 @@ jobs:
               text = json.dumps(rows, separators=(",", ":"), ensure_ascii=False) + "\n"
               return plans, hashlib.sha256(text.encode()).hexdigest()
 
-          groups = {"runtime": 40, "saved": 2, "recipes": 2}
+          def fixer_program():
+              seed = pr["seed_base"]
+              original, dirty, source = tools.fixer_sources(seed)
+              row = dict(recipe="fixer", seed=seed, original=original, dirty=dirty, source=source,
+                         expected_stdout=gen.nat_output(1))
+              text = json.dumps([row], separators=(",", ":"), ensure_ascii=False) + "\n"
+              body = render("fixer", source, gen.PRELUDE)
+              return [plan("fixer", "fixer", seed, body, 20, 20)], hashlib.sha256(text.encode()).hexdigest()
+
+          groups = {"runtime": 40, "saved": 2, "recipes": 2, "fixer": 1}
           for group in groups:
               base = Path("_build/anvil_" + group)
               base.mkdir()
@@ -264,6 +276,7 @@ jobs:
                         render(item["case"], item["source"], gen.PRELUDE), 20, 20) for item in positives]
           saved, saved_inputs = saved_programs()
           recipes, recipe_inputs = saved_recipes()
+          fixer, fixer_inputs = fixer_program()
 
           # Each fresh worker accounts for exactly one child with Linux wait usage.
           # The child inherits one allowed CPU. The observer restores its own mask.
@@ -321,7 +334,8 @@ jobs:
           report = bundle / "build.json"
           receipt = dict(source_revision=os.environ["GITHUB_SHA"], producer_sha256=digest, surface_positives=reference,
                          saved_inputs=saved_inputs, recipe_inputs=recipe_inputs, rows=collect("runtime", plans),
-                         saved=collect("saved", saved), recipes=collect("recipes", recipes))
+                         saved=collect("saved", saved), recipes=collect("recipes", recipes),
+                         fixer_inputs=fixer_inputs, fixer=collect("fixer", fixer))
           with report.open("xb") as output:
               output.write((json.dumps(receipt, separators=(",", ":")) + "\n").encode())
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as output:
@@ -336,6 +350,7 @@ jobs:
             _build/anvil_images/runtime/*.exe
             _build/anvil_images/saved/*.exe
             _build/anvil_images/recipes/*.exe
+            _build/anvil_images/fixer/*.exe
           if-no-files-found: error
           retention-days: 7
 
@@ -925,6 +940,7 @@ jobs:
       surface_negatives: ${{ needs.dev-producer.outputs.surface_negatives }}
       surface_positives: ${{ needs.dev-producer.outputs.surface_positives }}
       surface_documentation: ${{ needs.dev-producer.outputs.surface_documentation }}
+      surface_lsp: ${{ needs.dev-producer.outputs.surface_lsp }}
     steps:
       - name: Checkout the tool sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1399,6 +1415,13 @@ jobs:
           DEVELOPMENT: ${{ needs.assembly.outputs.development }}
           SURFACE_DOCUMENTATION: ${{ needs.assembly.outputs.surface_documentation }}
         run: ./.github/scripts/native-anvil-documentation.ps1
+      - name: Check framed Anvil language server requests and responses
+        if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'surface' }}
+        env:
+          EXPECTED: ${{ needs.assembly.outputs.digest }}
+          DEVELOPMENT: ${{ needs.assembly.outputs.development }}
+          SURFACE_LSP: ${{ needs.assembly.outputs.surface_lsp }}
+        run: ./.github/scripts/native-anvil-lsp.ps1
       - name: Run Anvil positive cases through the checker, lint and formatter
         if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'surface' }}
         env:
@@ -1414,7 +1437,7 @@ jobs:
         with:
           name: dev-anvil-runtime
           path: _build/runtime-images
-      - name: Compare 40 PR programs and four saved cases with the independent Anvil results
+      - name: Compare 40 PR programs, the fixer case and four saved cases with the independent Anvil results
         if: >-
           ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'surface' &&
               needs.assembly.outputs.development == 'success' }}
@@ -2763,6 +2786,9 @@ jobs:
             _build/anvil_lint/
             _build/anvil_positive/
             _build/anvil_documentation/
+            _build/anvil_lsp/
+            _build/anvil_fixer/
+            _build/anvil_fixer_frontend/
             _build/anvil_runtime/
             _build/anvil_saved/
             _build/anvil_saved_frontend/
@@ -2776,6 +2802,8 @@ jobs:
             _build/saved-execute.*
             _build/recipes-generate.*
             _build/recipes-execute.*
+            _build/fixer-generate.*
+            _build/fixer-execute.*
             _build/clippy-probes/
           if-no-files-found: error
           retention-days: 7

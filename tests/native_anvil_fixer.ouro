@@ -1,0 +1,77 @@
+-- Exercise both kinds of edit on one source path. The checker requires
+-- a fresh sibling with the same stem, so archive the first snapshot
+-- before requiring that the rejected input leaves no checked program.
+import "native_anvil_fixer_model.ouro", "native_anvil_process.ouro",
+  "native_check_manifest_support.ouro", "../tools/selftest_fs.ouro";
+
+private def nafx_absent (tag dir path : String) : IO Unit :=
+    match! fs_kind_checked path with
+    | Left cause => nman_fail tag (fs_error_message cause)
+    | Right kind => if let FsPathUnavailable := kind then
+      match! fs_list_checked dir with
+      | Left cause => nman_fail tag (fs_error_message cause)
+      | Right names => nman_require tag (notb (nullb String names) &&
+          notb (elem String str_eq "fixable.checked" (map String String str_lower names))) "stale checked program"
+      end
+      else nman_fail tag "unexpected checked program"
+    end;
+
+private def nafx_step (tag image dir file snapshot name source : String) (action : AnvilFixAction) : IO Unit :=
+    let log := fs_child dir name in
+    match nafx_command image file snapshot action with
+    | Left cause => nman_fail tag (native_sibling_error_message cause)
+    | Right command =>
+      do nman_mkdir tag log;
+         nman_expect tag file source;
+         let! start := nasr_time tag;
+         let! observed := nasr_capture dir command;
+         let! stop := nasr_time tag;
+         let issue := if ltb_nat stop start then "process clock reversed" else
+           nafx_issue action (native_anvil_process observed) in
+         do nasr_observation tag dir log name command (sub stop start) observed issue;
+            nman_expect tag file source
+    end;
+
+private def nafx_front (tag image dir : String)
+    (check : String -> String -> String -> String -> AnvilExpectation -> IO Unit) : IO Unit :=
+    let file := fs_child dir "fixable.ouro" in
+    let snapshot := fs_child dir "fixable.checked" in
+    let archive := fs_child dir "review.checked" in
+    let run := nafx_step tag image dir file snapshot in
+    let checked := NapChecked snapshot (Nothing String) in
+    do nman_mkdir tag dir;
+       nman_write tag file nafx_review;
+       check dir "check-original" file nafx_review checked;
+       let! before := selftest_fs_read (nman_prefix tag) snapshot;
+       run "fix-check-dirty" nafx_review NafxReviewCheck;
+       run "fix-output" nafx_review NafxReview;
+       run "fix-review-write" nafx_review NafxWrite;
+       run "fix-review-retained" nafx_review NafxReviewCheck;
+       selftest_fs_require (nman_prefix tag) (fs_rename_checked snapshot archive);
+       nman_expect tag archive before;
+       nman_write tag file nafx_dirty;
+       nafx_absent tag dir snapshot;
+       run "fix-syntax-rejected" nafx_dirty NafxReject;
+       nafx_absent tag dir snapshot;
+       run "fix-syntax-dirty" nafx_dirty NafxDirty;
+       run "fix-certified-syntax" nafx_dirty NafxPreview;
+       let preview := fs_child (fs_child dir "fix-certified-syntax") "stdout.bin" in
+       do let! fixed := selftest_fs_read (nman_prefix tag) preview;
+          nman_require tag (str_eq fixed nafx_clean) "certified source bytes";
+          nman_write tag file fixed;
+          check dir "check-fixed" file fixed checked;
+          run "fix-idempotent" fixed NafxPreview;
+          run "fix-check-clean" fixed NafxClean;
+          check dir "fix-lint-clean" file fixed NapSilent;
+          nman_expect tag file fixed;
+          nman_expect tag archive before
+
+def nafx_batch (tag image root : String) (generate : Bool)
+    (check : String -> String -> String -> String -> AnvilExpectation -> IO Unit) : IO Unit :=
+    let work := fs_child root "_build/anvil_fixer" in
+    let front := fs_child root "_build/anvil_fixer_frontend" in
+    let runtime := MkAnvilRuntimeCase "fixer" (nart_render nafx_body) "S Z : Nat\n" in
+    do if generate then io_unit else nafx_front tag image front check;
+       nart_cases tag work nafx_inputs generate [runtime];
+       if generate then println "ANVIL_FIXER_INPUTS: PASS cases=1"
+       else println "ANVIL_FIXER_RUN: PASS cases=1 processes=13"

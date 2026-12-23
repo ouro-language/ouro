@@ -10,6 +10,8 @@ $checker = '_build/bin/ouro-anvil-check.exe'
 $fmt = '_build/bin/ouro-fmt.exe'
 $lint = '_build/bin/ouro-lint.exe'
 $front = '_build/anvil_saved_frontend'
+$fixer = '_build/bin/ouro-fix.exe'
+$fixerFront = '_build/anvil_fixer_frontend'
 $bundle = '_build/runtime-images'
 $receipt = "$bundle/build.json"
 $locks = [Collections.Generic.List[IO.FileStream]]::new()
@@ -177,6 +179,62 @@ function Confirm-SavedFrontend($Case, [bool] $Form) {
     }
 }
 
+function Confirm-FixerFrontend($Case) {
+    $dir = (Get-Item -LiteralPath $fixerFront).FullName
+    Confirm-Folder $dir 15
+    $source = (Get-Item -LiteralPath "$dir/fixable.ouro").FullName
+    $target = (Get-Item -LiteralPath "$dir/fixable.checked").FullName
+    Confirm-Bytes $source $Case.source
+    foreach ($core in "$dir/review.checked",$target) {
+        Lock-ClientFile $locks $core
+        $text = [IO.File]::ReadAllText($core).Replace("`r`n","`n").Replace("`r","`n")
+        if ($text -cnotmatch '\Aouro\.checked-program\.v1\n(?:(?:0|[1-9][0-9]*) )+\n\z') {
+            throw "Malformed fixer snapshot $core"
+        }
+    }
+    $program = (Get-Item $fixer).FullName
+    $check = @((Get-Item $checker).FullName,'check',$source,'999999','--emit-checked-program',$target)
+    $steps = [ordered]@{
+        'check-original' = $check
+        'fix-check-dirty' = @($program,'--check',$source)
+        'fix-output' = @($program,$source)
+        'fix-review-write' = @($program,'--write',$source)
+        'fix-review-retained' = @($program,'--check',$source)
+        'fix-syntax-rejected' = $check
+        'fix-syntax-dirty' = @($program,'--check',$source)
+        'fix-certified-syntax' = @($program,$source)
+        'check-fixed' = $check
+        'fix-idempotent' = @($program,$source)
+        'fix-check-clean' = @($program,'--check',$source)
+        'fix-lint-clean' = @((Get-Item $lint).FullName,$source)
+    }
+    foreach ($step in $steps.Keys) {
+        $code = if ($step -cin 'fix-check-dirty','fix-review-retained','fix-syntax-rejected','fix-syntax-dirty') { 1 } else { 0 }
+        $info = Confirm-Observation "$dir/$step" $dir $step $steps[$step] $code
+        $stdout = ''
+        $stderr = $info.stderr.Replace("`r`n","`n")
+        if ($step -clike 'check-*') {
+            $stdout = "CHECK_OK`n"
+            if ($stderr.Length) { throw "Checker diagnostics for $step" }
+        } elseif ($step -cin 'fix-check-dirty','fix-output','fix-review-write','fix-review-retained') {
+            if (!$stderr.Contains('review-required suggestions (not applied)') -or !$stderr.Contains('dead-let:')) {
+                throw "Missing review-only proposal for $step"
+            }
+            if ($step -ceq 'fix-output') { $stdout = $Case.original }
+        } elseif ($step -ceq 'fix-syntax-rejected') {
+            if ($stderr -cnotmatch 'CErr code=10 det=102(?![A-Za-z0-9_-])') { throw 'Wrong syntax diagnostic' }
+        } elseif ($step -ceq 'fix-syntax-dirty') {
+            if (!$stderr.Contains('double-semi:')) { throw 'Wrong syntax edit' }
+        } else {
+            if ($step -cin 'fix-certified-syntax','fix-idempotent') { $stdout = $Case.source }
+            if ($stderr.Length) { throw "Unexpected fixer diagnostics for $step" }
+        }
+        if (![string]::Equals($info.stdout, $stdout, [StringComparison]::Ordinal)) {
+            throw "Unexpected fixer output for $step"
+        }
+    }
+}
+
 function Read-Case($Section, $Item, [int] $Index) {
     $units = 20
     if ($Section -ceq 'runtime') {
@@ -184,6 +242,14 @@ function Read-Case($Section, $Item, [int] $Index) {
         $name = "surface-$seed"
         if ($Item.case -cne $name) { throw "Wrong Anvil case at index $Index" }
         $expected = $Item.runtime_output
+    } elseif ($Section -ceq 'fixer') {
+        $name = 'fixer'
+        $seed = 1
+        $expected = "S Z : Nat`n"
+        if ($Item.Count -ne 6 -or $Item.recipe -cne 'fixer' -or $Item.expected_stdout -cne $expected -or
+            !$Item.original.EndsWith("def result : Nat := let unused : Nat := 1 in S Z;`n",[StringComparison]::Ordinal) -or
+            !$Item.source.EndsWith("def result : Nat := S Z;`n",[StringComparison]::Ordinal) -or
+            $Item.dirty -cne $Item.source.Insert($Item.source.Length - 1,';')) { throw 'Wrong fixer inputs' }
     } elseif ($Section -ceq 'saved') {
         $name = @('applied_lambda_match','do_case_binding')[$Index]
         $seed = @(100248,1)[$Index]
@@ -207,7 +273,7 @@ function Read-Case($Section, $Item, [int] $Index) {
     if ($Item.seed -isnot [long] -or $Item.seed -ne $seed -or $expected -isnot [string] -or !$expected) {
         throw "Unexpected inputs for $name"
     }
-    if ($Section -cne 'runtime') {
+    if ($Section -cin 'saved','recipes') {
         $record = Get-Content -LiteralPath "$saved/$name.json" -Raw | ConvertFrom-Json -AsHashtable
         $source = if ($Section -ceq 'saved') { $Item.input.source } else { $Item.source }
         if ($record.kind -cne 'ouro.smith-surface-regression.v1' -or $record.name -cne $name -or
@@ -235,11 +301,11 @@ function Invoke-Batch($Section, $Program, $Label, $Rows, $Digest, [int] $Count, 
     $items = Get-Content -LiteralPath "$out/inputs.json" -Raw | ConvertFrom-Json -AsHashtable -NoEnumerate
     if ($items -isnot [array] -or $items.Count -ne $Count) { throw "Incomplete manifest for $Section" }
     Move-Item -LiteralPath "$bundle/$Section" -Destination "$out/bin"
-    $cases = for ($i = 0; $i -lt $Count; $i++) {
+    $cases = @(for ($i = 0; $i -lt $Count; $i++) {
         $case = Read-Case $Section $items[$i] $i
         Confirm-Build $out $Rows[$i] $case
         $case
-    }
+    })
     $lines = @($cases | ForEach-Object { "ANVIL_RUNTIME_OK $($_.name)" })
     $text = ($lines -join "`n") + "`nANVIL_$($Label)_RUN: PASS cases=$Count processes=$Processes`n"
     ./.github/scripts/native-streams.ps1 -Program $Program -Log ($log + 'execute') -Words @("--$Section") `
@@ -263,11 +329,13 @@ function Invoke-Batch($Section, $Program, $Label, $Rows, $Digest, [int] $Count, 
         Confirm-Folder $front 2
         Confirm-SavedFrontend $items[0] $false
         Confirm-SavedFrontend $items[1] $true
+    } elseif ($Section -ceq 'fixer') {
+        Confirm-FixerFrontend $items[0]
     }
 }
 
 try {
-    $images = @($client, $runner, $checker, $fmt, $lint, '_build/bin/ouro-lint-style.exe',
+    $images = @($client, $runner, $fixer, '_build/bin/ouro-fix-check.exe', $checker, $fmt, $lint, '_build/bin/ouro-lint-style.exe',
         '_build/bin/ouro-clippy-grade-firewall.exe', '_build/bin/ouro-clippy-structural.exe')
     Confirm-ClientInputs $locks $images 'quality/smith/seeds.json'
     Lock-ClientFile $locks 'quality/smith/strategies.json'
@@ -277,13 +345,15 @@ try {
     foreach ($file in Get-ChildItem -LiteralPath $saved -Force) {
         Lock-ClientFile $locks $file.FullName
     }
-    Confirm-Folder $bundle 4
+    Confirm-Folder $bundle 5
     Lock-ClientFile $locks $receipt
-    if ((Get-Digest $receipt) -cne $env:RUNTIME_DIGEST -or (Test-Path -LiteralPath $front)) {
+    if ((Get-Digest $receipt) -cne $env:RUNTIME_DIGEST -or (Test-Path -LiteralPath $front) -or
+        (Test-Path -LiteralPath $fixerFront)) {
         throw 'Changed Anvil runtime receipt or stale output'
     }
     $build = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json -AsHashtable
-    if ($build.saved_inputs -cnotmatch '^[0-9a-f]{64}$' -or $build.recipe_inputs -cnotmatch '^[0-9a-f]{64}$' -or
+    if ($build.fixer_inputs -cnotmatch '^[0-9a-f]{64}$' -or
+        $build.saved_inputs -cnotmatch '^[0-9a-f]{64}$' -or $build.recipe_inputs -cnotmatch '^[0-9a-f]{64}$' -or
         $build.source_revision -cne $env:GITHUB_SHA -or $build.producer_sha256 -cne $env:PRODUCER_SHA -or
         $build.surface_positives -cne $env:SURFACE_POSITIVES) {
         throw 'Wrong Anvil runtime producer or inputs'
@@ -293,13 +363,14 @@ try {
     Invoke-Batch runtime $client RUNTIME $build.rows $env:SURFACE_POSITIVES 40 40
     Invoke-Batch saved $client SAVED $build.saved $build.saved_inputs 2 16
     Invoke-Batch recipes $runner RECIPE $build.recipes $build.recipe_inputs 2 2
+    Invoke-Batch fixer $client FIXER $build.fixer $build.fixer_inputs 1 13
     Confirm-Folder $bundle 1
     Confirm-Folder $saved 13
     foreach ($path in $hashes.Keys) {
         if ((Get-Digest $path) -cne $hashes[$path]) { throw "Input changed during execution $path" }
     }
     if ((Get-Digest $receipt) -cne $env:RUNTIME_DIGEST) { throw 'Anvil runtime receipt changed during execution' }
-    Write-Host 'Verified 44 development builds, 44 Windows runtime observations and 14 saved frontend checks'
+    Write-Host 'Verified 45 development builds, 45 Windows runtime observations and 26 frontend checks'
 } finally {
     foreach ($handle in $locks) { $handle.Dispose() }
 }
