@@ -1056,6 +1056,15 @@ cover source positions, continuations, nested suites, f-strings,
 indirect calls and malformed input. [Fourteen more](../tests/native_structural_python_owner_tests.ouro)
 exercise scope and declaration errors. The reader does not validate
 the full Python grammar or preserve the order of every nested call.
+The [binding reader](../tools/structural/python_bindings.ouro) resolves
+module declarations, assignments and import aliases for the structural
+fingerprint tests. The last binding of a name wins. An imported member
+uses the neighboring module only when its path is in the supplied source
+map. Substituting a representative keeps the original dependency.
+[The binding tests](../tests/native_structural_python_binding_tests.ouro)
+exercise local names, aliases, shadowing and unsupported syntax.
+The blocking fingerprint calculation and AST normalization still run in
+Python.
 The [replay](../tools/structural/python_control_replay.ouro) scans all
 production Python sources in the checked Git inventory, including files
 with no reported findings. It merges repeated evidence and compares the
