@@ -746,6 +746,16 @@ cover the `contracts` profile with all families selected. It writes
 and observed exit codes. The Windows job requires the current commit,
 31 acceptances and 32 rejections. Core suites run separately.
 
+The [Windows precision runner](../tests/native_precision_cores.ouro) launches
+each of the eleven core executables with its original entry point. The
+[ordered inventory](../tests/native_precision_core_model.ouro) binds 601
+assertions to their positions and suite names. It includes both occurrences
+of the trailing-comma formatting check. Keep these lists in sync when a
+suite changes. The development job verifies all twelve images against the
+assembly receipt, requires an empty error stream and checks all digests
+again after execution. Each child runs with one CPU, a 3072 MiB job limit
+and a 300-second timeout. The hosted precision gate remains required.
+
 The `retained-native` profile launches the [retained compiler tests](../tests/compiler_retained_tests.ouro)
 and requires the 55 result lines in order, the final marker, exit zero
 and an empty error stream. It verifies the [kernel budgets](../quality/kernel_budgets.json)
