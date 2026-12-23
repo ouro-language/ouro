@@ -1001,6 +1001,15 @@ file prevents publication, a redundant binding produces the expected
 diagnostic, and the complete JSON and SARIF reports stay byte-identical.
 It also runs semantic lint on two clean sources.
 
+Run `ouro-suite-clippy-grade.exe --self-test` to check the grade report
+decoder. For a live scan, use `--out _build/NEW_DIR --manifest-sha256 SHA256`
+from the repository root with an empty `PATH` and the verified tool set.
+Supply the lowercase SHA-256 of [the fixture manifest](../quality/fixtures/clippy_grade/manifest.json)
+from the checked revision. The suite creates a private directory, copies
+the standard library and runtime and writes the fixtures with Windows line
+endings. Keep the checkout and working directory stable until it finishes.
+Each scan retains its JSON, SARIF, stdout and stderr alongside the fixtures.
+
 The sample and compiler suites use the repository root as the working
 directory and require a fresh `cases` subdirectory under the chosen output.
 For samples, the runner first compares the default listing and both

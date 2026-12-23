@@ -1,0 +1,133 @@
+-- @entry main
+-- The invoker holds the checkout stable and supplies the digest from the
+-- authorized source inventory, independent of the file being decoded.
+import "native_clippy_grade_scan_tests.ouro", "native_clippy_grade_scan.ouro", "../tools/native_capture_streams.ouro",
+  "../tools/native_sibling.ouro", "../std/processx.ouro", "../std/fs.ouro";
+import "native_clippy_grade_io.ouro", "native_clippy_grade_model.ouro", "../tools/native_release_hash_windows.ouro",
+  "../tools/native_release_model.ouro", "../std/fs_bounded.ouro",
+  "../std/fs_create.ouro", "../std/args.ouro", "../std/pathx.ouro", "../std/listx.ouro";
+
+private def ng_exclusive (folder : String) : IO Unit :=
+    match! fs_create_dir_exclusive_checked folder with
+    | Left cause => native_grade_require False (fs_create_dir_error_message cause)
+    | Right _ => io_unit
+    end;
+
+private def ng_ancestor (folder : String) : IO Unit :=
+    match! fs_kind_checked folder with
+    | Left cause => native_grade_require False (fs_error_message cause)
+    | Right kind => if let FsDirectory := kind then io_unit else native_grade_require False folder
+    end;
+
+private def ng_locked (raw : String) (size : Nat) : IO (Either String Unit) :=
+    do let! actual := native_grade_read;
+       io_pure (Either String Unit)
+         (if eq_nat size (str_len raw) && str_eq actual raw then Right String Unit MkUnit
+          else Left String Unit "changed manifest during hashing")
+
+private def ng_bind (expected raw : String) : IO Unit :=
+    match! native_release_hash_file_windows native_grade_manifest native_grade_limit (ng_locked raw) with
+    | Left cause => native_grade_require False cause
+    | Right actual => native_grade_require (str_eq actual expected) "incorrect grade manifest digest"
+    end;
+
+def native_grade_prepare (out digest : String) : IO NativeGradePlan :=
+    do io_foreach String ng_ancestor ["quality", "quality/fixtures", "quality/fixtures/clippy_grade"];
+       match! fs_read_bounded_checked native_grade_limit native_grade_manifest with
+       | Left cause =>
+           do native_grade_require False (fs_bounded_read_error_message cause);
+              io_pure NativeGradePlan (NativeGradePlanOf "" "" [] [] [])
+       | Right raw =>
+           do ng_bind digest raw;
+              let! plan := native_grade_materialize ng_exclusive out raw;
+              ng_bind digest raw;
+              io_pure NativeGradePlan plan
+       end
+
+-- The sibling runs with the fixed Shed subcommand. Only its arguments come
+-- from the checked scan plan. Reports and raw streams have separate paths.
+private def ng_save (base output errors : String) : IO Unit :=
+    do native_grade_store (str_concat base ".stdout") output;
+       native_grade_store (str_concat base ".stderr") errors
+
+private def ng_failed (base : String) (error : NativeSiblingError) : IO Unit :=
+    let partial := match error with
+      | NativeSiblingImageError _ | NativeSiblingParentError _ => Nothing (Pair String String)
+      | NativeSiblingProcessError _ cause => native_capture_streams cause
+      end in
+    do let! _saved := match partial with
+         | Nothing => io_unit
+         | Just pair => let (MkPair output errors) := pair in ng_save base output errors
+         end;
+       native_grade_require False (str_cat3 base " " (native_sibling_error_message error))
+
+private def ng_scan (rules : NativeGradeRules) (scan : NativeGradeScan) : IO Unit :=
+    let base := NativeGradeScan_base scan in
+    let report := str_concat base ".json" in
+    let details := str_concat base ".sarif" in
+    let words := Cons String "shed" (native_grade_scan_words scan) in
+    let limits := native_sibling_limits (900 * 1000) in
+    do io_foreach String native_grade_absent [report, details, str_concat base ".stdout", str_concat base ".stderr"];
+       match! native_sibling_capture limits "coil.exe" words "" with
+       | Left error => ng_failed base error
+       | Right child =>
+           do ng_save base (proc_stdout child) (proc_stderr child);
+              let! doc := native_grade_input report;
+              let! sarif := native_grade_input details;
+              match native_grade_scan_check rules scan child doc sarif with
+              | Left cause => native_grade_require False (str_cat3 base " " cause)
+              | Right _ => println (str_concat "NATIVE_GRADE_OK " base)
+              end
+       end
+
+private def ng_policy (write : Bool) (item : NativeGradeItem) : IO Unit :=
+    let (NativeGradeItemOf name body _) := item in
+    if write then native_grade_store name body
+    else do let! observed := native_grade_input name;
+            native_grade_require (str_eq body observed) (str_concat "changed policy " name)
+
+private def ng_run (repo out digest : String) (rules : NativeGradeRules) : IO Unit :=
+    do let! plan := native_grade_prepare out digest;
+       let (NativeGradePlanOf _ raw _ items _) := plan in
+       match native_grade_scans repo out items rules with
+       | Left cause => native_grade_require False cause
+       | Right scans =>
+           let policy := native_grade_policy_files out in
+           do ng_exclusive (fs_child out "suppression-policy");
+              io_foreach NativeGradeItem (ng_policy True) policy;
+              io_foreach NativeGradeScan (ng_scan rules) scans;
+              io_foreach NativeGradeItem (ng_policy False) policy;
+              native_grade_verify plan;
+              ng_bind digest raw
+       end
+
+private def ng_check (out digest : String) : IO Unit :=
+    let registry := "quality/clippy_grade_rules.json" in
+    do let! path := env_or "PATH" "";
+       native_grade_require (str_null path) "expected empty PATH";
+       let! root := prim_fs_realpath ".";
+       let! configured := env_or "OURO_ROOT" root;
+       let! resolved := prim_fs_realpath configured;
+       native_grade_require (notb (str_null root) && str_eq root resolved) "unexpected repository root";
+       ng_ancestor "quality";
+       let! before := native_grade_input registry;
+       match native_grade_rules before with
+       | Left cause => native_grade_require False cause
+       | Right rules =>
+           do ng_run root out digest rules;
+              let! after := native_grade_input registry;
+              native_grade_require (str_eq before after) "changed rule registry";
+              println "NATIVE_CLIPPY_GRADE: PASS scans=11 bad=114 good=153 support=7"
+       end
+
+def main : IO Unit :=
+    do let! words := argv;
+       let args := tail String words in
+       let out := path_from_host (nth String "" 1 args) in
+       let digest := nth String "" 3 args in
+       if list_eq String str_eq args ["--self-test"] then native_grade_scan_test
+       else if eq_nat (length String args) 4 && str_eq (head String "" args) "--out" &&
+          str_eq (nth String "" 2 args) "--manifest-sha256" && native_release_digest_valid digest &&
+          native_grade_output_valid out then
+         ng_check out digest
+       else do eprintln "usage: native_clippy_grade --self-test | --out _build/NEW_DIR --manifest-sha256 SHA256"; exit 2

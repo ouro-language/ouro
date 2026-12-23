@@ -1,0 +1,591 @@
+-- Independent ordered transcripts for the existing semantic law executables.
+-- Neither the child output nor the fixture JSON chooses a program or argument.
+import "../tools/native_sibling_model.ouro", "../tools/quality/json_report.ouro",
+  "../std/collections.ouro", "../std/listx.ouro", "../std/stringx.ouro",
+  "../std/json.ouro", "../std/jsonx.ouro", "../std/process.ouro";
+
+def native_clippy_manifest : String := "quality/fixtures/clippy_grade/structural.json";
+
+private inductive NcpFixture : Type :=
+  | NcpFixtureOf : String -> String -> List String -> NcpFixture;
+
+private def ncp_fixtures : List NcpFixture :=
+    let group (kind : String) (codes names : List String) :=
+      map String NcpFixture (fun (name : String) => NcpFixtureOf name kind codes) names in
+    flatten NcpFixture
+      [ group "facts" ["OURO-CLIPPY-REDUNDANT-001"]
+          ["identity-let", "multiline-identity-let", "lambda-local-identity", "pattern-local-identity"]
+      , group "facts" ["OURO-CLIPPY-REDUNDANT-004"]
+          ["same-outer-binder", "same-nat-literal", "same-string-literal", "same-resolved-constructor",
+           "nested-local-match", "fixpoint-telescope"]
+      , group "facts" []
+          ["typed-identity-let", "lambda-shadows-let", "nested-let-shadows-outer", "dependent-annotation-boundary",
+           "type-only-identity-let", "binder-type-only-identity-let", "literal-source-is-not-code",
+           "comment-is-not-code", "different-nat-literals", "different-literal-whitespace",
+           "same-call-is-not-proven-pure", "different-callees", "effectful-scrutinee", "constructor-shadowed-by-binder",
+           "enum-type-shadowed-by-binder", "same-spelling-different-pattern-binders",
+           "parameterized-constructor-inventory", "imported-constructor-identity-not-guessed",
+           "arm-ascription-is-a-type-boundary", "different-constructors", "incomplete-arm-inventory",
+           "duplicate-arm-is-not-exhaustiveness", "multiple-scrutinees-not-collapsed",
+           "public-api-wrapper-is-not-removed", "wrapper-error-mapping-is-not-removed",
+           "checked-result-used-in-helper", "critical-literal-difference",
+           "unresolved-global-is-not-a-value-proof", "outer-local-shadowed-in-one-arm", "different-outer-binders"]
+      , group "frontend-error" []
+          ["malformed-definition", "malformed-token", "unterminated-string", "partial-unit-followed-by-error"]
+      ];
+
+private def ncp_line (fixture : NcpFixture) : String :=
+    let (NcpFixtureOf name kind codes) := fixture in
+    str_concat (str_join (str_of_codes [9]) [name, kind, str_join "," codes]) "\n";
+
+private def ncp_fixture_matches (fixture : NcpFixture) (row : Json) (source : String) : Bool :=
+    let (NcpFixtureOf name kind codes) := fixture in
+    eq_nat (length String (jsonx_object_keys row)) 4 && str_eq name (qr_str_or row "name" "")
+      && str_eq kind (qr_str_or row "kind" "") && notb (str_null source)
+      && notb (str_contains source (str_of_codes [0]))
+      && (match jsonx_get_array row "expect" with
+        | Nothing => False
+        | Just items => list_eq Json
+            (fun (a b : Json) => str_eq (json_print a) (json_print b)) items (qr_str_items codes)
+        end);
+
+private def ncp_sources : List NcpFixture -> List Json -> Either String (List (Pair String String)) :=
+  fix collect (expected : List NcpFixture) (rows : List Json) : Either String (List (Pair String String)) :=
+    let fail := Left String (List (Pair String String)) in
+    match expected with
+    | Nil => if nullb Json rows then Right String (List (Pair String String)) [] else fail "extra fixture"
+    | Cons fixture more =>
+        let (NcpFixtureOf name _ _) := fixture in
+        match rows with
+        | Nil => fail (str_concat "missing fixture: " name)
+        | Cons row rest =>
+            let source := qr_str_or row "source" "" in
+            if ncp_fixture_matches fixture row source then
+              mapRight String (List (Pair String String)) (List (Pair String String))
+                (Cons (Pair String String) (MkPair String String (str_concat name ".ouro") source))
+                (collect more rest)
+            else fail (str_concat "invalid fixture: " name)
+        end
+    end;
+
+-- Decode with duplicate-key checks before writing anything. A name from the
+-- JSON is never used as a path. Every accepted row matches the fixed catalog.
+def native_clippy_files (text : String) : Either String (List (Pair String String)) :=
+    let cap := mul 256 256 in
+    let limits := MkJsonCodecLimits cap 12 1024 cap 32 8 (mul cap 64) in
+    let fail := Left String (List (Pair String String)) in
+    match parse_json_checked limits text with
+    | Left _ => fail "invalid structural fixture JSON"
+    | Right doc =>
+        if notb (eq_nat (length String (jsonx_object_keys doc)) 2
+          && str_eq (qr_str_or doc "kind" "") "ouro.clippy-structural-fixtures.v1") then fail "invalid fixture schema"
+        else let inventory := str_join "" (map NcpFixture String ncp_line ncp_fixtures) in
+          mapRight String (List (Pair String String)) (List (Pair String String))
+            (Cons (Pair String String) (MkPair String String "inventory.txt" inventory))
+            (ncp_sources ncp_fixtures (qr_arr doc "cases"))
+    end;
+
+private def ncp_manifest_tests (text : String) : Bool :=
+    let rejects (bad : String) := if let Left _ := native_clippy_files bad then True else False in
+    let changed (key value : String) := rejects (str_replace text key value) in
+    match native_clippy_files text with
+    | Left _ => False
+    | Right files =>
+        eq_nat (length (Pair String String) files) 45
+          && changed "identity-let" "../identity-let" && changed "same-outer-binder" "same-nat-literal"
+          && changed "frontend-error" "facts" && changed "REDUNDANT-001" "REDUNDANT-004"
+          && changed "\"cases\"" "\"cases\":[],\"cases\"" && changed "\"expect\"" "\"extra\""
+          && changed "\"source\"" "\"source\":null,\"source\"" && rejects (str_concat text "{}")
+    end;
+
+record NativeClippyProbe : Type where
+    label : String;
+    image : String;
+    words : List String;
+    lines : List String;
+    entry : String;
+    group : String;
+end;
+
+private def ncp_program : String := "ouro-clippy-laws.exe";
+
+private def ncp_groups : List String :=
+    ["base", "pure-parse", "quality", "expansion", "result", "collection", "checked-exits", "nat-paths",
+     "premises-0", "premises-1", "premises-2", "premises-3"];
+
+private def ncp_success_lines (names : List String) : List String := map String String (str_concat "PASS ") names;
+
+private def ncp_base : List String :=
+    [ "complete-proof-publishes", "missing-required-fact-blocks", "unknown-fact-blocks", "disproved-fact-blocks"
+    , "duplicate-evidence-blocks", "contradictory-evidence-blocks", "owner-identity-bound"
+    , "different-owner-invalidates", "every-performance-premise-required"
+    , "expansion-requirement-identities-are-distinct" ];
+
+private def ncp_pure_parse : List String :=
+    [ "pure-parse-full-call-creates-separate-obligation", "pure-parse-partial-call-is-clean"
+    , "pure-parse-overapplied-call-is-clean", "pure-parse-generic-producer-is-clean"
+    , "pure-parse-effectful-producer-is-clean", "pure-parse-IO-result-is-clean"
+    , "pure-parse-ordinary-result-is-clean", "pure-parse-alias-discard-reports-once"
+    , "pure-parse-unrelated-observation-does-not-hide-result", "pure-parse-match-observes"
+    , "pure-parse-return-or-escape-observes", "pure-parse-explicit-default-observes"
+    , "pure-parse-alias-observes-original", "pure-parse-does-not-create-checked-failure-context"
+    , "generic-Maybe-does-not-create-pure-parse-flow" ];
+
+-- Every collection rule has the same ordered set of mutations. Value
+-- checks follow all mutation checks, before the independent guard cases.
+private def ncp_quality : List String :=
+    let rules :=
+      [ "001", "002", "003", "004", "005", "006", "007", "008", "009", "010", "011", "012", "013", "014", "015"
+      , "016", "017", "018", "019", "020" ] in
+    let mutations :=
+      [ "exact-rule", "unknown-consumer", "unknown-producer", "effectful-consumer", "effectful-producer"
+      , "different-branch", "different-effect-epoch", "missing-consumer-argument", "missing-producer-argument"
+      , "unknown-type", "different-type-identity", "io-type-value", "lost-lineage", "different-producer-node"
+      , "io-lineage", "constructor-is-not-collection-lineage", "missing-producer-cost", "type-only-dynamic"
+      , "bound-producer", "constant-data", "missing-cost" ] in
+    let label (rule name : String) := str_cat4 "OURO-CLIPPY-COLLECTION-" rule ": " name in
+    let facts := concat_map String String (fun (rule : String) => map String String (label rule) mutations) rules in
+    let values := map String String (fun (rule : String) => label rule "native stdlib value law") rules in
+    let guards :=
+      [ "unknown-take-count-is-not-positive", "zero-take-does-not-preserve-head"
+      , "unknown-drop-offset-is-not-a-literal-law", "singleton-index-one-is-not-its-payload"
+      , "zero-replication-does-not-allocate-a-list", "dynamic-separator-does-not-prove-traversal"
+      , "dynamic-right-append-does-not-prove-copying", "new-contract-role-ceiling-rejects-unknown" ] in
+    flatten String [facts, values, guards];
+
+private def ncp_expansion : List String :=
+    [ "OURO-CLIPPY-LOGIC-012: predicate and unavailable facts"
+    , "OURO-CLIPPY-REDUNDANT-013: predicate and unavailable facts"
+    , "OURO-CLIPPY-REDUNDANT-014: predicate and unavailable facts"
+    , "OURO-CLIPPY-REDUNDANT-015: predicate and unavailable facts"
+    , "OURO-CLIPPY-LOGIC-013: predicate and unavailable facts"
+    , "OURO-CLIPPY-LOGIC-014: predicate and unavailable facts"
+    , "OURO-CLIPPY-REDUNDANT-016: predicate and unavailable facts"
+    , "OURO-CLIPPY-LOGIC-015: predicate and unavailable facts"
+    , "OURO-CLIPPY-LOGIC-019: predicate and unavailable facts"
+    , "OURO-CLIPPY-REDUNDANT-017: producer join and missing premises"
+    , "OURO-CLIPPY-REDUNDANT-018: producer join and missing premises"
+    , "OURO-CLIPPY-REDUNDANT-019: producer join and missing premises"
+    , "OURO-CLIPPY-REDUNDANT-020: producer join and missing premises"
+    , "OURO-CLIPPY-PERF-005: producer join and missing premises"
+    , "OURO-CLIPPY-PERF-006: producer join and missing premises"
+    , "OURO-CLIPPY-PERF-007: producer join and missing premises"
+    , "OURO-CLIPPY-LOGIC-016: producer join and missing premises"
+    , "OURO-CLIPPY-REDUNDANT-021: producer join and missing premises"
+    , "OURO-CLIPPY-LOGIC-017: producer join and missing premises"
+    , "OURO-CLIPPY-LOGIC-018: producer join and missing premises"
+    , "ordered Nat guards agree with all three orderings", "scalar equal spelling is not equal binder identity"
+    , "power base zero does not determine unknown exponent", "power zero to zero follows Nat API"
+    , "missing literal intern entry is not empty or bounded", "valid byte lookup remains clean"
+    , "UTF-8 byte offset is not a character index", "unknown slice count and offset stay unproved"
+    , "zero slice takes precedence over out-of-bounds slice", "empty search takes precedence over reflexive search"
+    , "selected Result fallback uses its failure law", "Result constructor test requires both type identities"
+    , "checked unknown result is not a fixed constructor"
+    , "direct Right lineage and transparent constructor delegate are supported"
+    , "Maybe default requires same payload type", "bound reversal cost and type are not guessed"
+    , "bound append cost and type are not guessed", "append with constant left input is not an allocation claim"
+    , "binding facts retain producer identity through aliases"
+    , "constructor default still supports a bound producer", "strictly smaller take uses its collection law"
+    , "smaller drop need not exhaust take", "unknown counts do not establish dominance"
+    , "list count composition requires matching element types", "partially overlapping clamp cannot be removed"
+    , "partially overlapping range is not constant", "disjoint ordered clamp interval fixes range to false"
+    , "unknown interval bounds do not establish containment", "inverted producer interval blocks containment proof"
+    , "different Boolean identities are not complements", "negation in first operand is supported" ];
+
+private def ncp_result : List String :=
+    [ "OURO-CLIPPY-REDUNDANT-101: producer/type/arity/region mutations"
+    , "OURO-CLIPPY-REDUNDANT-102: producer/type/arity/region mutations"
+    , "OURO-CLIPPY-REDUNDANT-103: producer/type/arity/region mutations"
+    , "OURO-CLIPPY-REDUNDANT-104: producer/type/arity/region mutations"
+    , "OURO-CLIPPY-REDUNDANT-105: producer/type/arity/region mutations"
+    , "OURO-CLIPPY-REDUNDANT-106: producer/type/arity/region mutations"
+    , "OURO-CLIPPY-REDUNDANT-107: producer/type/arity/region mutations"
+    , "OURO-CLIPPY-REDUNDANT-121: producer/type/arity/region mutations"
+    , "OURO-CLIPPY-REDUNDANT-122: producer/type/arity/region mutations"
+    , "OURO-CLIPPY-REDUNDANT-122: producer/type/arity/region mutations"
+    , "OURO-CLIPPY-REDUNDANT-108: producer/type/arity/region mutations"
+    , "OURO-CLIPPY-REDUNDANT-109: producer/type/arity/region mutations"
+    , "OURO-CLIPPY-REDUNDANT-110: producer/type/arity/region mutations"
+    , "OURO-CLIPPY-REDUNDANT-111: producer/type/arity/region mutations"
+    , "OURO-CLIPPY-REDUNDANT-112: producer/type/arity/region mutations"
+    , "OURO-CLIPPY-REDUNDANT-113: producer/type/arity/region mutations"
+    , "OURO-CLIPPY-REDUNDANT-114: producer/type/arity/region mutations"
+    , "OURO-CLIPPY-REDUNDANT-115: producer/type/arity/region mutations", "Result map identity emits"
+    , "Result error identity emits", "Maybe map identity emits"
+    , "identity transfers preserve original value lineage"
+    , "identity observations respect role ownership and call arity"
+    , "unregistered call records the call and checked argument escape"
+    , "unknown/stale/cyclic/effectful callback summaries cannot prove identity"
+    , "checked path joins reject absent/duplicate/sibling/effect/IO/generic facts"
+    , "checked path joins keep equal-branch request order"
+    , "checked path fields keep branch order and reject only ambiguous branches"
+    , "Maybe tags require constructor, role, arity and result type"
+    , "skipped callbacks are not assumed pure or executed" ];
+
+private def ncp_collection : List String :=
+    [ "OURO-CLIPPY-PERF-008: production join and negative space"
+    , "OURO-CLIPPY-PERF-009: production join and negative space"
+    , "OURO-CLIPPY-PERF-010: production join and negative space"
+    , "OURO-CLIPPY-PERF-011: production join and negative space"
+    , "OURO-CLIPPY-PERF-012: production join and negative space"
+    , "OURO-CLIPPY-PERF-013: production join and negative space"
+    , "OURO-CLIPPY-PERF-014: production join and negative space"
+    , "OURO-CLIPPY-PERF-015: production join and negative space"
+    , "OURO-CLIPPY-PERF-016: production join and negative space"
+    , "OURO-CLIPPY-PERF-017: production join and negative space"
+    , "OURO-CLIPPY-PERF-018: production join and negative space"
+    , "OURO-CLIPPY-PERF-019: production join and negative space"
+    , "OURO-CLIPPY-PERF-020: production join and negative space"
+    , "OURO-CLIPPY-PERF-021: production join and negative space"
+    , "OURO-CLIPPY-PERF-022: production join and negative space"
+    , "OURO-CLIPPY-PERF-023: production join and negative space"
+    , "OURO-CLIPPY-REDUNDANT-022: production join and negative space"
+    , "OURO-CLIPPY-REDUNDANT-023: production join and negative space"
+    , "OURO-CLIPPY-REDUNDANT-024: production join and negative space"
+    , "OURO-CLIPPY-REDUNDANT-025: production join and negative space"
+    , "direct narrow take publishes one diagnostic across both families"
+    , "role-based narrow take survives unavailable direct contract proof"
+    , "narrow take precedence is local to its producer pair"
+    , "collection same spelling does not establish a contract"
+    , "collection inferred work role is not a canonical map identity"
+    , "collection totality is not inferred from callback purity or spelling"
+    , "collection unknown callback blocks map elimination"
+    , "collection changing predicate identity blocks repeated filter"
+    , "collection lineage cannot be borrowed from a different producer"
+    , "collection right-associated append remains clean"
+    , "collection heterogeneous map checks the intermediate type only"
+    , "collection unknown counts never become literal bounds"
+    , "collection zero equal and exhausting bounds are not narrower windows"
+    , "collection full trim absorbs either side", "collection either side is redundant after full trim"
+    , "collection uppercase also absorbs lowercase", "OURO-CLIPPY-PERF-008: native std value law"
+    , "OURO-CLIPPY-PERF-009: native std value law", "OURO-CLIPPY-PERF-010: native std value law"
+    , "OURO-CLIPPY-PERF-011: native std value law", "OURO-CLIPPY-PERF-012: native std value law"
+    , "OURO-CLIPPY-PERF-013: native std value law", "OURO-CLIPPY-PERF-014: native std value law"
+    , "OURO-CLIPPY-PERF-015: native std value law", "OURO-CLIPPY-PERF-016: native std value law"
+    , "OURO-CLIPPY-PERF-017: native std value law", "OURO-CLIPPY-PERF-018: native std value law"
+    , "OURO-CLIPPY-PERF-019: native std value law", "OURO-CLIPPY-PERF-020: native std value law"
+    , "OURO-CLIPPY-PERF-021: native std value law", "OURO-CLIPPY-PERF-022: native std value law"
+    , "OURO-CLIPPY-PERF-023: native std value law", "OURO-CLIPPY-REDUNDANT-022: native std value law"
+    , "OURO-CLIPPY-REDUNDANT-023: native std value law", "OURO-CLIPPY-REDUNDANT-024: native std value law"
+    , "OURO-CLIPPY-REDUNDANT-025: native std value law" ];
+
+private def ncp_checked_exits : List String :=
+    [ "checked-exit-discard_else", "checked-exit-propagate_else", "checked-exit-discard_then"
+    , "checked-exit-alias_return", "checked-exit-unknown_helper", "checked-exit-discard_both"
+    , "checked-exit-rebuilt_failure", "checked-exit-shadowed_value", "checked-exit-constant_guard"
+    , "checked-exit-late_observation", "checked-exit-second_execution", "checked-exit-retry"
+    , "checked-exit-default_value", "checked-exit-unproven_type_alias", "checked-exit-alias_budget" ];
+
+private def ncp_nat_paths : List String :=
+    [ "nat-path-alias-and-dominating-lt", "nat-path-alias-admits-both-results", "nat-path-else-includes-boundary"
+    , "nat-path-sub-saturates", "nat-path-below-zero-is-unreachable", "nat-path-strict-lower-bound"
+    , "nat-path-zero-or-one-boundary", "nat-path-shadow-has-independent-domain"
+    , "nat-path-blocked-by-unmodelled-call", "nat-path-opaque-function-argument", "nat-path-variable-divisor"
+    , "nat-path-boolean-match-constructor-order", "nat-path-zero-constructor"
+    , "nat-path-successor-binds-predecessor", "nat-path-no-dominating-test", "nat-path-no-comparison-role"
+    , "nat-path-no-purity", "nat-path-mismatched-arity", "nat-path-unknown-comparison-result"
+    , "nat-path-exhausted-depth", "nat-path-exhausted-literal-budget", "nat-path-feasible-source-values" ];
+
+private def ncp_premise_rows (rules : List String) : List String :=
+    map String String (fun (rule : String) =>
+      str_cat3 "OURO-CLIPPY-" rule ": all required premises fail closed") rules;
+
+private def ncp_premises_0 : List String :=
+    ncp_premise_rows
+      [ "REDUNDANT-101", "REDUNDANT-105", "REDUNDANT-109", "REDUNDANT-113", "REDUNDANT-117", "REDUNDANT-121"
+      , "COLLECTION-003", "COLLECTION-007", "COLLECTION-011", "COLLECTION-015", "COLLECTION-019", "LOGIC-007"
+      , "REDUNDANT-010", "PERF-003", "REDUNDANT-014", "REDUNDANT-016", "REDUNDANT-018", "PERF-006", "LOGIC-017"
+      , "MAINT-010", "MAINT-013", "MAINT-017", "PERF-025", "PERF-011", "PERF-015", "PERF-019", "PERF-023"
+      , "REDUNDANT-025" ];
+
+private def ncp_premises_1 : List String :=
+    ncp_premise_rows
+      [ "REDUNDANT-102", "REDUNDANT-106", "REDUNDANT-110", "REDUNDANT-114", "REDUNDANT-118", "REDUNDANT-122"
+      , "COLLECTION-004", "COLLECTION-008", "COLLECTION-012", "COLLECTION-016", "COLLECTION-020", "LOGIC-008"
+      , "LOGIC-011", "PERF-004", "REDUNDANT-015", "LOGIC-015", "REDUNDANT-019", "PERF-007", "LOGIC-018"
+      , "REDUNDANT-026", "MAINT-014", "REDUNDANT-027", "PERF-008", "PERF-012", "PERF-016", "PERF-020"
+      , "REDUNDANT-022", "PERF-024" ];
+
+private def ncp_premises_2 : List String :=
+    ncp_premise_rows
+      [ "REDUNDANT-103", "REDUNDANT-107", "REDUNDANT-111", "REDUNDANT-115", "REDUNDANT-119", "COLLECTION-001"
+      , "COLLECTION-005", "COLLECTION-009", "COLLECTION-013", "COLLECTION-017", "REDUNDANT-008", "LOGIC-009"
+      , "REDUNDANT-011", "LOGIC-012", "LOGIC-013", "LOGIC-019", "REDUNDANT-020", "LOGIC-016", "ERROR-004"
+      , "MAINT-011", "MAINT-015", "REDUNDANT-028", "PERF-009", "PERF-013", "PERF-017", "PERF-021", "REDUNDANT-023" ];
+
+private def ncp_premises_3 : List String :=
+    ncp_premise_rows
+      [ "REDUNDANT-104", "REDUNDANT-108", "REDUNDANT-112", "REDUNDANT-116", "REDUNDANT-120", "COLLECTION-002"
+      , "COLLECTION-006", "COLLECTION-010", "COLLECTION-014", "COLLECTION-018", "LOGIC-010", "REDUNDANT-009"
+      , "REDUNDANT-012", "REDUNDANT-013", "LOGIC-014", "REDUNDANT-017", "PERF-005", "REDUNDANT-021", "MAINT-009"
+      , "MAINT-012", "MAINT-016", "REDUNDANT-029", "PERF-010", "PERF-014", "PERF-018", "PERF-022", "REDUNDANT-024" ];
+
+private def ncp_contracts : List String :=
+    [ "import-origin-cache-hit-growth-and-callee-edit", "import-shape-cache-rejects-reordered-calls"
+    , "forwarding-keeps-call-metadata", "shape-key-fails-closed", "required-api-imports-retain-result-spines"
+    , "imported-two-wrappers-retain-required-Result", "imported-depth-exhaustion-blocks-proof"
+    , "imported-budget-exhaustion-blocks-proof", "imported-cycle-blocks-proof", "origin-owner-must-match"
+    , "origin-kind-must-be-definition", "origin-owned-definition-can-complete"
+    , "origin-cannot-replace-registered-contract", "two-wrappers-retain-required-Result"
+    , "two-wrappers-computed-once", "expansion-count-bounded", "depth-exhaustion-blocks-proof"
+    , "budget-exhaustion-blocks-proof", "zero-budget-does-not-expand", "cycle-blocks-proof"
+    , "cycle-expands-only-two-edges", "identity-return-not-observation", "ignored-argument-not-observation"
+    , "unknown-argument-is-possible-escape", "alias-retains-parameter-identity", "binder-rename-retains-origin"
+    , "different-callee-is-resolved-by-ID", "local-function-shadow-not-global-delegation"
+    , "effect-before-delegation-blocks", "branch-dependent-origin-unknown", "typed-adapter-is-not-pass-through"
+    , "argument-order-exact", "reordered-arguments-break-proof", "duplicated-argument-breaks-proof"
+    , "100-demands-use-cache", "100-demands-add-cache-hits", "effect-summary-not-invented-pure"
+    , "registry-pure-filesystem-contradiction", "registry-checked-fallback-contradiction"
+    , "registry-missing-owner-rejected", "global-candidate-alone-is-not-pure"
+    , "resolved-nullary-constructor-is-pure", "harvested-nullary-constructor-retains-parent-proof"
+    , "harvested-mismatched-parent-remains-unknown", "harvested-payload-constructor-remains-unknown"
+    , "harvested-nonconstructor-global-remains-unknown", "nullary-helper-ignores-argument"
+    , "nullary-summary-keeps-helper-owner", "ordinary-global-kinds-remain-unknown"
+    , "payload-constructor-is-not-nullary", "constructor-must-return-declared-parent"
+    , "constructor-parent-metadata-must-exist", "constructor-parent-must-be-family"
+    , "constructor-and-family-owner-must-match", "unknown-global-ID-never-falls-back"
+    , "local-constructor-spelling-remains-parameter", "nullary-depth-exhaustion-remains-unknown"
+    , "nullary-budget-exhaustion-remains-unknown", "duplicate-candidate-constructors-reject-registry"
+    , "current-function-and-imported-ctor-candidate-reject-registry"
+    , "imported-constructor-edit-invalidates-summary", "parsed-duplicate-candidate-rejects-registry"
+    , "same-owner-private-constructor-and-delegate-retain-proofs"
+    , "foreign-private-constructor-and-delegate-cannot-prove"
+    , "imported-public-wrapper-keeps-own-private-ctor-proof", "unaliased-imports-need-no-qualified-members"
+    , "qualified-members-retain-target-declaration-order", "qualified-members-exclude-nonaliased-transitive-owner"
+    , "registry-spines-shared-across-roots", "imported-text-write-activates-on-execution"
+    , "imported-json-write-activates-on-execution", "unregistered-checked-read-has-no-obligation"
+    , "report-handler-has-no-returned-obligation" ];
+
+private def ncp_resources : List String :=
+    [ "sorted-runs-preserve-all-equal-name-owners-in-order"
+    , "root-summaries-precede-imported-origins-with-one-shared-budget", "256-definitions-one-summary-each"
+    , "many-definitions-obey-shared-budget", "zero-budget-builds-no-summaries", "empty-unit-builds-no-summaries"
+    , "graph-projection-retains-closure", "large-declaration-list-not-flattened", "graph-cycle-error-preserved"
+    , "graph-missing-unit-error-preserved", "graph-fuel-error-preserved", "registered-declaration-owner-resolves"
+    , "stale-registered-name-fails-closed", "wrong-declaration-owner-fails-closed"
+    , "skipped-process-stub-is-not-stale", "registry-reports-first-loaded-stale-binding"
+    , "plain-scope-preserves-first-ids-and-marker-resolution"
+    , "indexed-scope-preserves-first-ids-and-marker-resolution"
+    , "checked-api-bindings-retain-first-spelling-and-contract", "checked-api-build-rejects-stale-first-spelling"
+    , "intrinsic-precedes-the-named-contract", "named-contract-survives-missing-intrinsic"
+    , "quality-report-writers-require-observing-their-result", "lookalike-owner-keeps-exact-default-contract"
+    , "unknown-intrinsic-keeps-exact-default-contract", "applied-non-io-head-keeps-fuel-boundary"
+    , "applied-io-keeps-private-type-alias", "local-type-parameter-takes-precedence"
+    , "unresolved-applied-type-keeps-error-and-harvest-fallback"
+    , "malformed-io-type-keeps-error-and-harvest-fallback"
+    , "duplicate imports use queue fuel and count one loaded file"
+    , "indexed root retains imported names and adds its own names and path" ];
+
+private def ncp_lifetime : List String :=
+    [ "earlier-ast-and-intern-survive-later-parse", "32-nested-calls-preserve-identities"
+    , "parse-error-remains-error", "unterminated-string-remains-error", "malformed-import-remains-error"
+    , "unchanged-source-keeps-aliases-and-original-span-policy"
+    , "identifier-primes-and-hidden-keywords-remain-legal", "live-marker-after-comment-retains-import-error"
+    , "malformed-alias-retains-import-error", "projection-after-comment-retains-record-error"
+    , "keyword-after-digit-retains-record-error-before-lexing", "directive-after-comment-retains-error-position"
+    , "qualified-import-preprocessed-source-parses", "scoped-open-preprocessed-source-parses"
+    , "record-owner-marker-preprocessed-source-parses", "raw-module-marker-remains-error"
+    , "success-after-error-remains-success", "content-addressed-cache-hit-reuses-row"
+    , "cache-hit-keeps-canonical-paths-and-current-identifier-index", "content-addressed-cache-stale-replaces-row"
+    , "content-addressed-cache-rejects-wrong-hash", "content-addressed-cache-reset-is-miss"
+    , "private-names-survive-cold-hit-and-equal-length-edit" ];
+
+private def ncp_precision : List String :=
+    [ "neutral-add-left", "neutral-add-right", "neutral-sub-right", "neutral-mul-left", "neutral-mul-right"
+    , "neutral-divide-one", "erasing-mul-left", "erasing-mul-right", "erasing-sub-from-zero", "erasing-sub-alias"
+    , "erasing-mod-one", "erasing-sub-zero-zero", "erasing-mul-zero-one", "zero-divisor-30", "zero-divisor-31"
+    , "order-less-zero", "order-zero-less-equal", "order-reflexive-less-equal"
+    , "existing-irreflexive-rule-owns-zero-self", "inverted-bounds-33", "inverted-bounds-34", "ordered-bounds-33"
+    , "unknown-bounds-33", "ordered-bounds-34", "unknown-bounds-34", "empty-concat-left", "empty-concat-right"
+    , "nonempty-concat", "missing-intern-is-not-empty", "list-node-is-not-empty-string", "Boolean-identity-and"
+    , "Boolean-idempotence-and", "Boolean-absorber-and", "different-Boolean-values-and", "shadowed-constructor-and"
+    , "unknown-constructor-and", "Boolean-identity-or", "Boolean-idempotence-or", "Boolean-absorber-or"
+    , "different-Boolean-values-or", "shadowed-constructor-or", "unknown-constructor-or", "zero-list-count-40"
+    , "nonzero-list-count-40", "unknown-list-count-40", "zero-list-count-41", "nonzero-list-count-41"
+    , "unknown-list-count-41", "unrelated-arguments-27", "unrelated-arguments-28", "unrelated-arguments-29"
+    , "unrelated-arguments-30", "unrelated-arguments-31", "unrelated-arguments-26", "unrelated-arguments-32"
+    , "unrelated-arguments-35", "unrelated-arguments-36", "unrelated-arguments-21", "unknown-operation"
+    , "unknown-value", "partial-call", "overapplied-call", "IO-Nat-is-not-a-literal"
+    , "effectful-operation-has-no-proof", "absent-constructor-metadata", "unknown-constructor-role"
+    , "nested-positive-37", "nested-preorder-join-37", "nested-different-callee-37"
+    , "nested-different-operation-37", "nested-unknown-37", "nested-local-not-producer-37"
+    , "nested-checked-not-producer-37", "nested-branch-barrier-37", "nested-epoch-barrier-37"
+    , "nested-purity-barrier-37", "nested-partial-call-37", "nested-missing-producer-37", "nested-wrong-lineage-37"
+    , "nested-IO-not-executed-value-37", "nested-positive-42", "nested-preorder-join-42"
+    , "nested-different-callee-42", "nested-different-operation-42", "nested-unknown-42"
+    , "nested-local-not-producer-42", "nested-checked-not-producer-42", "nested-branch-barrier-42"
+    , "nested-epoch-barrier-42", "nested-purity-barrier-42", "nested-partial-call-42", "nested-missing-producer-42"
+    , "nested-wrong-lineage-42", "nested-IO-not-executed-value-42", "nested-positive-43", "nested-preorder-join-43"
+    , "nested-different-callee-43", "nested-different-operation-43", "nested-unknown-43"
+    , "nested-local-not-producer-43", "nested-checked-not-producer-43", "nested-branch-barrier-43"
+    , "nested-epoch-barrier-43", "nested-purity-barrier-43", "nested-partial-call-43", "nested-missing-producer-43"
+    , "nested-wrong-lineage-43", "nested-IO-not-executed-value-43", "reversal-element-type-identity"
+    , "replacement-not-idempotence", "join-reuses-producer-for-two-consumers", "nested-small-constant-input-42"
+    , "nested-cheap-inner-42", "nested-cheap-outer-42", "nested-small-constant-input-43", "nested-cheap-inner-43"
+    , "nested-cheap-outer-43", "raw-read-outside-owner-has-proof", "raw-write-outside-owner-has-proof"
+    , "raw-filesystem-owner-is-clean", "known-other-role-does-not-count-as-exit"
+    , "zero-exit-on-checked-failure-has-proof-even-in-runtime-owner", "zero-exit-outside-checked-failure-is-clean"
+    , "nonzero-exit-on-checked-failure-is-clean", "checked-failure-exit-respects-recovery-and-policy"
+    , "local-reference-emits-only-tokens-and-preserves-observation", "bounded-cwd-intrinsic-keeps-process-role"
+    , "bounded-cwd-outside-owner-has-raw-process-proof", "bounded-cwd-process-owner-is-clean"
+    , "bounded-cwd-runtime-owner-is-clean", "bounded-cwd-owner-lookalike-keeps-raw-process-proof"
+    , "bounded-cwd-provider-lookalike-has-no-intrinsic-contract"
+    , "bounded-cwd-same-spelling-is-not-intrinsic-proof", "named-known-callee-keeps-required-effectful-result"
+    , "named-known-callee-keeps-actual-argument-taint", "operator-identity-survives-semantic-traversal"
+    , "and-separates-conditional-calls", "or-separates-conditional-calls", "generic-Either-is-not-must-use"
+    , "known-Right-is-not-must-use", "registered-checked-result-is-obligatory", "IO-construction-is-not-execution"
+    , "execution-activates-obligation", "alias-preserves-producer", "unused-alias-does-not-hide-observed-original"
+    , "alias-chain-without-observation-reports-once", "different-value-observation-does-not-hide-error"
+    , "observation-order-merge", "generic-Left-does-not-establish-error", "checked-Left-establishes-error"
+    , "checked-retry-success-clears-error", "unrelated-Right-does-not-clear-error"
+    , "lambda-does-not-inherit-error-path", "literal-error-code-not-assumed-success"
+    , "rendered-string-not-assumed-success", "effect-or-recovery-boundary-invalidates-failure-proof"
+    , "registered-error-to-Right-is-visible", "same-traversal-same-arguments"
+    , "different-callback-is-not-repeated-work", "different-callee-is-not-repeated-work"
+    , "effect-barrier-breaks-proof", "branch-separation-breaks-proof", "different-collection-breaks-proof"
+    , "unknown-purity-is-not-a-proof", "small-constant-input-excluded", "costless-operation-excluded"
+    , "registry-duplicate-fails", "registry-unknown-role-fails", "registry-noncanonical-module-fails"
+    , "Either-and-Option-roles-not-must-use" ];
+
+private def ncp_process_status : List String :=
+    [ "zero-status-preserves-both-streams", "nonzero-status-preserves-both-streams"
+    , "unexpected-status-is-typed-error", "empty-status-set-rejects-zero", "single-status-api-preserved" ];
+
+private def ncp_proof (name : String) (rows : List String) : NativeClippyProbe :=
+    MkNativeClippyProbe (str_cat3 "proofs-" name "-laws") ncp_program ["--group", name]
+      (ncp_success_lines rows) "tests/clippy_semantic/proofs.ouro" name;
+
+private def ncp_suite (name : String) (rows : List String) : NativeClippyProbe :=
+    let precision := str_eq name "precision" in
+    let status := str_eq name "process_status" in
+    let lines := ncp_success_lines rows in
+    MkNativeClippyProbe (str_concat name "-laws")
+      (if status then "ouro-clippy-laws-process_status.exe" else ncp_program)
+      (if status then [] else ["--suite", name])
+      (if precision then snoc String lines "CLIPPY_SEMANTIC_PRECISION: OK" else lines)
+      (str_cat3 "tests/clippy_semantic/" name ".ouro") "";
+
+def native_clippy_probes (work : String) : List NativeClippyProbe :=
+    [ MkNativeClippyProbe "structural-facts" ncp_program ["--suite", "structural-facts", work]
+        ["CLIPPY_STRUCTURAL_FACTS: OK cases=44"] "" ""
+    , MkNativeClippyProbe "grade-invariants" "ouro-clippy-grade-invariants.exe" []
+        ["CLIPPY_GRADE_INVARIANTS: OK"] "" ""
+    , MkNativeClippyProbe "proofs-groups" ncp_program ["--list-groups"] ncp_groups
+        "tests/clippy_semantic/proofs.ouro" ""
+    , ncp_proof "base" ncp_base
+    , ncp_proof "pure-parse" ncp_pure_parse
+    , ncp_proof "quality" ncp_quality
+    , ncp_proof "expansion" ncp_expansion
+    , ncp_proof "result" ncp_result
+    , ncp_proof "collection" ncp_collection
+    , ncp_proof "checked-exits" ncp_checked_exits
+    , ncp_proof "nat-paths" ncp_nat_paths
+    , ncp_proof "premises-0" ncp_premises_0
+    , ncp_proof "premises-1" ncp_premises_1
+    , ncp_proof "premises-2" ncp_premises_2
+    , ncp_proof "premises-3" ncp_premises_3
+    , ncp_suite "contracts" ncp_contracts
+    , ncp_suite "resources" ncp_resources
+    , ncp_suite "lifetime" ncp_lifetime
+    , ncp_suite "precision" ncp_precision
+    , ncp_suite "process_status" ncp_process_status
+    ];
+
+def native_clippy_structural (probe : NativeClippyProbe) : Bool := str_null (NativeClippyProbe_entry probe);
+
+def native_clippy_listing (probe : NativeClippyProbe) : Bool := str_eq (NativeClippyProbe_label probe) "proofs-groups";
+
+def native_clippy_seconds (probe : NativeClippyProbe) : Nat := if native_clippy_structural probe then 1800 else 180;
+
+def native_clippy_memory (probe : NativeClippyProbe) : Nat := if native_clippy_structural probe then 3072 else 2048;
+
+def native_clippy_limits (probe : NativeClippyProbe) : ProcessCaptureLimits :=
+    ProcessCaptureLimitsOf (mul (native_clippy_seconds probe) 1000) (native_clippy_memory probe)
+      1 native_sibling_capture_bytes native_sibling_capture_bytes;
+
+def native_clippy_within (probe : NativeClippyProbe) (start stop peak : Nat) : Bool :=
+    leb_nat start stop && leb_nat (stop - start) (mul (native_clippy_seconds probe) 1000)
+      && leb_nat peak (mul (native_clippy_memory probe) (pow_nat 2 20));
+
+private def ncp_catalog_row (probe : NativeClippyProbe) : Bool :=
+    let lines := NativeClippyProbe_lines probe in
+    let invalid (line : String) := str_null line || str_contains line "\n" || str_contains line "\r" in
+    let distinct := length String (nub String str_eq lines) in
+    -- cr_compositions tests operations 215 and 216 under the same rule.
+    -- Both rows must occur, consecutively, in their original positions.
+    let repeated := "PASS OURO-CLIPPY-REDUNDANT-122: producer/type/arity/region mutations" in
+    notb (nullb String lines || any String invalid lines) &&
+      (if str_eq (NativeClippyProbe_group probe) "result" then
+         eq_nat (length String lines) (S distinct)
+           && str_eq (nth String "" 8 lines) repeated && str_eq (nth String "" 9 lines) repeated
+       else eq_nat (length String lines) distinct);
+
+def native_clippy_catalog_ok (probes : List NativeClippyProbe) : Bool :=
+    let labels := map NativeClippyProbe String NativeClippyProbe_label probes in
+    let groups := filter String (fun (item : String) => notb (str_null item))
+      (map NativeClippyProbe String NativeClippyProbe_group probes) in
+    let sizes := map NativeClippyProbe Nat
+      (fun (row : NativeClippyProbe) => length String (NativeClippyProbe_lines row)) probes in
+    let fixtures := map NcpFixture String
+      (fun (item : NcpFixture) => let (NcpFixtureOf name _ _) := item in name) ncp_fixtures in
+    eq_nat (length NativeClippyProbe probes) 20 && eq_nat (length String (nub String str_eq labels)) 20
+      && eq_nat (length String fixtures) 44 && eq_nat (length String (nub String str_eq fixtures)) 44
+      && list_eq String str_eq groups ncp_groups
+      && list_eq Nat eq_nat sizes [1, 1, 12, 10, 15, 448, 51, 30, 56, 15, 22, 28, 28, 27, 27, 73, 32, 23, 171, 5]
+      && all NativeClippyProbe ncp_catalog_row probes;
+
+-- Consume only as many bytes as there are expected in the checked transcript.
+-- Do not split untrusted child output into an unbounded list of lines.
+private def ncp_lines (body : String) : List String -> Nat -> Nat -> Either String Unit :=
+  fix check (lines : List String) (number offset : Nat) : Either String Unit :=
+    match lines with
+    | Nil => if eq_nat offset (str_len body) then Right String Unit MkUnit
+        else Left String Unit "trailing child output"
+    | Cons expected rest =>
+        let line := str_concat expected "\n" in
+        let width := str_len line in
+        if str_eq line (str_slice body offset width) then check rest (S number) (offset + width)
+        else Left String Unit (str_cat4 "line " (str_of_nat number) " expected " expected)
+    end;
+
+def native_clippy_check (probe : NativeClippyProbe) (child : ProcResult) : Either String Unit :=
+    let (MkProcResult code output errors) := child in
+    if notb (eq_nat code 0) then Left String Unit (str_concat "exit=" (str_of_nat code))
+    else if notb (str_null errors) then Left String Unit "unexpected stderr"
+    else if nullb String (NativeClippyProbe_lines probe) then Left String Unit "empty transcript"
+    else ncp_lines output (NativeClippyProbe_lines probe) 1 0;
+
+private def ncp_protocol_tests (probe : NativeClippyProbe) : Bool :=
+    let lines := NativeClippyProbe_lines probe in
+    let body := str_concat (str_join "\n" lines) "\n" in
+    let accepts (code : Nat) (out err : String) :=
+      if let Right _ := native_clippy_check probe (MkProcResult code out err) then True else False in
+    let rejects (out : String) := notb (accepts 0 out "") in
+    let (ProcessCaptureLimitsOf deadline memory cpus out_bytes err_bytes) := native_clippy_limits probe in
+    let peak := mul memory (pow_nat 2 20) in
+    let reordered := match lines with
+      | Nil => False
+      | Cons first rest => match rest with
+        | Nil => True
+        | Cons second more => rejects (str_concat (str_join "\n" [second, first, ..more]) "\n")
+          && rejects (str_concat (str_join "\n" [first, first, ..more]) "\n")
+        end
+      end in
+    let complete := if str_eq (NativeClippyProbe_group probe) "result" then
+        let shortened := append String (take String 8 lines) (drop String 9 lines) in
+        rejects (str_concat (str_join "\n" shortened) "\n")
+      else True in
+    accepts 0 body "" && complete && notb (accepts 1 body "") && notb (accepts 0 body "detail")
+      && rejects "" && rejects (str_join "\n" lines) && rejects (str_concat body "\n")
+      && rejects (str_concat body (str_of_codes [0])) && rejects (str_concat "FAIL " body)
+      && rejects (str_concat "PASS forged\n" body) && reordered
+      && eq_nat cpus 1 && eq_nat out_bytes native_sibling_capture_bytes && eq_nat err_bytes out_bytes
+      && eq_nat deadline (mul (if native_clippy_structural probe then 1800 else 180) 1000)
+      && eq_nat memory (if native_clippy_structural probe then 3072 else 2048)
+      && native_clippy_within probe 0 deadline peak && notb (native_clippy_within probe 1 0 0)
+      && notb (native_clippy_within probe 0 (S deadline) 0) && notb (native_clippy_within probe 0 1 (S peak));
+
+def native_clippy_self_test (text : String) : Bool :=
+    let probes := native_clippy_probes "structural-facts-cases" in
+    native_clippy_catalog_ok probes && notb (native_clippy_catalog_ok (tail NativeClippyProbe probes))
+      && ncp_manifest_tests text && all NativeClippyProbe ncp_protocol_tests probes;

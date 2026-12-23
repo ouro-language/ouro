@@ -1,0 +1,142 @@
+-- Exercise the checked decoder and the same CLI projections as the live run.
+-- The live invocation below runs separately from these model checks.
+import "native_clippy_grade_scan.ouro", "../tools/selftest_fs.ouro";
+
+private def ngst_report (rules : NativeGradeRules) (scan : NativeGradeScan) (rows : ShedRows)
+    : Either String ShedRows :=
+    let plan := NativeGradeScan_plan scan in
+    let child := MkProcResult (shed_status plan rows) (native_grade_scan_stdout scan rows) "" in
+    native_grade_scan_rows rules scan child (shed_report plan rows) (shed_sarif plan rows);
+
+private def ngst_policy (rules : NativeGradeRules) (scan : NativeGradeScan)
+    (item : NativeGradeItem) : List QrFinding :=
+    let (NativeGradeItemOf path body _) := item in
+    let proof (offset : Nat) := MkCgSProof "OURO-CLIPPY-REDUNDANT-001" "retain_value" 7
+      (Just (Pair Nat Nat) (MkPair Nat Nat offset (S offset))) "identity" in
+    let proofs := match qt_find body "let " with
+      | Nothing => Nil CgSProof
+      | Just pos => [proof pos]
+      end in
+    let profile := ShedPlan_profile (NativeGradeScan_plan scan) in
+    cg_scan_file rules profile "" "" path body (Right QualityInputError (List CgSProof) proofs);
+
+private def ngst_make (rules : NativeGradeRules) (scan : NativeGradeScan)
+    (item : NativeGradeItem) : List QrFinding :=
+    let (NativeGradeItemOf path body codes) := item in
+    let profile := ShedPlan_profile (NativeGradeScan_plan scan) in
+    if str_contains body cg_disable_prefix then ngst_policy rules scan item
+    else if elem String str_eq "OURO-CLIPPY-FRONTEND-001" codes then
+      [cg_s_incomplete rules profile path "invalid syntax"]
+    else map String QrFinding (fun (code : String) =>
+      qr_mk_clip rules profile code (MkQrPlace path 1 1) "fixture" "") codes;
+
+private def ngst_rows (rules : NativeGradeRules) (scan : NativeGradeScan) : ShedRows :=
+    let hits := concat_map NativeGradeItem QrFinding (ngst_make rules scan) (NativeGradeScan_items scan) in
+    MkShedRows (qr_sort_findings hits) [];
+
+private def ngst_denied (result : Either String ShedRows) : Bool :=
+    if let Left _ := result then True else False;
+
+private def ngst_wire (rules : NativeGradeRules) (scan : NativeGradeScan) (rows : ShedRows) : Bool :=
+    let plan := NativeGradeScan_plan scan in
+    let code := shed_status plan rows in
+    let body := native_grade_scan_stdout scan rows in
+    let report := qr_dumps (shed_report plan rows) in
+    let sarif := qr_dumps (shed_sarif plan rows) in
+    let fails (rc : Nat) (out err doc details : String) :=
+      ngst_denied (native_grade_scan_check rules scan (MkProcResult rc out err) doc details) in
+    notb (fails code body "" report sarif)
+      && fails 2 body "" report sarif && fails code body "detail" report sarif
+      && fails code (str_concat body "extra") "" report sarif
+      && fails code body "" (str_concat report "{}") sarif
+      && fails code body "" (str_replace report "\"pass\"" "\"pass\":true,\"pass\"") sarif
+      && fails code body "" report "{}" && fails code body "" "{}" sarif;
+
+private def ngst_mutations (rules : NativeGradeRules) (scan : NativeGradeScan)
+    (row : QrFinding) (rest : List QrFinding) : Bool :=
+    let (MkQrFinding code level place message fix_text family title witness mark) := row in
+    let replace (id : String) (point : QrPlace) := MkQrFinding id level point message fix_text family title witness mark in
+    let rejects (hits : List QrFinding) := ngst_denied (ngst_report rules scan (MkShedRows hits [])) in
+    let reject (hit : QrFinding) := rejects (Cons QrFinding hit rest) in
+    let path := qr_find_path row in
+    let moved (line col : Nat) := replace code (MkQrPlace path line col) in
+    let rows := MkShedRows (Cons QrFinding row rest) [] in
+    let plan := NativeGradeScan_plan scan in
+    let doubled := MkShedRows (Cons QrFinding row (ShedRows_findings rows)) [] in
+    let child := MkProcResult (shed_status plan doubled) (native_grade_scan_stdout scan doubled) "" in
+    let changed := native_grade_scan_rows rules scan child (shed_report plan doubled) (shed_sarif plan rows) in
+    rejects rest && reject (replace "OURO-CLIPPY-NOT-A-RULE" place)
+      && reject (replace code (MkQrPlace "foreign.ouro" 1 1)) && reject (moved 0 1)
+      && reject (moved 999 1) && reject (moved 1 999)
+      && reject (qr_with_mark row (Just String "line:3"))
+      && reject (MkQrFinding code level place message fix_text "wrong" title witness mark)
+      && ngst_denied (ngst_report rules scan (MkShedRows (ShedRows_findings rows) ["incomplete"]))
+      && notb (native_grade_same_diagnostics rows doubled)
+      && (if qr_finding_unmarked row then ngst_denied changed else True);
+
+private def ngst_law (rules : NativeGradeRules) (scan : NativeGradeScan)
+    (rows : ShedRows) : Bool :=
+    let plan := NativeGradeScan_plan scan in
+    let names := ShedPlan_files plan in
+    let hits := ShedRows_findings rows in
+    let count := length QrFinding hits in
+    let fail (other : ShedRows) := ngst_denied (ngst_report rules scan other) in
+    match NativeGradeScan_mode scan with
+    | NativeGradeBad => eq_nat (length String names) 114 && eq_nat count 117
+      && eq_nat (shed_status plan rows) 1 && fail shed_empty_rows
+    | NativeGradeGood => eq_nat (length String names) 153 && eq_nat count 1
+      && eq_nat (shed_status plan rows) 0 &&
+      (match hits with
+       | Nil => False
+       | Cons row _ => fail (MkShedRows [qr_with_mark row (Nothing String)] [])
+       end)
+    | NativeGradeAdvisory => eq_nat count 1 && notb (shed_passed rows) && eq_nat (shed_status plan rows) 0
+      && str_ends (head String "" names) "/bad/blanket_suppression.ouro"
+      && str_eq (last String "" (native_grade_scan_words scan)) "--warn-only"
+      && ngst_wire rules scan rows && fail shed_empty_rows
+    | NativeGradePolicy name =>
+        let ordinary := str_eq name "ordinary" in
+        let expected := if str_eq name "empty-reason" then 2 else 1 in
+        eq_nat count expected && eq_nat (shed_status plan rows) (if ordinary then 0 else 1)
+          && (match hits with
+            | Nil => False
+            | Cons row rest =>
+                fail (MkShedRows (Cons QrFinding row hits) [])
+                  && (if ordinary then fail (MkShedRows [qr_with_mark row (Just String "line:2")] [])
+                    else ngst_mutations rules scan row rest)
+            end)
+    end;
+
+private def ngst_one (rules : NativeGradeRules) (scan : NativeGradeScan) : IO Unit :=
+    let rows := ngst_rows rules scan in
+    let base := NativeGradeScan_base scan in
+    match ngst_report rules scan rows with
+    | Left cause => do eprintln (str_cat3 base ": " cause); exit 1
+    | Right checked =>
+        if native_grade_same_diagnostics rows checked && ngst_law rules scan rows then
+          println (str_concat "GRADE_SCAN_OK " base)
+        else do eprintln (str_concat "GRADE_SCAN_NEGATIVE_FAIL " base); exit 1
+    end;
+
+def native_grade_scan_test : IO Unit :=
+    let repo := "C:/checkout" in
+    let out := "_build/grade" in
+    do let! raw := selftest_fs_read "grade " native_grade_manifest;
+       let! inventory := selftest_fs_read "rules " "quality/clippy_grade_rules.json";
+       match native_grade_files raw, native_grade_rules inventory with
+       | Right items, Right rules =>
+           match native_grade_scans repo out items rules with
+           | Left cause => do eprintln cause; exit 1
+           | Right scans =>
+               if eq_nat (length NativeGradeScan scans) 11 && eq_nat (length (Pair String QrClippy) rules) 127
+                 && eq_nat (length String (cg_families rules)) 8
+                 && (if let Left _ := native_grade_rules "{}" then True else False)
+                 && (if let Left _ := native_grade_scans repo out (tail NativeGradeItem items) rules
+                     then True else False) then
+                 io_foreach NativeGradeScan (ngst_one rules) scans
+               else do eprintln "GRADE_SCAN_CATALOG_FAIL"; exit 1
+           end
+       | Left error, Left _ => do eprintln error; exit 1
+       | Left error, Right _ => do eprintln error; exit 1
+       | Right _, Left error => do eprintln error; exit 1
+       end

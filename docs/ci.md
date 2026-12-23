@@ -866,6 +866,23 @@ The [quality laws](../tests/native_quality_suite.ouro)
 run the five checked input, diagnostic and semantic programs.
 The [session reader](../tests/native_quality_session.ouro) checks all seven
 frames before the ordered list of semantic test results.
+
+The Windows firewall job runs the [Clippy grade suite](../tests/native_clippy_grade.ouro)
+through `coil shed`. It checks strict and release suppression policy, 114
+negative fixtures, 153 clean cases and the project warning mode. The runner
+requires all 117 expected rule matches, verifies the complete JSON and SARIF
+reports against stdout and checks that the inputs are unchanged. The job
+archives the four output files for each of the eleven invocations.
+
+The Windows development job runs the [Clippy probes](../tests/native_clippy_probes.ouro)
+against 44 structural fixtures and the grade invariants. It checks the
+ordered proof groups, contracts, resources, lifetime, precision and
+process status results. The runner saves both streams for all 20 commands
+under `_build/clippy-probes`. Its `semantic-laws.json` records the command,
+status, elapsed time and peak Windows Job memory for each of the 17 law
+runs. The [hosted suite](../scripts/clippy_grade_suite.py) still checks
+the production scans and report policies.
+
 The [strict suite](../tests/native_strict_suite.ouro) compares the selected
 files before and after the release scan and checks the reported counts,
 findings, SARIF results and migration text. The
