@@ -1,0 +1,129 @@
+-- Dependency discovery for the structural ownership graph. This matches
+-- quoted_import_targets, including its deferred malformed-group diagnostic.
+-- The compiler remains responsible for source and alias acceptance.
+import "lex.ouro", "symbols_comments.ouro", "../quality/import_scan.ouro", "../quality/text.ouro",
+  "../quality/byte_space.ouro", "../../std/pathx.ouro", "../../std/stringx.ouro";
+
+-- Repository spellings use slash components. The base is already a source
+-- path, so only the imported components pop a parent. Normalizing the joined
+-- string instead would keep leading ".." and lose the empty-stack fallback.
+private def sti_parts (path : String) : List String :=
+    let keep (s : String) := notb (str_null s || str_eq s ".") in
+    let parts := filter String keep (str_split path path_sep) in
+    if notb (str_starts path "/") then parts else
+    let root := if str_starts path "//" && notb (str_starts path "///") then "//" else "/" in
+    Cons String root parts;
+
+private def sti_parent (path : String) : List String :=
+    let parts := reverse_lin String (sti_parts (path_from_host path)) in
+    if let Cons name rest := parts then
+      if str_starts name "/" then parts else rest
+    else [];
+
+private def sti_resolve (parent : List String) (spelling : String) : String :=
+    let step (parts : List String) (name : String) :=
+      if str_eq name ".." then tail String parts else Cons String name parts in
+    let parts := foldl String (List String) step parent (sti_parts spelling) in
+    if nullb String parts then spelling else
+    let emit := fix build (rev suffix : List String) : String := match rev with
+      | Nil => path_join suffix
+      | Cons name rest => if str_starts name "/" then str_concat name (path_join suffix)
+          else build rest (Cons String name suffix)
+      end in
+    path_from_host (emit parts []);
+
+-- Upper bound on the final import or braced escape, with a five-byte
+-- overlap so a six-byte keyword can straddle a split. The windows shrink
+-- geometrically and avoid walking long declaration bodies byte by byte.
+private def sti_limit (source : String) (size : Nat) : Nat :=
+    let candidate (s : String) := str_contains s "import" || str_contains s "\\u{" in
+    if notb (candidate source) then 0 else
+    (fix narrow (fuel width start : Nat) : Nat := match fuel with
+      | Z => start + width
+      | S more => if leb_nat width 64 then start + width else
+        let left := div_nat width 2 in
+        let right := width - left in
+        let middle := start + left in
+        if candidate (str_slice source middle (right + 5)) then narrow more right middle
+        else narrow more left start
+      end) size size 0;
+
+private inductive StImportState : Type :=
+  | StiCode : Bool -> StImportState
+  | StiNeed : StImportState
+  | StiAfter : StImportState
+  | StiGroup : StImportState
+  | StiMalformed : StImportState;
+
+private def sti_wants (state : StImportState) : Bool := match state with
+    | StiNeed => True | StiGroup => True | StiCode _ => False | StiAfter => False | StiMalformed => False
+    end;
+
+private def sti_next (state : StImportState) (byte : Nat) (keyword : Bool) : StImportState :=
+    let code (dot : Bool) := if keyword && notb dot then StiNeed else StiCode (eq_nat byte ch_dot) in
+    match state with
+    | StiCode dot => code dot
+    | StiNeed => StiMalformed
+    | StiAfter => if eq_nat byte ch_comma then StiGroup else code False
+    | StiGroup => if eq_nat byte ch_semi then StiCode False else StiMalformed
+    | StiMalformed => StiMalformed
+    end;
+
+private def sti_finish (path : String) (state : StImportState) (rev : List String)
+    : Either String (List String) :=
+    let invalid := if let StiMalformed := state then True else sti_wants state in
+    if invalid then Left String (List String) (str_concat "malformed quoted import in " path)
+    else Right String (List String) (reverse_lin String rev);
+
+-- A missing delimiter is not itself a Unicode error. Complete only the
+-- decoder window so braced escapes in an unfinished ordinary string are
+-- still checked, even after an earlier malformed import.
+private def sti_unclosed (source : String) (at : Nat) : Bool :=
+    if import_scan_raw_start source at || notb (str_contains (str_drop source at) "\\u{") then True else
+    let window := str_concat source " \"" in
+    if let Just _ := import_scan_literal_decoded window at (str_len window) then True else False;
+
+def st_structural_imports (path source : String) : Either String (List String) :=
+    let size := str_len source in
+    let limit := sti_limit source size in
+    let parent := sti_parent path in
+    let error := Left String (List String) (str_concat "malformed Unicode escape in " path) in
+    (fix scan (fuel pos : Nat) (state : StImportState) (rev : List String) : Either String (List String) :=
+      match fuel with
+      | Z => Left String (List String) (str_concat "import scan exhausted in " path)
+      | S more =>
+        let at := qt_skip_ws source pos in
+        let idle := match state with
+          | StiCode _ => True | StiMalformed => True | StiNeed => False | StiAfter => False | StiGroup => False
+          end in
+        if leb_nat size at || (idle && leb_nat limit at) then sti_finish path state rev else
+        let byte := prim_string_byte_at source at in
+        let plain := sti_next state byte False in
+        let quote := eq_nat byte ch_quote in
+        if eq_nat byte ch_minus && qt_starts_at source at "--" then
+          scan more (import_scan_comment_past source at) state rev
+        else if notb (is_ascii byte) then
+          let next := at + st_seq_width source size at in
+          scan more next (if st_comment_space source at then state else plain) rev
+        else if eq_nat byte ch_squote then
+          scan more (fromMaybe Nat size (import_scan_quote_past source at)) plain rev
+        else if quote && qt_starts_at source at "\"\"\"" then
+          let after := match st_multiline_scan source size at 1 with
+            | Right next => next | Left _ => size end in
+          scan more after plain rev
+        else if quote || (eq_nat byte 114 && import_scan_raw_start source at) then
+          match import_scan_literal_past source at with
+          | Nothing => if sti_unclosed source at then sti_finish path plain rev else error
+          | Just after => match import_scan_literal_decoded source at after with
+            | Nothing => error
+            | Just text => if sti_wants state then
+                scan more after StiAfter (Cons String (sti_resolve parent text) rev)
+              else scan more after plain rev
+            end
+          end
+        else if is_ident_start byte then
+          let after := qt_ident_end source (at + 1) in
+          let keyword := eq_nat after (at + 6) && qt_starts_at source at "import" in
+          scan more after (sti_next state byte keyword) rev
+        else scan more (at + 1) plain rev
+      end) (size + 1) 0 (StiCode False) [];

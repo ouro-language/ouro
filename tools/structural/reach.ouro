@@ -1,0 +1,117 @@
+-- Structural reachability starts from exported declarations and explicit
+-- external consumers. A cycle without an incoming root is still dead.
+import "reach_index.ouro", "metrics_index.ouro", "metrics_finding.ouro", "symbols.ouro",
+  "../quality/json_report.ouro", "../../compiler/source_name_index.ouro",
+  "../../std/collections.ouro", "../../std/text.ouro", "../../std/json.ouro", "../../std/pathx.ouro";
+
+private def strc_external (refs : String -> List String) (path name : String) : Bool :=
+    any String (fun (file : String) => notb (prim_string_eq file path)) (refs name);
+
+private def strc_seen (seen : SourceNameIndex) (symbol : STSymbol) : Bool :=
+    if let Just _ := source_name_index_lookup (str_codes (st_symbol_key symbol)) seen then True else False;
+
+private def strc_pending (seen : SourceNameIndex) : List STSymbol -> List STSymbol :=
+  fix skip (pending : List STSymbol) : List STSymbol := match pending with
+    | Nil => []
+    | Cons item rest => if strc_seen seen item then skip rest else pending
+    end;
+
+-- One pass of visit consumes exactly one previously unseen key. The number
+-- of input declarations therefore bounds the traversal even with cycles.
+private def strc_reachable (symbols : List STSymbol) (refs : String -> List String) : SourceNameIndex :=
+    let root (item : STSymbol) := STSymbol_public item ||
+      (notb (STSymbol_module_private item) && strc_external refs (STSymbol_path item) (STSymbol_name item)) in
+    let targets := strc_targets symbols in
+    (fix visit (remaining pending : List STSymbol) (seen : SourceNameIndex) : SourceNameIndex :=
+      match remaining with
+      | Nil => seen
+      | Cons _ more => match strc_pending seen pending with
+        | Nil => seen
+        | Cons item rest =>
+          let resolve := targets (STSymbol_path item) in
+          let push (stack : List STSymbol) (name : String) := rev_append STSymbol (resolve name) stack in
+          let next := foldl String (List STSymbol) push rest (STSymbol_refs item) in
+          visit more next (source_name_index_insert (str_codes (st_symbol_key item)) 1 seen)
+        end
+      end) symbols (reverse_lin STSymbol (filter STSymbol root symbols)) SourceNameIndexEmpty;
+
+private def strc_internal (path : String) : Bool :=
+    any String (str_starts path) ["compiler/", "runtime/", "tools/"];
+
+private def strc_unused (seen : SourceNameIndex) (item : STSymbol) : Bool :=
+    let language := STSymbol_language item in
+    notb (STSymbol_public item) && elem String prim_string_eq language ["py", "ouro", "c"] &&
+      elem String prim_string_eq (STSymbol_kind item) ["def", "inductive", "record", "type", "mode", "config"] &&
+      (notb (str_eq language "ouro") || strc_internal (STSymbol_path item) || str_starts (STSymbol_name item) "_") &&
+      notb (strc_seen seen item);
+
+private def strc_incoming (lookup_ref : String -> List String) (item : STSymbol) : List String :=
+    let key := st_symbol_key item in
+    let names := Cons String (STSymbol_name item) (strc_members item) in
+    let include_key (target : String) := if str_eq target key then False
+      else if notb (STSymbol_module_private item) then True
+      else if let Just parts := str_split_last target "#" then
+        str_eq (fst String String parts) (STSymbol_path item) else False in
+    st_sorted_unique (filter String include_key (concat_map String String lookup_ref names));
+
+private def strc_dead (lookup_ref : String -> List String) (item : STSymbol) : Json :=
+    let kind := STSymbol_kind item in
+    let rule := if str_eq kind "def" then "STRUCT_UNUSED_DEF"
+      else if str_eq kind "mode" then "STRUCT_UNUSED_MODE"
+      else if str_eq kind "config" then "STRUCT_UNUSED_CONFIG" else "STRUCT_UNUSED_TYPE" in
+    let evidence := JObj [st_finding_strings "incoming_references" (strc_incoming lookup_ref item),
+      qr_jstr "visibility" "internal", qr_jbool "self_recursion_is_not_a_root" True] in
+    st_make_finding rule "dead-code" item [] evidence
+      "No public, protocol, top-level or external repository reference reaches this internal declaration."
+      "Confirm no external protocol root is missing, then remove the definition and its private dependency tail."
+      "high" True;
+
+def st_dead_findings (symbols : List STSymbol) (source_refs : String -> List String) : List Json :=
+    let unused := filter STSymbol (strc_unused (strc_reachable symbols source_refs)) symbols in
+    if nullb STSymbol unused then [] else
+    let refs (item : STSymbol) := MkPair String (List String) (st_symbol_key item) (STSymbol_refs item) in
+    let incoming := st_source_ref_index (map STSymbol (Pair String (List String)) refs symbols) in
+    map STSymbol Json (strc_dead incoming) unused;
+
+-- The last definition of a name owns its entry, while the first insertion
+-- fixes its position. Python module/script records do not export an API.
+private def strc_module_public (group : List STSymbol) : Bool :=
+    let buckets := stm_groups STSymbol (fun (item : STSymbol) => [STSymbol_name item]) group in
+    let public (items : List STSymbol) := match items with
+      | Nil => False
+      | Cons first rest => let item := last STSymbol first rest in
+        STSymbol_public item && notb (elem String str_eq (STSymbol_kind item) ["module", "script"])
+      end in
+    any (List STSymbol) public buckets;
+
+private def strc_orphan (sources : String -> Maybe String) (refs : String -> List String)
+    (group : List STSymbol) : Either String (List Json) :=
+    let ok := Right String (List Json) in
+    match group with
+    | Nil => ok []
+    | Cons first rest =>
+      let path := STSymbol_path first in
+      if notb (strc_internal path || str_starts path "scripts/") ||
+          strc_external refs path (path_stem path) || strc_module_public group then ok [] else
+      match sources path with
+      | Nothing => Left String (List Json) (str_concat "missing structural source for " path)
+      | Just source => if str_contains source "__name__" then ok [] else
+        let same (item : STSymbol) := str_eq (STSymbol_name item) (STSymbol_name first) in
+        let representative := last STSymbol first (filter STSymbol same rest) in
+        let rule := if str_ends path ".py" || str_ends path ".sh" then "STRUCT_UNUSED_SCRIPT"
+          else "STRUCT_UNUSED_MODULE" in
+        let evidence := JObj [qr_jstr "module" path, qr_jarr "incoming_files" []] in
+        ok [st_make_finding rule "dead-code" representative [] evidence
+          "The repository has no named file consumer or declared public entry point for this module."
+          "Check dynamic loading and CLI roots, then delete the orphan or declare its actual entry point."
+          "candidate" False]
+      end
+    end;
+
+def st_orphan_findings (symbols : List STSymbol) (sources : String -> Maybe String)
+    (source_refs : String -> List String) : Either String (List Json) :=
+    let check := strc_orphan sources source_refs in
+    match list_traverse_result String (List STSymbol) (List Json) check (strc_files symbols) with
+    | Left reason => Left String (List Json) reason
+    | Right groups => Right String (List Json) (flatten Json groups)
+    end;

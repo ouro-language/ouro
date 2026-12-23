@@ -1,0 +1,84 @@
+-- Wrapper resolution follows a local declaration first. A cross-file
+-- forwarding edge needs a single visible target among all declarations.
+import "metrics_finding.ouro", "metrics_index.ouro", "symbols.ouro",
+  "../quality/json_report.ouro", "../../std/collections.ouro", "../../std/json.ouro", "../../std/stringx.ouro";
+
+private def st_visible_targets (symbols : List STSymbol) : String -> Maybe STSymbol :=
+    let visible := filter STSymbol (fun (item : STSymbol) => notb (STSymbol_module_private item)) symbols in
+    let grouped := stm_groups STSymbol (fun (item : STSymbol) => [STSymbol_name item]) visible in
+    let unique (items : List STSymbol) := match items with
+      | Cons x xs => if nullb STSymbol xs then Just STSymbol x else Nothing STSymbol
+      | Nil => Nothing STSymbol
+      end in
+    stm_lookup STSymbol STSymbol_name (filter_map (List STSymbol) STSymbol unique grouped);
+
+-- Each step consumes one declaration and visits a distinct symbol key.
+private def st_follow (target : STSymbol -> Maybe STSymbol) (symbols : List STSymbol)
+    (first : STSymbol) : List STSymbol :=
+    let follow := fix walk (pending : List STSymbol) (item : STSymbol) (seen : List String)
+        (path : List STSymbol) : List STSymbol := match pending with
+      | Nil => reverse_lin STSymbol path
+      | Cons _ more =>
+        if prim_string_eq (STSymbol_wrapper item) "" then reverse_lin STSymbol path else
+        match target item with
+        | Nothing => reverse_lin STSymbol path
+        | Just next =>
+          let key := st_symbol_key next in
+          if elem String prim_string_eq key seen then reverse_lin STSymbol path
+          else walk more next (Cons String key seen) (Cons STSymbol next path)
+        end
+      end in
+    follow symbols first [st_symbol_key first] [];
+
+private def st_chain_finding (first : STSymbol) (rest : List STSymbol) : Json :=
+    let shell := prim_string_eq (STSymbol_language first) "sh" in
+    let keys := Cons String (st_symbol_key first) (map STSymbol String st_symbol_key rest) in
+    st_make_finding (if shell then "STRUCT_SCRIPT_WRAPPER_CHAIN" else "STRUCT_WRAPPER_CHAIN")
+      (if shell then "host" else "wrapper") first rest (JObj [st_finding_strings "chain" keys])
+      "Intermediate calls forward parameters unchanged without validation or conversion."
+      "Call the implementation directly and retain only documented public or host boundaries." "high" True;
+
+private def st_forward_finding (first local : STSymbol) : Json :=
+    st_make_finding "STRUCT_PASS_THROUGH_WRAPPER" "wrapper" first [local]
+      (JObj [qr_jstr "target" (STSymbol_wrapper first)])
+      "Internal definition only forwards its arguments to a local implementation."
+      "Replace internal calls with the canonical owner and delete the intermediate definition." "high" True;
+
+-- Lexical extraction disambiguates repeated definitions before indexing.
+-- Each chain therefore has a distinct first key, including rotated cycles.
+def st_wrapper_findings (symbols : List STSymbol) : List Json :=
+    let by_key := stm_lookup STSymbol st_symbol_key symbols in
+    let by_name := st_visible_targets symbols in
+    let local (item : STSymbol) := by_key (str_cat3 (STSymbol_path item) "#" (STSymbol_wrapper item)) in
+    let resolve (item : STSymbol) := match local item with
+      | Just found => Just STSymbol found
+      | Nothing => by_name (STSymbol_wrapper item)
+      end in
+    let inspect (item : STSymbol) :=
+      if STSymbol_public item || prim_string_eq (STSymbol_wrapper item) "" then Nothing Json else
+      let rest := st_follow resolve symbols item in
+      if ltb_nat 1 (length STSymbol rest) && notb (any STSymbol STSymbol_public (init STSymbol rest)) then
+        Just Json (st_chain_finding item rest)
+      else match local item with
+      | Nothing => Nothing Json
+      | Just found => if ltb_nat 1 (length String (STSymbol_tokens item)) then
+          Just Json (st_forward_finding item found) else Nothing Json
+      end in
+    filter_map STSymbol Json inspect symbols;
+
+private def st_literal_match : List String -> Bool :=
+    fix scan (tokens : List String) : Bool := match tokens with
+    | Nil => False
+    | Cons word rest =>
+      if prim_string_eq word "match" && elem String prim_string_eq (head String "" rest) ["True", "False"] &&
+         prim_string_eq (head String "" (tail String rest)) "with" then True else scan rest
+    end;
+
+def st_ouro_unreachable_findings (symbols : List STSymbol) : List Json :=
+    filter_map STSymbol Json (fun (item : STSymbol) =>
+      if prim_string_eq (STSymbol_language item) "ouro" && st_literal_match (STSymbol_tokens item) then
+        Just Json (st_make_finding "STRUCT_UNREACHABLE_BRANCH" "dead-code" item []
+          (JObj [qr_jstr "condition" "literal Boolean match"])
+          "A literal Boolean scrutinee fixes the selected branch."
+          "Replace the match with its selected expression." "high" True)
+      else Nothing Json) symbols;

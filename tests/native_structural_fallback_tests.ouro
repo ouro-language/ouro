@@ -1,0 +1,74 @@
+-- Lexical branches of the structural fallback detector. Exercise the
+-- declaration scanner as well as the rule's ordered evidence.
+import "../tools/structural/fallback.ouro", "../tools/structural/symbols.ouro",
+  "../tools/quality/json_report.ouro", "../std/collections.ouro", "../std/json.ouro";
+
+private def sft_fields (path : String) (item : Json) : Bool :=
+    let field (name value : String) := str_eq (qr_str_or item name "") value in
+    let rule := if field "id" "2c97d1246f78dd7803a4" then "STRUCT_PARALLEL_BACKEND_FALLBACK"
+                else "STRUCT_LEGACY_FALLBACK" in
+    field "rule_id" rule && field "category" "fallback" && field "path" path &&
+      field "severity" "error" && field "confidence" "high";
+
+private def sft_match (path source : String) (expected : List (Pair String String)) : Bool :=
+    let extract (item : Json) := MkPair String String (qr_str_or item "id" "") (json_print (qr_obj item "evidence")) in
+    let same (a b : Pair String String) :=
+      str_eq (fst String String a) (fst String String b) && str_eq (snd String String a) (snd String String b) in
+    if let Right lexed := st_lexical_symbols path source then
+      if let Right rows := st_fallback_findings (STLexicalSymbols_symbols lexed) then
+        all Json (sft_fields path) rows &&
+        list_eq (Pair String String) same (map Json (Pair String String) extract rows) expected
+      else False
+    else False;
+
+private def sft_refusal (language kind : String) (tokens : List String) (lines : List Nat) (message : String) : Bool :=
+    let symbol := MkSTSymbol "m" "run" 1 1 language kind tokens [] [] [] False "" [] [] [] lines False in
+    if let Left cause := st_fallback_findings [symbol] then str_eq cause message else False;
+
+def st_fallback_laws : List (Pair String Bool) :=
+    let law (name : String) := MkPair String Bool (str_concat "structural/fallback-" name) in
+    let ouro := MkPair String String "996c0a16e5935541bc2c" in
+    let native := MkPair String String "6919fb69e8ab698fc8f8" in
+    let pipeline := MkPair String String "2c97d1246f78dd7803a4" in
+    let shell := MkPair String String "f117323a183228470ee3" in
+    [ law "failure-arms" (sft_match "a.ouro"
+        "def run := match input with | Left e => old_parse x | Error bad => COMPAT_read x | Nothing => read_fallback x | False => legacy x end;"
+        [ ouro r#"{"failure_constructor":"Left","alternate_call":"old_parse"}"#
+        , ouro r#"{"failure_constructor":"Error","alternate_call":"COMPAT_read"}"#
+        , ouro r#"{"failure_constructor":"Nothing","alternate_call":"read_fallback"}"#
+        , ouro r#"{"failure_constructor":"False","alternate_call":"legacy"}"# ])
+    , law "bound-and-value" (sft_match "a.ouro"
+        "def run (old : Nat) := match input with | Left e => old x | False => legacy | Error e => yo_legacyish x | Nothing => backup end;" [])
+    , law "arm-boundary" (sft_match "a.ouro"
+        "def run := match x with | Left e => fallback_value | Error e => fallback_parse x | Right v => v end;"
+        [ouro r#"{"failure_constructor":"Error","alternate_call":"fallback_parse"}"#])
+    , law "c-calls" (sft_match "a.c" "int run(int x) { if (!parse(x)) { legacy(); fallback_api(x); legacy(); } return x; }"
+        [native r#"{"failure_condition":["!","parse","(","x",")"],"alternate_calls":["legacy","fallback_api","legacy"]}"#])
+    , law "c-header" (sft_match "a.h" "int run(int x) { if (x == 0) old_api(); else legacy(); }"
+        [MkPair String String "3e1a7dffa61df1a043fc" r#"{"failure_condition":["x","==","0"],"alternate_calls":["old_api"]}"#])
+    , law "c-platform" (sft_match "a.c"
+        "int run(int x) { if (!defined(x)) old(); if (!platform) old(); if (_WIN32 == 0) old(); if (x!=0) old(); }" [])
+    , law "c-nested" (sft_match "a.c" "int run(int x) { if (!x) { if (!y) old(); fallback(); } }"
+        [native r#"{"failure_condition":["!","x"],"alternate_calls":["old","fallback"]}"#,
+         native r#"{"failure_condition":["!","y"],"alternate_calls":["old"]}"#])
+    , law "primary-tail" (sft_match "a.sh" "one two three four five six seven eight nine || python3 legacy.py --in && next\n"
+        [pipeline r#"{"primary":["two","three","four","five","six","seven","eight","nine"],"alternate":["python3","legacy",".","py","--","in"]}"#])
+    , law "newline" (sft_match "a.sh" "native || code=$?\npython3 verify.py\n" [])
+    , law "continued" (sft_match "a.sh" "native || python3 \\\n legacy.py\n"
+        [pipeline r#"{"primary":["native"],"alternate":["python3","\\","legacy",".","py"]}"#])
+    , law "grouped" (sft_match "a.sh" "native || {\n python3 legacy.py\n exit 1\n}\n"
+        [pipeline r#"{"primary":["native"],"alternate":["{","python3","legacy",".","py","exit","1","}"]}"#])
+    , law "negated" (sft_match "a.sh" "if ! run; then COMPAT_parse a; else fallback b; fi\n"
+        [shell r#"{"primary_condition":["!","run",";"],"alternate":["COMPAT","_parse","a",";"]}"#])
+    , law "shell-nested" (sft_match "a.sh" "if run; then next; else if ok; then legacy; else old; fi; fi\n"
+        [shell r#"{"primary_condition":["run",";"],"alternate":["if","ok",";","then","legacy",";","else","old",";","fi",";"]}"#])
+    , law "platform-tests" (sft_match "a.sh"
+        "if [ -e file ]; then a; else legacy; fi\nif test -x cmd; then a; else fallback; fi\n" [])
+    , law "rule-order" (sft_match "a.sh" "if run; then pass; else compat; fi\nexecute || legacy\n"
+        [pipeline r#"{"primary":["then","pass",";","else","compat",";","fi","execute"],"alternate":["legacy"]}"#,
+         shell r#"{"primary_condition":["run",";"],"alternate":["compat",";"]}"#])
+    , law "full-arm" (sft_match "a.sh" "if run; then ok; else a b c d e f g h i j k l legacy; fi\n"
+        [shell r#"{"primary_condition":["run",";"],"alternate":["a","b","c","d","e","f","g","h","i","j","k","l"]}"#])
+    , law "missing-lines" (sft_refusal "sh" "script" ["tool", "||", "legacy"] [1] "incomplete shell token lines for m#run")
+    , law "missing-ast" (sft_refusal "py" "def" [] [] "missing Python structural AST evidence for m#run")
+    ];
