@@ -825,6 +825,15 @@ the inputs, raw streams and per-case observations in `_build/anvil_check/`
 and `_build/anvil_lint/`. The hosted gate still checks provenance and
 strategy freshness and determines the overall verdict.
 
+The [saved checker regressions](../tests/native_anvil_regressions.ouro)
+run separately with `ouro-suite-anvil-run.exe --regressions-check`.
+The client checks the inventory of 13 saved recipes and replays the
+nine compiler rejections in filename order. It reads each saved source,
+checks the diagnostics and compiler settings against the corresponding
+seed and runs the checker again in a fresh directory. It preserves all
+nine observations under `_build/anvil_regressions_check/`. The other four
+recipes still require the hosted replay.
+
 The [positive client](../tests/native_anvil_positive.ouro) generates all
 40 PR programs, including their formatting and naming variants. Development
 builds compare the complete inputs to the reference generator. Each case
