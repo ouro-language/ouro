@@ -5,29 +5,12 @@ $ErrorActionPreference = 'Stop'
 $program = '_build/bin/ouro-suite-analyze-production.exe'
 $drive = '_build/bin/ouro-analyze-drive.exe'
 $policy = 'quality/analyze_production.json'
-$receipt = '_build/receipts.json'
 $out = '_build/analyze_production'
 $log = '_build/results/analyze-production'
+. ./.github/scripts/native-client-inputs.ps1
 $locks = [Collections.Generic.List[IO.FileStream]]::new()
-
-function Lock-AnalysisFile([string] $File) {
-    $item = Get-Item -LiteralPath $File -Force
-    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        throw "Unsafe production input $File"
-    }
-    $locks.Add([IO.File]::OpenRead($item.FullName))
-}
-
 try {
-    foreach ($file in $program, $drive, $policy, $receipt) { Lock-AnalysisFile $file }
-    if ((Get-FileHash $receipt).Hash -cne $env:EXPECTED) { throw 'Assembly receipt changed' }
-    $images = Get-Content $receipt -Raw | ConvertFrom-Json
-    foreach ($file in $program, $drive) {
-        $rows = @($images | Where-Object { $_.path.Replace('\','/') -ceq $file })
-        if ($rows.Count -ne 1 -or $rows[0].hash -cne (Get-FileHash $file).Hash) {
-            throw "Missing or changed production image $file"
-        }
-    }
+    Confirm-ClientInputs $locks @($program, $drive) $policy
     $policyHash = (Get-FileHash $policy).Hash.ToLowerInvariant()
     $env:PATH = ''
     ./.github/scripts/native-streams.ps1 -Program $program -Log "$log-self" `
@@ -42,7 +25,7 @@ try {
         foreach ($source in Get-ChildItem -LiteralPath $scope -Recurse -Force -File -Filter '*.ouro') {
             $name = [IO.Path]::GetRelativePath($PWD.Path, $source.FullName).Replace('\','/')
             if ($files.ContainsKey($name)) { continue }
-            Lock-AnalysisFile $source.FullName
+            Lock-ClientFile $locks $source.FullName
             $files.Add($name, (Get-FileHash -LiteralPath $source.FullName).Hash.ToLowerInvariant())
         }
     }

@@ -1030,6 +1030,15 @@ binds each group to its checkout, receipt and fixture manifest, then
 collects the four sealed journals in a fresh workspace. Find the combined
 report and per-phase timings in `_build/quality/clippy-grade-suite`.
 
+Run `ouro-suite-anvil-kernel.exe --self-test` to check the Anvil kernel
+protocol and its failure cases. For a live run, place the verified
+`ouro-compiler-smith.exe` beside the client, clear `PATH` and start the
+client from the repository root with `--profile pr`, `--profile kernel`
+or `--profile nightly`. Keep both images and the checkout stable.
+The client writes one JSON line per seed with the command, limits,
+captured streams and verdict. The last line summarizes kernel coverage.
+A finding or an incomplete run fails the command.
+
 Run `ouro-suite-analyze-production.exe --self-test` to check the report
 decoder and rejection policy. For a live sweep, use the repository root,
 an empty `PATH` and the verified client and `ouro-analyze-drive.exe` in

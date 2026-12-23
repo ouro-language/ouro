@@ -1,0 +1,125 @@
+-- Run the preverified native compiler-smith sibling. The caller owns the
+-- immutable checkout and image receipts before, during and after this run.
+import "native_anvil_summary.ouro", "../native_sibling_model.ouro", "../native_capture_streams.ouro",
+  "../../std/executable.ouro", "../../std/report.ouro";
+
+def native_anvil_image : String := "ouro-compiler-smith.exe";
+
+-- Per child, independent of profile. Each pipe has the existing native
+-- 16 MiB ceiling. Output-limit failures never count as semantic failures.
+def native_anvil_limits : ProcessCaptureLimits :=
+    ProcessCaptureLimitsOf (mul 20 1000) 2048 1 native_sibling_capture_bytes native_sibling_capture_bytes;
+
+record NativeAnvilObservation : Type where
+    capture : String;
+    message : String;
+    code : Maybe Nat;
+    peak : Maybe Nat;
+    output : String;
+    errors : String;
+end;
+
+private def nac_peak (bytes : Nat) : Maybe Nat := if eq_nat bytes 0 then Nothing Nat else Just Nat bytes;
+
+def native_anvil_observe (raw : Either ProcessCaptureError ProcessCaptureResult) : NativeAnvilObservation :=
+    match raw with
+    | Right success =>
+        let result := process_capture_proc_result success in
+        MkNativeAnvilObservation "ok" "" (Just Nat (proc_code result)) (nac_peak (process_capture_peak_bytes success))
+          (proc_stdout result) (proc_stderr result)
+    | Left cause =>
+        let streams := native_capture_streams cause ?? MkPair String String "" "" in
+        let (MkPair output errors) := streams in
+        let peak := if let ProcessCaptureResourceLimit _ bytes _ _ := cause then nac_peak bytes else Nothing Nat in
+        MkNativeAnvilObservation (process_capture_error_code cause) (process_capture_error_message cause)
+          (Nothing Nat) peak output errors
+    end;
+
+-- Mirror limits.py's stderr classification and text conversion, preserving
+-- the two original streams in the observation even on a timeout.
+private def nac_status (capture : String) (code : Maybe Nat) (errors : String) : String :=
+    let failed := if let Just n := code then notb (eq_nat n 0) else True in
+    if str_starts errors "OURO_SMITH_LIMIT_SETUP:" || str_eq capture "process_capture_os" then "spawn-error"
+    else if str_eq capture "process_capture_resource" ||
+      (failed && (str_contains errors "MemoryError" || str_contains errors "Cannot allocate memory")) then "memory"
+    else if str_eq capture "process_capture_timeout" then "timeout"
+    else if str_eq capture "process_capture_output_limit" then "output-limit"
+    else capture;
+
+def native_anvil_process (observed : NativeAnvilObservation) : NativeAnvilProcess :=
+    let (MkNativeAnvilObservation capture _ code _ output errors) := observed in
+    let normalized (text : String) := str_replace text "\r\n" "\n" in
+    let status := nac_status capture code errors in
+    match code with
+    | Nothing => NativeAnvilStopped status "None" (normalized errors)
+    | Just rc => if str_eq status "ok" then NativeAnvilExit rc (normalized output) (normalized errors)
+        else NativeAnvilStopped status (str_of_nat rc) (normalized errors)
+    end;
+
+private def nac_number (value : Maybe Nat) : Json :=
+    match value with | Nothing => JNull | Just n => JNum (str_of_nat n) end;
+
+private def nac_failure (result : NativeAnvilResult) : Pair String Json :=
+    match result with
+    | Right _ => qr_jnull "failure"
+    | Left cause => let (MkNativeAnvilFailure prop classification detail) := cause in
+        qr_jobj "failure" [qr_jstr "prop" prop, qr_jstr "classification" classification, qr_jstr "detail" detail]
+    end;
+
+def native_anvil_row (item : NativeAnvilCase) (program : String) (elapsed : Nat)
+    (observed : NativeAnvilObservation) (result : NativeAnvilResult) : Json :=
+    let (MkNativeAnvilObservation capture message code peak output errors) := observed in
+    let (ProcessCaptureLimitsOf timeout memory cpu out_cap err_cap) := native_anvil_limits in
+    let words := Cons String program (native_anvil_kernel_arguments item) in
+    JObj [qr_jstr "profile" (NativeAnvilCase_profile item), qr_jnum "seed" (NativeAnvilCase_seed item),
+      qr_jarr "argv" (qr_str_items words), qr_jstr "capture_status" capture, qr_jstr "capture_message" message,
+      qr_jstr "status" (nac_status capture code errors), MkPair String Json "exit_code" (nac_number code),
+      qr_jnum "elapsed_ms" elapsed, MkPair String Json "peak_bytes" (nac_number peak),
+      qr_jstr "peak_status" (if let Just _ := peak then "measured" else "unavailable"),
+      qr_jnum "timeout_ms" timeout, qr_jnum "memory_mib" memory, qr_jnum "cpu_count" cpu,
+      qr_jnum "stdout_limit" out_cap, qr_jnum "stderr_limit" err_cap,
+      qr_jstr "stdout" output, qr_jstr "stderr" errors, nac_failure result];
+
+private def nac_fail (reason : String) : IO Unit := do eprintln (str_concat "NATIVE_ANVIL_KERNEL: FAIL " reason); exit 1
+
+private def nac_finish (progress : NativeAnvilProgress) : IO Unit :=
+    match native_anvil_kernel_finish progress with
+    | Left reason => nac_fail reason
+    | Right summary => do println (json_print summary);
+        if native_anvil_kernel_complete progress then io_unit else nac_fail "findings or incomplete coverage"
+    end;
+
+private def nac_run (image : String) : List NativeAnvilCase -> NativeAnvilProgress -> IO Unit :=
+    fix run (cases : List NativeAnvilCase) (progress : NativeAnvilProgress) : IO Unit :=
+    match cases with
+    | Nil => nac_finish progress
+    | Cons item rest =>
+      match native_sibling_command image native_anvil_image (native_anvil_kernel_arguments item) with
+      | Left cause => nac_fail (native_sibling_error_message cause)
+      | Right command => match! time_now_nat with
+        | Nothing => nac_fail "missing process clock"
+        | Just start =>
+            do let! reply := process_run_spec_captured_bounded_with_input native_anvil_limits command "";
+               let observed := native_anvil_observe reply in
+               match! time_now_nat with
+               | Nothing => nac_fail "missing process clock"
+               | Just stop => if ltb_nat stop start then nac_fail "process clock reversed" else
+                   match native_anvil_kernel_record progress item (native_anvil_process observed) with
+                   | Left reason => nac_fail reason
+                   | Right row =>
+                       let (MkPair updated result) := row in
+                       let json := native_anvil_row item (command_program command) (sub stop start) observed result in
+                       do println (json_print json); run rest updated
+                   end
+               end
+        end
+      end
+    end;
+
+def native_anvil_kernel_run (progress : NativeAnvilProgress) : IO Unit :=
+    do let! search := env_or "PATH" "";
+       if notb (str_null search) then nac_fail "expected an empty PATH"
+       else match! executable_path_checked with
+       | Left cause => nac_fail (executable_path_error_message cause)
+       | Right image => nac_run image (NativeAnvilProgress_pending progress) progress
+       end

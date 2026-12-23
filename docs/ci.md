@@ -774,6 +774,16 @@ assembly receipt, requires an empty error stream and checks all digests
 again after execution. Each child runs with one CPU, a 3072 MiB job limit
 and a 300-second timeout. The hosted precision gate remains required.
 
+The [Anvil kernel client](../tests/native_anvil_kernel_tests.ouro)
+runs the 40 PR seeds separately on Windows. The
+[acceptance job](../.github/scripts/native-anvil-kernel.ps1) locks both
+images, the receipt and the [seed plan](../quality/smith/seeds.json).
+It checks the argument order, process results and coverage totals.
+Each child has one CPU, a 20-second timeout, a 2048 MiB Windows job
+limit and a 16 MiB cap per stream. The job fails on incomplete captures,
+missing observations or findings. The hosted Anvil checks still cover
+the other layers, shrinking and the complete report.
+
 The [production runner](../tests/native_analyze_production.ouro) checks
 the strict and all-family selections on Windows. The
 [acceptance job](../.github/scripts/native-analyze-production.ps1) locks

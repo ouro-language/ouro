@@ -1,0 +1,184 @@
+-- Kernel process protocol from scripts/ourosmith/core/run.py. The caller
+-- retains each full observation and owns the receipts, limits and scheduling.
+import "native_anvil_kernel_model.ouro";
+
+def NativeAnvilResult : Type := Either NativeAnvilFailure NativeAnvilCoverage;
+
+private def nak_fail (prop classification detail : String) : NativeAnvilResult :=
+    Left NativeAnvilFailure NativeAnvilCoverage (MkNativeAnvilFailure prop classification detail);
+
+private def nak_invalid (detail : String) : NativeAnvilResult :=
+    nak_fail "native-protocol" "oracle-unavailable" detail;
+
+private def nak_pass (info : NativeAnvilCoverage) : NativeAnvilResult :=
+    Right NativeAnvilFailure NativeAnvilCoverage info;
+
+private def nak_process (category code errors : String) : NativeAnvilResult :=
+    let verdict := if elem String str_eq category ["crash", "timeout", "memory"] then category else "oracle-unavailable" in
+    nak_fail "native-process" verdict (str_join "" [category, " exit=", code, ": ", errors]);
+
+private def nak_violation (name detail : String) : NativeAnvilResult :=
+    let verdict := if str_starts name "negative=" then
+        (if str_contains detail " accepted input=" then "wrong-accept" else "wrong-class")
+      else if elem String str_eq name ["generator", "generator-rel"] then "generator-error" else "property-violation" in
+    nak_fail name verdict detail;
+
+-- splitlines consumes one final terminator, preserves empty interior rows
+-- and treats CRLF as a single boundary. No whitespace is stripped.
+private def nak_lines (body : String) : List String :=
+    if str_null body then [] else
+    let breaks : List String := ["\r\n", "\r", str_of_codes [11], str_of_codes [12], str_of_codes [28],
+      str_of_codes [29], str_of_codes [30], str_of_codes [194, 133], str_of_codes [226, 128, 168], str_of_codes [226, 128, 169]] in
+    let normalized := foldl String String (fun (text : String) (sep : String) =>
+      if str_contains text sep then str_replace text sep "\n" else text) body breaks in
+    str_lines (str_drop_suffix_or normalized "\n");
+
+-- A generated failure has a syntactic header even when its family or
+-- references are invalid. Only a successful law can add coverage.
+private def nak_generated_header (body : String) : Maybe (Pair String String) :=
+    let missing := Nothing (Pair String String) in
+    match str_strip_prefix body "family=" with
+    | Nothing => missing
+    | Just rest => match str_split_first rest " references=" with
+      | Nothing => missing
+      | Just pair => let (MkPair family refs) := pair in
+          if str_is_digits family && str_char_all (fun (c : Nat) => is_digit c || eq_nat c 44) refs
+          then Just (Pair String String) pair else missing
+      end
+    end;
+
+private def nak_generated_failure (name payload : String) : NativeAnvilResult :=
+    let bad := nak_invalid "generated failure ID disagrees with executed prefix" in
+    match str_strip_prefix payload (str_concat name " ") with
+    | Nothing => bad
+    | Just rest => match str_split_first rest " " with
+      | Nothing => bad
+      | Just pair => let (MkPair family fields) := pair in
+          match str_split_first fields " " with
+          | Nothing => bad
+          | Just parts => let (MkPair refs detail) := parts in
+              if str_null detail then bad
+              else if let Just _ := nak_generated_header (str_cat3 family " " refs)
+              then nak_violation name detail else bad
+          end
+      end
+    end;
+
+private def nak_rel_failure (name payload : String) : NativeAnvilResult :=
+    let bad := nak_invalid "Rel failure ID disagrees with executed prefix" in
+    if let Just reason := str_strip_prefix payload "generator-rel " then nak_violation "generator-rel" reason
+    else match str_strip_prefix payload (str_concat name " target=") with
+    | Nothing => bad
+    | Just rest => match str_split_first rest " " with
+      | Nothing => bad
+      | Just pair => let (MkPair target detail) := pair in
+          if str_is_digits target && notb (str_null detail) then nak_violation name detail else bad
+      end
+    end;
+
+private def nak_failure_at (next : AnvilStep) (early : Bool) (payload : String) : NativeAnvilResult :=
+    let (MkAnvilStep name _ field) := next in
+    if early && str_starts payload "generator " then nak_violation "generator" (str_drop payload (str_len "generator "))
+    else if early && str_starts payload "environment " then nak_violation "environment" (str_drop payload (str_len "environment "))
+    else match field with
+    | AnvilGenerated _ => nak_generated_failure name payload
+    | AnvilRel => nak_rel_failure name payload
+    | AnvilLiteral | AnvilForms =>
+        if let Just detail := str_strip_prefix payload (str_concat name " ") then nak_violation name detail
+        else if str_starts name "cold-delta=" && str_starts payload "cold-environment " then
+          nak_violation "cold-environment" (str_drop payload (str_len "cold-environment "))
+        else nak_invalid "failure ID disagrees with executed result prefix"
+    end;
+
+private def nak_finish (item : NativeAnvilCase) (code : Nat) (errors : String) (early : Bool)
+    (pending : List AnvilStep) (info : NativeAnvilCoverage) : NativeAnvilResult :=
+    if eq_nat code 0 then
+      if str_null errors && nullb AnvilStep pending then nak_pass info
+      else nak_invalid "successful exit omitted results or emitted stderr"
+    else
+      let bad := nak_invalid "nonzero exit lacks one exact native failure" in
+      let prefix := str_cat3 "not ok compiler-smith seed=" (str_of_nat (NativeAnvilCase_seed item)) " " in
+      let message := str_drop_suffix_or errors "\n" in
+      match pending with
+      | Nil => bad
+      | Cons next _ => match str_strip_prefix message prefix with
+        | Nothing => bad
+        | Just payload => if str_null payload || str_contains payload "\n" then bad else nak_failure_at next early payload
+        end
+      end;
+
+private def nak_unexpected (step : AnvilStep) (line : String) : NativeAnvilResult :=
+    nak_invalid (str_cat4 "unexpected result at " (AnvilStep_name step) ": " line);
+
+private def nak_csv (text : String) : List String :=
+    if str_null text then [] else str_split text 44;
+
+private def nak_generated (id : Nat) (fields : Pair String String) (info : NativeAnvilCoverage) : NativeAnvilResult :=
+    let (MkPair head tail) := fields in
+    let family := parse_nat head ?? 18 in
+    let names := map String Nat (fun (word : String) => parse_nat word ?? 0) (nak_csv tail) in
+    let valid (n : Nat) := leb_nat 400 n && ltb_nat n id in
+    if notb (ltb_nat family 18 && all Nat valid names) then nak_invalid "invalid generated family or forward reference"
+    else let (MkNativeAnvilCoverage count families refs forms target) := info in
+      nak_pass (MkNativeAnvilCoverage count (append Nat families [family]) (append Nat refs names) forms target);
+
+private def nak_field (step : AnvilStep) (body : String) (depth : Nat) (info : NativeAnvilCoverage)
+    (bad : NativeAnvilResult) : NativeAnvilResult :=
+    let (MkNativeAnvilCoverage count families refs forms target) := info in
+    match AnvilStep_field step with
+    | AnvilLiteral => if str_null body then nak_pass info else bad
+    | AnvilGenerated id => match nak_generated_header body with
+      | Nothing => bad
+      | Just fields => nak_generated id fields info
+      end
+    | AnvilForms =>
+        let pieces := nak_csv body in
+        let valid (s : String) := eq_nat (str_len s) 1 && is_digit (str_head s) && ltb_nat (str_head s) 56 in
+        if notb (all String valid pieces) then bad
+        else if ltb_nat (length String pieces) depth then nak_invalid "generated form depth was truncated"
+        else let selected := map String Nat (fun (s : String) => digit_val (str_head s)) pieces in
+          nak_pass (MkNativeAnvilCoverage count families refs (append Nat forms selected) target)
+    | AnvilRel => match parse_nat body with
+      | Nothing => bad
+      | Just n => nak_pass (MkNativeAnvilCoverage count families refs forms n)
+      end
+    end;
+
+private def nak_row (step : AnvilStep) (line : String) (depth : Nat) (info : NativeAnvilCoverage) : NativeAnvilResult :=
+    let prefix := AnvilStep_prefix step in
+    match AnvilStep_field step with
+    | AnvilLiteral => if str_eq line prefix then nak_pass info else nak_unexpected step line
+    | AnvilGenerated _ | AnvilRel | AnvilForms => match str_strip_prefix line prefix with
+      | Nothing => nak_unexpected step line
+      | Just body => nak_field step body depth info (nak_unexpected step line)
+      end
+    end;
+
+private def nak_protocol (item : NativeAnvilCase) (code : Nat) (output errors : String) : NativeAnvilResult :=
+    match native_anvil_kernel_steps item with
+    | Nothing => nak_invalid "invalid native recipe"
+    | Just plan => let (MkPair count steps) := plan in
+      let lines := nak_lines output in
+      let extra := nak_invalid "extra native result lines" in
+      if ltb_nat (length AnvilStep steps) (length String lines) then extra else
+      (fix scan (pending : List AnvilStep) (remaining : List String) (info : NativeAnvilCoverage) : NativeAnvilResult :=
+        match remaining with
+        | Nil => nak_finish item code errors (nullb String lines) pending info
+        | Cons line rest => match pending with
+          | Nil => extra
+          | Cons next tail => match nak_row next line (NativeAnvilCase_depth item) info with
+            | Left failure => Left NativeAnvilFailure NativeAnvilCoverage failure
+            | Right updated => scan tail rest updated
+            end
+          end
+        end) steps lines (MkNativeAnvilCoverage count [] [] [] 0)
+    end;
+
+def native_anvil_kernel_inspect (item : NativeAnvilCase) (result : NativeAnvilProcess) : NativeAnvilResult :=
+    match result with
+    | NativeAnvilStopped category code errors => nak_process category code errors
+    | NativeAnvilExit code output errors =>
+        if leb_nat code 1 then nak_protocol item code output errors
+        else let crash := leb_nat (w32_of_bytes 192 0 0 0) code || elem Nat eq_nat code [134, 136, 139] in
+          nak_process (if crash then "crash" else "nonzero") (str_of_nat code) errors
+    end;
