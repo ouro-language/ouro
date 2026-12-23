@@ -1,0 +1,78 @@
+-- Parse complete modules so that match and case keep their soft keyword
+-- meaning. Pattern binding names are strings, never expression contexts.
+import "../tools/structural/python_module_parse.ouro", "../tools/structural/python_ast.ouro",
+  "../std/collections.ouro", "../std/json.ouro", "../std/stringx.ouro";
+
+private def sptm_module (source : String) : STPythonValue :=
+    if let Right tree := st_python_parse_module source then tree else STPyMissing;
+
+private def sptm_get (node : STPythonValue) (key : String) (index : Nat) : STPythonValue :=
+    nth STPythonValue STPyMissing index (stpa_list node key);
+
+private def sptm_match (source : String) : STPythonValue := sptm_get (sptm_module source) "body" 0;
+
+private def sptm_span (node : STPythonValue) (kind : String) (start stop : Nat) : Bool :=
+    if let STPyLocated line final tag _ := node then
+      eq_nat start line && eq_nat stop final && str_eq tag kind
+    else False;
+
+private def sptm_wildcard (entry : STPythonValue) : Bool :=
+    let pattern := stpa_field entry "pattern" in
+    stpa_is pattern "MatchAs" &&
+      (if let STPyNone := stpa_field pattern "name" then True else False) &&
+      (if let STPyNone := stpa_field entry "guard" then True else False);
+
+private def sptm_choice (entry : STPythonValue) : Bool :=
+    let choices := stpa_field entry "pattern" in
+    let items := sptm_get choices "patterns" 1 in
+    let capture := sptm_get items "patterns" 1 in
+    sptm_span choices "MatchOr" 2 3 && stpa_is items "MatchSequence" &&
+      stpa_is (sptm_get items "patterns" 0) "MatchValue" && stpa_is capture "MatchStar" &&
+      str_eq (stpa_string capture "name") "xs";
+
+private def sptm_lines : Bool :=
+    let tree := sptm_match "match args:\n case (['a', *xs]\n       | ['b', *xs]) if xs:\n  return xs\n case _: pass" in
+    let entry := sptm_get tree "cases" 0 in
+    sptm_span tree "Match" 1 5 &&
+      (if let STPyNode tag _ := entry then str_eq tag "match_case" else False) &&
+      stpa_is (stpa_field entry "guard") "Name" && sptm_choice entry &&
+      sptm_wildcard (sptm_get tree "cases" 1);
+
+private def sptm_class : Bool :=
+    let tree := sptm_match "match args:\n case [str(name)] if name in defs and name not in seen: return name" in
+    let entry := sptm_get tree "cases" 0 in
+    let node := sptm_get (stpa_field entry "pattern") "patterns" 0 in
+    stpa_is (stpa_field entry "guard") "BoolOp" && stpa_is node "MatchClass" &&
+      str_eq (stpa_string (stpa_field node "cls") "id") "str" &&
+      str_eq (stpa_string (sptm_get node "patterns" 0) "name") "name" &&
+      nullb STPythonValue (stpa_list node "kwd_attrs") && nullb STPythonValue (stpa_list node "kwd_patterns");
+
+private def sptm_soft : Bool :=
+    let root := sptm_module "match: T\ncase[i]: T\nmatch match:\n case [i]:\n  case[i]: T\n  match i:\n   case None: pass\ncase = 0" in
+    let entry := sptm_get (sptm_get root "body" 2) "cases" 0 in
+    let inner := sptm_get (sptm_get entry "body" 1) "cases" 0 in
+    stpa_is (sptm_get root "body" 0) "AnnAssign" && stpa_is (sptm_get root "body" 1) "AnnAssign" &&
+      stpa_is (sptm_get root "body" 3) "Assign" && stpa_is (sptm_get entry "body" 0) "AnnAssign" &&
+      stpa_is (stpa_field inner "pattern") "MatchSingleton";
+
+private def sptm_depth : Bool :=
+    let pattern (n : Nat) := str_cat3 (str_repeat "[" n) "name" (str_repeat "]" n) in
+    let sample (n : Nat) := str_cat3 "match x:\n case " (pattern n) ": pass" in
+    stpa_is (sptm_match (sample (sub json_max_depth 4))) "Match" &&
+      (if let STPyMissing := sptm_module (sample (sub json_max_depth 3)) then True else False);
+
+def st_python_match_laws : List (Pair String Bool) :=
+    let law (label : String) := MkPair String Bool (str_concat "structural/python-match-" label) in
+    let reject := all String (fun source => if let STPyMissing := sptm_module source then True else False) in
+    [ law "lines" sptm_lines
+    , law "class" sptm_class
+    , law "soft" sptm_soft
+    , law "depth" sptm_depth
+    , law "suites" (reject ["match x: pass","match x:\n pass","match x:\n case y: pass\n return y",
+        "match x:\n case y:\n case z: pass","case y: pass","match x:\n if x: pass","match x:\n case : pass"])
+    , law "patterns" (reject ["match x:\n case y |: pass","match x:\n case *x: pass",
+        "match x:\n case [a,,b]: pass","match x:\n case [*x,y] if : pass","match x:\n case f(*x): pass",
+        "match x:\n case 1 + 2: pass","match x:\n case _(): pass","match x:\n case [x] | *rest: pass"])
+    , law "unsupported" (reject ["match x:\n case {'a': item}: pass","match x:\n case C(x=name): pass",
+        "match x:\n case value as name: pass","match x:\n case obj.name: pass"])
+    ];

@@ -1345,6 +1345,12 @@ to each `as` target. [Seventeen tests](../tests/native_structural_python_suite_t
 cover nested suites, invalid clause order, inline bodies, asynchronous
 loops and context managers, imports and projection into module symbols.
 The parser leaves validation of control transfers to the enclosing scope.
+The [pattern parser](../tools/structural/python_match.ouro) recognizes
+`case` only at the direct child indentation of a `match` statement.
+[Seven checks](../tests/native_structural_python_match_tests.ouro)
+cover guards, sequences, alternatives, positional class patterns and
+invalid clauses. Mapping patterns, keyword class patterns and explicit
+`as` aliases remain unsupported.
 The [parameter parser](../tools/structural/python_parameters.ouro)
 separates positional and keyword parameters, defaults and annotations.
 The [lambda parser](../tools/structural/python_lambda.ouro) shares
