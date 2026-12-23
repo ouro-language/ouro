@@ -625,10 +625,11 @@ This development route makes no claim about native stage equality.
 
 Each Linux job transfers its assigned names and entry points with the
 images and producer records. Windows checks that each name has exactly
-one record and one executable. For each program it records
-its expected destination path and hash. The assembled directory and
-the separate test binaries must reproduce that inventory before transfer.
-Each Windows test job verifies the resulting receipt and files again.
+one record and one executable. It compares the producer command with the
+ordered source graph and checks each source digest against the checkout.
+The assembled tools and separate test binaries must match the expected
+paths and hashes before transfer. Windows test jobs verify the images
+before and after execution and save the receipt as `results/tool-images.json`.
 
 The [native HTTP test](../tests/native_http_suite.ouro) runs beside
 `validate_http.exe` with an empty `PATH`. Both images stay open for reading

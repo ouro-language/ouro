@@ -572,6 +572,40 @@ jobs:
           $digests = @()
           $expected = @()
           $seen = @{}
+          $sourceHashes = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+          function Test-ProducerGraph($row, $name, $entry) {
+            $units = $row.graph.units
+            $sources = $row.graph.sources
+            if ($units -isnot [array] -or !$units.Count -or $units[-1] -cne $entry -or
+                $sources -isnot [Collections.IDictionary] -or $sources.Count -ne $units.Count -or
+                $row.argv -isnot [array] -or $row.argv.Count -ne (3 + $units.Count) -or
+                $row.argv[0] -isnot [string] -or $row.argv[1] -isnot [string] -or
+                $row.argv[2] -isnot [string] -or $row.graph.entry -isnot [string] -or
+                $row.argv[0] -cne '_build/dev/P' -or $row.argv[1] -cne $entry -or
+                $row.argv[2] -cne "_build/images/$name.exe" -or $row.graph.entry -cne $entry) {
+              throw "Invalid producer graph or command for $name"
+            }
+            $unique = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            for ($i = 0; $i -lt $units.Count; $i++) {
+              $unit = $units[$i]
+              if ($unit -isnot [string] -or !$unique.Add($unit) -or $sources[$unit] -isnot [string] -or
+                  $row.argv[$i + 3] -isnot [string] -or $row.argv[$i + 3] -cne $unit) {
+                throw "Invalid or repeated producer input for $name at index $i"
+              }
+              if (!$sourceHashes.ContainsKey($unit)) {
+                $path = $PWD.Path
+                foreach ($part in $unit.Split('/')) {
+                  if (!$part -or $part -match '[\\:]|[. ]$') { throw "Invalid producer source path: $unit" }
+                  $path = [IO.Path]::Combine($path, $part)
+                  if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) {
+                    throw "Linked producer source path: $unit"
+                  }
+                }
+                $sourceHashes[$unit] = (Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant()
+              }
+              if ($sources[$unit] -cne $sourceHashes[$unit]) { throw "Changed producer source for $name at $unit" }
+            }
+          }
           $separate = 'probes','precision','loopback'
           foreach ($group in 'compiler','checks','cli','analysis','quality','structural','release','workers','quality-tests','strict','firewall-tests','performance-tests','session-tests','clients','probes','precision','loopback') {
             $folder = "_build/dev-pe/dev-pe-$group"
@@ -592,10 +626,10 @@ jobs:
               $file = "$folder/$name.exe"
               $hash = (Get-FileHash -LiteralPath $file).Hash
               if ($row.source_revision -cne $env:GITHUB_SHA -or $row.producer_sha256 -cne $env:PRODUCER_SHA -or
-                  $row.graph.entry -cne $entry -or $row.argv[1] -cne $entry -or
-                  $row.argv[2] -cne "_build/images/$name.exe" -or $hash -ne $row.image.sha256) {
+                  $hash -ne $row.image.sha256) {
                 throw "Image differs from the development producer record for $name"
               }
+              Test-ProducerGraph $row $name $entry
               $digests += $row.producer_sha256
               $target = if ($group -in $separate) { $file } else { "_build/bin/$name.exe" }
               $expected += [ordered]@{ path = $target.Replace('/', [IO.Path]::DirectorySeparatorChar); hash = $hash }
@@ -2042,6 +2076,28 @@ jobs:
               @(Select-String -Path _build/user-suite.log -CaseSensitive -Pattern '^TEST_OK ').Count -ne 13) {
             throw "Native user test suite failed"
           }
+      - name: Recheck all delivered images and retain the assembly receipt
+        if: ${{ !cancelled() && steps.verified.outcome == 'success' }}
+        env:
+          EXPECTED: ${{ needs.assembly.outputs.digest }}
+        run: |
+          $receipt = [IO.File]::ReadAllBytes((Get-Item _build/receipts.json).FullName)
+          if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($receipt)) -cne $env:EXPECTED) {
+            throw "Assembly receipt changed during acceptance"
+          }
+          $items = [Text.Encoding]::UTF8.GetString($receipt) | ConvertFrom-Json
+          $files = @(Get-ChildItem _build/bin -File -Force -Filter *.exe)
+          if (Test-Path _build/dev-pe) {
+            $files += @(Get-ChildItem _build/dev-pe -Recurse -File -Force -Filter *.exe)
+          }
+          if ($files.Count -ne $items.Count) { throw "Unexpected number of images after acceptance" }
+          foreach ($item in $items) {
+            if ((Get-FileHash -LiteralPath $item.path).Hash -cne $item.hash) {
+              throw "Image changed during acceptance: $($item.path)"
+            }
+          }
+          if (!(Get-Item _build/results/SHA256SUMS).Length) { throw "Missing tool checksums" }
+          [IO.File]::WriteAllBytes((Join-Path $PWD "_build/results/tool-images.json"), $receipt)
       - name: Retain the suite observations
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
