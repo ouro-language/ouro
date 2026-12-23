@@ -845,6 +845,20 @@ The [Windows observer](../.github/scripts/native-anvil-documentation.ps1)
 checks each argument, stream and memory reading. The workflow retains
 the evidence under `_build/anvil_documentation/`.
 
+The [clean lint cases](../tests/native_anvil_clean.ouro) run seven
+independent lint commands with the seed-one inputs from the lint suite.
+The client starts each command in its own directory with the main file
+as the sole argument. Two cases need a local module. The development
+workflow compares all nine source files with the Anvil generator.
+The job keeps inputs and process observations in `_build/anvil_lint_clean/`.
+
+The [missing golden test](../tests/native_anvil_missing_golden.ouro)
+runs the formatter, fixer and documentation self-tests in separate
+directories. Each has a readable source and no golden file. Each worker
+must exit with code 1, name the missing file, report a path error and
+print its failure marker without a success marker. The job preserves
+the fixtures and raw streams under `_build/anvil_missing_golden/`.
+
 The [language server case](../tests/native_anvil_lsp.ouro) sends eight
 framed messages to `ouro-lsp.exe` for the first PR seed. The test checks
 the handshake, empty diagnostics, hover text, definition location,

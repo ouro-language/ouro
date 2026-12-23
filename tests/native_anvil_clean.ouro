@@ -1,0 +1,111 @@
+-- The ordinary lint suite scans one directory. Anvil also invokes the
+-- launcher on each main file from its own working directory. Reuse the
+-- exact seed-one sources and preserve the original order of the features.
+import "native_anvil_process.ouro", "native_anvil_surface_model.ouro",
+  "native_lint_suite_inputs.ouro", "../std/stringx.ouro";
+
+private def nacl_names : List String :=
+    ["refined-slots","imported-refinement","import-alias-open","nullary-multi-match",
+     "used-scopes","typed-local-helpers","handler-scopes"];
+
+private def nacl_registry (registry : Json) : Bool :=
+    let feature (value : Json) := if let JStr text := value then
+      str_strip_prefix text "lint-clean:" else Nothing String in
+    let layer := qr_obj (qr_obj registry "layers") "surface" in
+    list_eq String str_eq (filter_map Json String feature (qr_arr layer "generator_features")) nacl_names;
+
+private def nacl_file (key : String) (rows : List NativeLintInput) : Maybe String :=
+    let source (row : NativeLintInput) : Maybe String :=
+      match row with | NativeLintCase name body diagnostic =>
+      if str_eq key name && str_null diagnostic && notb (str_null body) then Just String body else Nothing String end in
+    match filter_map NativeLintInput String source rows with
+    | Nil => Nothing String
+    | Cons text rest => if nullb String rest then Just String text else Nothing String
+    end;
+
+private def nacl_dependencies (rows : List NativeLintInput) (name : String) : Maybe (List (Pair String String)) :=
+    let dep (file : String) :=
+      match nacl_file (str_cat3 name "/" file) rows with
+      | Nothing => Nothing (List (Pair String String))
+      | Just body => Just (List (Pair String String)) [nman_dep (str_concat file ".ouro") body]
+      end in
+    if str_eq name "imported-refinement" then dep "types"
+    else if str_eq name "import-alias-open" then dep "numbers"
+    else Just (List (Pair String String)) [];
+
+private inductive AnvilClean : Type :=
+    | MkAnvilClean : String -> String -> List (Pair String String) -> AnvilClean;
+
+private def nacl_item (rows : List NativeLintInput) (name : String) : Maybe AnvilClean :=
+    match nacl_file (str_concat name "/main") rows with
+    | Nothing => Nothing AnvilClean
+    | Just source => match nacl_dependencies rows name with
+      | Nothing => Nothing AnvilClean
+      | Just deps => Just AnvilClean (MkAnvilClean name source deps)
+      end
+    end;
+
+private def nacl_plan : List AnvilClean :=
+    filter_map String AnvilClean (nacl_item nlint_good) nacl_names;
+
+private def nacl_json (seed : Nat) (item : AnvilClean) : Json :=
+    let (MkAnvilClean name source deps) := item in
+    let file (value : Pair String String) := JArr [JStr (fst String String value), JStr (snd String String value)] in
+    JObj [qr_jstr "recipe" "lint_contracts", qr_jnum "seed" seed, qr_jstr "case" name, qr_jstr "source" source,
+      qr_jarr "dependencies" (map (Pair String String) Json file deps)];
+
+private def nacl_issue (result : NativeAnvilProcess) : String :=
+    match result with
+    | NativeAnvilStopped category _ _ => str_concat "capture " category
+    | NativeAnvilExit code output errors =>
+        if notb (eq_nat code 0) then str_concat "lint exit " (str_of_nat code)
+        else if str_null (str_trim output) && str_null (str_trim errors) then "" else "unexpected lint diagnostics"
+    end;
+
+private def nacl_run (tag image work : String) (item : AnvilClean) : IO Unit :=
+    let (MkAnvilClean name source deps) := item in
+    let dir := fs_child work name in
+    let main_file := fs_child dir "main.ouro" in
+    let files := Cons (Pair String String) (nman_dep "main.ouro" source) deps in
+    let check (create : Bool) :=
+      io_foreach (Pair String String) (nman_materialize tag dir create) files in
+    match native_sibling_command image "ouro-lint.exe" [main_file] with
+    | Left cause => nman_fail tag (native_sibling_error_message cause)
+    | Right command =>
+      do nman_mkdir tag dir;
+         check True;
+         let! start := nasr_time tag;
+         let! observed := nasr_capture dir command;
+         let! stop := nasr_time tag;
+         let issue := if ltb_nat stop start then "process clock reversed" else
+           nacl_issue (native_anvil_process observed) in
+         do nasr_observation tag dir dir (str_concat "lint-" name) command (sub stop start) observed issue;
+            check False
+    end;
+
+def nacl_batch (tag image root : String) : IO Unit :=
+    let work := fs_child root "_build/anvil_lint_clean" in
+    let seed := nth Nat 0 0 nas_seeds in
+    let items := nacl_plan in
+    let inputs := str_concat (json_print (JArr (map AnvilClean Json (nacl_json seed) items))) "\n" in
+    let file := fs_child work "inputs.json" in
+    do let! config := selftest_fs_read (nman_prefix tag) "quality/smith/seeds.json";
+       let! registry := selftest_fs_read (nman_prefix tag) "quality/smith/strategies.json";
+       nman_require tag (nas_pr_seed_plan (jsonx_parse_or_null config) seed &&
+         nacl_registry (jsonx_parse_or_null registry) && eq_nat (length AnvilClean items) 7) "Anvil lint plan";
+       nman_mkdir tag work;
+       nman_write tag file inputs;
+       io_foreach AnvilClean (nacl_run tag image work) items;
+       nman_expect tag file inputs;
+       println "ANVIL_LINT_CLEAN: PASS cases=7 processes=7"
+
+def nacl_laws : Bool :=
+    let missing (key : String) (rows : List NativeLintInput) :=
+      if let Nothing := nacl_file key rows then True else False in
+    let example := NativeLintCase "key" "source" "" in
+    let success (n : Nat) (out err : String) := str_null (nacl_issue (NativeAnvilExit n out err)) in
+    eq_nat (length AnvilClean nacl_plan) 7 && missing "key" [] && missing "key" [example,example] &&
+      missing "key" [NativeLintCase "key" "" ""] && missing "key" [NativeLintCase "key" "body" "warning"] &&
+      success 0 "" "" && success 0 " \n" "\t" && notb (success 1 "" "") &&
+      notb (success 0 "warning" "") && notb (success 0 "" "warning") &&
+      notb (str_null (nacl_issue (NativeAnvilStopped "timeout" "" "")));
