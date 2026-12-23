@@ -765,6 +765,15 @@ formatter and fixer must leave the file unchanged on a second pass
 and the analyzer must report a clean result. The client verifies
 the same six executable images before and after the checks.
 
+The [provider client](../tests/native_analyze_provider.ouro) runs
+the [report provider](../tools/analyze/bounded_report_main.ouro) with a
+30-second limit, one CPU and 3072 MiB per child. It checks eleven invalid
+requests, three stdin length mismatches and one report with 1002 findings.
+The report draws its paths from the default analyzer selection. Development
+builds compare that list with the hosted selector. The client records the
+input bytes, both streams and one observation per case in
+`_build/analyze_provider/`.
+
 The [analyzer contracts client](../tests/native_analyze_contracts.ouro)
 checks 52 golden outputs and 11 additional cases. Its 63 observations
 cover the `contracts` profile with all families selected. It writes
