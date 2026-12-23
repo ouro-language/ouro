@@ -825,6 +825,13 @@ the inputs, raw streams and per-case observations in `_build/anvil_check/`
 and `_build/anvil_lint/`. The hosted gate still checks provenance and
 strategy freshness and determines the overall verdict.
 
+The [aggregation client](../tests/native_analyze_aggregation.ouro) checks
+the native drive executor in 42 cases with controlled worker responses.
+It verifies the order and arguments of 86 capture calls, the resulting
+streams and reports, and rejection of changed files even when their size
+stays the same. The Windows job records the traces in
+`_build/analyze_aggregation/`. The provider and public CLI run separately.
+
 The [strict project client](../tests/native_analyze_project.ouro) runs
 `ouro-analyze.exe --strict` from the repository root for the precision
 suite’s `project_no_fp` case. It compares all selected sources and the API
