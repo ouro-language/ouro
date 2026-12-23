@@ -266,6 +266,7 @@ jobs:
                   require(inputs(entry) == graph and sha256_file(producer) == digest, "changed rejection inputs")
                   print(entry, result.stderr, flush=True)
           (dest / (group + ".json")).write_text(json.dumps(reports, indent=2))
+          (dest / "entries.txt").write_text(os.environ["ENTRIES"], encoding="utf-8")
           PY
       - name: Generate the reference structural report from this revision
         if: ${{ matrix.group == 'release' }}
@@ -562,30 +563,51 @@ jobs:
           pattern: 'dev-pe-*'
           path: _build/dev-pe
       - name: Match each Windows program to the producer inventory
+        id: producer_images
         if: ${{ needs.dev-images.result == 'success' }}
         env:
           PRODUCER_SHA: ${{ needs.dev-producer.outputs.digest }}
         run: |
           New-Item -ItemType Directory _build/bin | Out-Null
           $digests = @()
+          $expected = @()
+          $seen = @{}
+          $separate = 'probes','precision','loopback'
           foreach ($group in 'compiler','checks','cli','analysis','quality','structural','release','workers','quality-tests','strict','firewall-tests','performance-tests','session-tests','clients','probes','precision','loopback') {
             $folder = "_build/dev-pe/dev-pe-$group"
             $inventory = Get-Content "$folder/$group.json" -Raw | ConvertFrom-Json -AsHashtable
-            foreach ($name in $inventory.Keys) {
+            $entries = (Get-Content "$folder/entries.txt" -Raw).Trim() -split '\s+'
+            $images = @(Get-ChildItem -LiteralPath $folder -File -Force -Filter *.exe)
+            if ($inventory.Count -ne $entries.Count -or $images.Count -ne $entries.Count) {
+              throw "Incomplete producer inventory for $group"
+            }
+            foreach ($pair in $entries) {
+              $name, $entry = $pair -split '=', 2
+              if ($name -cnotmatch '^[A-Za-z0-9_-]+$' -or !$entry -or $seen.ContainsKey($name) -or
+                  $inventory.Keys -cnotcontains $name -or $images.Name -cnotcontains "$name.exe") {
+                throw "Invalid or duplicate producer entry $pair"
+              }
+              $seen[$name] = $true
               $row = $inventory[$name]
               $file = "$folder/$name.exe"
+              $hash = (Get-FileHash -LiteralPath $file).Hash
               if ($row.source_revision -cne $env:GITHUB_SHA -or $row.producer_sha256 -cne $env:PRODUCER_SHA -or
-                  (Get-FileHash $file).Hash -ne $row.image.sha256) {
+                  $row.graph.entry -cne $entry -or $row.argv[1] -cne $entry -or
+                  $row.argv[2] -cne "_build/images/$name.exe" -or $hash -ne $row.image.sha256) {
                 throw "Image differs from the development producer record for $name"
               }
               $digests += $row.producer_sha256
-              if ($group -notin "probes","precision","loopback","clients","quality-tests","firewall-tests","performance-tests","session-tests") {
+              $target = if ($group -in $separate) { $file } else { "_build/bin/$name.exe" }
+              $expected += [ordered]@{ path = $target.Replace('/', [IO.Path]::DirectorySeparatorChar); hash = $hash }
+              if ($group -notin $separate -and $group -notin "clients","quality-tests","firewall-tests","performance-tests","session-tests") {
                 if (Test-Path "_build/bin/$name.exe") { throw "Duplicate tool" }
                 Copy-Item -LiteralPath $file -Destination _build/bin
               }
             }
           }
           if (@($digests | Sort-Object -Unique).Count -ne 1) { throw "Inconsistent producer" }
+          $expected | Sort-Object { $_.path } | ConvertTo-Json -AsArray | Set-Content _build/expected.json -Encoding utf8NoBOM
+          "digest=$((Get-FileHash _build/expected.json).Hash)" >> $env:GITHUB_OUTPUT
       - name: Compare native collection with the complete ordered compiler graph
         if: ${{ needs.dev-images.result == 'success' }}
         run: |
@@ -728,6 +750,8 @@ jobs:
           }
       - name: Bind the verified tools and test clients for parallel acceptance
         id: bind
+        env:
+          PRODUCER_IMAGES: ${{ steps.producer_images.outputs.digest }}
         run: |
           $files = @(Get-ChildItem _build/bin -File)
           if (Test-Path _build/dev-pe) {
@@ -739,8 +763,12 @@ jobs:
               hash = (Get-FileHash -LiteralPath $file.FullName).Hash
             }
           }
-          $items | ConvertTo-Json -AsArray | Set-Content _build/receipts.json -Encoding utf8NoBOM
-          "digest=$((Get-FileHash _build/receipts.json).Hash)" >> $env:GITHUB_OUTPUT
+          $items | Sort-Object { $_.path } | ConvertTo-Json -AsArray | Set-Content _build/receipts.json -Encoding utf8NoBOM
+          $digest = (Get-FileHash _build/receipts.json).Hash
+          if ('${{ needs.dev-images.result }}' -ceq 'success' -and $digest -cne $env:PRODUCER_IMAGES) {
+            throw 'Assembled images differ from the producer inventory'
+          }
+          "digest=$digest" >> $env:GITHUB_OUTPUT
       - name: Transfer the verified tools, clients and manifest
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

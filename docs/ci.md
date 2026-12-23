@@ -623,6 +623,13 @@ selectors, nine dynamic products up to 321 bits and malformed arguments.
 The product cases cover both operand orders and partially applied functions.
 This development route makes no claim about native stage equality.
 
+Each Linux job transfers its assigned names and entry points with the
+images and producer records. Windows checks that each name has exactly
+one record and one executable. For each program it records
+its expected destination path and hash. The assembled directory and
+the separate test binaries must reproduce that inventory before transfer.
+Each Windows test job verifies the resulting receipt and files again.
+
 The [native HTTP test](../tests/native_http_suite.ouro) runs beside
 `validate_http.exe` with an empty `PATH`. Both images stay open for reading
 and their hashes must match the transfer record before and after the test.
