@@ -1,0 +1,199 @@
+-- Python definitions converge independently of the other languages. Keep a
+-- snapshot per occurrence, but a single representative per path and spelling.
+import "metrics_finding.ouro", "metrics_index.ouro", "metrics_rows.ouro", "python_bindings.ouro",
+  "python_projection.ouro", "symbols.ouro", "../quality/order.ouro",
+  "../../std/collections.ouro", "../../std/stringx.ouro";
+
+record STPythonDeclaration : Type where
+    symbol : STSymbol;
+    normalized : String;
+    operations : List String;
+end;
+
+record STPythonResolution : Type where
+    facts : List STPythonMetric;
+    representatives : List (Pair String String);
+    rounds : Nat;
+    projections : Nat;
+end;
+
+-- A fixed key set allows balanced path updates. Within a round an earlier
+-- group can already have changed a shared key used by the following group.
+private inductive STPRNames : Type :=
+  | STPREmpty : STPRNames
+  | STPRNode : String -> String -> STPRNames -> STPRNames -> STPRNames;
+
+private def stpr_initial (keys : List String) : STPRNames :=
+    let ordered := st_sorted_unique keys in
+    (fix build (levels : Nat) (items : List String) : STPRNames := match levels with
+      | Z => STPREmpty
+      | S rest =>
+        let (MkPair left pending) := split_at String (div_nat (length String items) 2) items in
+        if let Cons name right := pending then STPRNode name name (build rest left) (build rest right)
+        else STPREmpty
+      end) (length String ordered) ordered;
+
+private def stpr_owner : STPRNames -> String -> String :=
+  fix current (names : STPRNames) (key : String) : String := match names with
+    | STPREmpty => key
+    | STPRNode name value left right => if prim_string_eq key name then value
+        else if prim_string_le key name then current left key else current right key
+    end;
+
+private def stpr_update (key value : String) : STPRNames -> STPRNames :=
+  fix update (names : STPRNames) : STPRNames := match names with
+    | STPREmpty => STPREmpty
+    | STPRNode name prior left right =>
+      if prim_string_eq key name then STPRNode name value left right
+      else if prim_string_le key name then STPRNode name prior (update left) right
+      else STPRNode name prior left (update right)
+    end;
+
+private record STPRRound : Type where
+    names : STPRNames;
+    changed : List String;
+end;
+
+private def stpr_change (owner : String) (state : STPRRound) (key : String) : STPRRound :=
+    let (MkSTPRRound names changed) := state in
+    if prim_string_eq (stpr_owner names key) owner then state else
+    MkSTPRRound (stpr_update key owner names) (Cons String key changed);
+
+private def stpr_intern (state : STPRRound) (keys : List String) : STPRRound :=
+    match keys with
+    | Nil => state
+    | Cons first rest =>
+      let current (key : String) := stpr_owner (STPRRound_names state) key in
+      let smaller (prior : String) (key : String) :=
+        let name := current key in if prim_string_le name prior then name else prior in
+      let owner := foldl String String smaller (current first) rest in
+      foldl String STPRRound (stpr_change owner) state keys
+    end;
+
+-- Stable buckets retain source order internally. Restore dictionary order
+-- between buckets by the first occurrence, independently of body spelling.
+private def stpr_groups (by : STPythonMetric -> String) (rows : List STPythonMetric)
+    : List (List STPythonMetric) :=
+    let key (item : Pair Nat STPythonMetric) : List String := [by (snd Nat STPythonMetric item)] in
+    let index (group : List (Pair Nat STPythonMetric)) :=
+      if let Cons first _ := group then fst Nat STPythonMetric first else 0 in
+    let groups := stm_groups (Pair Nat STPythonMetric) key (indexed STPythonMetric rows) in
+    let ordered := quality_sort (List (Pair Nat STPythonMetric))
+      (fun a b => leb_nat (index a) (index b)) groups in
+    map (List (Pair Nat STPythonMetric)) (List STPythonMetric)
+      (map (Pair Nat STPythonMetric) STPythonMetric (snd Nat STPythonMetric)) ordered;
+
+private record STPRRow : Type where
+    definition : Bool;
+    projection : STPythonProjection;
+end;
+
+private def stpr_metric (row : STPRRow) : STPythonMetric :=
+    STPythonProjection_metric (STPRRow_projection row);
+
+private def stpr_round (names : STPRNames) (rows : List STPRRow) : STPRRound :=
+    let bodies := map STPRRow STPythonMetric stpr_metric (filter STPRRow STPRRow_definition rows) in
+    let groups := stpr_groups STPythonMetric_resolved bodies in
+    let merge (state : STPRRound) (group : List STPythonMetric) :=
+      if nullb STPythonMetric (tail STPythonMetric group) then state else
+      stpr_intern state (map STPythonMetric String STPythonMetric_key group) in
+    foldl (List STPythonMetric) STPRRound merge (MkSTPRRound names []) groups;
+
+private record STPRFile : Type where
+    path : String;
+    declared : String -> Bool;
+    project : STSymbol -> String -> List String -> Maybe STPythonProjection;
+end;
+
+private def stpr_files (scopes : List (Pair String STPythonOwnership)) (names : STPRNames)
+    : String -> Maybe STPRFile :=
+    let make (pair : Pair String STPythonOwnership) :=
+      let (MkPair path scope) := pair in
+      let lookup := stm_lookup (Pair String String) (fst String String) (STPythonOwnership_owners scope) in
+      let declared (name : String) := if let Just _ := lookup name then True else False in
+      MkSTPRFile path declared (st_python_metric_projector scope (stpr_owner names)) in
+    stm_lookup STPRFile STPRFile_path (map (Pair String STPythonOwnership) STPRFile make scopes);
+
+private def stpr_refresh (find_file : String -> Maybe STPRFile) (changed : String -> Bool)
+    (declarations : List STPythonDeclaration) (previous : List STPRRow) (count : Nat)
+    : Either STError (Pair Nat (List STPRRow)) :=
+    let err := Left STError (Pair Nat (List STPRRow)) in
+    (fix scan (items : List STPythonDeclaration) (cache rev : List STPRRow) (work : Nat)
+        : Either STError (Pair Nat (List STPRRow)) := match items with
+      | Nil => if notb (nullb STPRRow cache) then err STExcessOwnership else
+          Right STError (Pair Nat (List STPRRow)) (MkPair Nat (List STPRRow) work (reverse_lin STPRRow rev))
+      | Cons item rest =>
+        let (MkSTPythonDeclaration symbol raw operations) := item in
+        let more := tail STPRRow cache in
+        let reuse (row : STPRRow) := notb (any String changed
+          (STPythonProjection_dependencies (STPRRow_projection row))) in
+        let cached := if let Cons row _ := cache then
+          if reuse row then Just STPRRow row else Nothing STPRRow else Nothing STPRRow in
+        if let Just row := cached then scan rest more (Cons STPRRow row rev) work else
+        let path := STSymbol_path symbol in
+        if let Just file := find_file path then
+          if notb (STPRFile_declared file (STSymbol_name symbol)) then
+            err (STMissingOwnership (st_symbol_key symbol)) else
+          if let Just result := STPRFile_project file symbol raw operations then
+            let row := MkSTPRRow (str_eq (STSymbol_kind symbol) "def") result in
+            scan rest more (Cons STPRRow row rev) (S work)
+          else err (STMissingPythonFacts (st_symbol_key symbol))
+        else err (STMissingSource path)
+      end) declarations previous [] count;
+
+-- owned_fingerprints writes the last fingerprint of each key. Clone and
+-- near comparison see that final body alongside each row's own raw tuple,
+-- shape and operations. Never apply this collapse to the convergence loop.
+private def stpr_finish (names : STPRNames) (rows : List STPRRow) (rounds work : Nat)
+    : STPythonResolution :=
+    let metrics := map STPRRow STPythonMetric stpr_metric rows in
+    let winner (group : List STPythonMetric) :=
+      if let Cons first rest := group then Just STPythonMetric (last STPythonMetric first rest)
+      else Nothing STPythonMetric in
+    let winners := filter_map (List STPythonMetric) STPythonMetric winner
+      (stpr_groups STPythonMetric_key metrics) in
+    let lookup := stm_lookup STPythonMetric STPythonMetric_key winners in
+    let final (metric : STPythonMetric) :=
+      let (MkSTPythonMetric key raw _ shape operations) := metric in
+      let last_row := fromMaybe STPythonMetric metric (lookup key) in
+      MkSTPythonMetric key raw (STPythonMetric_resolved last_row) shape operations in
+    let entry (metric : STPythonMetric) :=
+      let key := STPythonMetric_key metric in MkPair String String key (stpr_owner names key) in
+    MkSTPythonResolution (map STPythonMetric STPythonMetric final metrics)
+      (map STPythonMetric (Pair String String) entry winners) rounds work;
+
+private def stpr_invalid_scope (entry : Pair String STPythonOwnership) : Maybe STError :=
+    let (MkPair path scope) := entry in
+    let owners := STPythonOwnership_owners scope in
+    let invalid (item : Pair String String) := str_null (fst String String item) || str_null (snd String String item) in
+    let names := map (Pair String String) String (fst String String) owners in
+    if any (Pair String String) invalid owners then Just STError (STMissingOwnership path)
+    else if eq_nat (length String names) (length String (st_sorted_unique names)) then Nothing STError
+    else Just STError STExcessOwnership;
+
+def st_python_resolve_metrics (scopes : List (Pair String STPythonOwnership))
+    (declarations : List STPythonDeclaration) : Either STError STPythonResolution :=
+    let err := Left STError STPythonResolution in
+    let paths := map (Pair String STPythonOwnership) String (fst String STPythonOwnership) scopes in
+    if any String str_null paths then err STEmptyPath else
+    if notb (eq_nat (length String paths) (length String (st_sorted_unique paths))) then err STDuplicatePath else
+    if let Just issue := find_map (Pair String STPythonOwnership) STError stpr_invalid_scope scopes then err issue else
+    let key (item : STPythonDeclaration) := st_symbol_key (STPythonDeclaration_symbol item) in
+    let keys := map STPythonDeclaration String key declarations in
+    (fix converge (fuel rounds work : Nat) (state : STPRRound) (cache : List STPRRow)
+        : Either STError STPythonResolution := match fuel with
+      | Z => err STOwnershipDiverged
+      | S remaining =>
+        let (MkSTPRRound names changed) := state in
+        let lookup := stm_lookup String (fun name => name) (st_sorted_unique changed) in
+        let affected (owner : String) := if let Just _ := lookup owner then True else False in
+        match stpr_refresh (stpr_files scopes names) affected declarations cache work with
+        | Left issue => err issue
+        | Right updated =>
+          let (MkPair count rows) := updated in
+          let next := stpr_round names rows in
+          if nullb String (STPRRound_changed next) then
+            Right STError STPythonResolution (stpr_finish names rows (S rounds) count)
+          else converge remaining (S rounds) count next rows
+        end
+      end) (S (length String keys)) 0 0 (MkSTPRRound (stpr_initial keys) []) [];

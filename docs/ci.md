@@ -1132,6 +1132,14 @@ The [scanner](../tools/structural/python_scan.ouro) tracks nested f-string
 fields, including calls and assignments inside format specifications.
 It ignores escaped braces and literal text. It rejects unsupported
 named Unicode escapes inside nested strings.
+Given a normalized Python declaration and its operations, the
+[metric projector](../tools/structural/python_projection.ouro) computes
+fingerprints and records the original dependencies. The
+[resolver](../tools/structural/python_convergence.ouro) refreshes affected
+declarations until the representatives stop changing. The
+[projection tests](../tests/native_structural_python_projection_tests.ouro)
+and [resolution tests](../tests/native_structural_python_convergence_tests.ouro)
+cover duplicate keys, cyclic dependencies, substitutions and refusals.
 The blocking fingerprint calculation and AST normalization still run in
 Python.
 The [replay](../tools/structural/python_control_replay.ouro) scans all
