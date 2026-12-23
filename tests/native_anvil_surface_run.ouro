@@ -1,0 +1,167 @@
+-- @entry main
+-- A fresh directory and one bounded process per PR mutation. The acceptance
+-- job pins the checker, lint launcher and all sibling tools for the run.
+import "native_anvil_surface_run_model.ouro", "native_check_manifest_support.ouro",
+  "../tools/ci_gate/native_anvil_client.ouro", "../tools/analyze/native_request.ouro",
+  "../std/executable.ouro", "../std/fs_create.ouro", "../std/report.ouro";
+
+private def nasr_tag : String := "NATIVE_ANVIL_SURFACE";
+
+private def nasr_time : IO Nat := match! time_now_nat with
+    | Nothing => do nman_fail nasr_tag "missing process clock"; io_pure Nat 0
+    | Just n => io_pure Nat n
+    end;
+
+private def nasr_files (create : Bool) (dir : String) (item : AnvilNegative) : IO Unit :=
+    let rows := Cons (Pair String String) (nman_dep "bad.ouro" (AnvilNegative_source item))
+      (AnvilNegative_dependencies item) in
+    io_foreach (Pair String String) (nman_materialize nasr_tag dir create) rows;
+
+private def nasr_artifact (dir : String) : IO Bool :=
+    let file := "bad.checked" in
+    match! fs_kind_checked (fs_child dir file) with
+    | Left cause => do nman_fail nasr_tag (fs_error_message cause); io_pure Bool True
+    | Right kind => match kind with
+      | FsPathUnavailable => match! fs_list_checked dir with
+        | Left cause => do nman_fail nasr_tag (fs_error_message cause); io_pure Bool True
+        | Right names => io_pure Bool (nullb String names || elem String str_eq file names)
+        end
+      | FsRegularFile | FsDirectory | FsUnsafeEntry => io_pure Bool True
+      end
+    end;
+
+private def nasr_capture (dir : String) (command : CommandSpec) : IO NativeAnvilObservation :=
+    match! process_run_spec_captured_bounded_at native_anvil_limits dir command with
+    | Right result => io_pure NativeAnvilObservation
+        (native_anvil_observe (Right ProcessCaptureError ProcessCaptureResult result))
+    | Left cause => match cause with
+      | ProcessDirectoryCapture error => io_pure NativeAnvilObservation
+          (native_anvil_observe (Left ProcessCaptureError ProcessCaptureResult error))
+      | ProcessInvalidDirectory _ => io_pure NativeAnvilObservation
+          (MkNativeAnvilObservation "invalid-directory" (process_directory_error_message cause)
+            (Nothing Nat) (Nothing Nat) "" "")
+      end
+    end;
+
+private def nasr_observation (dir name : String) (command : CommandSpec) (elapsed : Nat)
+    (observed : NativeAnvilObservation) (issue : String) : IO Unit :=
+    let words := Cons String (command_program command) (command_args command) in
+    let fields : List (Pair String Json) := [qr_jstr "case" name, qr_jstr "cwd" dir, qr_jbool "pass" (str_null issue),
+                   qr_jstr "failure" issue] in
+    let row := JObj (append (Pair String Json) fields (native_anvil_capture_fields words elapsed observed)) in
+    do nman_write nasr_tag (fs_child dir "stdout.bin") (NativeAnvilObservation_output observed);
+       nman_write nasr_tag (fs_child dir "stderr.bin") (NativeAnvilObservation_errors observed);
+       nman_write nasr_tag (fs_child dir "observation.json") (str_concat (json_print row) "\n");
+       nman_require nasr_tag (str_null issue) (str_cat3 name " " issue)
+
+private def nasr_execute (dir name : String) (item : AnvilNegative) (command : CommandSpec) : IO Unit :=
+    let tool := AnvilNegative_tool item in
+    let check := str_eq tool "check" in
+    do nman_mkdir nasr_tag dir;
+       nasr_files True dir item;
+       let! start := nasr_time;
+       let! observed := nasr_capture dir command;
+       let! stop := nasr_time;
+       let! artifact := if check then nasr_artifact dir else io_pure Bool False;
+       let issue := if ltb_nat stop start then "process clock reversed" else
+         nasr_issue tool (AnvilNegative_diagnostics item) (native_anvil_process observed) artifact in
+       do nasr_observation dir name command (sub stop start) observed issue;
+          nasr_files False dir item;
+          println (str_concat "ANVIL_NEGATIVE_OK " name)
+
+private def nasr_run (image work : String) (seed : Nat) (template : AnvilNegative) : IO Unit :=
+    let item := nasi_seed seed template in
+    let name := nasr_case_name seed item in
+    let dir := fs_child work name in
+    let worker := if str_eq (AnvilNegative_tool item) "lint" then "ouro-lint.exe" else "ouro-anvil-check.exe" in
+    match native_sibling_command image worker (nasr_words dir item) with
+    | Left cause => nman_fail nasr_tag (native_sibling_error_message cause)
+    | Right command => nasr_execute dir name item command
+    end;
+
+private def nasr_batch (image root tool : String) (ordered : List AnvilNegative) : IO Unit :=
+    let rows := nasr_cases tool ordered in
+    let seeds := take Nat 2 nas_seeds in
+    let count := mul (length Nat seeds) (length AnvilNegative rows) in
+    let work := fs_child root (str_concat "_build/anvil_" tool) in
+    do nman_require nasr_tag (eq_nat_list seeds [1,2] && eq_nat count (nasr_count tool)) "mutation plan";
+       nman_mkdir nasr_tag work;
+       nman_write nasr_tag (fs_child work "inputs.json") (str_concat (json_print (JArr (nasi_inputs ordered))) "\n");
+       io_foreach Nat (fun (seed : Nat) => io_foreach AnvilNegative (nasr_run image work seed) rows) seeds;
+       println (str_cat4 "ANVIL_NEGATIVE_RUN: PASS tool=" tool " cases=" (str_of_nat count))
+
+private def nasr_refuse (key : String) : IO Unit := match! prim_env_get key with
+    | Nothing => io_unit
+    | Just _ => nman_fail nasr_tag (str_concat "refused override " key)
+    end;
+
+private def nasr_sibling (image name : String) : IO Unit :=
+    match native_sibling_path image name with
+    | Nothing => nman_fail nasr_tag "missing executable directory"
+    | Just path => match! fs_kind_checked path with
+      | Left cause => nman_fail nasr_tag (fs_error_message cause)
+      | Right kind => if let FsRegularFile := (kind : FsPathKind) then io_unit
+          else nman_fail nasr_tag (str_concat "missing or unsafe sibling " name)
+      end
+    end;
+
+private def nasr_verify_root (root : String) : IO Unit :=
+    match! prim_env_get "OURO_ROOT" with
+    | Nothing => io_unit
+    | Just configured => match! native_analyze_root_directory configured with
+      | Left cause => nman_fail nasr_tag (native_analyze_root_error_message cause)
+      | Right target => nman_require nasr_tag (str_eq root target) "OURO_ROOT must match cwd"
+      end
+    end;
+
+private def nasr_prepare (image root tool : String) : IO Unit :=
+    let names : List String := if str_eq tool "lint" then
+      ["ouro-lint.exe", "ouro-lint-style.exe", "ouro-clippy-grade-firewall.exe", "ouro-clippy-structural.exe"]
+      else ["ouro-anvil-check.exe"] in
+    do nasr_verify_root root;
+       io_foreach String (nasr_sibling image) names;
+       let! registry := selftest_fs_read (nman_prefix nasr_tag) "quality/smith/strategies.json";
+       let! expected := selftest_fs_read (nman_prefix nasr_tag) "quality/smith/diagnostic_contract.json";
+       let contract := jsonx_parse_or_null expected in
+       do nman_require nasr_tag (nas_registry (jsonx_parse_or_null registry) contract) "Anvil surface registry";
+          match nasi_ordered nasi_catalog (qr_obj contract "mutations") with
+          | Nothing => nman_fail nasr_tag "Anvil diagnostic contract"
+          | Just ordered => nasr_batch image root tool ordered
+          end
+
+private def nasr_root (tool image : String) : IO Unit :=
+    match! native_analyze_root_directory "." with
+    | Left cause => nman_fail nasr_tag (native_analyze_root_error_message cause)
+    | Right root => match! native_analyze_repo_root root with
+      | Left cause => nman_fail nasr_tag (native_analyze_root_error_message cause)
+      | Right repo => match! fs_kind_checked "_build" with
+        | Left cause => nman_fail nasr_tag (fs_error_message cause)
+        | Right kind => if let FsDirectory := (kind : FsPathKind) then
+            do nman_require nasr_tag (str_eq root repo) "expected repository root";
+               nasr_prepare image root tool
+          else nman_fail nasr_tag "unsafe build directory"
+        end
+      end
+    end;
+
+private def nasr_launch (tool : String) : IO Unit :=
+    do io_foreach String nasr_refuse ["OURO_LINT_STYLE_EXE", "OURO_LINT_SEMANTIC_EXE",
+         "OURO_CI_LINT_STAGE", "OURO_CI_LINT_SUBSHARD"];
+       match! native_cli_read_test_hosted_override with
+       | Just key => nman_fail nasr_tag (str_concat "refused override " key)
+       | Nothing => match! executable_path_checked with
+         | Left cause => nman_fail nasr_tag (executable_path_error_message cause)
+         | Right image => nasr_root tool image
+         end
+       end
+
+def main : IO Unit :=
+    do let! raw := argv;
+       let! path := env_or "PATH" "";
+       nman_require nasr_tag (str_null path) "expected empty PATH";
+       let words := tail String raw in
+       if list_eq String str_eq words ["--self-test"] then
+         do nman_require nasr_tag nasr_laws "self-test"; println "ANVIL_NEGATIVE_RUN_LAWS: PASS"
+       else if list_eq String str_eq words ["--tool","lint"] then nasr_launch "lint"
+       else if list_eq String str_eq words ["--tool","check"] then nasr_launch "check"
+       else do eprintln "usage: ouro-suite-anvil-run --self-test | --tool lint|check"; exit 2

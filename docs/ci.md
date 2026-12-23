@@ -815,8 +815,15 @@ the PR seed sequence, cases, declared strategies and exceptions.
 The [negative input generator](../tests/native_anvil_surface_negative.ouro)
 prints 216 cases with `--negative-inputs`. Development builds compare each
 program, dependency list, target tool, fuel and diagnostic list with the
-hosted PR generator. The hosted gate still runs the programs, checks
-provenance and strategy freshness, and determines the overall verdict.
+hosted PR generator. The [native runner](../tests/native_anvil_surface_run.ouro)
+executes the 170 compiler cases with the [checker](../tests/native_anvil_surface_check.ouro)
+and the 46 lint cases with the public lint command. Each child has its
+own directory, one CPU, 20 seconds, 2048 MiB and 16 MiB per output stream.
+A rejection requires exit code 1, an expected diagnostic and no checked
+output. A missing lint companion fails the run. The two Windows jobs keep
+the inputs, raw streams and per-case observations in `_build/anvil_check/`
+and `_build/anvil_lint/`. The hosted gate still checks provenance and
+strategy freshness and determines the overall verdict.
 
 The [strict project client](../tests/native_analyze_project.ouro) runs
 `ouro-analyze.exe --strict` from the repository root for the precision

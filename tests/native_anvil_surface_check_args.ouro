@@ -1,0 +1,96 @@
+-- Only the ordered check requests used by Anvil. The worker has no access
+-- to the generator, its case names, the expected errors or the verdict.
+import "../std/text.ouro", "../std/pathx.ouro", "../std/collections.ouro";
+
+record AnvilCheckRequest : Type where
+    source : String;
+    fuel : Nat;
+    units : List String;
+    output : String;
+end;
+
+-- runtime/bootstrap.c MAX_UNITS, including the entry when units are given.
+private def nasc_unit_limit : Nat := 512;
+
+private def nasc_source_path (path : String) : Bool :=
+    let rooted := str_starts path "/" || (is_alpha (str_head path) && str_eq (str_slice path 1 2) ":/") in
+    let parts := path_split path in
+    rooted && str_ends path ".ouro" && notb (str_eq (path_basename path) ".ouro") &&
+      notb (str_contains path (str_of_codes [0])) &&
+      notb (any String (fun (item : String) => str_eq item "." || str_eq item "..") parts);
+
+private def nasc_paths (source : String) (fuel : Nat) : List String -> List String -> Maybe AnvilCheckRequest :=
+  fix scan (words rev : List String) : Maybe AnvilCheckRequest :=
+    match words with
+    | Nil => Nothing AnvilCheckRequest
+    | Cons flag tail => match tail with
+      | Nil => Nothing AnvilCheckRequest
+      | Cons raw rest =>
+        let path := path_from_host raw in
+        if str_eq flag "--unit" && nasc_source_path path &&
+          str_eq (path_dirname source) (path_dirname path) &&
+          ltb_nat (length String rev) nasc_unit_limit &&
+          notb (any String (fun (other : String) => str_eq (str_lower other) (str_lower path)) rev)
+        then scan rest (Cons String path rev)
+        else if str_eq flag "--emit-checked-program" && nullb String rest &&
+          str_eq path (str_concat (str_drop_suffix_or source ".ouro") ".checked") &&
+          str_eq (head String source rev) source
+        then Just AnvilCheckRequest (MkAnvilCheckRequest source fuel (reverse_lin String rev) path)
+        else Nothing AnvilCheckRequest
+      end
+    end;
+
+def nasc_parse (words : List String) : Maybe AnvilCheckRequest :=
+    let source := path_from_host (nth String "" 1 words) in
+    let token := nth String "" 2 words in
+    if str_eq (head String "" words) "check" && nasc_source_path source && str_is_digits token then
+      match str_parse_nat token with
+      | Nothing => Nothing AnvilCheckRequest
+      | Just fuel => nasc_paths source fuel (drop String 3 words) []
+      end
+    else Nothing AnvilCheckRequest;
+
+-- The canonical checker returns a numeric code and detail. Preserve the
+-- named diagnostic families from runtime/frontend_link.c independently
+-- of input spelling, file names and the source of the failed declaration.
+def nasc_diagnostic (code : Nat) : String :=
+    let numbered (prefix : String) (base : Nat) := str_concat prefix (str_of_nat (sub code base)) in
+    if between 61 65 code then nth String "" (sub code 61)
+      ["OURO-HOLE-001", "OURO-DO-001", "OURO-PIPE-001", "OURO-LIST-001", "OURO-LIST-002"]
+    else if between 71 77 code then numbered "OURO-REC-00" 70
+    else if between 81 84 code then numbered "OURO-IMP-00" 80
+    else if between 111 115 code then numbered "OURO-META-00" 110
+    else "";
+
+def nasc_error (code detail : Nat) : String :=
+    let label := nasc_diagnostic code in
+    str_join "" ["CHECK_FAIL: front end rejected the input\nouro1: CErr tag=0 n=1\nouro1: CErr code=",
+      str_of_nat code, " det=", str_of_nat detail, if str_null label then "" else str_concat "\n" label];
+
+private def nasc_rejected (words : List String) : Bool :=
+    if let Nothing := nasc_parse words then True else False;
+
+def nasc_laws : Bool :=
+    let root := "C:/with space/main.ouro" in
+    let dep := "C:/with space/other.ouro" in
+    let target := "C:/with space/main.checked" in
+    let prefix : List String := ["check", root, "0"] in
+    let suffix : List String := ["--emit-checked-program", target] in
+    let call (units : List String) := flatten String [prefix, units, suffix] in
+    let request := nasc_parse (call ["--unit", dep, "--unit", root]) in
+    let valid := match request with
+      | Nothing => False
+      | Just item =>
+        let (MkAnvilCheckRequest source fuel units output) := item in
+        str_eq source root && eq_nat fuel 0 && list_eq String str_eq units [dep, root] && str_eq output target
+      end in
+    valid && nasc_rejected [] && nasc_rejected prefix && nasc_rejected (call ["--unit", dep]) &&
+      nasc_rejected (call ["--unit", root, "--unit", dep]) &&
+      nasc_rejected (call ["--unit", dep, "--unit", dep, "--unit", root]) &&
+      nasc_rejected (call ["--unit", "C:/outside/other.ouro", "--unit", root]) &&
+      nasc_rejected (append String ["check", root, "-1"] suffix) &&
+      nasc_rejected (append String ["check", "main.ouro", "0"] suffix) &&
+      nasc_rejected (append String prefix ["--emit-checked-program", root]) &&
+      str_eq (nasc_diagnostic 61) "OURO-HOLE-001" && str_eq (nasc_diagnostic 65) "OURO-LIST-002" &&
+      str_eq (nasc_diagnostic 74) "OURO-REC-004" && str_eq (nasc_diagnostic 83) "OURO-IMP-003" &&
+      str_eq (nasc_diagnostic 115) "OURO-META-005" && str_null (nasc_diagnostic 41);
