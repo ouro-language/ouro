@@ -25,91 +25,121 @@ private def shed_write_partial (inventory : Bool) (cause : NativeSiblingError) :
     end;
 
 def shed_capture_for (inventory : Bool) (policy : ShedPolicy) (image : String) (words : List String)
-    : IO (Either String ProcResult) :=
+    : IO (Either NativeSiblingError ProcResult) :=
     match! native_sibling_capture (ShedPolicy_limits policy) image words "" with
     | Left cause =>
         do shed_write_partial inventory cause;
-           io_pure (Either String ProcResult) (Left String ProcResult (native_sibling_error_message cause))
-    | Right result => io_pure (Either String ProcResult) (Right String ProcResult result)
+           io_pure (Either NativeSiblingError ProcResult) (Left NativeSiblingError ProcResult cause)
+    | Right result => io_pure (Either NativeSiblingError ProcResult) (Right NativeSiblingError ProcResult result)
     end;
 
 def shed_capture (policy : ShedPolicy) (image : String) (words : List String)
-    : IO (Either String ProcResult) := shed_capture_for False policy image words;
+    : IO (Either NativeSiblingError ProcResult) := shed_capture_for False policy image words;
 
-private def shed_error (message : String) : IO (Either String ShedRows) :=
-    io_pure (Either String ShedRows) (Left String ShedRows message);
+inductive ShedWorkerError : Type :=
+  | ShedWorkerReport : ShedReportError -> ShedWorkerError
+  | ShedWorkerFile : FsError -> ShedWorkerError
+  | ShedWorkerProcess : NativeSiblingError -> ShedWorkerError
+  | ShedWorkerExit : Nat -> ShedWorkerError
+  | ShedInvalidJson : ShedWorkerError
+  | ShedInvalidSarif : ShedWorkerError
+  | ShedReserveReport : ShedWorkerError
+  | ShedReserveSarif : ShedWorkerError
+  | ShedIncomplete : ShedWorkerError
+  | ShedInvalidPartition : ShedWorkerError;
+
+def shed_worker_error_message (cause : ShedWorkerError) : String := match cause with
+    | ShedWorkerReport failure => shed_report_error_message failure
+    | ShedWorkerFile failure => fs_error_message failure
+    | ShedWorkerProcess failure => native_sibling_error_message failure
+    | ShedWorkerExit code => str_concat "Shed process exit=" (str_of_nat code)
+    | ShedInvalidJson => "invalid worker JSON"
+    | ShedInvalidSarif => "invalid worker SARIF"
+    | ShedReserveReport => "cannot reserve private JSON report"
+    | ShedReserveSarif => "cannot reserve separate private SARIF"
+    | ShedIncomplete => "incomplete Shed workers"
+    | ShedInvalidPartition => "assignments do not cover the requested inventory"
+    end;
+
+private def shed_error (cause : ShedWorkerError) : IO (Either ShedWorkerError ShedRows) :=
+    io_pure (Either ShedWorkerError ShedRows) (Left ShedWorkerError ShedRows cause);
 
 private def shed_checked_files (part : ShedPlan) (code : Nat) (report sarif : String)
-    : IO (Either String ShedRows) :=
+    : IO (Either ShedWorkerError ShedRows) :=
     match! fs_read_checked report with
-    | Left cause => shed_error (fs_error_message cause)
+    | Left cause => shed_error (ShedWorkerFile cause)
     | Right body => match! fs_read_checked sarif with
-      | Left cause => shed_error (fs_error_message cause)
+      | Left cause => shed_error (ShedWorkerFile cause)
       | Right exchange => match shed_decode body with
-        | Nothing => shed_error "invalid worker JSON"
+        | Nothing => shed_error ShedInvalidJson
         | Just doc => match shed_decode exchange with
-          | Nothing => shed_error "invalid worker SARIF"
-          | Just observed => io_pure (Either String ShedRows) (shed_part part code doc observed)
+          | Nothing => shed_error ShedInvalidSarif
+          | Just observed => match shed_part part code doc observed with
+            | Left failure => shed_error (ShedWorkerReport failure)
+            | Right rows => io_pure (Either ShedWorkerError ShedRows) (Right ShedWorkerError ShedRows rows)
+            end
           end
         end
       end
     end;
 
 private def shed_run_worker (policy : ShedPolicy) (options : List ShedOption)
-    (part : ShedPlan) (report sarif : String) : IO (Either String ShedRows) :=
+    (part : ShedPlan) (report sarif : String) : IO (Either ShedWorkerError ShedRows) :=
     let args := shed_worker_args options (ShedPlan_scopes part) report sarif in
     match! shed_capture policy shed_firewall args with
-    | Left error => shed_error error
+    | Left error => shed_error (ShedWorkerProcess error)
     | Right result =>
         do let! _errors := eprint (proc_stderr result);
            if leb_nat (proc_code result) 1 then shed_checked_files part (proc_code result) report sarif
            else do let! _out := print (proc_stdout result);
-                   shed_error (str_concat "Shed process exit=" (str_of_nat (proc_code result)))
+                   shed_error (ShedWorkerExit (proc_code result))
     end;
 
-private def shed_remove (path : String) (result : Either String ShedRows) : IO (Either String ShedRows) :=
+private def shed_remove (path : String) (result : Either ShedWorkerError ShedRows) : IO (Either ShedWorkerError ShedRows) :=
     match! fsx_remove_if_exists path with
-    | Left cause => shed_error (fs_error_message cause)
-    | Right _ => io_pure (Either String ShedRows) result
+    | Left cause => shed_error (ShedWorkerFile cause)
+    | Right _ => io_pure (Either ShedWorkerError ShedRows) result
     end;
 
 private def shed_worker (policy : ShedPolicy) (options : List ShedOption)
-    (part : ShedPlan) : IO (Either String ShedRows) :=
+    (part : ShedPlan) : IO (Either ShedWorkerError ShedRows) :=
     do let! report := prim_fs_temp_file;
-       if str_null report then shed_error "cannot reserve private JSON report" else
+       if str_null report then shed_error ShedReserveReport else
          do let! sarif := prim_fs_temp_file;
             if str_null sarif || str_eq report sarif then
-              shed_remove report (Left String ShedRows "cannot reserve separate private SARIF")
+              shed_remove report (Left ShedWorkerError ShedRows ShedReserveSarif)
             else
               do let! result := shed_run_worker policy options part report sarif;
                  let! cleaned := shed_remove sarif result;
                  shed_remove report cleaned;
 
 private def shed_collect (policy : ShedPolicy) (options : List ShedOption) (plan : ShedPlan) (single : Bool)
-    : List (List String) -> Nat -> ShedRows -> Bool -> IO (Either String ShedRows) :=
+    : List (List String) -> Nat -> ShedRows -> Bool -> IO (Either ShedWorkerError ShedRows) :=
     fix run (pending : List (List String)) (index : Nat) (acc : ShedRows) (failed : Bool)
-        : IO (Either String ShedRows) := match pending with
-      | Nil => if failed then shed_error "incomplete Shed workers"
-        else io_pure (Either String ShedRows) (Right String ShedRows
+        : IO (Either ShedWorkerError ShedRows) := match pending with
+      | Nil => if failed then shed_error ShedIncomplete
+        else io_pure (Either ShedWorkerError ShedRows) (Right ShedWorkerError ShedRows
           (MkShedRows (qr_sort_findings (ShedRows_findings acc)) (ShedRows_issues acc)))
       | Cons files rest =>
           let scopes := if single then ShedPlan_scopes plan else files in
           match! shed_worker policy options (shed_slice plan files scopes) with
           | Left issue =>
-              do let! _e := eprintln (str_cat4 "CLIPPY_GRADE_FIREWALL: FAIL shard " (str_of_nat index) ": " issue);
+              do let! _e := eprintln (str_cat4 "CLIPPY_GRADE_FIREWALL: FAIL shard " (str_of_nat index) ": "
+                   (shed_worker_error_message issue));
                  run rest (S index) acc True
           | Right rows => run rest (S index) (shed_merge acc rows) failed
           end
       end;
 
 def shed_workers (policy : ShedPolicy) (options : List ShedOption) (plan : ShedPlan)
-    : IO (Either String ShedRows) :=
+    : IO (Either ShedWorkerError ShedRows) :=
     let files := ShedPlan_files plan in
     let chunks := shed_partition files (ShedPolicy_jobs policy) in
     if nullb String files || notb (shed_ordered files) || any (List String) (nullb String) chunks
       || notb (list_eq String str_eq (flatten String chunks) files) then
-      shed_error "assignments do not cover the requested inventory"
-    else shed_collect policy options plan (eq_nat (length (List String) chunks) 1) chunks 0 shed_empty_rows False;
+      shed_error ShedInvalidPartition
+    else let single := match chunks with | Nil => False | Cons _ rest => nullb (List String) rest end in
+         shed_collect policy options plan single chunks 0 shed_empty_rows False;
 
 private def shed_destination (raw : String) : IO String :=
     let target := path_from_host raw in
