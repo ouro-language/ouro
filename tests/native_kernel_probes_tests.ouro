@@ -1,0 +1,154 @@
+-- Process protocol laws only. Native execution and the supervisor's source,
+-- timing, containment and receipt checks remain separate.
+import "../tools/ci_gate/native_kernel_probes.ouro", "../std/io.ouro",
+  "../std/stringx.ouro", "../std/collections.ouro";
+
+private def nkpt_rows (profile scope : String) : List NativeKernelProbe :=
+    match native_kernel_plan profile scope with
+    | Left _ => []
+    | Right rows => rows
+    end;
+
+private def nkpt_scale_names : List String :=
+    ["let-chain", "lam-chain", "app-spine", "nested-app", "domain-deep-pi", "const-chain"];
+
+private def nkpt_depth_names : List String :=
+    [ "check-lam", "infer-pi-sort", "infer-domain-sort", "check-let", "infer-app",
+      "normalize-let", "normalize-app", "whnf-lam", "normalize-lam", "convert-lam",
+      "recheck-lam", "recheck-let", "recheck-app", "recheck-axiom-pi", "recheck-axiom-domain" ];
+
+private def nkpt_labels (names : List String) (depth : String) : List String :=
+    map String String (fun (name : String) => str_cat3 name "-" depth) names;
+
+private def nkpt_plan (profile scope : String) (count : Nat) (expected : List String) : Bool :=
+    let rows := nkpt_rows profile scope in
+    andb (eq_nat (length NativeKernelProbe rows) count) (andb (native_kernel_order_ok profile scope rows)
+      (list_eq String str_eq (map NativeKernelProbe String native_kernel_probe_label rows) expected));
+
+private def nkpt_inventory : String :=
+    str_join "\n" ["KERNEL_SCALE_INVENTORY_START count=2", "KERNEL_SCALE_ITEM name=100 predecessor=zero",
+      "KERNEL_SCALE_ITEM name=101 predecessor=100", "KERNEL_SCALE_INVENTORY_COMPLETE", ""];
+
+private def nkpt_scale : String :=
+    str_join "\n" ["KERNEL_SCALE_START operation=let-chain depth=20000",
+      "KERNEL_SCALE_INPUT limit=500000 visited=60003 exhausted=false",
+      "KERNEL_SCALE_RESULT operation=let-chain outcome=success code=0", ""];
+
+private def nkpt_shallow : String :=
+    str_join "\n" ["KERNEL_DEPTH_START operation=convert-lam depth=10000",
+      "KERNEL_DEPTH_INPUT limit=500000 visited=40002 exhausted=false",
+      "KERNEL_DEPTH_RESULT operation=convert-lam outcome=success code=0", ""];
+
+private def nkpt_deep : String :=
+    str_join "\n" ["KERNEL_DEPTH_START operation=recheck-axiom-domain depth=1000000",
+      "KERNEL_DEPTH_INPUT limit=500000 visited=500000 exhausted=true",
+      "KERNEL_DEPTH_RESULT operation=recheck-axiom-domain outcome=resource code=4", ""];
+
+private def nkpt_unbound (prefix name : String) : String :=
+    str_join "" [prefix, "_START operation=", name, " depth=0\n", prefix,
+      "_INPUT limit=500000 visited=3 exhausted=false\n", prefix,
+      "_RESULT operation=", name, " outcome=failure code=6\n"];
+
+private def nkpt_plan_laws : List (Pair String Bool) :=
+    let scale := append String ["contracts-constant-inventory"]
+        (snoc String (nkpt_labels nkpt_scale_names "2") "lam-chain-0") in
+    let depth := snoc String (nkpt_labels nkpt_depth_names "2") "check-lam-0" in
+    let rows := nkpt_rows "depth" "full" in
+    let inventory := NativeKernelProbeOf "scale" "contracts" "inventory" 2 in
+    let full := NativeKernelProbeOf "scale" "full" "let-chain" (mul 20 1000) in
+    let small := NativeKernelProbeOf "scale" "contracts" "let-chain" 2 in
+    let large := NativeKernelProbeOf "depth" "full" "check-lam" (mul 1000 1000) in
+    let no_budget (row : NativeKernelProbe) := match native_kernel_probe_budget_s row with
+        | Nothing => True | Just _ => False end in
+    let law := MkPair String Bool in
+    [ law "kernel-probe/scale-full"
+        (nkpt_plan "scale" "full" 15 (Cons String "constant-inventory"
+          (append String (nkpt_labels nkpt_scale_names "20000") scale)))
+    , law "kernel-probe/scale-contracts" (nkpt_plan "scale" "contracts" 8 scale)
+    , law "kernel-probe/depth-full"
+        (nkpt_plan "depth" "full" 46 (append String (nkpt_labels nkpt_depth_names "10000")
+          (append String (nkpt_labels nkpt_depth_names "1000000") depth)))
+    , law "kernel-probe/depth-contracts" (nkpt_plan "depth" "contracts" 16 depth)
+    , law "kernel-probe/unknown-profile" (notb (native_kernel_order_ok "other" "full" []))
+    , law "kernel-probe/unknown-scope" (notb (native_kernel_order_ok "scale" "partial" []))
+    , law "kernel-probe/missing-contracts"
+        (notb (native_kernel_order_ok "depth" "full" (take NativeKernelProbe 30 rows)))
+    , law "kernel-probe/duplicate-or-reordered"
+        (match rows with
+         | Nil => False
+         | Cons a rest => match rest with
+           | Nil => False
+           | Cons b more => andb (notb (native_kernel_order_ok "depth" "full" [b, a, ..more]))
+               (notb (native_kernel_order_ok "depth" "full" [a, a, ..more]))
+           end
+         end)
+    , law "kernel-probe/depth-inventory-forbidden"
+        (notb (native_kernel_order_ok "depth" "full" (Cons NativeKernelProbe inventory rows)))
+    , law "kernel-probe/argv-and-label"
+        (andb (list_eq String str_eq (native_kernel_probe_args full) ["--operation", "let-chain", "--depth", "20000"])
+          (str_eq (native_kernel_probe_label inventory) "contracts-constant-inventory"))
+    , law "kernel-probe/deadlines"
+        (andb (eq_nat (native_kernel_probe_timeout_s inventory) 60)
+          (andb (eq_nat (native_kernel_probe_timeout_s small) 15) (eq_nat (native_kernel_probe_timeout_s large) 30)))
+    , law "kernel-probe/scale-budget"
+        (match native_kernel_probe_budget_s full with
+         | Nothing => False
+         | Just seconds => andb (eq_nat seconds 10) (all NativeKernelProbe no_budget [inventory, small, large])
+         end)
+    ];
+
+private def nkpt_accept (row : NativeKernelProbe) (code : Nat) (body : String) : Bool :=
+    native_kernel_probe_ok row (native_kernel_probe_args row) (MkProcResult code body "");
+
+private def nkpt_output_laws : List (Pair String Bool) :=
+    let item := NativeKernelProbeOf "scale" "contracts" "inventory" 2 in
+    let check_inventory := nkpt_accept item 0 in
+    let scale := nkpt_accept (NativeKernelProbeOf "scale" "full" "let-chain" (mul 20 1000)) 0 in
+    let shallow := nkpt_accept (NativeKernelProbeOf "depth" "full" "convert-lam" (mul 10 1000)) 0 in
+    let row := NativeKernelProbeOf "depth" "full" "recheck-axiom-domain" (mul 1000 1000) in
+    let deep := nkpt_accept row 0 in
+    let actual := native_kernel_probe_args row in
+    let unbound := NativeKernelProbeOf "depth" "contracts" "check-lam" 0 in
+    let rejection := nkpt_unbound "KERNEL_DEPTH" "check-lam" in
+    let resource := "outcome=resource code=4" in
+    let success := "outcome=success code=0" in
+    let law := MkPair String Bool in
+    [ law "kernel-probe/inventory-valid" (check_inventory nkpt_inventory)
+    , law "kernel-probe/inventory-predecessor"
+        (andb (notb (check_inventory (str_replace nkpt_inventory "zero" "99")))
+          (notb (check_inventory (str_replace nkpt_inventory "predecessor=100" "predecessor=99"))))
+    , law "kernel-probe/inventory-shape"
+        (andb (notb (check_inventory (str_replace nkpt_inventory "name=101" "name=100")))
+          (notb (check_inventory (str_replace nkpt_inventory "KERNEL_SCALE_INVENTORY_COMPLETE\n" ""))))
+    , law "kernel-probe/scale-work" (scale nkpt_scale)
+    , law "kernel-probe/scale-work-mismatch"
+        (andb (notb (scale (str_replace nkpt_scale "60003" "3")))
+          (notb (scale (str_replace nkpt_scale "false" "true"))))
+    , law "kernel-probe/scale-resource" (notb (scale (str_replace nkpt_scale success resource)))
+    , law "kernel-probe/depth-shallow" (shallow nkpt_shallow)
+    , law "kernel-probe/depth-shallow-resource" (notb (shallow (str_replace nkpt_shallow success resource)))
+    , law "kernel-probe/deep-success" (deep (str_replace nkpt_deep resource success))
+    , law "kernel-probe/deep-resource" (deep nkpt_deep)
+    , law "kernel-probe/deep-invalid-result"
+        (andb (notb (deep (str_replace nkpt_deep "code=4" "code=1")))
+          (notb (deep (str_replace nkpt_deep "resource" "failure"))))
+    , law "kernel-probe/unbound-scale"
+        (nkpt_accept (NativeKernelProbeOf "scale" "contracts" "lam-chain" 0) 1
+          (nkpt_unbound "KERNEL_SCALE" "lam-chain"))
+    , law "kernel-probe/unbound-depth" (nkpt_accept unbound 1 rejection)
+    , law "kernel-probe/unbound-invalid"
+        (andb (notb (nkpt_accept unbound 0 rejection))
+          (notb (nkpt_accept unbound 1 (str_replace rejection "code=6" "code=4"))))
+    , law "kernel-probe/exit-and-stderr"
+        (andb (notb (nkpt_accept row 1 nkpt_deep))
+          (notb (native_kernel_probe_ok row actual (MkProcResult 0 nkpt_deep "warning\n"))))
+    , law "kernel-probe/argv-mismatch"
+        (notb (native_kernel_probe_ok row (append String actual ["--fuel", "1"]) (MkProcResult 0 nkpt_deep "")))
+    , law "kernel-probe/line-endings"
+        (andb (deep (str_replace nkpt_deep "\n" "\r\n")) (deep (str_take nkpt_deep (sub (str_len nkpt_deep) 1))))
+    , law "kernel-probe/trailing-output"
+        (andb (notb (deep (str_concat nkpt_deep "\n"))) (notb (deep (str_concat nkpt_deep (str_of_codes [0])))))
+    ];
+
+def native_kernel_probe_laws : List (Pair String Bool) :=
+    append (Pair String Bool) nkpt_plan_laws nkpt_output_laws;

@@ -1742,6 +1742,21 @@ it never updates the blocking budgets.
 
 ### Scale and depth
 
+The Windows development run also exercises the [Ouro probe runner](../tests/native_kernel_suite.ouro).
+The producer builds both existing probe entry points and the runner. After
+assembly checks their hashes, the runner accepts only a fixed sibling image
+whose SHA-256 matches the receipt. It holds a read lock across the suite and
+checks the [ordered cases and process responses](../tools/ci_gate/native_kernel_probes.ouro)
+with an empty search path. Each child has one CPU and a 3072 MiB job limit.
+
+The development workflow runs `--scope contracts` for `--profile scale`
+and `--profile depth`, with `--sha256` set to the lowercase probe digest.
+The eight scale processes include the two-item constant inventory. The
+sixteen depth processes include the expected rejection. Both profiles accept
+`--scope full` to run the large inputs before the contracts. This development
+check does not establish a fresh build receipt or replace the required
+canonical measurements below.
+
 For ordinary production-source changes, `checker` runs `compiler-depth-contracts`
 with `scripts/kernel_scale.py --profile depth --scope contracts`. One build
 checks all 15 depth operations at depth 2 and rejects a free de Bruijn index
