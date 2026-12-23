@@ -279,7 +279,14 @@ each reported exception against the source declaration carrying the
 [local classification](../tools/structural/classify.ouro). The verifier
 uses the checked Git inventory to locate these files and rereads them
 before accepting a report. A change to the reason, member set or owner
-invalidates the exception. The [native comparison rules](../tools/structural/metrics.ouro)
+invalidates the exception. For Python work findings, the
+[source checks](../tools/structural/python_work.ouro) verify identity,
+the UTF-8 byte range, the exact expression and the evidence fields
+against a second reading of the source. Python still decides whether
+an expression qualifies and whether a suggested rewrite preserves
+its meaning.
+
+The [native comparison rules](../tools/structural/metrics.ouro)
 group identical implementations, semantic matches and near duplicates
 using resolved imports. The [import scanner](../tools/structural/imports.ouro)
 preserves source order and repeated targets. Native rules also cover
@@ -288,9 +295,12 @@ preserves source order and repeated targets. Native rules also cover
 [fallbacks](../tools/structural/fallback.ouro) and
 [public declarations](../tools/structural/surface.ouro).
 The [result collector](../tools/structural/results.ouro) groups the evidence
-for each finding before classification and sorting. These rules still
-require Python AST facts for Python inputs. Python drives repository
-analysis, AST checks and report generation.
+for each finding before classification and sorting. The
+[native analyzer](../tools/structural/analyze.ouro) runs these checks
+on supplied text projects in path order. It rejects duplicate paths,
+invalid UTF-8, malformed lexical inputs and Python files that require
+AST analysis. Python drives repository analysis, AST checks and
+report generation.
 Token positions use Unicode character indices, matching the Python oracle.
 Native region scanners keep byte offsets internally and convert the ordered
 token stream once, including here-document bodies.

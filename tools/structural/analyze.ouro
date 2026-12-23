@@ -1,0 +1,108 @@
+-- Analyze a supplied lexical project in path order. Inputs include text
+-- roots such as manifests and documentation. Python analysis requires
+-- AST facts and cannot be replaced by lexical scanning.
+import "references.ouro", "symbols.ouro", "symbols_comments.ouro", "imports.ouro",
+  "reach.ouro", "reach_index.ouro", "wrappers.ouro", "fallback.ouro", "surface.ouro",
+  "metrics.ouro", "metrics_finding.ouro", "metrics_index.ouro", "results.ouro", "report.ouro",
+  "../quality/json_report.ouro", "../quality/order.ouro",
+  "../../std/collections.ouro", "../../std/process.ouro", "../../std/json.ouro", "../../std/pathx.ouro";
+
+record STProjectUnit : Type where
+    path : String;
+    source : String;
+    imports : List String;
+    refs : STSourceReferences;
+end;
+
+record STProjectResult : Type where
+    files : List Json;
+    symbols : Nat;
+    clones : Nat;
+    findings : List Json;
+    issues : List String;
+end;
+
+private def st_unit (input : Pair String String) : Either String STProjectUnit :=
+    let (MkPair path source) := input in
+    let bad (reason : String) := Left String STProjectUnit (str_cat3 path ": " reason) in
+    let ext := path_ext path in
+    if str_null path then Left String STProjectUnit "empty structural input path" else
+    if str_eq ext ".py" then bad "Python AST required" else
+    if notb (process_directory_utf8_valid (str_codes source)) then bad "invalid UTF-8" else
+    if notb (structural_source_path path) then
+      Right String STProjectUnit (MkSTProjectUnit path source [] (MkSTSourceReferences [] (st_symbol_words source) []))
+    else match st_lexical_symbols path source with
+    | Left reason => bad reason
+    | Right lexed =>
+        let imports := if str_eq ext ".ouro" then st_structural_imports path source
+          else Right String (List String) [] in
+        match imports with
+        | Left reason => bad reason
+        | Right targets => match st_source_references path False targets lexed with
+          | Left reason => bad reason
+          | Right refs => Right String STProjectUnit (MkSTProjectUnit path source targets refs)
+          end
+        end
+    end;
+
+private def st_unit_row (item : STProjectUnit) : Maybe Json :=
+    let path := STProjectUnit_path item in
+    if notb (structural_source_path path) then Nothing Json else
+    let declarations := STSourceReferences_declarations (STProjectUnit_refs item) in
+    Just Json (JObj [qr_jstr "path" path, qr_jstr "language" (str_drop (path_ext path) 1),
+                     qr_jnum "symbols" (length STSymbol declarations), qr_jnull "boundary"]);
+
+private def st_unit_symbols (units : List STProjectUnit) : List STSymbol :=
+    let refs := map STProjectUnit STSourceReferences STProjectUnit_refs units in
+    let runtime := concat_map STSourceReferences String STSourceReferences_runtime refs in
+    let expose (item : STSymbol) :=
+      if str_starts (STSymbol_path item) "runtime/" && str_eq (STSymbol_language item) "ouro" &&
+          elem String prim_string_eq (STSymbol_name item) runtime then st_public_symbol item else item in
+    map STSymbol STSymbol expose (concat_map STSourceReferences STSymbol STSourceReferences_declarations refs);
+
+private def st_project_results (units : List STProjectUnit) (symbols : List STSymbol)
+    (dupes : STDuplicateFindings) : Either String STProjectResult :=
+    let index := stm_lookup STProjectUnit STProjectUnit_path units in
+    let source (path : String) := mapMaybe STProjectUnit String STProjectUnit_source (index path) in
+    let names (unit : STProjectUnit) := MkPair String (List String)
+      (STProjectUnit_path unit) (STSourceReferences_names (STProjectUnit_refs unit)) in
+    let refs := st_source_ref_index (map STProjectUnit (Pair String (List String)) names units) in
+    let failed := Left String STProjectResult in
+    match st_fallback_findings symbols with
+    | Left reason => failed reason
+    | Right fallback => match st_surface_findings symbols refs with
+      | Left reason => failed reason
+      | Right surface => match st_orphan_findings symbols source refs with
+        | Left reason => failed reason
+        | Right orphans =>
+          let clones := STDuplicateFindings_clones dupes in
+          let rows := flatten Json [clones, STDuplicateFindings_semantic dupes, st_wrapper_findings symbols,
+            st_dead_findings symbols refs, fallback, st_ouro_unreachable_findings symbols,
+            STDuplicateFindings_near dupes, surface, orphans] in
+          let (MkPair findings issues) := st_finding_results rows symbols in
+          Right String STProjectResult (MkSTProjectResult (filter_map STProjectUnit Json st_unit_row units)
+            (length STSymbol symbols) (length Json clones) findings issues)
+        end
+      end
+    end;
+
+def st_lexical_project (files : List (Pair String String)) : Either String STProjectResult :=
+    let path := fst String String in
+    let ordered := quality_sort (Pair String String) (fun left right => prim_string_le (path left) (path right)) files in
+    let paths := map (Pair String String) String path ordered in
+    if notb (list_eq String prim_string_eq paths (st_sorted_unique paths)) then
+      Left String STProjectResult "duplicate structural input path"
+    else match list_traverse_result String (Pair String String) STProjectUnit st_unit ordered with
+    | Left reason => Left String STProjectResult reason
+    | Right units =>
+      let symbols := st_unit_symbols units in
+      let targets (unit : STProjectUnit) : Maybe (Pair String (List String)) :=
+        let name := STProjectUnit_path unit in
+        if str_eq (path_ext name) ".ouro" then
+          Just (Pair String (List String)) (MkPair String (List String) name (STProjectUnit_imports unit))
+        else Nothing (Pair String (List String)) in
+      match st_duplicate_findings symbols (filter_map STProjectUnit (Pair String (List String)) targets units) with
+      | Left reason => Left String STProjectResult reason
+      | Right dupes => st_project_results units symbols dupes
+      end
+    end;
