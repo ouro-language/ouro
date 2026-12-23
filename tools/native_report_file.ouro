@@ -1,0 +1,55 @@
+-- Only publish checked gate reports below _build. Each caller supplies
+-- its own fatal diagnostic and exit handler.
+import "native_windows_paths.ouro", "../std/fs.ouro";
+
+def native_report_path (path : String) : Bool :=
+    if str_starts path "_build/" && str_ends path ".json" && leb_nat (str_len path) 4096
+      then native_release_path_valid path else False;
+
+-- Create missing directories one at a time. Do not follow a junction
+-- when the caller supplied a parent below the trusted checkout.
+private def report_file_dir (fail : String -> IO Unit) (folder : String) : IO Unit :=
+    (fix walk (parts : List String) (parent : String) : IO Unit :=
+      match parts with
+      | Nil => io_unit
+      | Cons name rest =>
+          let next := if str_null parent then name else fs_child parent name in
+          do let! kind := prim_fs_kind next;
+             if eq_nat kind 0 then match! fs_mkdir_p_checked next with
+               | Left error => fail (fs_error_message error)
+               | Right _ => io_unit
+               end else io_unit;
+             let! current := prim_fs_kind next;
+             if eq_nat current 2 then walk rest next
+             else fail (str_concat "invalid report directory " next)
+      end) (path_split folder) "";
+
+private def report_file_stage (stage output body : String) : IO (Either String Unit) :=
+    match! fs_write_checked stage body with
+    | Left error => io_pure(Either String Unit, Left String Unit (fs_error_message error))
+    | Right _ => match! fs_read_checked stage with
+      | Left cause => io_pure(Either String Unit, Left String Unit (fs_error_message cause))
+      | Right stored =>
+          if notb (prim_string_eq stored body) then
+            io_pure(Either String Unit, Left String Unit "staged report differs")
+          else match! fs_rename_checked stage output with
+            | Left failure => io_pure(Either String Unit, Left String Unit (fs_error_message failure))
+            | Right _ => io_pure(Either String Unit, Right String Unit MkUnit)
+            end
+      end
+    end;
+
+def native_report_publish (fail : String -> IO Unit) (output body : String) : IO Unit :=
+    let folder := path_dirname output in
+    do report_file_dir fail folder;
+       let! kind := prim_fs_kind output;
+       if eq_nat kind 0 || eq_nat kind 1 then
+         do let! stage := prim_fs_temp_file_in folder;
+            match! report_file_stage stage output body with
+            | Left message => do fs_remove stage; fail message
+            | Right _ => match! fs_read_checked output with
+              | Left error => fail (fs_error_message error)
+              | Right stored => if prim_string_eq stored body then io_unit else fail "report differs"
+              end
+            end
+       else fail (str_concat "invalid report destination " output);

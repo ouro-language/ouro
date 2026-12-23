@@ -987,6 +987,12 @@ the fresh regeneration, and verifies the output against its report.
 The default drift report is
 `_build/generated_artifact_drift/generated-artifact-drift.json`.
 
+On Windows x64, run the [native hashes check](tooling.md#native-release-checks)
+from the checkout root with `coil toolchain release generated --mode hashes`.
+It writes the same version 2 report. It accepts only the two canonical,
+ordered LF-terminated checksum rows. The frontend and stage-loop modes
+still require the bootstrap procedure above.
+
 Windows staging C may use CRLF. The promotion writer normalizes it to LF.
 Drift checks compare promotion-normalized bytes for the regenerated output and
 its P2 reference and record the raw staging hashes. Hand editing stage0 breaks

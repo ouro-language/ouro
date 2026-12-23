@@ -1064,6 +1064,7 @@ client streams. Only the sample and compiler suites accept `--shard`.
 | `package-cli-native` | Archive CLI argument parsing and output markers |
 | `package-laws-native` | Release archive contents, platform wrappers and report digests |
 | `lint-native`, `syntax-native` | Lint diagnostics, semantic sessions, syntax, file selection and edits |
+| `generated-hashes-native` | Check both stage0 files and write `cases/generated-artifact-drift.json` |
 | `hygiene-sources-native`, `generated-native` | Compiler wiring, then generated file hashes, shape and versions |
 | `quality-laws-native`, `strict-native` | Input, diagnostic and semantic laws, then the release firewall |
 
@@ -1100,6 +1101,22 @@ this source inventory.
 $git = (Get-Command git.exe -CommandType Application -TotalCount 1 -ErrorAction Stop).Source
 coil toolchain release check --root . --git $git
 ```
+
+Run the [stage0 drift check](../tools/native_generated_run.ouro) from an
+immutable checkout root. The command also accepts `--report _build/FILE.json`.
+
+```powershell
+coil toolchain release generated --mode hashes
+coil toolchain check --profile generated-hashes-native --out _build/hash-check
+```
+
+The first command writes the [default drift report](build.md#check-for-generated-artifact-drift).
+The second places the report under its output directory. Both read the
+manifest and the two stage0 files twice. Each observation binds the digest,
+length and generated C markers to the same locked file. The report lists
+the observed and expected hashes and any drift. Only the exact ordered
+manifest is accepted. Extra paths never become input files. Drift exits
+with status 1 and an invalid command exits with status 2.
 
 `coil toolchain release --snapshot-due` prints `true` every third UTC day
 starting with 1970-01-01 and `false` on other days. Supply
