@@ -1,0 +1,133 @@
+-- Keep the generated expression byte-for-byte, supplying the shared native
+-- data types and an executable entry. The build job binds each ordered
+-- source graph to its PE and holds the verified images during --runtime.
+import "native_anvil_positive_model.ouro", "native_anvil_process.ouro",
+  "native_check_manifest_support.ouro", "../std/processx.ouro", "../std/stringx.ouro";
+
+private def nart_imports : String :=
+    str_concat "import \"../../../runtime/managed.ouro\", \"../../../runtime/platform/windows_stderr.ouro\", "
+      "\"../../../std/string_prims.ouro\";\n\n";
+
+-- Independent of nap_nat_output. This printer traverses the actual value
+-- computed by the compiled expression and includes the exact trailing LF.
+private def nart_printer : String :=
+    str_join "\n"
+      ["private intrinsic anvil_write : String -> Runtime Unit := \"ouro.runtime.stdout.write\";",
+       "private def anvil_show : Nat -> String :=",
+       "  fix show (n : Nat) : String :=",
+       "    match n with",
+       "    | Z => \"Z\"",
+       "    | S k => match k with",
+       "      | Z => \"S Z\"",
+       "      | S _ => prim_string_concat \"S (\" (prim_string_concat (show k) \")\")",
+       "      end",
+       "    end;", "",
+       "def main : Runtime Unit := anvil_write (prim_string_concat (anvil_show result) \" : Nat\\n\");", ""];
+
+private def nart_source (item : AnvilPositive) : String :=
+    let body := str_drop (AnvilPositive_source item) (str_len nman_prelude) in
+    str_cat4 nart_imports body "\n" nart_printer;
+
+private def nart_plan (items : List AnvilPositive) : Bool :=
+    let expected (index : Nat) (item : AnvilPositive) :=
+      eq_nat (AnvilPositive_seed item) (S index) && str_starts (AnvilPositive_source item) nman_prelude &&
+      eq_nat (AnvilPositive_value item) (nap_value (AnvilPositive_tree item)) in
+    eq_nat (length AnvilPositive items) 40 &&
+      all Bool (fun (ok : Bool) => ok) (map_indexed AnvilPositive Bool expected items);
+
+private def nart_kind (tag path : String) (directory : Bool) : IO Unit :=
+    match! fs_kind_checked path with
+    | Left cause => nman_fail tag (fs_error_message cause)
+    | Right kind => let valid := if directory then (if let FsDirectory := kind then True else False)
+        else (if let FsRegularFile := kind then True else False) in
+        nman_require tag valid (str_concat "missing or unsafe runtime input " path)
+    end;
+
+private def nart_inventory (tag dir suffix : String) (items : List AnvilPositive) : IO Unit :=
+    let file (item : AnvilPositive) := str_concat (nap_id item) suffix in
+    let expected := map AnvilPositive String file items in
+    do nart_kind tag dir True;
+       match! fs_list_checked dir with
+       | Left cause => nman_fail tag (fs_error_message cause)
+       | Right names =>
+           do nman_require tag (list_eq String str_eq (quality_sort String str_le names)
+                (quality_sort String str_le expected)) (str_concat "unexpected runtime inventory " dir);
+              io_foreach String (fun (name : String) => nart_kind tag (fs_child dir name) False) expected
+       end
+
+private def nart_file (tag src : String) (create : Bool) (item : AnvilPositive) : IO Unit :=
+    let path := fs_child src (str_concat (nap_id item) ".ouro") in
+    let text := nart_source item in
+    if create then nman_write tag path text else nman_expect tag path text;
+
+-- The shared Anvil process classification normalizes CRLF for diagnostics.
+-- Compare the original captured bytes for this runtime oracle.
+private def nart_issue (expected : String) (observed : NativeAnvilObservation) : String :=
+    match native_anvil_process observed with
+    | NativeAnvilStopped category _ _ => str_concat "capture " category
+    | NativeAnvilExit code _ _ =>
+        if notb (eq_nat code 0) then str_concat "unexpected exit " (str_of_nat code)
+        else if notb (str_null (NativeAnvilObservation_message observed)) then "capture message"
+        else if notb (str_null (NativeAnvilObservation_errors observed)) then "unexpected stderr"
+        else if str_eq (NativeAnvilObservation_output observed) expected then "" else "runtime-reference"
+    end;
+
+private def nart_execute (tag src bin results : String) (item : AnvilPositive) : IO Unit :=
+    let name := nap_id item in
+    let dir := fs_child results name in
+    let program := fs_child bin (str_concat name ".exe") in
+    let command := command_spec program [] in
+    let expected := nap_nat_output (AnvilPositive_value item) in
+    do nman_mkdir tag dir;
+       nart_file tag src False item;
+       nart_kind tag program False;
+       let! start := nasr_time tag;
+       let! observed := nasr_capture dir command;
+       let! stop := nasr_time tag;
+       let issue := if ltb_nat stop start then "process clock reversed" else nart_issue expected observed in
+       do nasr_observation tag dir dir name command (sub stop start) observed issue;
+          nart_file tag src False item;
+          nart_kind tag program False;
+          println (str_concat "ANVIL_RUNTIME_OK " name)
+
+def nart_batch (tag root : String) (generate : Bool) (items : List AnvilPositive) : IO Unit :=
+    let work := fs_child root "_build/anvil_runtime" in
+    let manifest := fs_child work "inputs.json" in
+    let src := fs_child work "src" in
+    let bin := fs_child work "bin" in
+    let results := fs_child work "results" in
+    let inputs := str_concat (nap_inputs items) "\n" in
+    let verify (images : Bool) : IO Unit :=
+      do nart_kind tag work True;
+         nart_kind tag manifest False;
+         nman_expect tag manifest inputs;
+         nart_inventory tag src ".ouro" items;
+         io_foreach AnvilPositive (nart_file tag src False) items;
+         if images then nart_inventory tag bin ".exe" items else io_unit in
+    do nman_require tag (nart_plan items) "Anvil runtime plan";
+       if generate then
+         do nman_mkdir tag work;
+            nman_mkdir tag src;
+            nman_write tag manifest inputs;
+            io_foreach AnvilPositive (nart_file tag src True) items;
+            verify False;
+            println "ANVIL_RUNTIME_INPUTS: PASS cases=40"
+       else
+         do verify True;
+            nman_mkdir tag results;
+            io_foreach AnvilPositive (nart_execute tag src bin results) items;
+            verify True;
+            println "ANVIL_RUNTIME_RUN: PASS cases=40 processes=40"
+
+def nart_laws : Bool :=
+    let item := nap_positive 1 (ApNumber 2) in
+    let output := "S (S Z) : Nat\n" in
+    let ok (code : Nat) (text errors : String) :=
+      str_null (nart_issue output (MkNativeAnvilObservation "ok" "" (Just Nat code) (Nothing Nat) text errors)) in
+    let stopped := MkNativeAnvilObservation "process_capture_timeout" "" (Nothing Nat) (Nothing Nat) output "" in
+    str_eq (nart_source item) (str_cat3 nart_imports
+      "-- Computed natural used by the runtime oracle.\ndef result : Nat := 2;\n\n" nart_printer) &&
+      str_eq (nap_nat_output 2) output && ok 0 output "" && notb (ok 1 output "") &&
+      notb (ok 0 "S (S Z) : Nat\r\n" "") && notb (ok 0 "S (S Z) : Nat" "") &&
+      notb (ok 0 "S Z : Nat\n" "") && notb (ok 0 output "unexpected") &&
+      notb (str_null (nart_issue output stopped));

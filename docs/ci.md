@@ -841,6 +841,20 @@ uses four checker calls, five formatter calls and a clean lint run. The
 client compares the checked programs byte for byte and keeps all 400
 process observations under `_build/anvil_positive/`.
 
+For development builds the [runtime client](../tests/native_anvil_runtime.ouro)
+also renders those 40 expressions as executable Ouro programs. On Linux
+the C-hosted producer compiles an independent rendering of each expression
+with the standard runtime and a printer for `Nat`. Each build has one CPU,
+20 seconds and 2048 MiB. On Windows the client regenerates the sources
+with an empty PATH. The workflow compares the source bytes and ordered
+arguments with the build records and holds the verified executables open.
+The client starts each program in a fresh directory under the same time,
+memory and CPU limits. Both observers require exact output including the
+final LF, empty stderr and exit code zero. The job preserves the build
+records and `_build/anvil_runtime/`. This exercises the native runtime
+with a hosted producer. The existing hosted reference and the native
+toolchain checks remain separate.
+
 On failure the [minimizer](../tests/native_anvil_minimize.ouro) tries
 up to 40 [smaller inputs](../tests/native_anvil_shrink.ouro) from the
 PR strategy in generator order. Each attempt starts in a new directory.
