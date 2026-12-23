@@ -818,6 +818,14 @@ program, dependency list, target tool, fuel and diagnostic list with the
 hosted PR generator. The hosted gate still runs the programs, checks
 provenance and strategy freshness, and determines the overall verdict.
 
+The [strict project client](../tests/native_analyze_project.ouro) runs
+`ouro-analyze.exe --strict` from the repository root for the precision
+suite’s `project_no_fp` case. It compares all selected sources and the API
+baseline before and after the command. The public analyzer runs the local,
+format and architecture passes with a 120-second and 500 MiB limit per
+base worker. The Windows job keeps the source list, sibling digests,
+streams and observation in `_build/analyze_project/`.
+
 The [production runner](../tests/native_analyze_production.ouro) checks
 the strict and all-family selections on Windows. The
 [acceptance job](../.github/scripts/native-analyze-production.ps1) locks
