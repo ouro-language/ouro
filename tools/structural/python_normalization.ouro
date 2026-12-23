@@ -1,0 +1,148 @@
+-- Normalize an unmodified FunctionDef or AsyncFunctionDef. Module and class
+-- discovery, source positions and test classification belong to the caller.
+import "python_ast.ouro", "python_canonical.ouro", "metrics_index.ouro",
+  "../../std/collections.ouro", "../../std/stringx.ouro";
+
+record STPythonFunction : Type where
+    name : String;
+    decorated : Bool;
+    normalized : String;
+    tokens : List String;
+    refs : List String;
+    calls : List String;
+    controls : List String;
+    wrapper : String;
+    operations : List String;
+end;
+
+inductive STPythonNormalizationError : Type :=
+  | STPyInvalidDefinition : STPythonNormalizationError
+  | STPyInvalidArguments : STPythonNormalizationError
+  | STPyInvalidNode : String -> STPythonNormalizationError
+  | STPyWalkLimit : STPythonNormalizationError
+  | STPyInvalidTuple : STPythonNormalizationError;
+
+private def stpn_nodes (item : STPythonValue) : Bool :=
+    if let STPyList nodes := item then
+      all STPythonValue (fun node => notb (str_null (stpa_tag node))) nodes
+    else False;
+
+private def stpn_definition (fn : STPythonValue) : Bool :=
+    let field := stpa_field fn in
+    elem String prim_string_eq (stpa_tag fn) ["FunctionDef","AsyncFunctionDef"] &&
+      notb (str_null (stpa_string fn "name")) && stpa_optional (field "returns") &&
+      stpn_nodes (field "body") && notb (nullb STPythonValue (stpa_list fn "body")) &&
+      stpn_nodes (field "decorator_list");
+
+private def stpn_arguments (args : STPythonValue) : Bool :=
+    let field := stpa_field args in
+    let items := stpa_list args in
+    let argument (node : STPythonValue) := stpa_is node "arg" in
+    let required (key : String) := if let STPyList nodes := field key then
+      all STPythonValue argument nodes else False in
+    let optional (key : String) := if let STPyNone := field key then True else argument (field key) in
+    let kw := if let STPyList defaults := field "kw_defaults" then
+      all STPythonValue stpa_optional defaults &&
+        eq_nat (length STPythonValue defaults) (length STPythonValue (items "kwonlyargs"))
+      else False in
+    stpa_is args "arguments" && all String required ["posonlyargs","args","kwonlyargs"] &&
+      optional "vararg" && optional "kwarg" && kw && stpn_nodes (field "defaults") &&
+      leb_nat (length STPythonValue (items "defaults"))
+        (length STPythonValue (items "posonlyargs") + length STPythonValue (items "args"));
+
+private def stpn_context (mode : String) (node : STPythonValue) : Bool :=
+    stpa_is node "Name" && stpa_is (stpa_field node "ctx") mode;
+
+private def stpn_id (node : STPythonValue) : String := stpa_string node "id";
+
+-- The original list, including repetitions, is used for wrapper detection.
+-- Only assignment of $local indices removes duplicates.
+private def stpn_locals (args : STPythonValue) (nodes : List STPythonValue) : List String :=
+    let fixed := concat_map String STPythonValue (stpa_list args) ["posonlyargs","args","kwonlyargs"] in
+    let varargs := map String STPythonValue (stpa_field args) ["vararg","kwarg"] in
+    let parameter (node : STPythonValue) := stpa_string node "arg" in
+    let params := map STPythonValue String parameter
+      (append STPythonValue fixed (filter STPythonValue (fun node => stpa_is node "arg") varargs)) in
+    let stores := map STPythonValue String stpn_id (filter STPythonValue (stpn_context "Store") nodes) in
+    let handler (node : STPythonValue) := if stpa_is node "ExceptHandler" then stpa_string node "name" else "" in
+    let handlers := filter String (fun word => notb (str_null word)) (map STPythonValue String handler nodes) in
+    flatten String [params,stores,handlers];
+
+private def stpn_mapping (locals : List String) : String -> Maybe (Pair String String) :=
+    let label (index : Nat) (name : String) := MkPair String String name (str_concat "$local" (str_of_nat index)) in
+    let numbered := map_indexed String (Pair String String) label (nub String prim_string_eq locals) in
+    stm_lookup (Pair String String) (fst String String) numbered;
+
+private def stpn_nested (node : STPythonValue) : Bool :=
+    elem String prim_string_eq (stpa_tag node)
+      ["Lambda","ListComp","SetComp","DictComp","GeneratorExp","Global","Nonlocal","ClassDef",
+       "FunctionDef","AsyncFunctionDef"];
+
+private def stpn_replace (name : String) (lookup : String -> Maybe (Pair String String))
+    (nodes signature : List STPythonValue) : String -> String :=
+    let conflict (node : STPythonValue) := stpa_is node "Name" &&
+      (if let Just _ := lookup (stpn_id node) then True else False) in
+    let rigid := any STPythonValue stpn_nested (tail STPythonValue nodes) ||
+      any STPythonValue conflict signature in
+    fun key => if prim_string_eq key name then "$self" else if rigid then key else
+      if let Just entry := lookup key then snd String String entry else key;
+
+private def stpn_refs (name : String) (lookup : String -> Maybe (Pair String String))
+    (nodes : List STPythonValue) : List String :=
+    let external (id : String) := notb (prim_string_eq id name) &&
+      (if let Nothing := lookup id then True else False) in
+    stpa_set (filter String external (map STPythonValue String stpn_id
+      (filter STPythonValue (stpn_context "Load") nodes)));
+
+private def stpn_call (node : STPythonValue) : String := stpa_name (stpa_field node "func");
+
+private def stpn_wrapper (fn : STPythonValue) (locals : List String) : String :=
+    let statement (item : STPythonValue) := notb (stpa_doc item) in
+    let body := filter STPythonValue statement (stpa_list fn "body") in
+    let single := if let Cons _ rest := body then nullb STPythonValue rest else False in
+    if notb (stpa_is fn "FunctionDef" && single) then "" else
+    let item := head STPythonValue STPyMissing body in
+    let value := stpa_field item "value" in
+    if notb (stpa_is item "Return" && stpa_is value "Call" &&
+        nullb STPythonValue (stpa_list value "keywords")) then "" else
+    let names := map STPythonValue String stpa_name (stpa_list value "args") in
+    if list_eq String prim_string_eq names locals then stpn_call value else "";
+
+private def stpn_operations (item : STPythonValue) : List String :=
+    if stpa_is item "Name" then [stpn_id item] else
+    if stpa_is item "Attribute" then [stpa_string item "attr"] else
+    if stpa_is item "Constant" then stpa_words (stpa_string item "value") else [];
+
+private def stpn_control (item : STPythonValue) : Maybe String :=
+    let tag := stpa_tag item in
+    if elem String prim_string_eq tag ["If","For","While","Try","Match"]
+    then Just String (str_lower tag) else Nothing String;
+
+private def stpn_normalize (fn : STPythonValue) (nodes signature : List STPythonValue)
+    : Either STPythonNormalizationError STPythonFunction :=
+    let name := stpa_string fn "name" in
+    let locals := stpn_locals (stpa_field fn "args") nodes in
+    let lookup := stpn_mapping locals in
+    let replace := stpn_replace name lookup nodes signature in
+    if let Just raw := st_python_canonical replace fn then
+      let decorated := notb (nullb STPythonValue (stpa_list fn "decorator_list")) in
+      let calls := filter STPythonValue (fun item => stpa_is item "Call") nodes in
+      Right STPythonNormalizationError STPythonFunction (MkSTPythonFunction name decorated raw
+        (map STPythonValue String stpa_tag nodes) (stpn_refs name lookup nodes)
+        (map STPythonValue String stpn_call calls) (filter_map STPythonValue String stpn_control nodes)
+        (stpn_wrapper fn locals) (stpa_set (concat_map STPythonValue String stpn_operations nodes)))
+    else Left STPythonNormalizationError STPythonFunction STPyInvalidTuple;
+
+def st_python_normalize_function (fn : STPythonValue)
+    : Either STPythonNormalizationError STPythonFunction :=
+    let err := Left STPythonNormalizationError STPythonFunction in
+    let field := stpa_field fn in
+    if notb (stpn_definition fn) then err STPyInvalidDefinition else
+    if notb (stpn_arguments (field "args")) then err STPyInvalidArguments else
+    if let Just nodes := stpa_walk [fn] then
+      let invalid (node : STPythonValue) := if stpa_valid_node node then Nothing String
+        else Just String (stpa_tag node) in
+      if let Just tag := find_map STPythonValue String invalid nodes then err (STPyInvalidNode tag) else
+      if let Just signature := stpa_walk [field "args",field "returns",field "decorator_list"]
+      then stpn_normalize fn nodes signature else err STPyWalkLimit
+    else err STPyWalkLimit;

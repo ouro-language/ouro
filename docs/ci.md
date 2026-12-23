@@ -1158,8 +1158,12 @@ declarations until the representatives stop changing. The
 [projection tests](../tests/native_structural_python_projection_tests.ouro)
 and [resolution tests](../tests/native_structural_python_convergence_tests.ouro)
 cover duplicate keys, cyclic dependencies, substitutions and refusals.
-The blocking fingerprint calculation and AST normalization still run in
-Python.
+The [function normalizer](../tools/structural/python_normalization.ouro)
+takes a supplied syntax tree for a synchronous or asynchronous function.
+It computes local names, operations, references, calls and wrapper status.
+[Seven checks](../tests/native_structural_python_normalization_tests.ouro)
+cover name binding, nested scopes, traversal order and invalid nodes.
+Python still parses the source and computes the blocking fingerprints.
 The [replay](../tools/structural/python_control_replay.ouro) scans all
 production Python sources in the checked Git inventory, including files
 with no reported findings. It merges repeated evidence and compares the
