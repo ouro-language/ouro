@@ -1,0 +1,81 @@
+-- The plain and dotted paths must collect the same dependency first.
+-- Compare each complete checked program with the single-job alias run.
+import "native_anvil_imports.ouro", "native_anvil_positive_model.ouro",
+  "native_anvil_seed_cases.ouro", "native_anvil_seed_coverage.ouro", "native_anvil_surface_model.ouro",
+  "native_check_manifest_support.ouro", "../tools/ci_gate/native_anvil_client.ouro",
+  "../tools/quality/json_report.ouro", "../std/collections.ouro", "../std/io.ouro",
+  "../std/jsonx.ouro", "../std/stringx.ouro";
+
+private def naip_work : String := "_build/anvil_import_modules";
+
+private def naip_steps : List String := ["collect","collect-dot","check-one","check-many","check-open"];
+
+private def naip_jobs (name : String) : String := if str_eq name "check-one" then "1\n1\n" else "4\n4\n";
+
+private def naip_source (file : Pair String String) : IO Unit :=
+    let (MkPair name source) := file in
+    nasc_expect (fs_child (fs_child naip_work "case") name) source;
+
+private def naip_collect (root dir : String) : IO Unit :=
+    let tool := nasc_tool root "ouro-tools.exe" in
+    let collect (name path : String) (ref : Maybe String) :=
+      let log := fs_child naip_work name in
+      do nasc_process log dir name [tool,"--collect",path] ["jobs.txt"] (nai_collect_issue dir ref);
+         nasc_expect (fs_child log "jobs.txt") (naip_jobs name)
+    in
+    do collect "collect" (fs_child dir "imports.ouro") (Nothing String);
+       let! output := nasc_read (fs_child naip_work "collect/stdout.bin");
+       collect "collect-dot" (str_concat dir "/./imports.ouro") (Just String output)
+
+private def naip_check (root dir name stem : String) (previous : Maybe String) : IO String :=
+    let log := fs_child naip_work name in
+    let image := nasc_tool root "ouro-anvil-check.exe" in
+    let words := Cons String image (nai_module_args dir stem "numbers.ouro") in
+    let judge (observed : NativeAnvilObservation) :=
+      nap_issue (NapChecked "" (Nothing String)) (native_anvil_process observed) in
+    do nasc_process log dir name words ["jobs.txt","program.checked"] judge;
+       nasc_expect (fs_child log "jobs.txt") (naip_jobs name);
+       let! raw := nasc_read (fs_child log "program.checked");
+       let issue := nai_dump_issue name raw previous in
+       do nman_require "NATIVE_ANVIL_IMPORT_COVERAGE" (str_null issue) (str_cat3 name " " issue);
+          io_pure String raw
+
+private def naip_props (name : String) : List String :=
+    if elem String str_eq name ["collect","collect-dot"] then ["import-dependency-order"] else
+    let key := if str_eq name "check-one" then "check" else
+      if str_eq name "check-many" then "import-jobs-equality" else "import-alias-open-equality" in
+    nscov_step key (NapChecked "" (Nothing String));
+
+private def naip_render : Json :=
+    let props := concat_map String String naip_props naip_steps in
+    let coverage := JObj [qr_jobj "seed_cases" [],qr_jobj "features" [],qr_jobj "negative_kinds" [],
+      MkPair String Json "properties" (nscov_histogram props)] in
+    JObj [qr_jstr "kind" "ouro.anvil-pr-import-coverage.v1",qr_jstr "profile" "pr",qr_jnum "seed" 1,
+      qr_jarr "steps" (qr_str_items naip_steps),qr_jnum "processes" (length String naip_steps),
+      qr_jnum "cases" 0,qr_jnum "positive_checks" 0,qr_jnum "negative_checks" 0,
+      qr_jnum "property_checks" (length String props),MkPair String Json "coverage" coverage];
+
+private def naip_publish (root : String) (_registry : Json) (_ordered : List AnvilNegative) : IO Unit :=
+    let local := fs_child naip_work "case" in
+    let dir := fs_child root local in
+    let files := nai_sources 1 in
+    let check := naip_check root dir in
+    do nasc_inputs naip_work (nai_inputs 1) (Cons String "case" naip_steps);
+       nasc_dir local (map (Pair String String) String (fst String String) files);
+       io_foreach (Pair String String) naip_source files;
+       naip_collect root dir;
+       let! first := check "check-one" "imports" (Nothing String);
+       let! _ := check "check-many" "imports" (Just String first);
+       let! _ := check "check-open" "opened" (Just String first);
+       println (json_print naip_render)
+
+def naip_run (root : String) : IO Unit := nasc_verified root (naip_publish root);
+
+def naip_laws : Bool :=
+    let props := qr_obj (qr_obj naip_render "coverage") "properties" in
+    let count (key : String) := fromMaybe Nat 0 (jsonx_get_nat props key) in
+    nai_laws && eq_nat (fromMaybe Nat 0 (jsonx_get_nat naip_render "property_checks")) 13 &&
+      eq_nat (count "import-dependency-order") 2 && eq_nat (count "import-jobs-equality") 1 &&
+      eq_nat (count "import-alias-open-equality") 1 && eq_nat (count "core-emitted") 3 &&
+      eq_nat (count "core-protocol") 3 && eq_nat (count "accepts-typed-source") 3 &&
+      str_eq (naip_jobs "check-one") "1\n1\n" && notb (str_eq (naip_jobs "check-many") (naip_jobs "check-one"));

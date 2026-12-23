@@ -903,6 +903,13 @@ leave no output directory. The observer verifies the copied status tools
 and the depth program's build record. These 18 observations contribute
 30 properties and two features without adding any seed cases.
 
+The [import report](../tests/native_anvil_import_coverage.ouro) checks
+the two dependency lists and three checked programs from the import
+recipe. It verifies both job counts for each command. The direct and
+dotted paths must produce identical output, with the dependency first.
+The local open and the alias must produce the same checked program
+across one and four jobs. These five observations cover 13 properties.
+
 The [saved checker regressions](../tests/native_anvil_regressions.ouro)
 run separately with `ouro-suite-anvil-run.exe --regressions-check`.
 The client checks the inventory of 13 saved recipes and replays the

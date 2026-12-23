@@ -10,6 +10,7 @@ $locks = [Collections.Generic.List[IO.FileStream]]::new()
 $hashes = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
 $runner = '_build/bin/ouro-suite-anvil-run.exe'
 $images = @($runner, '_build/bin/coil.exe', '_build/bin/ouro-native-build.exe',
+    '_build/bin/ouro-tools.exe',
     '_build/bin/ouro-suite-anvil-positive.exe', '_build/bin/ouro-anvil-check.exe',
     '_build/bin/ouro-lint.exe', '_build/bin/ouro-fmt.exe', '_build/bin/ouro-fix.exe', '_build/bin/ouro-lint-style.exe',
     '_build/bin/ouro-test.exe', '_build/bin/ouro-suite-anvil-status.exe',
@@ -119,6 +120,17 @@ function Invoke-RecipeCoverage([ValidateSet('library','frontend','io')] [string]
     Confirm-Bytes "$prefix.err" ''
     if ((Get-Digest "$prefix.json") -cne $Expected) { throw "Wrong Anvil $Section coverage" }
     Confirm-ReplayPrograms @($Section)
+}
+
+function Invoke-ImportCoverage {
+    Import-AnvilGroup '_build/seed-inputs/accepted-tools-surface' 'anvil_import_modules'
+    # Same seed-one source manifest as native-anvil-imports.ps1.
+    Confirm-Source '_build/anvil_import_modules/inputs.json' '23145d6b69ec474100d037fb419616dc4a73544b9f62f599f4ea7b900687994d'
+    $prefix = '_build/results/anvil-import-coverage'
+    & $runner --import-coverage $root 1> "$prefix.json" 2> "$prefix.err"
+    if ($LASTEXITCODE -ne 0) { throw "Anvil import coverage failed with code $LASTEXITCODE" }
+    Confirm-Bytes "$prefix.err" ''
+    if ((Get-Digest "$prefix.json") -cne $env:IMPORT_COVERAGE) { throw 'Wrong Anvil import coverage' }
 }
 
 function Invoke-EditorCoverage {
@@ -246,6 +258,7 @@ try {
     Invoke-RecipeCoverage library $env:LIBRARY_COVERAGE
     Invoke-RecipeCoverage frontend $env:FRONTEND_COVERAGE
     Invoke-RecipeCoverage io $env:IO_COVERAGE
+    Invoke-ImportCoverage
     Invoke-EditorCoverage
     Invoke-ContractCoverage
     foreach ($file in $hashes.Keys) {
