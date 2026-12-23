@@ -930,10 +930,10 @@ runtime job covers the four saved programs that should succeed.
 
 The [parity client](../tests/native_anvil_parity.ouro) checks 19 programs
 from the first seed. Sixteen must produce a checked program and three must
-fail without one. The client also runs 23 `coil eval` commands, including
+fail without one. The client also runs 42 `coil eval` commands, including
 two that must overlap. The [observer](../.github/scripts/native-anvil-parity.ps1)
 verifies the programs, arguments, diagnostics and recorded intervals.
-The job retains the 42 process records under `_build/anvil_parity/`.
+The job retains the 61 process records under `_build/anvil_parity/`.
 The [runtime comparison](../tests/native_anvil_parity_runtime.ouro)
 also executes the 16 accepted cases as Windows programs. For the eight
 import cases, the harness keeps the entry and intermediate files intact
@@ -942,6 +942,14 @@ checks the order and bytes of these dependencies and compares the output
 with the first seed's expected values. The job saves the inputs, images
 and process records under `_build/anvil_parity_runtime/`. The hosted gate
 still compares the wrapper and independent compiler stages.
+
+The [parity report](../tests/native_anvil_parity_coverage.ouro) checks
+these 77 observations against the first seed, including both eval
+intervals and all 16 runtime builds. The two overlapping evaluations
+count as one property. Only the live observer can inspect the initial
+constructor source before the homonym test overwrites it. Replay credits
+108 checks and 16 features. It counts only direct rejections and excludes
+wrapper comparisons, stage checks, C emission and compilation.
 
 The [documentation test](../tests/native_anvil_documentation.ouro) runs
 the first PR seed through three separate calls to `ouro-doc.exe`. The

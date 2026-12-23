@@ -15,6 +15,7 @@ $images = @($runner, '_build/bin/coil.exe', '_build/bin/ouro-native-build.exe',
     '_build/bin/ouro-suite-anvil-positive.exe', '_build/bin/ouro-anvil-check.exe',
     '_build/bin/ouro-lint.exe', '_build/bin/ouro-fmt.exe', '_build/bin/ouro-fix.exe', '_build/bin/ouro-lint-style.exe',
     '_build/bin/ouro-test.exe', '_build/bin/ouro-suite-anvil-status.exe',
+    '_build/bin/ouro-eval.exe',
     '_build/bin/ouro-clippy-grade-firewall.exe', '_build/bin/ouro-clippy-structural.exe')
 $root = $PWD.Path.Replace('\','/')
 $receipt = '_build/seed-inputs/accepted-tools-surface/runtime-images/build.json'
@@ -68,7 +69,7 @@ function Confirm-ReplayPrograms([string[]] $Sections) {
         }
         $rows = $build[$section]
         $field = switch ($section) { forms { 'form_inputs' } recipes { 'recipe_inputs' } default { $section + '_inputs' } }
-        $count = switch ($section) { forms { 41 } saved { 2 } recipes { 2 } library { 9 } frontend { 3 }
+        $count = switch ($section) { forms { 41 } saved { 2 } recipes { 2 } library { 9 } frontend { 3 } parity_runtime { 16 }
             default { throw "Unknown replay section $section" } }
         if ($build[$field] -cnotmatch '^[0-9a-f]{64}$' -or $rows -isnot [array] -or $rows.Count -ne $count) {
             throw "Unexpected replay receipt for $section"
@@ -93,6 +94,13 @@ function Confirm-ReplayPrograms([string[]] $Sections) {
                     $name = @('strings','paths','data','crypto','protocols','tables','helpers','workflow','application')[$i]
                     if ($items[$i].recipe -cne "stdlib_$name") { throw "Wrong library recipe at index $i" }
                     @{ name = $name; seed = 1; units = @(69,66,69,70,80,74,66,96,98)[$i] }
+                }
+                parity_runtime {
+                    $name = $items[$i].name
+                    if ($name -isnot [string] -or $name -cnotmatch '^[a-z][a-z-]+$') { throw 'Invalid parity name' }
+                    $units = if ($name -ceq 'imports-selective-transitive') { 23 }
+                        elseif ($name.StartsWith('imports',[StringComparison]::Ordinal)) { 22 } else { 20 }
+                    @{ name = $name; seed = 1; units = $units }
                 }
                 frontend {
                     $name = @('analyzer_ast','analyzer_lines','parser_contract')[$i]
@@ -194,6 +202,30 @@ function Invoke-ContractCoverage {
     Confirm-ContractPrograms
 }
 
+function Invoke-ParityCoverage {
+    foreach ($section in 'parity','parity_runtime') {
+        Import-AnvilGroup '_build/seed-inputs/accepted-tools-surface' "anvil_$section"
+    }
+    Confirm-Source '_build/anvil_parity/inputs.json' $env:SURFACE_PARITY
+    # The byte-search command reads this checkout, outside the two groups.
+    $sources = ''
+    foreach ($file in 'std/types.ouro','std/prelude.ouro','std/data.ouro','std/natx.ouro',
+        'std/listx.ouro','std/string_prims.ouro','tests/string_search_cases.ouro') {
+        Confirm-Source $file (Get-Digest $file)
+        $sources += "$($hashes[$file])  $file`n"
+    }
+    $bytes = [Text.Encoding]::UTF8.GetBytes($sources)
+    if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant() -cne
+        $env:PARITY_SEARCH) { throw 'Changed byte-search sources' }
+    Confirm-ReplayPrograms @('parity_runtime')
+    $prefix = '_build/results/anvil-parity-coverage'
+    & $runner --parity-coverage $root 1> "$prefix.json" 2> "$prefix.err"
+    if ($LASTEXITCODE -ne 0) { throw "Anvil parity coverage failed with code $LASTEXITCODE" }
+    Confirm-Bytes "$prefix.err" ''
+    if ((Get-Digest "$prefix.json") -cne $env:PARITY_COVERAGE) { throw 'Wrong Anvil parity coverage' }
+    Confirm-ReplayPrograms @('parity_runtime')
+}
+
 function Confirm-SeedImages {
     Confirm-ClientInputs $locks $images 'quality/smith/seeds.json'
     Confirm-Source $receipt $env:RUNTIME_DIGEST
@@ -276,6 +308,7 @@ try {
     Invoke-ImportCoverage
     Invoke-EditorCoverage
     Invoke-ContractCoverage
+    Invoke-ParityCoverage
     foreach ($file in $hashes.Keys) {
         if ((Get-Digest $file) -cne $hashes[$file]) { throw "Changed Anvil input $file" }
     }

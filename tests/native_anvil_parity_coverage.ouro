@@ -1,0 +1,98 @@
+-- Read only fixed local paths. Recorded checkout paths participate in argv,
+-- working directory and diagnostic comparisons, never in file selection.
+import "native_anvil_parity_coverage_model.ouro", "native_anvil_parity.ouro",
+  "native_anvil_parity_model.ouro", "native_anvil_parity_inputs.ouro", "native_anvil_parity_runtime.ouro",
+  "native_anvil_runtime_cases.ouro", "native_anvil_seed_cases.ouro", "native_anvil_surface_model.ouro",
+  "native_check_manifest_support.ouro", "../tools/ci_gate/native_anvil_client.ouro",
+  "../std/collections.ouro", "../std/io.ouro", "../std/jsonx.ouro", "../std/stringx.ouro";
+
+private def nparc_tag : String := "NATIVE_ANVIL_PARITY_COVERAGE";
+
+private def nparc_require : Bool -> String -> IO Unit := nman_require nparc_tag;
+
+private def nparc_work : String := "_build/anvil_parity";
+
+private def nparc_logs (label : String) : String := fs_child (fs_child nparc_work "results") label;
+
+private def nparc_check (root base : String) (item : AnvilParityCase) : IO Unit :=
+    let (MkAnvilParityCase name source files expected) := item in
+    let dir := npar_case_dir nparc_work name in
+    let original := npar_case_dir base name in
+    let label := nparc_check_label item in
+    let words := Cons String (nasc_tool root "ouro-anvil-check.exe") (npar_check_words original item) in
+    let dependencies := map (Pair String String) String (fst String String) files in
+    let verify (pair : Pair String String) := let (MkPair path text) := pair in nasc_expect (fs_child dir path) text in
+    let checked := if let ParityValue _ _ _ _ := expected then True else False in
+    let names : List String := if checked then ["main.ouro","main.checked"] else ["main.ouro"] in
+    do nasc_dir dir (append String names dependencies);
+       nasc_expect (npar_entry dir) source;
+       io_foreach (Pair String String) verify files;
+       let! snapshot := npar_core nparc_tag dir;
+       let judge (obs : NativeAnvilObservation) := npar_check_issue item (native_anvil_process obs) snapshot in
+       nasc_process (nparc_logs label) original label words [] judge
+
+private def nparc_eval (root : String) (duration : Maybe Nat) (call : AnvilParityCall) : IO Unit :=
+    let (MkAnvilParityCall label dir args _ _ _) := call in
+    let words := Cons String (nasc_tool root "coil.exe") args in
+    let extra : List String := if let Just _ := duration then ["interval.json"] else [] in
+    nasc_process_with_limits npar_limits duration (nparc_logs label) dir label words extra (npar_issue call);
+
+private def nparc_timed (root : String) (call : AnvilParityCall) : IO (Pair Nat Nat) :=
+    let path := fs_child (nparc_logs (AnvilParityCall_label call)) "interval.json" in
+    do nasc_directory (nparc_logs (AnvilParityCall_label call));
+       let! raw := nasc_read path;
+       match nparc_window raw with
+       | Nothing => do nman_fail nparc_tag path; io_pure (Pair Nat Nat) (MkPair Nat Nat 0 0)
+       | Just window =>
+           let (MkPair start stop) := window in
+           do nparc_eval root (Just Nat (sub stop start)) call;
+              io_pure (Pair Nat Nat) window
+       end
+
+private def nparc_pair (root base : String) (items : List AnvilParityCase) : IO Unit :=
+    let pair := concat_map AnvilParityCase AnvilParityCall (npar_modes base True) (take AnvilParityCase 1 items) in
+    match pair with
+    | Cons first rest =>
+        let second := head AnvilParityCall first rest in
+        let labels := map AnvilParityCall String AnvilParityCall_label pair in
+        do nparc_require (list_eq String str_eq labels ["parallel-print","parallel-expr"]) "parallel evaluation plan";
+           let! left := nparc_timed root first;
+           let! right := nparc_timed root second;
+           nparc_require (nparc_overlap left right) "parallel evaluation did not overlap"
+    | Nil => nman_fail nparc_tag "parallel evaluation plan"
+    end;
+
+private def nparc_images (root : String) (items : List AnvilParityCase) : IO Unit :=
+    let work := "_build/anvil_parity_runtime" in
+    let images := filter_map AnvilParityCase AnvilRuntimeCase nprt_image items in
+    let members (dir ext : String) :=
+      nasc_dir (fs_child work dir) (map String String (fun (name : String) => str_concat name ext) npar_names) in
+    do nparc_require (list_eq String str_eq (map AnvilRuntimeCase String AnvilRuntimeCase_name images) npar_names)
+         "runtime inventory";
+       nasc_inputs work (nprt_inputs 1 images) ["deps","src","bin","results"];
+       members "src" ".ouro";
+       members "bin" ".exe";
+       nasc_dir (fs_child work "results") npar_names;
+       nprt_modules nparc_tag (fs_child work "deps") False items;
+       io_foreach AnvilRuntimeCase (nasc_image root work) images
+
+private def nparc_publish (root : String) (registry : Json) (_ordered : List AnvilNegative) : IO Unit :=
+    let base := fs_child root nparc_work in
+    let items := npar_plan 1 in
+    let calls := nparc_calls root base items in
+    let labels := nparc_labels items calls in
+    do nparc_require (npar_valid items && npar_registry registry && eq_nat (length String labels) 61 &&
+         eq_nat (length String (str_sort_uniq labels)) 61) "parity plan";
+       nasc_inputs nparc_work (npar_inputs items) ["cases","results","switch.ouro"];
+       nasc_dir (fs_child nparc_work "cases") (map AnvilParityCase String AnvilParityCase_name items);
+       nasc_dir (fs_child nparc_work "results") labels;
+       nasc_expect (fs_child nparc_work "switch.ouro") (npar_switch True);
+       nasc_directory "tests";
+       nasc_file "tests/string_search_cases.ouro";
+       io_foreach AnvilParityCase (nparc_check root base) items;
+       io_foreach AnvilParityCall (nparc_eval root (Nothing Nat)) calls;
+       nparc_pair root base items;
+       nparc_images root items;
+       println (json_print (nparc_render items calls))
+
+def nparc_run (root : String) : IO Unit := nasc_verified root (nparc_publish root);
