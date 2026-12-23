@@ -1,0 +1,98 @@
+-- Read generator expressions through the same token pipeline as the
+-- module parser. Check grouping separately from the outer call's span.
+import "../tools/structural/python_expression.ouro", "../tools/structural/python_tokens.ouro",
+  "../tools/structural/python_ast.ouro", "../tools/structural/lex.ouro",
+  "../std/collections.ouro", "../std/listx.ouro", "../std/stringx.ouro";
+
+private def spgen_source (source : String) : Maybe STPythonValue :=
+    let reject := Nothing STPythonValue in
+    if let Right found := st_python_token_inventory source then
+      if let Cons row more := STPythonTokenInventory_rows found then
+        if notb (nullb (List STTok) more) then reject else
+        if let Right tokens := st_python_lexemes row then
+          if let Right node := st_python_expression tokens then Just STPythonValue node else reject
+        else reject
+      else reject
+    else reject;
+
+private def spgen_get (node : STPythonValue) (key : String) (index : Nat) : STPythonValue :=
+    nth STPythonValue STPyMissing index (stpa_list node key);
+
+private def spgen_span (node : STPythonValue) (tag : String) (start stop : Nat) : Bool :=
+    if let STPyLocated line final kind _ := node then
+      str_eq kind tag && eq_nat line start && eq_nat final stop
+    else False;
+
+private def spgen_sum : Bool :=
+    if let Just call := spgen_source "sum(len(names) for names in PR_GROUPS.values())" then
+      let generator := spgen_get call "args" 0 in
+      let clause := spgen_get generator "generators" 0 in
+      let binding := stpa_field clause "target" in
+      let element := stpa_field generator "elt" in
+      stpa_is call "Call" && str_eq (stpa_string (stpa_field call "func") "id") "sum" &&
+        nullb STPythonValue (stpa_list call "keywords") && stpa_is generator "GeneratorExp" &&
+        stpa_is element "Call" && stpa_is (stpa_field (spgen_get element "args" 0) "ctx") "Load" &&
+        stpa_is clause "comprehension" && stpa_is (stpa_field clause "iter") "Call" &&
+        str_eq (stpa_string binding "id") "names" && stpa_is (stpa_field binding "ctx") "Store" &&
+        (if let STPyNumber n := stpa_field clause "is_async" then str_eq n "0" else False)
+    else False;
+
+private def spgen_lines : Bool :=
+    if let Just call := spgen_source "(fn\n(\n a + b\n for (a,\n b) in pairs\n if b\n))" then
+      let node := spgen_get call "args" 0 in
+      let clause := spgen_get node "generators" 0 in
+      let pair := stpa_field clause "target" in
+      spgen_span call "Call" 1 7 && spgen_span node "GeneratorExp" 2 7 &&
+        spgen_span (stpa_field node "elt") "BinOp" 3 3 && spgen_span pair "Tuple" 4 5 &&
+        stpa_is (stpa_field pair "ctx") "Store" && spgen_span (spgen_get pair "elts" 1) "Name" 5 5 &&
+        spgen_span (spgen_get clause "ifs" 0) "Name" 6 6
+    else False;
+
+private def spgen_filters : Bool :=
+    if let Just tree := spgen_source "(a if b else c for a in xs if a if ok(a) async for b in a if b in ys)" then
+      let first := spgen_get tree "generators" 0 in
+      let second := spgen_get tree "generators" 1 in
+      stpa_is (stpa_field tree "elt") "IfExp" &&
+        stpa_is (spgen_get first "ifs" 0) "Name" && stpa_is (spgen_get first "ifs" 1) "Call" &&
+        stpa_is (spgen_get second "ifs" 0) "Compare" &&
+        (if let STPyNumber n := stpa_field second "is_async" then str_eq n "1" else False)
+    else False;
+
+private def spgen_dict : Bool :=
+    if let Just tree := spgen_source "{\n key[:3]:\n value if flag else default\n for key,value in entries.items() if value\n}" then
+      let clause := spgen_get tree "generators" 0 in
+      spgen_span tree "DictComp" 1 5 && spgen_span (stpa_field tree "key") "Subscript" 2 2 &&
+        spgen_span (stpa_field tree "value") "IfExp" 3 3 && spgen_span (stpa_field clause "target") "Tuple" 4 4 &&
+        spgen_span (spgen_get clause "ifs" 0) "Name" 4 4
+    else False;
+
+private def spgen_displays : Bool :=
+    if let Just tree := spgen_source "[{x for x in row} for row in rows if row]" then
+      let inner := stpa_field tree "elt" in
+      stpa_is tree "ListComp" && stpa_is inner "SetComp" && str_eq (stpa_string (stpa_field inner "elt") "id") "x" &&
+        str_eq (stpa_string (stpa_field (spgen_get tree "generators" 0) "target") "id") "row"
+    else False;
+
+def st_python_generator_laws : List (Pair String Bool) :=
+    let law (label : String) := MkPair String Bool (str_concat "structural/python-generator-" label) in
+    let reject := all String (fun source => if let Nothing := spgen_source source then True else False) in
+    let accept := all String (fun source => if let Just _ := spgen_source source then True else False) in
+    [ law "sum" spgen_sum
+    , law "lines" spgen_lines
+    , law "filters" spgen_filters
+    , law "nested" (accept ["max((x for x in xs), default=0)","all(any(i for i in v) for v in rows)",
+        "f'{sum(len(names) for names in NIGHTLY_GROUPS.values())}'","(x for x, in xs)","(x for x in (a if b else c))"])
+    , law "arguments" (reject ["f(x,y for y in z)","f(x for x in y,)","f(x for x in y,a)",
+        "f(x=y for y in z)","f(*x for x in xs)","f(**d for d in xs)"])
+    , law "invalid" (reject ["x for x in xs","(x for in y)","(x for x in)","(x for x in y if)",
+        "(x for x in y if a else b)","(x for None in y)","(x for a,,b in y)","(x for a b in y)",
+        "(x for x in y]","(x for x in y","(x for x for y in z)","(x async y in z)"])
+    , law "dict" spgen_dict
+    , law "displays" spgen_displays
+    , law "nested-displays" (accept ["[{x: y} for x,y in pairs]","f'{[x for x in xs]}'",
+        "table[[x for x in ids]]","{x for x in xs if x in {v for v in rows}}","f({x:y for x,y in rows}, z)"])
+    , law "invalid-displays" (reject ["a[x for x in rows]","[x,y for x in xs]","[x for x in rows,]",
+        "{k:v,w:t for k in ks}","{k: for k in ks}","{:v for k in ks}","[k:v for k in ks]",
+        "[*v for v in rows]","{**v for v in rows}","{x for x in rows]","[x for x in rows}"])
+    , law "unsupported" (reject ["(x for obj.x in xs)","(a for a,*b in rows)","(a for a,(b,c) in rows)"])
+    ];

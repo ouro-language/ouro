@@ -1302,6 +1302,11 @@ mixed bytes and text, and debug labels with a hash character.
 [Thirty-four tests](../tests/native_structural_python_expression_tests.ouro)
 check precedence, associativity, missing operands, starred items and
 the structure and line ranges of formatted strings.
+The [comprehension parser](../tools/structural/python_generators.ouro)
+keeps generator expressions, list, set and dictionary comprehensions
+distinct. It preserves the order of nested loops and filters, including
+asynchronous loops. [Eleven tests](../tests/native_structural_python_generator_tests.ouro)
+cover these forms, invalid targets and ambiguous call arguments.
 The [simple statement parser](../tools/structural/python_statement.ouro)
 takes a single tokenized statement. It handles expressions, assignments,
 annotations, augmented assignments, assertions, exceptions and control
