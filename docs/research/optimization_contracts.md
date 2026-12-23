@@ -155,6 +155,7 @@ The presence of a fixture does not establish that it passed on that build.
 | Read-only immutable views | Source retention, full extent and private constructor | Checker rejection and Windows PE execution |
 | Dense immutable U32 sum | Checked range and aligned indexed loads with scalar wrapping accumulation | Full managed MIR suite and native allocation counts |
 | Win64 vector prefix | Complete groups of four words, the original accumulator and a scalar tail | Compare each reduction at lane boundaries and inspect emitted instructions |
+| Tail-recursive x64 assembly | Validate operands and resolve branches in source order. Preserve label lookup, fixup offsets and call order. | [Direct assembly tests](../../tests/native_codegen_assembly_tests.ouro) and comparison of bytes and peak memory on long functions |
 | Guard and self-tail rewrites | Operand preservation and parallel assignment | [Guard laws](../../tests/native_mir_dominating_guards_tests.ouro) and [tail laws](../../tests/native_tail_tests.ouro) |
 | Win64 scalar loop registers | State at each external entry and at loop exit | [Register and control-flow tests](../../tests/native_codegen_register_tests.ouro) |
 | Win64 word access at a call site | Checked direct NoGc site, exact accessor, argument registers, wrapped scale and preserved boundary | [Word access tests](../../tests/native_word_access_fixtures.ouro) and the `word_calls` and `word_conservative` MIR images |
@@ -201,6 +202,14 @@ _build/opt-validation/worker-replay
 _build/opt-validation/small-nat-shapes
 _build/opt-validation/small-nat-boundary
 ```
+
+For the [x64 assembler](../../compiler/native/codegen_assembly.ouro), run
+the direct calls to `codegen_measure` and `codegen_emit_measured` in the
+MIR suite. The C host can accelerate the enclosing `codegen_assemble`
+call. The direct cases also exercise the Ouro implementation on that host.
+The measurement pass rejects invalid operands before resolving branches.
+Resolution saves each instruction's original offset, so a reverse walk
+can prepend the bytes, fixups and call sites in the original order.
 
 ### Execute Windows target cases
 
