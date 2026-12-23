@@ -1030,6 +1030,18 @@ binds each group to its checkout, receipt and fixture manifest, then
 collects the four sealed journals in a fresh workspace. Find the combined
 report and per-phase timings in `_build/quality/clippy-grade-suite`.
 
+Run `ouro-suite-analyze-production.exe --self-test` to check the report
+decoder and rejection policy. For a live sweep, use the repository root,
+an empty `PATH` and the verified client and `ouro-analyze-drive.exe` in
+`_build/bin`. Pass `--out _build/NEW_DIR --policy-sha256 SHA256` with
+the lowercase digest of the [production policy](../quality/analyze_production.json).
+Keep the checkout, policy and programs stable throughout the run.
+The client records the ordered input paths, worker output and error streams,
+and `report.json`. Strict findings fail the run. Both sweeps check rejection
+paths and reasons. The all-family sweep reuses the strict output only for
+identical selections after the client rechecks the input files.
+Use `--strict-only` for a single sweep during development.
+
 The sample and compiler suites use the repository root as the working
 directory and require a fresh `cases` subdirectory under the chosen output.
 For samples, the runner first compares the default listing and both

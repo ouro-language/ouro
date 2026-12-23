@@ -774,6 +774,15 @@ assembly receipt, requires an empty error stream and checks all digests
 again after execution. Each child runs with one CPU, a 3072 MiB job limit
 and a 300-second timeout. The hosted precision gate remains required.
 
+The [production runner](../tests/native_analyze_production.ouro) checks
+the strict and all-family selections on Windows. The
+[acceptance job](../.github/scripts/native-analyze-production.ps1) locks
+the policy, executable files, receipt and source files during the sweeps.
+Development builds compare the ordered paths and SHA-256 digests with
+the hosted selector on the same revision. The `accepted-tools-production`
+artifact retains the input list, report and both sets of streams.
+The nightly and manual hosted production gates remain required.
+
 The `retained-native` profile launches the [retained compiler tests](../tests/compiler_retained_tests.ouro)
 and requires the 55 result lines in order, the final marker, exit zero
 and an empty error stream. It verifies the [kernel budgets](../quality/kernel_budgets.json)

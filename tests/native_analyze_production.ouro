@@ -1,0 +1,232 @@
+-- @entry main
+-- The invoker holds the checked drive sibling and checkout stable and
+-- supplies the independent policy digest. Only this test entry can select
+-- the production inventory. Every drive invocation uses the normal policy.
+import "native_analyze_production_model.ouro", "native_analyze_production_tests.ouro";
+import "../tools/analyze/native_drive_executor.ouro", "../tools/native_release_hash_windows.ouro",
+  "../tools/native_release_model.ouro", "../tools/selftest_fs.ouro", "../std/fs_create.ouro",
+  "../std/args.ouro", "../std/collections.ouro", "../std/report.ouro";
+
+private def nap_prefix : String := "ANALYZE_PRODUCTION_FAIL ";
+
+private def nap_fail (message : String) : IO Unit :=
+    do eprintln (str_concat nap_prefix message); exit 1
+
+private def nap_require (ok : Bool) (message : String) : IO Unit :=
+    if ok then io_unit else nap_fail message;
+
+private def nap_clock : IO Nat := match! time_now_nat with
+    | Nothing => do nap_fail "unavailable process clock"; io_pure Nat 0
+    | Just stamp => io_pure Nat stamp
+    end;
+
+private def nap_elapsed (start : Nat) : IO Nat :=
+    do let! stop := nap_clock;
+       nap_require (start <= stop) "process clock moved backwards";
+       io_pure Nat (sub stop start)
+
+private def nap_directory (path : String) : IO Unit := match! fs_kind_checked path with
+    | Left cause => nap_fail (fs_error_message cause)
+    | Right kind => if let FsDirectory := kind then io_unit else nap_fail (str_concat "unsafe directory " path)
+    end;
+
+private def nap_store (out name raw : String) : IO Unit :=
+    let path := fs_child out name in
+    do nap_directory out;
+       match! fs_kind_checked path with
+       | Left cause => nap_fail (fs_error_message cause)
+       | Right kind => if let FsPathUnavailable := kind then
+           do selftest_fs_require nap_prefix (fs_write_checked path raw);
+              match! fs_read_bounded_checked (str_len raw) path with
+              | Left cause => nap_fail (fs_bounded_read_error_message cause)
+              | Right actual => nap_require (str_eq actual raw) (str_concat "output changed " path)
+              end
+         else nap_fail (str_concat "existing output " path)
+       end
+
+private def nap_read_policy : IO String :=
+    do nap_directory "quality";
+       match! fs_read_bounded_checked (mul 512 256) npa_policy_path with
+       | Left cause => do nap_fail (fs_bounded_read_error_message cause); io_pure String ""
+       | Right raw => io_pure String raw
+       end
+
+private def nap_locked (raw : String) (size : Nat) : IO (Either String Unit) :=
+    do let! current := nap_read_policy;
+       io_pure (Either String Unit)
+         (if eq_nat size (str_len raw) && str_eq current raw then Right String Unit MkUnit
+          else Left String Unit "production policy changed")
+
+private def nap_bind (digest raw : String) : IO Unit :=
+    match! native_release_hash_file_windows npa_policy_path (str_len raw) (nap_locked raw) with
+    | Left cause => nap_fail cause
+    | Right actual => nap_require (str_eq digest actual) "incorrect production policy digest"
+    end;
+
+-- Production scopes include files larger than the interactive drive limit.
+-- Discover only the pinned scopes here. Family flags belong to the bounded
+-- per-file runs, never to this inventory request.
+private def nap_inventory (root : String) (policy : NpaPolicy) : IO (List NativeAnalyzeSource) :=
+    let request := MkNativeAnalyzeRequest [] [] (npa_scopes policy) (Nothing String) in
+    match! native_analyze_discover root root request with
+    | Left cause => do nap_fail (native_analyze_input_message cause); io_pure (List NativeAnalyzeSource) []
+    | Right sources => io_pure (List NativeAnalyzeSource) sources
+    end;
+
+private def nap_same (a b : NativeAnalyzeSource) : Bool :=
+    str_eq (native_analyze_source_rel a) (native_analyze_source_rel b) &&
+      str_eq (native_analyze_source_path a) (native_analyze_source_path b) &&
+      str_eq (native_analyze_source_text a) (native_analyze_source_text b);
+
+private record NapRun : Type where
+    root : String;
+    out : String;
+    digest : String;
+    raw : String;
+    policy : NpaPolicy;
+    sources : List NativeAnalyzeSource;
+    started : Nat;
+end;
+
+private def nap_count (run : NapRun) : Nat := length NativeAnalyzeSource (NapRun_sources run);
+
+private def nap_stable (run : NapRun) : IO Unit :=
+    do let! current := nap_inventory (NapRun_root run) (NapRun_policy run);
+       nap_require (list_eq NativeAnalyzeSource nap_same (NapRun_sources run) current) "production inventory changed";
+       nap_bind (NapRun_digest run) (NapRun_raw run)
+
+private def nap_families (run : NapRun) (capture : NativeAnalyzeCapture) (flag : String) : IO String :=
+    let scopes : List String := concat_map String String (fun (path : String) => ["--scope", path])
+      (npa_scopes (NapRun_policy run)) in
+    let words : List String := Cons String flag (snoc String scopes "--print-families") in
+    let action : IO (Either NativeAnalyzeProcessError ProcResult) :=
+      capture (NapRun_root run) NativeAnalyzeDriveWorker words in
+    match! action with
+    | Left cause =>
+        do nap_fail (native_analyze_executor_message (NativeAnalyzeProcessFailure "family query" cause));
+           io_pure String ""
+    | Right query => match native_family_query_observe query with
+      | Left cause =>
+          do nap_fail (native_analyze_executor_message (NativeAnalyzeDriveQueryFailure cause query));
+             io_pure String ""
+      | Right families => io_pure String families
+      end
+    end;
+
+private def nap_finish (run : NapRun) (sweeps : List NpaSweep) : IO Unit :=
+    let path := fs_child (NapRun_out run) "report.json" in
+    let problems := concat_map NpaSweep String npa_problems sweeps in
+    do let! elapsed := nap_elapsed (NapRun_started run);
+       nap_store (NapRun_out run) "report.json" (npa_report (NapRun_policy run) elapsed sweeps);
+       if nullb String problems then println (npa_success (nap_count run) sweeps path)
+       else do io_foreach String (fun (problem : String) =>
+                 eprintln (str_concat "ANALYZE_PRODUCTION_PROBLEM " problem)) problems;
+               nap_fail (str_cat4 "problems=" (str_of_nat (length String problems)) " report=" path)
+
+private def nap_observe (run : NapRun) (strict reused : Bool) (elapsed : Nat) (families : String)
+    (result : ProcResult) (next : NpaSweep -> IO Unit) : IO Unit :=
+    let name := if strict then "strict" else "all" in
+    do nap_store (NapRun_out run) (str_concat name ".out") (proc_stdout result);
+       nap_store (NapRun_out run) (str_concat name ".err") (proc_stderr result);
+       match npa_sweep (NapRun_policy run) strict reused (nap_count run) elapsed families result with
+       | Left cause => nap_fail (str_cat4 "sweep " name ": " cause)
+       | Right sweep =>
+           do nap_stable run;
+              io_foreach String println (npa_sweep_lines sweep);
+              next sweep
+       end
+
+private def nap_execute (run : NapRun) (capture : NativeAnalyzeCapture) (strict : Bool)
+    (families : String) (next : ProcResult -> NpaSweep -> IO Unit) : IO Unit :=
+    let name := if strict then "strict" else "all" in
+    let flag := if strict then "--enable-strict" else "--enable-all" in
+    let scopes := str_join "," (npa_scopes (NapRun_policy run)) in
+    do println (str_cat4 "ANALYZE_PRODUCTION_START sweep=" name " flag=" (str_cat3 flag " scopes=" scopes));
+       let! start := nap_clock;
+       match! native_analyze_drive_loop capture (NapRun_root run) [flag] families
+           (NapRun_sources run) native_analyze_drive_empty with
+       | Left cause => nap_fail (native_analyze_executor_message cause)
+       | Right result =>
+           do let! elapsed := nap_elapsed start;
+              nap_observe run strict False elapsed families result (next result)
+       end
+
+private def nap_sweeps (run : NapRun) (capture : NativeAnalyzeCapture) (only : Bool) : IO Unit :=
+    do let! strict := nap_families run capture "--enable-strict";
+       let! full := if only then io_pure String "" else nap_families run capture "--enable-all";
+       nap_execute run capture True strict (fun (result : ProcResult) (first : NpaSweep) =>
+         if only then nap_finish run [first]
+         else let finish (second : NpaSweep) := nap_finish run [first, second] in
+           if str_eq strict full then
+             do println "ANALYZE_PRODUCTION_REUSE sweep=all reused_from=strict flag=--enable-all";
+                nap_observe run False True 0 full result finish
+           else nap_execute run capture False full (fun (_ : ProcResult) => finish))
+
+-- Keep the published binary path tied to the actual checked sibling.
+private def nap_driver (located : Either ExecutablePathError String) : IO Unit :=
+    let name := native_analyze_worker_name NativeAnalyzeDriveWorker in
+    match native_sibling_command_checked located name [] with
+    | Left cause => nap_fail (native_sibling_error_message cause)
+    | Right command =>
+        do nap_directory "_build/bin";
+           let path := fs_child "_build/bin" name in
+           match! fs_kind_checked path with
+           | Left cause => nap_fail (fs_error_message cause)
+           | Right kind => if let FsRegularFile := kind then
+               do let! actual := prim_fs_realpath (command_program command);
+                  let! expected := prim_fs_realpath path;
+                  nap_require (notb (str_null expected) && str_eq actual expected) "unexpected drive sibling"
+             else nap_fail "missing or unsafe drive sibling"
+           end
+    end;
+
+private def nap_run (root out digest : String) (only : Bool) : IO Unit :=
+    do let! start := nap_clock;
+       let! raw := nap_read_policy;
+       nap_bind digest raw;
+       match npa_policy raw with
+       | Left cause => nap_fail cause
+       | Right policy =>
+           do nap_directory "_build";
+              let! located := executable_path_checked;
+              nap_driver located;
+              match! fs_create_dir_exclusive_checked out with
+              | Left cause => nap_fail (fs_create_dir_error_message cause)
+              | Right _ =>
+                  do let! sources := nap_inventory root policy;
+                     let paths := map NativeAnalyzeSource String native_analyze_source_rel sources;
+                     nap_store out "inputs.txt" (str_concat (str_join "\n" paths) "\n");
+                     nap_sweeps (MkNapRun root out digest raw policy sources start)
+                       (native_analyze_capture_bound located native_analyze_entry_policy) only
+              end
+       end
+
+private def nap_start (out digest : String) (only : Bool) : IO Unit :=
+    match native_analyze_policy_checked native_analyze_entry_policy with
+    | Left cause => nap_fail (native_analyze_policy_message cause)
+    | Right _ => match! native_analyze_root_directory "." with
+      | Left cause => nap_fail (native_analyze_root_error_message cause)
+      | Right caller => match! native_analyze_repo_root caller with
+        | Left cause => nap_fail (native_analyze_root_error_message cause)
+        | Right root => if str_eq root caller then nap_run root out digest only else nap_fail "unexpected repository root"
+        end
+      end
+    end;
+
+def main : IO Unit :=
+    do let! words := argv;
+       let! path := env_or "PATH" "";
+       nap_require (str_null path) "expected empty PATH";
+       let args := tail String words in
+       let out := path_from_host (nth String "" 1 args) in
+       let digest := nth String "" 3 args in
+       let only := list_eq String str_eq (drop String 4 args) ["--strict-only"] in
+       if list_eq String str_eq args ["--self-test"] then
+         do nap_require npa_laws "self-test"; println "NATIVE_ANALYZE_PRODUCTION_SELFTEST: PASS"
+       else if (only || eq_nat (length String args) 4) && str_eq (head String "" args) "--out" &&
+           str_eq (nth String "" 2 args) "--policy-sha256" && native_release_digest_valid digest &&
+           str_starts out "_build/" && native_release_segment_valid (str_drop out 7) && native_release_path_valid out
+         then nap_start out digest only
+       else do eprintln (str_concat "usage: native_analyze_production --self-test | --out _build/NEW_DIR"
+                 " --policy-sha256 SHA256 [--strict-only]");
+               exit 2
