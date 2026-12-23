@@ -1,0 +1,177 @@
+-- PR import_modules. Each phase inherits an independently selected pair of
+-- job counts. The observer retains the earlier sources and process records.
+import "native_anvil_process.ouro", "native_anvil_positive_model.ouro",
+  "native_anvil_surface_model.ouro", "../std/text.ouro";
+
+def nai_workers : List String := ["ouro-tools.exe","ouro-anvil-check.exe"];
+
+private def nai_sources (seed : Nat) : List (Pair String String) :=
+    let header := "import \"numbers.ouro\" as N;\n" in
+    [nman_dep "numbers.ouro" (str_join "" [nman_prelude,"def value : Nat := ",str_of_nat (mod_nat seed 5),";\n"]),
+     nman_dep "imports.ouro" (str_concat header "def result : N.Nat := N.S N.value;\n"),
+     nman_dep "opened.ouro" (str_concat header "def result : Nat := open N in S value;\n")];
+
+private def nai_inputs (seed : Nat) : String :=
+    let file (value : Pair String String) := let (MkPair name text) := value in JArr [JStr name,JStr text] in
+    let doc := JObj [qr_jstr "recipe" "import_modules", qr_jnum "seed" seed,
+      qr_jarr "files" (map (Pair String String) Json file (nai_sources seed))] in
+    str_concat (json_print doc) "\n";
+
+private def nai_jobs (phase jobs frontend : String) : Bool :=
+    let expected := if str_eq phase "one" then "1" else "4" in
+    elem String str_eq phase ["collect","one","many"] && str_eq jobs expected && str_eq frontend expected;
+
+private def nai_order (dir output : String) : Bool :=
+    let text := str_replace (str_replace output "\r\n" "\n") "\r" "\n" in
+    let visible (line : String) := notb (str_null (str_trim line)) in
+    let lines := map String String (fun (line : String) => str_replace line "\\" "/")
+      (filter String visible (str_lines text)) in
+    list_eq String str_eq lines [fs_child dir "numbers.ouro",fs_child dir "imports.ouro"];
+
+private def nai_collect_issue (dir : String) (previous : Maybe String)
+    (observed : NativeAnvilObservation) : String :=
+    match native_anvil_process observed with
+    | NativeAnvilStopped category _ _ => str_concat "capture " category
+    | NativeAnvilExit code output _ =>
+      let same := match previous with
+        | Nothing => True
+        | Just raw => prim_string_eq raw (NativeAnvilObservation_output observed)
+        end in
+      if eq_nat code 0 && same && nai_order dir output then "" else "import-dependency-order"
+    end;
+
+private def nai_dump_issue (name raw : String) (previous : Maybe String) : String :=
+    match nap_snapshot raw with
+    | Nothing => "core-protocol"
+    | Just current => match previous with
+      | Nothing => ""
+      | Just earlier => match nap_snapshot earlier with
+        | Nothing => "core-protocol"
+        | Just first => if prim_string_eq first current then "" else
+            if str_eq name "check-many" then "import-jobs-equality" else "import-alias-open-equality"
+        end
+      end
+    end;
+
+private def nai_archive (name path saved : String) (previous : Maybe String)
+    (observed : NativeAnvilObservation) : IO String :=
+    let problem := nap_issue (NapChecked "" (Nothing String)) (native_anvil_process observed) in
+    if notb (str_null problem) then io_pure String problem else
+    match! fs_read_checked path with
+    | Left _ => io_pure String "core-emitted"
+    | Right raw =>
+      let issue := nai_dump_issue name raw previous in
+      if notb (str_null issue) then io_pure String issue else
+      match! fs_rename_checked path saved with
+      | Left cause => io_pure String (fs_error_message cause)
+      | Right _ => match! fs_read_checked saved with
+        | Left cause => io_pure String (fs_error_message cause)
+        | Right copy => io_pure String (if prim_string_eq raw copy then "" else "changed checked program")
+        end
+      end
+    end;
+
+private def nai_run (tag image work jobs worker name : String) (args : List String)
+    (judge : NativeAnvilObservation -> IO String) : IO Unit :=
+    let dir := fs_child work "case" in
+    let record_dir := fs_child work name in
+    match native_sibling_command image worker args with
+    | Left cause => nman_fail tag (native_sibling_error_message cause)
+    | Right command =>
+      do nman_mkdir tag record_dir;
+         nman_write tag (fs_child record_dir "jobs.txt") jobs;
+         let! start := nasr_time tag;
+         let! observed := nasr_capture dir command;
+         let! stop := nasr_time tag;
+         let! issue := if ltb_nat stop start then io_pure String "process clock reversed" else judge observed;
+         nasr_observation tag dir record_dir name command (sub stop start) observed issue
+    end;
+
+private def nai_check (tag image work jobs name stem : String) (previous : Maybe String) : IO Unit :=
+    let dir := fs_child work "case" in
+    let source := fs_child dir (str_concat stem ".ouro") in
+    let target := fs_child dir (str_concat stem ".checked") in
+    let saved := fs_child (fs_child work name) "program.checked" in
+    let args : List String := ["check",source,"999999","--unit",fs_child dir "numbers.ouro",
+      "--unit",source,"--emit-checked-program",target] in
+    match! fs_kind_checked target with
+    | Left cause => nman_fail tag (fs_error_message cause)
+    | Right kind => if let FsPathUnavailable := (kind : FsPathKind) then
+        nai_run tag image work jobs "ouro-anvil-check.exe" name args (nai_archive name target saved previous)
+      else nman_fail tag "reused checked program"
+    end;
+
+private def nai_collect (tag image work jobs : String) : IO Unit :=
+    let dir := fs_child work "case" in
+    let collect (name path : String) (ref : Maybe String) :=
+      nai_run tag image work jobs "ouro-tools.exe" name ["--collect",path]
+        (fun (result : NativeAnvilObservation) => io_pure String (nai_collect_issue dir ref result)) in
+    do collect "collect" (fs_child dir "imports.ouro") (Nothing String);
+       let! output := selftest_fs_read (nman_prefix tag) (fs_child work "collect/stdout.bin");
+       collect "collect-dot" (str_concat dir "/./imports.ouro") (Just String output)
+
+private def nai_phase (tag phase image work jobs : String) (seed : Nat) : IO Unit :=
+    let dir := fs_child work "case" in
+    let files := nai_sources seed in
+    let initial := take (Pair String String) 2 files in
+    let opened := drop (Pair String String) 2 files in
+    let materialize (create : Bool) := io_foreach (Pair String String) (nman_materialize tag dir create) in
+    let manifest := fs_child work "inputs.json" in
+    let inputs := nai_inputs seed in
+    if str_eq phase "collect" then
+      do nman_mkdir tag work;
+         nman_mkdir tag dir;
+         nman_write tag manifest inputs;
+         materialize True initial;
+         nai_collect tag image work jobs;
+         materialize False initial;
+         nman_expect tag manifest inputs
+    else
+      do nman_expect tag manifest inputs;
+         materialize False initial;
+         let! first := selftest_fs_read (nman_prefix tag) (fs_child work "collect/stdout.bin");
+         nman_require tag (nai_order dir first) "import-dependency-order";
+         nman_expect tag (fs_child work "collect-dot/stdout.bin") first;
+         if str_eq phase "one" then
+           do nai_check tag image work jobs "check-one" "imports" (Nothing String);
+              materialize False initial
+         else
+           do let! raw := selftest_fs_read (nman_prefix tag) (fs_child work "check-one/program.checked");
+              nai_check tag image work jobs "check-many" "imports" (Just String raw);
+              materialize False initial;
+              materialize True opened;
+              nai_check tag image work jobs "check-open" "opened" (Just String raw);
+              materialize False files
+
+def nai_batch (tag phase image root : String) : IO Unit :=
+    let seed := nth Nat 0 0 nas_seeds in
+    let work := fs_child root "_build/anvil_import_modules" in
+    let count := if str_eq phase "one" then "1" else "2" in
+    do let! config := selftest_fs_read (nman_prefix tag) "quality/smith/seeds.json";
+       let! jobs := env_or "OURO_JOBS" "";
+       let! frontend := env_or "OURO_FRONTEND_JOBS" "";
+       nman_require tag (nas_pr_seed_plan (jsonx_parse_or_null config) seed) "Anvil import seed";
+       nman_require tag (nai_jobs phase jobs frontend) "import job settings";
+       nai_phase tag phase image work (str_cat4 jobs "\n" frontend "\n") seed;
+       println (str_cat4 "ANVIL_IMPORTS: PASS phase=" phase " processes=" count)
+
+def nai_laws : Bool :=
+    let dir := "C:/with space" in
+    let expected := "C:/with space/numbers.ouro\nC:/with space/imports.ouro\n" in
+    let row (status : String) (code : Nat) (text : String) :=
+      MkNativeAnvilObservation status "" (Just Nat code) (Just Nat 1) text "" in
+    let accepts (status : String) (code : Nat) (text : String) :=
+      str_null (nai_collect_issue dir (Just String expected) (row status code text)) in
+    let raw := "ouro.checked-program.v1\n1 2 \n" in
+    let other := "ouro.checked-program.v1\n1 3 \n" in
+    let compare (name value : String) := nai_dump_issue name value (Just String raw) in
+    nai_jobs "collect" "4" "4" && nai_jobs "one" "1" "1" && nai_jobs "many" "4" "4" &&
+      notb (nai_jobs "one" "1" "4") && notb (nai_jobs "many" "1" "4") && notb (nai_jobs "" "4" "4") &&
+      accepts "ok" 0 expected && nai_order dir (str_replace expected "/" "\\") &&
+      notb (nai_order dir "C:/with space/imports.ouro\nC:/with space/numbers.ouro\n") &&
+      notb (accepts "ok" 1 expected) && notb (accepts "process_capture_timeout" 0 expected) &&
+      notb (accepts "ok" 0 (str_concat expected "\n")) &&
+      str_null (compare "check-many" (str_replace raw "\n" "\r\n")) &&
+      str_eq (compare "check-many" other) "import-jobs-equality" &&
+      str_eq (compare "check-open" other) "import-alias-open-equality" &&
+      str_eq (compare "check-open" "ouro.checked-program.v1\n01 2 \n") "core-protocol";

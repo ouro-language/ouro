@@ -68,6 +68,8 @@ function Confirm-Build([string] $Out, $Row, $Case) {
     $unique = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $prefix = if ($name -ceq 'extract_large_literal') {
         '^(?:(?:std|runtime|tools/analyze)/.+|compiler/(?:base|ast)|tools/quality/order)\.ouro$'
+    } elseif ($name -ceq 'application') {
+        '^(?:(?:std|runtime)/.+|tools/(?:app_surface_lib|quality/json_surface))\.ouro$'
     } else { '^(std|runtime)/.+\.ouro$' }
     for ($i = 0; $i -lt $count; $i++) {
         $unit = $units[$i]
@@ -197,6 +199,15 @@ function Read-Case($Section, $Item, [int] $Index) {
         $name = "surface-$seed"
         if ($Item.case -cne $name) { throw "Wrong Anvil case at index $Index" }
         $expected = $Item.runtime_output
+    } elseif ($Section -ceq 'library') {
+        $name = @('strings','paths','data','crypto','protocols','tables','helpers','workflow','application')[$Index]
+        $units = @(69,66,69,70,80,74,66,96,98)[$Index]
+        $seed = 1
+        $expected = $Item.expected_stdout
+        if ($Item.Count -ne 4 -or $Item.recipe -cne "stdlib_$name" -or $Item.source -isnot [string] -or
+            !$Item.source -or $expected -isnot [string] -or !$expected.EndsWith("`n")) {
+            throw "Wrong library inputs at index $Index"
+        }
     } elseif ($Section -ceq 'forms') {
         $name = $Item.name
         $seed = 1
@@ -336,14 +347,15 @@ try {
     foreach ($file in Get-ChildItem -LiteralPath $saved -Force) {
         Lock-ClientFile $locks $file.FullName
     }
-    Confirm-Folder $bundle 6
+    Confirm-Folder $bundle 7
     Lock-ClientFile $locks $receipt
     if ((Get-Digest $receipt) -cne $env:RUNTIME_DIGEST -or (Test-Path -LiteralPath $front) -or
         (Test-Path -LiteralPath $fixerFront) -or (Test-Path -LiteralPath $formsFront)) {
         throw 'Changed Anvil runtime receipt or stale output'
     }
     $build = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json -AsHashtable
-    if ($build.form_inputs -cnotmatch '^[0-9a-f]{64}$' -or
+    if ($build.library_inputs -cnotmatch '^[0-9a-f]{64}$' -or
+        $build.form_inputs -cnotmatch '^[0-9a-f]{64}$' -or
         $build.fixer_inputs -cnotmatch '^[0-9a-f]{64}$' -or
         $build.saved_inputs -cnotmatch '^[0-9a-f]{64}$' -or $build.recipe_inputs -cnotmatch '^[0-9a-f]{64}$' -or
         $build.source_revision -cne $env:GITHUB_SHA -or $build.producer_sha256 -cne $env:PRODUCER_SHA -or
@@ -357,13 +369,14 @@ try {
     Invoke-Batch recipes $runner RECIPE $build.recipes $build.recipe_inputs 2 2
     Invoke-Batch fixer $client FIXER $build.fixer $build.fixer_inputs 1 13
     Invoke-Batch forms $client FORMS $build.forms $build.form_inputs 41 205
+    Invoke-Batch library $runner LIBRARY $build.library $build.library_inputs 9 9
     Confirm-Folder $bundle 1
     Confirm-Folder $saved 13
     foreach ($path in $hashes.Keys) {
         if ((Get-Digest $path) -cne $hashes[$path]) { throw "Input changed during execution $path" }
     }
     if ((Get-Digest $receipt) -cne $env:RUNTIME_DIGEST) { throw 'Anvil runtime receipt changed during execution' }
-    Write-Host 'Verified 86 development builds, 86 Windows runtime observations and 190 frontend checks'
+    Write-Host 'Verified 95 development builds, 95 Windows runtime observations and 190 frontend checks'
 } finally {
     foreach ($handle in $locks) { $handle.Dispose() }
 }

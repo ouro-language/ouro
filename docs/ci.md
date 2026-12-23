@@ -852,6 +852,13 @@ as the sole argument. Two cases need a local module. The development
 workflow compares all nine source files with the Anvil generator.
 The job keeps inputs and process observations in `_build/anvil_lint_clean/`.
 
+The [import test](../tests/native_anvil_imports.ouro) checks the source
+order for the entry file and its spelling with a dot component. It runs
+the checker with both job settings at one and then at four. The two
+runs and the example with a local open must produce identical checked
+programs. The observer retains all five commands,
+inputs and snapshots under `_build/anvil_import_modules/`.
+
 The [missing golden test](../tests/native_anvil_missing_golden.ouro)
 runs the formatter, fixer and documentation self-tests in separate
 directories. Each has a readable source and no golden file. Each worker
@@ -904,6 +911,17 @@ executions keep the 20 second, 2048 MiB and one CPU limits. The
 ordered input graphs, build records and raw outputs under a single
 receipt digest. The job retains `_build/anvil_saved/`,
 `_build/anvil_saved_frontend/` and `_build/anvil_recipes/`.
+
+The [standard library client](../tests/native_anvil_library.ouro)
+generates nine programs for the first PR seed with `--library-inputs`.
+Together they check 459 expressions for strings, paths, data structures,
+cryptography, protocols, tables, helpers, workflows and the application
+library. The cryptography program shares its [159 expected results](../tests/native_runtime_suite_crypto.ouro)
+with the runtime suite. Each program builds under the 900 second library
+limit. The client runs each complete binary with `--library` under the
+same 20 second, 2048 MiB and one CPU limits. The development job keeps
+the manifests, sources, executables and observations under
+`_build/anvil_library/`.
 
 For the first PR seed, the [forms client](../tests/native_anvil_form_runtime.ouro)
 checks 41 standalone language examples. It runs the checker before and
