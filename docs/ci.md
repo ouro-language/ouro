@@ -613,8 +613,8 @@ sh scripts/samples_suite.sh --shard=2/2
 Use `[p8-dev]` in the head commit on `native-selfhost` for changes to
 the compiler or tools. A standard GitHub Linux runner verifies the C
 bootstrap and builds P. Linux jobs use the same producer digest and
-ordered source closures to emit Windows PE programs in parallel. The
-Windows runner rechecks the transferred files, then runs the CLI,
+ordered source closures to emit Windows PE programs in parallel. Standard
+GitHub `windows-2025` runners recheck the transferred files and run the CLI,
 repository, formatter, release and loopback tests. The loopback probes use
 only `127.0.0.1` and verify the application's Winsock imports separately.
 The same producer emits the small Nat and wide multiplication programs.
