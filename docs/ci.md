@@ -867,6 +867,19 @@ executing the script. The [observer](../.github/scripts/native-anvil-cache.ps1)
 checks the keys, reports and checked programs across the four runs.
 The job retains the results under `_build/anvil_module_cache/`.
 
+The [manifest client](../tests/native_anvil_manifest.ouro) runs 16 cases
+through the test driver and checks ten reports. Three cases place the
+same driver beside a [status fixture](../tests/native_anvil_manifest_status.ouro)
+to check how the driver handles unexpected exit codes. The
+[observer](../.github/scripts/native-anvil-manifest.ps1) verifies those
+copies and keeps them separate from the installed checker.
+
+The [suffix client](../tests/native_anvil_module_run.ouro) checks ten
+module suffixes against a [native worker](../tests/native_anvil_module_main.ouro).
+It inspects the emitted C text and diagnostics without compiling or
+running the C program. The [observer](../.github/scripts/native-anvil-suffixes.ps1)
+keeps the input and process records in `_build/anvil_module_suffixes/`.
+
 The [user test client](../tests/native_anvil_user_runner.ouro) builds
 a passing and a failing program. It checks both outputs, runs the test
 driver, and verifies discovery, an empty directory, a literal Unicode
@@ -950,6 +963,14 @@ PR analyzer trees, line splitting and parser contract. It compares
 183 analyzer tree results, 10 line cases and 40 parser results with the
 outputs from three separate programs. The build records, source inputs
 and process results cover each program separately.
+
+The [backend depth test](../tests/native_anvil_depth.ouro) checks a
+standalone program and runs its native counterpart. Both construct
+and count a list of 10,001 elements with non-tail recursion. The
+runtime harness imports the primitives it needs while retaining the
+original list type, multiplication and recursive functions. The job
+retains the results under `_build/anvil_depth/` and
+`_build/anvil_depth_frontend/`.
 
 The [runtime I/O client](../tests/native_anvil_io_runner.ouro) checks
 argument boundaries, environment variables, a binary stream containing

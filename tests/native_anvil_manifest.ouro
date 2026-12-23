@@ -1,0 +1,110 @@
+-- PR manifest controls. The observer retains all original images and
+-- immutable input tables, including the hosted diagnostic spelling.
+import "native_anvil_manifest_model.ouro", "native_anvil_manifest_status_model.ouro",
+  "native_anvil_process.ouro", "native_anvil_surface_model.ouro", "../std/fs.ouro";
+
+def namc_workers : List String := ["ouro-test.exe","coil.exe","ouro-native-build.exe","ouro-suite-anvil-status.exe"];
+
+private def namc_needs (tag path : String) (requirement : FsPathKind -> Bool) : IO Unit :=
+    match! fs_kind_checked path with
+    | Left cause => nman_fail tag (fs_error_message cause)
+    | Right actual => nman_require tag (requirement actual) (str_concat "unsafe or unexpected path " path)
+    end;
+
+private def namc_directory (kind : FsPathKind) : Bool := if let FsDirectory := kind then True else False;
+private def namc_file (kind : FsPathKind) : Bool := if let FsRegularFile := kind then True else False;
+private def namc_unavailable (kind : FsPathKind) : Bool := if let FsPathUnavailable := kind then True else False;
+
+private def namc_materialize (tag : String) (create : Bool) (build : String) (seed : Nat) : IO Unit :=
+    let work := fs_child build "anvil_manifest" in
+    let dir := fs_child build nams_case in
+    let hosted := fs_child work "hosted" in
+    let sources := namc_sources nman_prelude seed in
+    let mkdir := if create then nman_mkdir tag else (fun (path : String) => namc_needs tag path namc_directory) in
+    let write (path text : String) :=
+      if create then nman_write tag path text else
+        do namc_needs tag path namc_file; nman_expect tag path text in
+    let table (item : AnvilManifestCase) :=
+      let (MkAnvilManifestCase name text _ _ _) := item in
+      do write (namc_path hosted name) text;
+         write (namc_path dir name) (namc_text item text) in
+    let source (file : Pair String String) :=
+      let (MkPair name text) := file in write (fs_child dir name) text in
+    do io_foreach String mkdir [work,hosted,fs_child work "cases",dir];
+       write (fs_child work "inputs.json") (namc_inputs seed sources);
+       io_foreach (Pair String String) source sources;
+       io_foreach AnvilManifestCase table namc_plan;
+       namc_needs tag (fs_child dir "missing.ouro") namc_unavailable
+
+private def namc_verify (tag dir : String) (item : AnvilManifestCase) : IO Unit :=
+    let (MkAnvilManifestCase name _ code _ rows) := item in
+    let out := fs_child dir name in
+    let report := fs_child out "manifest-report.json" in
+    let verify (row : AnvilManifestRow) :=
+      let path := namc_log out (AnvilManifestRow_key row) in
+      do namc_needs tag path namc_file;
+         let! body := selftest_fs_read (nman_prefix tag) path;
+         nman_require tag (namc_log_ok name row body) (str_concat "unexpected checker log " path) in
+    if eq_nat code 2 then namc_needs tag out namc_unavailable else
+      do namc_needs tag out namc_directory;
+         namc_needs tag report namc_file;
+         let! text := selftest_fs_read (nman_prefix tag) report;
+         nman_require tag (namc_report_ok dir item text) (str_concat "manifest report " name);
+         io_foreach AnvilManifestRow verify rows
+
+private def namc_invoke (tag build : String) (item : AnvilManifestCase) (command : CommandSpec) : IO Unit :=
+    let name := AnvilManifestCase_name item in
+    let dir := fs_child build nams_case in
+    let logs := path_join [build,"anvil_manifest/results",name] in
+    do nman_mkdir tag logs;
+       namc_needs tag (fs_child dir name) namc_unavailable;
+       let! start := nasr_time tag;
+       let! observed := nasr_capture dir command;
+       let! stop := nasr_time tag;
+       let issue := if ltb_nat stop start then "process clock reversed" else
+         namc_issue item (native_anvil_process observed) in
+       do nasr_observation tag dir logs (str_concat "manifest-" name) command (sub stop start) observed issue;
+          namc_verify tag dir item
+
+private def namc_case (tag image build : String) (item : AnvilManifestCase) : IO Unit :=
+    let name := AnvilManifestCase_name item in
+    let args := namc_words (fs_child build nams_case) name in
+    let program := "ouro-test.exe" in
+    let run := namc_invoke tag build item in
+    match nams_status name with
+    | Nothing => match native_sibling_command image program args with
+      | Left cause => nman_fail tag (native_sibling_error_message cause)
+      | Right command => run command
+      end
+    | Just _ =>
+        let bin := nams_dir build name in
+        let checker := fs_child bin "coil.exe" in
+        let test := fs_child bin program in
+        do namc_needs tag (path_dirname bin) namc_directory;
+           namc_needs tag bin namc_directory;
+           namc_needs tag checker namc_file;
+           namc_needs tag test namc_file;
+           run (command_spec test args)
+    end;
+
+def namc_batch (tag : String) (create : Bool) (image root : String) : IO Unit :=
+    let seed := nth Nat 0 0 nas_seeds in
+    let seeds := "quality/smith/seeds.json" in
+    let strategies := "quality/smith/strategies.json" in
+    let build := fs_child root "_build" in
+    do let! config := selftest_fs_read (nman_prefix tag) seeds;
+       let! raw := selftest_fs_read (nman_prefix tag) strategies;
+       let layer := qr_obj (qr_obj (jsonx_parse_or_null raw) "layers") "surface" in
+       let features := filter_map Json String qr_as_str (qr_arr layer "generator_features") in
+       let manifest := filter String (fun (text : String) => str_starts text "manifest:") features in
+       do nman_require tag (namc_laws && nas_pr_seed_plan (jsonx_parse_or_null config) seed &&
+            list_eq String str_eq manifest ["manifest:integrity"]) "Anvil manifest plan";
+          namc_materialize tag create build seed;
+          (if create then io_unit else
+            do nman_mkdir tag (fs_child build "anvil_manifest/results");
+               io_foreach AnvilManifestCase (namc_case tag image build) namc_plan;
+               namc_materialize tag False build seed);
+          nman_expect tag seeds config;
+          nman_expect tag strategies raw;
+          if create then println "ANVIL_MANIFEST_INPUTS: PASS cases=16"
+          else println "ANVIL_MANIFEST_RUN: PASS cases=16 reports=10"

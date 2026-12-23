@@ -11,6 +11,7 @@ $fmt = '_build/bin/ouro-fmt.exe'
 $lint = '_build/bin/ouro-lint.exe'
 $front = '_build/anvil_saved_frontend'
 $formsFront = '_build/anvil_forms_frontend'
+$depthFront = '_build/anvil_depth_frontend'
 $fixer = '_build/bin/ouro-fix.exe'
 $fixerFront = '_build/anvil_fixer_frontend'
 $bundle = '_build/runtime-images'
@@ -109,11 +110,15 @@ function Confirm-Build([string] $Out, $Row, $Case) {
     }
 }
 
-function Confirm-Frontend($Dir, [string] $Layout, [bool] $Form, [bool] $Unit) {
+function Confirm-Frontend($Dir, [string] $Layout, [bool] $Form, [bool] $Unit, [switch] $Depth) {
     $cwd = (Get-Item -LiteralPath $dir).FullName
     # Match the native programs' argv, including the deliberately dirty formatter input.
     $steps = [ordered]@{ 'check' = 'main' }
-    if ($Form) {
+    if ($Depth) {
+        if ($Form -or $Unit) { throw 'Unexpected depth checker options' }
+        Confirm-Folder $dir 3
+        Lock-ClientFile $locks "$dir/main.ouro"
+    } elseif ($Form) {
         $steps += [ordered]@{ 'form-format' = 'main'; 'form-format-core' = 'main'; 'form-format-idempotent' = 'main' }
         Confirm-Folder $dir 7
     } else {
@@ -220,6 +225,15 @@ function Read-Case($Section, $Item, [int] $Index) {
         $name = "surface-$seed"
         if ($Item.case -cne $name) { throw "Wrong Anvil case at index $Index" }
         $expected = $Item.runtime_output
+    } elseif ($Section -ceq 'depth') {
+        $name = 'backend_depth'
+        $seed = 1
+        $expected = 'S ' + ('(S ' * 10000) + 'Z' + (')' * 10000) + " : Nat`n"
+        if ($Item.Count -ne 5 -or $Item.recipe -cne $name -or $Item.source -isnot [string] -or
+            !$Item.source -or $Item.expected -isnot [long] -or $Item.expected -ne 10001 -or
+            ![string]::Equals($Item.runtime_output, $expected, [StringComparison]::Ordinal)) {
+            throw 'Wrong backend depth inputs'
+        }
     } elseif ($Section -ceq 'frontend') {
         $name = @('analyzer_ast','analyzer_lines','parser_contract')[$Index]
         $units = @(76,111,83)[$Index]
@@ -364,6 +378,8 @@ function Invoke-Batch($Section, $Program, $Label, $Rows, $Digest, [int] $Count, 
         }
     } elseif ($Section -ceq 'fixer') {
         Confirm-FixerFrontend $items[0]
+    } elseif ($Section -ceq 'depth') {
+        Confirm-Frontend $depthFront $items[0].source $false $false -Depth
     }
 }
 
@@ -379,14 +395,15 @@ try {
     foreach ($file in Get-ChildItem -LiteralPath $saved -Force) {
         Lock-ClientFile $locks $file.FullName
     }
-    Confirm-Folder $bundle 9
+    Confirm-Folder $bundle 10
     Lock-ClientFile $locks $receipt
     if ((Get-Digest $receipt) -cne $env:RUNTIME_DIGEST -or (Test-Path -LiteralPath $front) -or
-        (Test-Path -LiteralPath $fixerFront) -or (Test-Path -LiteralPath $formsFront)) {
+        (Test-Path -LiteralPath $depthFront) -or (Test-Path -LiteralPath $fixerFront) -or (Test-Path -LiteralPath $formsFront)) {
         throw 'Changed Anvil runtime receipt or stale output'
     }
     $build = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json -AsHashtable
-    if ($build.frontend_inputs -cnotmatch '^[0-9a-f]{64}$' -or
+    if ($build.depth_inputs -cnotmatch '^[0-9a-f]{64}$' -or
+        $build.frontend_inputs -cnotmatch '^[0-9a-f]{64}$' -or
         $build.library_inputs -cnotmatch '^[0-9a-f]{64}$' -or
         $build.form_inputs -cnotmatch '^[0-9a-f]{64}$' -or
         $build.fixer_inputs -cnotmatch '^[0-9a-f]{64}$' -or
@@ -404,6 +421,7 @@ try {
     Invoke-Batch forms $client FORMS $build.forms $build.form_inputs 41 205
     Invoke-Batch library $runner LIBRARY $build.library $build.library_inputs 9 9
     Invoke-Batch frontend $runner FRONTEND $build.frontend $build.frontend_inputs 3 3
+    Invoke-Batch depth $client DEPTH $build.depth $build.depth_inputs 1 2
     Invoke-AnvilIO $build
     Invoke-AnvilIOCheck
     Confirm-Folder $bundle 1
@@ -412,7 +430,7 @@ try {
         if ((Get-Digest $path) -cne $hashes[$path]) { throw "Input changed during execution $path" }
     }
     if ((Get-Digest $receipt) -cne $env:RUNTIME_DIGEST) { throw 'Anvil runtime receipt changed during execution' }
-    Write-Host 'Verified 100 development builds, 99 Windows runtime observations and 191 frontend checks'
+    Write-Host 'Verified 101 development builds, 100 Windows runtime observations and 192 frontend checks'
 } finally {
     foreach ($handle in $locks) { $handle.Dispose() }
 }
