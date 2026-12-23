@@ -289,6 +289,12 @@ sh scripts/ouro1.sh build samples/demo/01_hello.ouro --backend native --out _bui
 The first build writes `_build/native/01_hello.exe`. The second selects a
 different output path. Each option requires a value and may appear once.
 
+For an ordinary Windows build, the driver keeps the normalized entry path
+and the exact source bytes from import collection. It uses the same
+buffered PE writer as a build with explicit ordered source units. The
+writer packs each function as it goes. The driver validates the complete
+program before publishing the image.
+
 Win64 builds can check execution contracts on named scalar functions. The
 same options work with a source path or `--program NAME`.
 
@@ -996,8 +1002,9 @@ launcher and compiler images before and after execution.
 
 For a split run, give each shard a separate numbered subdirectory of a
 trusted output root. Use the same checkout, runner and path spelling for
-all shards. The read-only verifier requires both sample shards or all
-16 compiler shards, checks the tool hashes against each receipt directory
+all shards. The read-only verifier requires both shards of `samples`,
+all four shards of `samples-parallel` or all 16 compiler shards. It
+checks the tool hashes against each receipt directory
 and compares each command, log and result with the full selection. It
 prints the verified rows in inventory order. The reports alone cannot
 authenticate the checkout or establish when a suite ran.
@@ -1007,6 +1014,12 @@ coil toolchain check --profile samples --shard=1/2 --out _build/samples/1
 coil toolchain check --profile samples --shard=2/2 --out _build/samples/2
 coil toolchain check --profile samples --out _build/samples --verify-shards
 ```
+
+For a four-way run, start one process for each selector from `1/4` through
+`4/4` with `--profile samples-parallel` and a separate numbered output
+directory. After all four succeed, use `--profile samples-parallel` with
+`--verify-shards` on their parent. Receipts for the two layouts cannot be
+mixed.
 
 For the following profiles, build the test clients with `--with-tests`
 and run from the checkout root. Give each run its own output directory.

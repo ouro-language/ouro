@@ -161,6 +161,7 @@ jobs:
               native_analyze_executor=tests/native_analyze_executor_tests.ouro
               source_small_nat=tests/native_managed/source_small_nat.ouro
               nat_wide_multiply=tests/native_managed/nat_wide_multiply.ouro
+              native_build_collection=tests/native_build_collection_tests.ouro
     steps:
       - name: Checkout the matching tool sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -438,7 +439,7 @@ jobs:
           if ($env:SUITE -in "http", "sleep") {
             ./.github/scripts/native-platform.ps1 -Compiler $seed -Out _build/probes -Suite $env:SUITE
           } else {
-            $count = @{"native-tools"=9; "native-check"=77; "native-config"=16; "native-shard-summary"=39; "native-release-cli"=30; "native-toolchain-model"=69; "native-analyze-executor"=40}[$env:SUITE]
+            $count = @{"native-tools"=9; "native-check"=85; "native-config"=16; "native-shard-summary"=56; "native-release-cli"=30; "native-toolchain-model"=69; "native-analyze-executor"=40}[$env:SUITE]
             if (!$count) { throw "Unknown test suite" }
             $label = $env:SUITE -replace "-model$", ""
             $name = $env:SUITE.Replace("-", "_")
@@ -1575,6 +1576,28 @@ jobs:
           Test-NatResult source_small_nat @() 91 ""
           Test-NatResult source_small_nat @("extra","operand") 91 ""
           exit 0
+      - name: Compare checked builds from collected and explicitly ordered source units
+        if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'clients' && needs.assembly.outputs.development == 'success' }}
+        run: |
+          $env:PATH = ""
+          $suite = "_build/dev-pe/dev-pe-probes/native_build_collection.exe"
+          $driver = (Get-Item _build/bin/ouro-native-build.exe).FullName
+          $out = "_build/results/collection"
+          New-Item -ItemType Directory -Path $out | Out-Null
+          $before = (Get-FileHash $suite).Hash, (Get-FileHash $driver).Hash
+          & $suite $driver $out 1> "$out/tests.log" 2> "$out/tests.err"
+          if ($LASTEXITCODE -ne 0 -or (Get-Item "$out/tests.err").Length) { throw "Checked build comparison failed" }
+          $lines = @(Get-Content "$out/tests.log")
+          $cases = @($lines | Where-Object { $_ -cmatch '^PRECISION_OK [^ ]+$' } | Sort-Object -Unique)
+          if ($lines.Count -ne 71 -or $cases.Count -ne 70 -or
+              $lines[-1] -cne "PRECISION_SUITE native-build-collection rows=70" -or
+              "PRECISION_OK explicit-units-same-complete-image" -cnotin $cases -or
+              "PRECISION_OK imported-type-failure-preserves-output" -cnotin $cases) {
+            throw "Incomplete checked build comparison"
+          }
+          if ((Get-FileHash $suite).Hash -cne $before[0] -or (Get-FileHash $driver).Hash -cne $before[1]) {
+            throw "Compiler or test client changed"
+          }
       - name: Check the development backend on loopback only
         if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'clients' && needs.assembly.outputs.development == 'success' }}
         run: |
@@ -1592,7 +1615,7 @@ jobs:
           $env:PATH = ""
           if (Test-Path _build/dev-pe) {
             $probes = "_build/dev-pe/dev-pe-probes"
-            $counts = @{native_tools=9; native_check=77; native_config=16; native_shard_summary=39; native_toolchain_model=69; native_release_cli=30; native_analyze_executor=40}
+            $counts = @{native_tools=9; native_check=85; native_config=16; native_shard_summary=56; native_toolchain_model=69; native_release_cli=30; native_analyze_executor=40}
             foreach ($suite in $counts.Keys) {
               $log = "_build/results/$suite.log"
               $err = "_build/results/$suite.err"
@@ -1620,31 +1643,66 @@ jobs:
             & _build/bin/coil.exe toolchain check --profile $profile --out "_build/results/$profile" --echo-output
             if ($LASTEXITCODE -ne 0) { throw "Profile failed: $profile" }
           }
-      - name: Check both sample shards and verify the complete inventory
+      - name: Check four sample shards and verify the complete inventory
         if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'samples' }}
         run: |
           $env:PATH = ""
           $coil = (Get-Item _build/bin/coil.exe).FullName
           $out = "_build/results/samples"
           New-Item -ItemType Directory -Path $out | Out-Null
-          $children = foreach ($index in 1, 2) {
-            $words = "toolchain", "check", "--profile", "samples", "--shard=$index/2", "--out", "$out/$index"
-            Start-Process -FilePath $coil -ArgumentList $words -NoNewWindow -PassThru `
-              -RedirectStandardOutput "$out/$index.stdout" -RedirectStandardError "$out/$index.stderr"
+          # Bounded descendants use the lowest allowed CPU. Each worker
+          # must inherit its mask before it can create its own children.
+          $owner = [Diagnostics.Process]::GetCurrentProcess()
+          $saved = $owner.ProcessorAffinity
+          $allowed = @(foreach ($bit in 0..63) {
+            $mask = [long]1 -shl $bit
+            if ($saved.ToInt64() -band $mask) { [IntPtr]$mask }
+          })
+          if ($allowed.Count -lt 4) { throw "Four sample workers require four available processors" }
+          $children = foreach ($index in 1..4) {
+            $words = "toolchain", "check", "--profile", "samples-parallel", "--shard=$index/4", "--out", "$out/$index"
+            $target = $allowed[$index - 1]
+            try {
+              $owner.ProcessorAffinity = $target
+              $child = Start-Process -FilePath $coil -ArgumentList $words -NoNewWindow -PassThru `
+                -RedirectStandardOutput "$out/$index.stdout" -RedirectStandardError "$out/$index.stderr"
+            } finally {
+              $owner.ProcessorAffinity = $saved
+            }
+            if ($child.HasExited -or $child.ProcessorAffinity -ne $target) {
+              throw "Sample shard $index did not inherit processor mask $target"
+            }
+            Write-Host "Sample shard $index/4 started as PID $($child.Id) with processor mask $target"
+            $child
+          }
+          # Intermediate counts are for progress only. The native verifier below
+          # requires every ordered result and rechecks the input images.
+          while (@($children | Where-Object { !$_.HasExited }).Count) {
+            $active = @($children | Where-Object { !$_.HasExited })
+            if ($active.Count -and !$active[0].WaitForExit(60000)) {
+              foreach ($index in 1..4) {
+                $cases = "$out/$index/cases"
+                if (Test-Path -LiteralPath $cases -PathType Container) {
+                  $checks = @(Get-ChildItem -LiteralPath $cases -File -Filter "*.check").Count
+                  $builds = @(Get-ChildItem -LiteralPath $cases -File -Filter "*.build").Count
+                  Write-Host "Sample shard $index/4 has $checks check logs and $builds build logs"
+                }
+              }
+            }
           }
           foreach ($child in $children) { $child.WaitForExit() }
-          foreach ($index in 1, 2) {
+          foreach ($index in 1..4) {
             Get-Content "$out/$index.stdout"
             Get-Content "$out/$index.stderr"
             if ($children[$index - 1].ExitCode -ne 0 -or (Get-Item "$out/$index.stderr").Length) {
               throw "Native sample shard $index failed"
             }
           }
-          $verify = "toolchain", "check", "--profile", "samples", "--out", $out, "--verify-shards"
+          $verify = "toolchain", "check", "--profile", "samples-parallel", "--out", $out, "--verify-shards"
           & $coil @verify 1> "$out/verify.txt" 2> "$out/verify.err"
           $rows = @(Get-Content "$out/verify.txt")
           if ($LASTEXITCODE -ne 0 -or (Get-Item "$out/verify.err").Length -or $rows.Count -ne 62 -or
-              $rows[-1] -cne "NATIVE_SHARDS_OK samples shards=2 rows=61" -or
+              $rows[-1] -cne "NATIVE_SHARDS_OK samples-parallel shards=4 rows=61" -or
               @($rows | Where-Object { $_ -clike "SAMPLES_OK *" } | Sort-Object -Unique).Count -ne 61) {
             throw "Incomplete sample coverage"
           }

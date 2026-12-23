@@ -596,7 +596,7 @@ order.
 `--list` displays the selected fixtures. A numbered `--shard` runs one
 shard.
 
-Samples use two shards with separate output directories. The native selector
+The standard sample suite uses two shards with separate output directories. The native selector
 alternates native builds and check-only cases independently, preserving all
 positive and negative cases. Each invocation checks that the shards cover the
 full inventory exactly once, balance both kinds of case, and reject invalid
@@ -622,6 +622,12 @@ Windows compares the exit status and exact output for all nine small Nat
 selectors, nine dynamic products up to 321 bits and malformed arguments.
 The product cases cover both operand orders and partially applied functions.
 This development route makes no claim about native stage equality.
+
+The Windows [build collection suite](../tests/native_build_collection_tests.ouro)
+compares the complete images produced with automatic import collection,
+normalized paths and explicitly ordered units. It checks that a missing
+dependency, a cycle and a type error in an imported body each preserve
+the previous output. The development job requires all 70 results.
 
 The [Windows tool workflow](../.github/workflows/ouro-native-tools.yml)
 also accepts a push to `native-selfhost` with `[p8-smoke]` for a formatter build,
@@ -678,9 +684,17 @@ with an empty search path. The Windows job runs the 159 interoperability
 checks in 54 consecutive groups using one compiled program. Each process
 has the standard runtime limits. The client checks every group's status,
 stdout and stderr before accepting the complete, ordered output.
-The sample job runs both shards concurrently with separate output paths.
-The [shard verifier](../tools/ci_gate/native_shard_summary.ouro) checks the
-61 sample results against their full inventory. The job also requires
+Running the generated program with no selector invokes the same 54
+groups in order.
+
+The sample job runs four shards concurrently with separate output paths.
+Each checks 15 or 16 programs and builds six or seven of them. The Windows
+launcher verifies the processor mask each worker inherits. Each mask
+selects a different processor so that bounded child processes can run
+concurrently even when they use the lowest allowed processor. The worker
+tests valid and invalid selectors for both the original two-way split and
+the four-way split. The [shard verifier](../tools/ci_gate/native_shard_summary.ouro)
+checks all 61 results in their original inventory order. The job also requires
 rejection of a changed image manifest and rechecks the restored inputs.
 
 The Windows API job checks all exported members and verifies the full

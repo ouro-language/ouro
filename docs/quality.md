@@ -279,7 +279,10 @@ each reported exception against the source declaration carrying the
 [local classification](../tools/structural/classify.ouro). The verifier
 uses the checked Git inventory to locate these files and rereads them
 before accepting a report. A change to the reason, member set or owner
-invalidates the exception. Python still drives repository analysis,
+invalidates the exception. The [native comparison rules](../tools/structural/metrics.ouro)
+group identical implementations, semantic matches and near duplicates
+using resolved imports. Python inputs require precomputed AST facts.
+Python still drives repository analysis,
 Python AST checks, findings and report generation.
 Token positions use Unicode character indices, matching the Python oracle.
 Native region scanners keep byte offsets internally and convert the ordered
