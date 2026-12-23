@@ -1,0 +1,169 @@
+-- Replay the four approved PR user test phases without launching tools.
+-- The observer binds all retained images and the original empty directory
+-- to their live receipt. A failed build never counts as a failing test.
+import "native_anvil_user_model.ouro", "native_anvil_user_runner.ouro", "native_user_suite_inputs.ouro",
+  "native_anvil_seed_cases.ouro", "native_anvil_seed_coverage.ouro", "native_check_manifest_support.ouro",
+  "../tools/ci_gate/native_anvil_client.ouro", "../tools/quality/json_report.ouro",
+  "../std/collections.ouro", "../std/char.ouro", "../std/io.ouro", "../std/jsonx.ouro", "../std/stringx.ouro";
+
+private def nauc_tag : String := "NATIVE_ANVIL_USER_COVERAGE";
+
+private def nauc_work : String := "_build/anvil_user_runner";
+
+private def nauc_programs : List String := ["success.exe","failure.exe"];
+
+private def nauc_phases : List String := ["programs","runner","discovery","golden"];
+
+private def nauc_steps : List AnvilUserStep := concat_map String AnvilUserStep nau_steps nauc_phases;
+
+private def nauc_marker (phase : String) : String := str_concat phase ".ok";
+
+private def nauc_folder : List String := ["run","surface","recipes","6","cases","surface-1-user_test_runner"];
+
+private def nauc_dir : String := fs_child nauc_work (str_join "/" nauc_folder);
+
+private def nauc_exec (root dir : String) (step : AnvilUserStep) : String :=
+    match step with
+    | NauRun failed => nau_image dir failed
+    | NauDirect _ | NauGolden => nasc_tool root "ouro-test.exe"
+    | NauBuild _ | NauDiscover | NauEmpty | NauLiteral => nasc_tool root "coil.exe"
+    end;
+
+private def nauc_direct (dir : String) (failed : Bool) (out err : String) : Bool :=
+    let line (verb : String) (bad : Bool) := str_cat3 verb (fs_child dir (nau_file bad)) "\n" in
+    let pass := line "ok run " False in
+    if failed then str_eq out pass && str_eq err (str_concat (line "FAIL run " True) "test: failed\n")
+    else str_eq out (str_concat pass "test: ok\n") && str_null err;
+
+private def nauc_detail (dir : String) (step : AnvilUserStep) (out err : String) : Bool :=
+    match step with
+    | NauBuild failed => str_eq out (str_concat (nau_image dir failed) "\n") && str_null err
+    | NauRun _ => str_null err
+    | NauDirect failed => nauc_direct dir failed out err
+    | NauGolden =>
+        let target := str_concat "FAIL golden " (fs_child dir (nau_file False)) in
+        let lines := str_lines err in
+        str_null out && elem String str_eq target lines && elem String str_eq "test: failed" lines
+    | NauDiscover | NauEmpty | NauLiteral => True
+    end;
+
+private def nauc_issue (dir : String) (step : AnvilUserStep) (process : NativeAnvilProcess) : String :=
+    let issue := nau_issue 1 step process in
+    if notb (str_null issue) then issue else
+    match process with
+    | NativeAnvilStopped category _ _ => str_concat "capture " category
+    | NativeAnvilExit _ out err => if nauc_detail dir step out err then "" else nau_name step
+    end;
+
+private def nauc_step (root dir : String) (step : AnvilUserStep) : IO Unit :=
+    let name := nau_name step in
+    let cwd := if let NauBuild _ := step then root else dir in
+    let words := Cons String (nauc_exec root dir step) (nau_args dir step) in
+    nasc_process_with_limits (naur_limits step) (Nothing Nat) (fs_child nauc_work name) cwd name words []
+      (fun (observation : NativeAnvilObservation) => nauc_issue dir step (native_anvil_process observation));
+
+private def nauc_binaries : List String := ["success_test.exe","failure_test.exe"];
+
+private def nauc_images : List String :=
+    flatten String [nauc_programs, map String String (fs_child "runner-bin") nauc_binaries,
+      map String String (fs_child "_build/ouro_test") nauc_binaries];
+
+private def nauc_image (name : String) : IO Unit :=
+    do let! image := nasc_read (fs_child nauc_dir name);
+       nman_require nauc_tag (str_starts image "MZ" && leb_nat 64 (str_len image)) (str_concat "image " name)
+
+-- The shareable receipt uses fixed relative names. Only the observer
+-- recomputes file hashes. Recorded strings are never used as paths.
+private def nauc_receipt (text : String) : Bool :=
+    let images := qr_obj (jsonx_parse_or_null text) "images" in
+    let digest (name : String) := qr_str_or images name "" in
+    let valid (name : String) := eq_nat (str_len (digest name)) 64 && all Nat is_hex (str_codes (digest name)) in
+    let row (name : String) := qr_jstr name (digest name) in
+    let expected := JObj [qr_jbool "empty" True,
+      qr_jobj "images" (map String (Pair String Json) row nauc_images)] in
+    all String valid nauc_images && str_eq text (str_concat (json_print expected) "\n");
+
+private def nauc_path : String -> List String -> IO Unit :=
+    fix walk (path : String) (items : List String) : IO Unit :=
+      match items with
+      | Nil => nasc_directory path
+      | Cons name rest => do nasc_dir path [name]; walk (fs_child path name) rest
+      end;
+
+private def nauc_program_files : IO Unit :=
+    let empty := fs_child nauc_dir "empty" in
+    let expected := append String nauc_programs ["success_test.ouro","failure_test.ouro","success_test.golden",
+      nau_literal,"literal [case] 雪.golden","_build","runner-bin"] in
+    match! fs_kind_checked empty with
+    | Left cause => nman_fail nauc_tag (fs_error_message cause)
+    | Right kind => if let FsPathUnavailable := kind then nasc_dir nauc_dir expected
+      else do nasc_dir nauc_dir (Cons String "empty" expected);
+              nasc_dir empty []
+    end;
+
+private def nauc_files (prefix : String) : IO Unit :=
+    let source (bad : Bool) := nasc_expect (fs_child nauc_dir (nau_file bad)) (nau_source prefix 1 bad) in
+    do let! receipt := nasc_read (fs_child nauc_work "images.json");
+       nman_require nauc_tag (nauc_receipt receipt) "missing live user test receipt";
+       nauc_path (fs_child nauc_work "run") (tail String nauc_folder);
+       nauc_program_files;
+       source False;
+       source True;
+       nasc_expect (fs_child nauc_dir "success_test.golden") nau_wrong;
+       nasc_expect (fs_child nauc_dir nau_literal) nau_literal_source;
+       nasc_expect (fs_child nauc_dir "literal [case] 雪.golden") nau_required;
+       nasc_dir (fs_child nauc_dir "_build") ["ouro_test"];
+       nasc_dir (fs_child nauc_dir "_build/ouro_test") nauc_binaries;
+       nasc_dir (fs_child nauc_dir "runner-bin") nauc_binaries;
+       io_foreach String nauc_image nauc_images
+
+private def nauc_property (step : AnvilUserStep) : String :=
+    match step with
+    | NauRun _ => "test-known-counts"
+    | NauBuild _ => "test-program-build"
+    | NauDirect _ | NauDiscover | NauEmpty | NauLiteral | NauGolden => nau_name step
+    end;
+
+private def nauc_render : Json :=
+    let props := map AnvilUserStep String nauc_property nauc_steps in
+    let names := map AnvilUserStep String nau_name nauc_steps in
+    let coverage := JObj [qr_jobj "seed_cases" [],qr_jobj "features" [],qr_jobj "negative_kinds" [],
+      MkPair String Json "properties" (nscov_histogram props)] in
+    JObj [qr_jstr "kind" "ouro.anvil-pr-user-coverage.v1",qr_jstr "profile" "pr",qr_jnum "seed" 1,
+      qr_jarr "steps" (qr_str_items names),qr_jnum "processes" (length String names),qr_jnum "native_builds" 2,
+      qr_jnum "cases" 0,qr_jnum "positive_checks" 0,qr_jnum "negative_checks" 0,
+      qr_jnum "property_checks" (length String props),MkPair String Json "coverage" coverage,
+      qr_jarr "excluded_host_steps" (qr_str_items ["scripts/build_tool.sh","scripts/ouro1.sh"])];
+
+private def nauc_publish (root : String) (_registry : Json) (_ordered : List AnvilNegative) : IO Unit :=
+    let dir := fs_child root nauc_dir in
+    let prefix := nuser_relative_imports (path_split dir) (path_split root) in
+    let markers := map String String nauc_marker nauc_phases in
+    let logs := map AnvilUserStep String nau_name nauc_steps in
+    let marker (name : String) := nasc_expect (fs_child nauc_work name) "ok\n" in
+    do nman_require nauc_tag naur_laws "user test laws";
+       nasc_inputs nauc_work (nau_inputs prefix 1) (flatten String [["run","images.json"],markers,logs]);
+       io_foreach String marker markers;
+       io_foreach AnvilUserStep (nauc_step root dir) nauc_steps;
+       nauc_files prefix;
+       println (json_print nauc_render)
+
+def nauc_run (root : String) : IO Unit := nasc_verified root (nauc_publish root);
+
+def nauc_laws : Bool :=
+    let properties := qr_obj (qr_obj nauc_render "coverage") "properties" in
+    let count (key : String) := fromMaybe Nat 0 (jsonx_get_nat properties key) in
+    let ok (step : AnvilUserStep) (code : Nat) (out err : String) :=
+      str_null (nauc_issue "C:/x" step (NativeAnvilExit code out err)) in
+    let pass := "ok run C:/x/success_test.ouro\n" in
+    let summary := "test: failed\n" in
+    let failure (kind : String) := str_join "" ["FAIL ",kind," C:/x/failure_test.ouro\n",summary] in
+    let wrong := "FAIL golden C:/x/success_test.ouro\nFAIL build literal [case] 雪.ouro\ntest: failed\n" in
+    eq_nat (length AnvilUserStep nauc_steps) 10 && eq_nat (length String nauc_images) 6 &&
+      eq_nat (count "test-known-counts") 2 && eq_nat (count "test-program-build") 2 &&
+      eq_nat (count "test-runner-golden") 1 && notb (nauc_receipt "{}\n") &&
+      ok (NauBuild False) 0 "C:/x/success.exe\n" "" &&
+      notb (ok (NauBuild False) 0 "" "") && notb (ok (NauBuild False) 1 "C:/x/success.exe\n" "") &&
+      ok (NauDirect True) 1 pass (failure "run") && notb (ok (NauDirect True) 1 pass (failure "build")) &&
+      notb (ok (NauDirect True) 1 pass (failure "check")) && ok NauGolden 1 "" wrong &&
+      notb (ok NauGolden 1 "" (str_replace wrong "success_test" "failure_test"));

@@ -903,6 +903,15 @@ leave no output directory. The observer verifies the copied status tools
 and the depth program's build record. These 18 observations contribute
 30 properties and two features without adding any seed cases.
 
+The [user test report](../tests/native_anvil_user_coverage.ouro)
+requires all ten observations from the four user test phases. It checks
+the two successful native builds and their exact program output before
+crediting the direct runner, discovery, empty selection, literal path
+and golden checks. The observer records the empty directory before
+upload and checks hashes of all six final images. A timeout, missing
+build or nested failure cannot earn partial credit. The report counts
+two native builds and excludes the hosted shell entry points.
+
 The [import report](../tests/native_anvil_import_coverage.ouro) checks
 the two dependency lists and three checked programs from the import
 recipe. It verifies both job counts for each command. The direct and

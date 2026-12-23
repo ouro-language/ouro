@@ -6,6 +6,7 @@ Set-StrictMode -Version Latest
 . ./.github/scripts/native-client-inputs.ps1
 . ./.github/scripts/native-anvil-observation.ps1
 . ./.github/scripts/native-anvil-build.ps1
+. ./.github/scripts/native-anvil-user-images.ps1
 $locks = [Collections.Generic.List[IO.FileStream]]::new()
 $hashes = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
 $runner = '_build/bin/ouro-suite-anvil-run.exe'
@@ -120,6 +121,19 @@ function Invoke-RecipeCoverage([ValidateSet('library','frontend','io')] [string]
     Confirm-Bytes "$prefix.err" ''
     if ((Get-Digest "$prefix.json") -cne $Expected) { throw "Wrong Anvil $Section coverage" }
     Confirm-ReplayPrograms @($Section)
+}
+
+function Invoke-UserCoverage {
+    Import-AnvilGroup '_build/seed-inputs/accepted-tools-surface' 'anvil_user_runner'
+    $folder = '_build/anvil_user_runner'
+    Confirm-Source "$folder/inputs.json" '0fedc93ee72865ea226c2fe9b62e2ffc2597ee633b06ed4d11bac9c1b890c81f'
+    Confirm-Bytes "$folder/images.json" (Get-AnvilUserReceipt $folder $false)
+    $prefix = '_build/results/anvil-user-coverage'
+    & $runner --user-coverage $root 1> "$prefix.json" 2> "$prefix.err"
+    if ($LASTEXITCODE -ne 0) { throw "Anvil user coverage failed with code $LASTEXITCODE" }
+    Confirm-Bytes "$prefix.err" ''
+    if ((Get-Digest "$prefix.json") -cne $env:USER_COVERAGE) { throw 'Wrong Anvil user coverage' }
+    Confirm-Bytes "$folder/images.json" (Get-AnvilUserReceipt $folder $false)
 }
 
 function Invoke-ImportCoverage {
@@ -258,6 +272,7 @@ try {
     Invoke-RecipeCoverage library $env:LIBRARY_COVERAGE
     Invoke-RecipeCoverage frontend $env:FRONTEND_COVERAGE
     Invoke-RecipeCoverage io $env:IO_COVERAGE
+    Invoke-UserCoverage
     Invoke-ImportCoverage
     Invoke-EditorCoverage
     Invoke-ContractCoverage

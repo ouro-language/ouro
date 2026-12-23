@@ -5,6 +5,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . ./.github/scripts/native-client-inputs.ps1
 . ./.github/scripts/native-anvil-observation.ps1
+. ./.github/scripts/native-anvil-user-images.ps1
 $client = '_build/bin/ouro-suite-anvil-run.exe'
 $coil = '_build/bin/coil.exe'
 $test = '_build/bin/ouro-test.exe'
@@ -118,6 +119,13 @@ try {
         throw 'Missing user test golden or entry-point failure'
     }
     Confirm-ClientInputs $locks $images 'quality/smith/seeds.json'
+    # Record the checked empty directory before artifact transport and
+    # bind the final two standalone and four runner images to this run.
+    $receipt = Get-AnvilUserReceipt $out $true
+    [IO.File]::WriteAllText("$out/images.json", $receipt)
+    Lock-ClientFile $locks "$out/images.json"
+    Confirm-Bytes "$out/images.json" $receipt
+    Confirm-Folder $out 17
     Write-Host 'Verified four Anvil user test phases and ten process observations'
 } finally {
     $env:PATH = $oldPath
