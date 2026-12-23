@@ -566,19 +566,21 @@ def run_bounded_suite(probe, calls, output, inputs_path):
                 try:
                     result = subprocess.run([str(spec["driver"]), *spec["arguments"]], cwd=ROOT, env=environment,
                                             capture_output=True, timeout=30)
-                except subprocess.TimeoutExpired as error:
-                    partial = subprocess.CompletedProcess(error.cmd, None, error.stdout, error.stderr)
-                    report["checks"].append(dict(bounded_observation(spec, partial), status="timeout", timeout_s=30))
-                    if spec["path"] is not None:
-                        report["checks"][-1]["input_sha256_after"] = sha256_file(spec["path"])
-                    raise
-                report["checks"].append(bounded_observation(spec, result))
+                # A share mode of zero also denies this observer a second
+                # handle. Release it before hashing, even after a timeout.
+                finally:
+                    if lock is not None:
+                        checked(windows.close(lock))
+                        lock = None
+            except subprocess.TimeoutExpired as error:
+                partial = subprocess.CompletedProcess(error.cmd, None, error.stdout, error.stderr)
+                report["checks"].append(dict(bounded_observation(spec, partial), status="timeout", timeout_s=30))
                 if spec["path"] is not None:
                     report["checks"][-1]["input_sha256_after"] = sha256_file(spec["path"])
-            finally:
-                if lock is not None:
-                    checked(windows.close(lock))
-                    lock = None
+                raise
+            report["checks"].append(bounded_observation(spec, result))
+            if spec["path"] is not None:
+                report["checks"][-1]["input_sha256_after"] = sha256_file(spec["path"])
             row = bounded_result_row(spec, result)
             if spec["path"] is not None and spec["path"].read_bytes() != spec["after"]:
                 raise ValueError("bounded read input bytes changed unexpectedly: " + spec["name"])
