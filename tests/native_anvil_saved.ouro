@@ -1,0 +1,106 @@
+-- Two fixed positive regressions. Reconstruct the historical tree, not
+-- today's random seed, and compare its full JSON, source and value before
+-- any command. The do/match form uses the identity monad of the fixture.
+import "native_anvil_regression_files.ouro", "native_anvil_runtime.ouro",
+  "../tools/selftest_fs.ouro", "../std/jsonx.ouro";
+
+private def naps_seed : Nat := 100248;
+
+private def naps_lambda : AnvilExpr :=
+    let inner := ApBind False 15 (ApNumber 2) (ApNumber 0) in
+    let arg := ApAdd (ApBind False 14 inner (ApLength "a\nb")) (ApLength "ouro") in
+    let test := ApChoice False (ApNumber 4) (ApNumber 0) in
+    let value := ApMatch 13 test (ApPipe (ApNumber 1)) (ApPipe (ApNumber 2)) in
+    ApBind True 12 arg (ApPipe value);
+
+-- Unit is already in std/types.ouro in the runtime image. The identity
+-- IO and its two operations remain in the exact body under test.
+private def naps_form_body : String :=
+    str_join "\n"
+      ["def IO (A : Type) : Type := A;",
+       "def io_pure (A : Type) (value : A) : IO A := value;",
+       "def io_bind (A : Type) (B : Type) (value : IO A) (next : A -> IO B) : IO B := next value;",
+       "def choose (flag : Bool) : IO Nat :=",
+       "  do let! value := match flag with",
+       "       | True => do io_pure Unit MkUnit; io_pure Nat 1",
+       "       | False => io_pure Nat 3",
+       "       end;",
+       "     io_pure Nat value",
+       "def result : Nat := add (choose True) (choose False);", ""];
+
+private def naps_form_source : String :=
+    str_cat3 nman_prelude "inductive Unit : Type := | MkUnit : Unit;\n" naps_form_body;
+
+def nap_input (item : AnvilPositive) : Json :=
+    JObj [MkPair String Json "ast" (nap_ast (AnvilPositive_tree item)), qr_jstr "source" (AnvilPositive_source item),
+      qr_jnum "expected" (AnvilPositive_value item)];
+
+private def naps_form_input : Json :=
+    JObj [qr_jstr "recipe" "form-do-case-binding", qr_jstr "source" naps_form_source,
+      qr_jnum "expected" 4, qr_jbool "units_needed" False];
+
+private def naps_record (name profile : String) (seed : Nat) (input : Json) : Json :=
+    JObj [qr_jstr "kind" "ouro.smith-surface-regression.v1", qr_jstr "name" name, qr_jnum "seed" seed,
+      qr_jstr "profile" profile, qr_jstr "property" "accepts-typed-source", qr_jstr "expected" "CHECK_OK and exit 0",
+      MkPair String Json "input" input];
+
+private def naps_valid (recorded template : Json) : Bool :=
+    let origin (pair : Pair String Json) := str_eq (fst String Json pair) "origin" in
+    let fields := qr_pairs recorded in
+    let others := filter (Pair String Json) (fun pair => notb (origin pair)) fields in
+    eq_nat (length (Pair String Json) fields) 8 &&
+      str_eq (qr_str_or (qr_obj recorded "origin") "phase" "") "accepts-typed-source" &&
+      str_eq (qr_dumps (JObj others)) (qr_dumps template);
+
+private def naps_row (template : Json) (name output : String) : Json :=
+    let fields := filter (Pair String Json) (fun pair =>
+      elem String str_eq (fst String Json pair) ["name", "seed", "profile", "input"]) (qr_pairs template) in
+    JObj (append (Pair String Json) fields [qr_jstr "case" name, qr_jstr "runtime_output" output]);
+
+private def naps_file (name : String) : String := fs_child nreg_base (str_concat name ".json");
+
+private def naps_read (tag name : String) (template : Json) : IO String :=
+    let path := naps_file name in
+    do let! raw := selftest_fs_read (nman_prefix tag) path;
+       nman_require tag (naps_valid (jsonx_parse_or_null raw) template) (str_concat "stale or invalid regression " path);
+       io_pure String raw
+
+def naps_batch (tag root : String) (generate : Bool)
+    (frontend : String -> String -> AnvilPositive -> String -> String -> IO Unit) : IO Unit :=
+    let first := "applied_lambda_match" in
+    let second := "do_case_binding" in
+    let ast := nap_positive naps_seed naps_lambda in
+    let printed := AnvilPositive_source ast in
+    let lambda_record := naps_record first "nightly" naps_seed (nap_input ast) in
+    let form_record := naps_record second "pr" 1 naps_form_input in
+    let lambda_case := str_concat "regression-" first in
+    let form_case := "surface-1-form-do-case-binding" in
+    let lambda_out := nap_nat_output (AnvilPositive_value ast) in
+    let form_out := nap_nat_output 4 in
+    let inputs := qr_dumps (JArr [naps_row lambda_record lambda_case lambda_out, naps_row form_record form_case form_out]) in
+    let items : List AnvilRuntimeCase :=
+      [MkAnvilRuntimeCase first (nart_render (str_drop printed (str_len nman_prelude))) lambda_out,
+       MkAnvilRuntimeCase second (nart_render naps_form_body) form_out] in
+    do nreg_check_inventory tag;
+       let! before := naps_read tag first lambda_record;
+       let! other := naps_read tag second form_record;
+       nman_require tag (eq_nat (AnvilPositive_value ast) 12 && str_starts printed nman_prelude) "saved positive plan";
+       if generate then io_unit else
+         frontend (fs_child root "_build/anvil_saved_frontend") lambda_case ast form_case naps_form_source;
+       nart_cases tag (fs_child root "_build/anvil_saved") inputs generate items;
+       nreg_check_inventory tag;
+       nman_expect tag (naps_file first) before;
+       nman_expect tag (naps_file second) other;
+       println (if generate then "ANVIL_SAVED_INPUTS: PASS cases=2" else "ANVIL_SAVED_RUN: PASS cases=2 processes=16")
+
+def naps_laws : Bool :=
+    let record_of (seed : Nat) (input : Json) := naps_record "do_case_binding" "pr" seed input in
+    let expected := record_of 1 naps_form_input in
+    let correct (template : Json) (phase : String) :=
+      let origin := MkPair String Json "origin" (JObj [qr_jstr "phase" phase]) in
+      naps_valid (JObj (Cons (Pair String Json) origin (qr_pairs template))) expected in
+    let valid (template : Json) := correct template "accepts-typed-source" in
+    let duplicated := JObj (Cons (Pair String Json) (qr_jnum "expected" 4) (qr_pairs naps_form_input)) in
+    valid expected && notb (correct expected "wrong") && notb (valid (record_of 2 naps_form_input)) &&
+      notb (valid (record_of 1 duplicated)) && notb (valid (record_of 1 JNull)) &&
+      notb (naps_valid expected expected) && eq_nat (nap_value naps_lambda) 12;

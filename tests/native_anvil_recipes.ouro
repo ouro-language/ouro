@@ -1,0 +1,91 @@
+-- Two saved Anvil programs exercise the analyzer AST and JSON parser.
+-- Reconstruct the complete translation unit, including its import order.
+import "native_anvil_regression_files.ouro", "native_anvil_runtime_cases.ouro",
+  "../tools/quality/json_report.ouro", "../std/jsonx.ouro", "../std/collections.ouro";
+
+private inductive NRecipe : Type :=
+  | NrExtract : NRecipe
+  | NrProtocol : NRecipe;
+
+private def nrec_case (recipe : NRecipe) : AnvilRuntimeCase :=
+    match recipe with
+    | NrExtract => MkAnvilRuntimeCase "extract_large_literal" "show_nat (ast_size (AVar 999))" "1\n"
+    | NrProtocol => MkAnvilRuntimeCase "json_array_trailing_comma"
+        "show_bool (maybe Json Bool False (fun (_value : Json) => True) (parse_json \"[1,]\"))" "false\n"
+    end;
+
+private def nrec_source (item : AnvilRuntimeCase) : String :=
+    str_cat3 "def observed : String := " (AnvilRuntimeCase_source item)
+      ";\n-- @entry main\ndef main : IO Unit := println observed;\n";
+
+private def nrec_modules (recipe : NRecipe) : List String :=
+    append String ["std/io","std/format"] (match recipe with
+    | NrExtract => map String String (str_concat "tools/analyze/")
+        ["ast","expr_adapt","minimal","bounds","duplication","dataflow"]
+    | NrProtocol => ["std/jsonrpc","std/http"]
+    end);
+
+private def nrec_unit (recipe : NRecipe) : AnvilRuntimeCase :=
+    let item := nrec_case recipe in
+    let imports := map String String (fun name => str_cat3 "import \"../../../" name ".ouro\";\n")
+      (nrec_modules recipe) in
+    MkAnvilRuntimeCase (AnvilRuntimeCase_name item) (str_concat (str_join "" imports) (nrec_source item))
+      (AnvilRuntimeCase_expected item);
+
+private def nrec_phase (recipe : NRecipe) : String :=
+    match recipe with | NrExtract => "analyzer-ast" | NrProtocol => "stdlib-protocols" end;
+
+private def nrec_input (recipe : NRecipe) : Json :=
+    let item := nrec_case recipe in
+    JObj [qr_jstr "recipe" (str_replace (nrec_phase recipe) "-" "_"), qr_jnum "seed" 1,
+      qr_jstr "source" (nrec_source item), qr_jstr "expected_stdout" (AnvilRuntimeCase_expected item)];
+
+private def nrec_valid (recipe : NRecipe) (doc : Json) : Bool :=
+    let item := nrec_case recipe in
+    let text (name : String) := qr_str_or doc name "" in
+    let property := nrec_phase recipe in
+    list_eq String str_eq (quality_sort String str_le (jsonx_object_keys doc))
+      ["expected", "input", "kind", "name", "origin", "profile", "property", "seed"] &&
+      str_eq (text "kind") "ouro.smith-surface-regression.v1" && str_eq (text "profile") "pr" &&
+      str_eq (text "name") (AnvilRuntimeCase_name item) && str_eq (text "property") property &&
+      str_eq (qr_str_or (qr_obj doc "origin") "phase" "") property &&
+      str_eq (json_print (qr_get_or doc "seed" JNull)) "1" &&
+      str_eq (text "expected") (AnvilRuntimeCase_expected item) &&
+      prim_string_eq (qr_dumps (qr_obj doc "input")) (qr_dumps (nrec_input recipe));
+
+private def nrec_path (recipe : NRecipe) : String :=
+    fs_child nreg_base (str_concat (AnvilRuntimeCase_name (nrec_case recipe)) ".json");
+
+private def nrec_read (tag : String) (recipe : NRecipe) : IO String :=
+    let path := nrec_path recipe in
+    do let! raw := selftest_fs_read (nman_prefix tag) path;
+       nman_require tag (nrec_valid recipe (jsonx_parse_or_null raw))
+          (str_concat "stale or invalid regression " path);
+       io_pure String raw
+
+def nrec_run (tag root : String) (generate : Bool) : IO Unit :=
+    let recipes : List NRecipe := [NrExtract,NrProtocol] in
+    let cases := map NRecipe AnvilRuntimeCase nrec_unit recipes in
+    let inputs := str_concat (json_print (JArr (map NRecipe Json nrec_input recipes))) "\n" in
+    do nreg_check_inventory tag;
+       let! extract := nrec_read tag NrExtract;
+       let! protocol := nrec_read tag NrProtocol;
+       nart_cases tag (fs_child root "_build/anvil_recipes") inputs generate cases;
+       nreg_check_inventory tag;
+       nman_expect tag (nrec_path NrExtract) extract;
+       nman_expect tag (nrec_path NrProtocol) protocol;
+       if generate then println "ANVIL_RECIPE_INPUTS: PASS cases=2"
+       else println "ANVIL_RECIPE_RUN: PASS cases=2 processes=2"
+
+def nrec_laws : Bool :=
+    let sample := nrec_case NrExtract in
+    let doc (expected : String) (input : Json) := JObj [qr_jstr "kind" "ouro.smith-surface-regression.v1",
+      qr_jstr "name" (AnvilRuntimeCase_name sample), qr_jstr "property" "analyzer-ast", qr_jnum "seed" 1,
+      qr_jstr "profile" "pr", qr_jobj "origin" [qr_jstr "phase" "analyzer-ast"],
+      qr_jstr "expected" expected, MkPair String Json "input" input] in
+    let valid := doc "1\n" (nrec_input NrExtract) in
+    nrec_valid NrExtract valid && notb (nrec_valid NrProtocol valid) &&
+      notb (nrec_valid NrExtract (doc "1" (nrec_input NrExtract))) &&
+      notb (nrec_valid NrExtract (doc "1\n" (nrec_input NrProtocol))) &&
+      notb (nrec_valid NrExtract (doc "1\n" JNull)) &&
+      str_starts (AnvilRuntimeCase_source (nrec_unit NrProtocol)) "import \"../../../std/io.ouro\";\n";

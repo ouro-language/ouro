@@ -831,8 +831,8 @@ The client checks the inventory of 13 saved recipes and replays the
 nine compiler rejections in filename order. It reads each saved source,
 checks the diagnostics and compiler settings against the corresponding
 seed and runs the checker again in a fresh directory. It preserves all
-nine observations under `_build/anvil_regressions_check/`. The other four
-recipes still require the hosted replay.
+nine observations under `_build/anvil_regressions_check/`. The development
+runtime job covers the four saved programs that should succeed.
 
 The [documentation test](../tests/native_anvil_documentation.ouro) runs
 the first PR seed through three separate calls to `ouro-doc.exe`. The
@@ -865,6 +865,23 @@ final LF, empty stderr and exit code zero. The job preserves the build
 records and `_build/anvil_runtime/`. This exercises the native runtime
 with a hosted producer. The existing hosted reference and the native
 toolchain checks remain separate.
+
+The development run also replays the four saved programs outside the
+nine negative checker cases. The positive client generates the saved
+inputs with `--saved-inputs` and runs them with `--saved`. The surface
+runner uses `--recipe-inputs` and `--recipes` for the library programs.
+The [saved expressions](../tests/native_anvil_saved.ouro)
+cover an applied lambda with a match and a binding in a do expression.
+The positive client runs ten frontend checks on the lambda and four
+on the binding. Both programs must print the expected natural number.
+The [two library programs](../tests/native_anvil_recipes.ouro) measure
+an analyzer expression and reject a trailing comma in a JSON array.
+Their builds use the 900-second library compilation limit. All four
+executions keep the 20 second, 2048 MiB and one CPU limits. The
+[observer](../.github/scripts/native-anvil-runtime.ps1) verifies the
+ordered input graphs, build records and raw outputs under a single
+receipt digest. The job retains `_build/anvil_saved/`,
+`_build/anvil_saved_frontend/` and `_build/anvil_recipes/`.
 
 On failure the [minimizer](../tests/native_anvil_minimize.ouro) tries
 up to 40 [smaller inputs](../tests/native_anvil_shrink.ouro) from the

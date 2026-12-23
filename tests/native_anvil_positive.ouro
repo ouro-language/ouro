@@ -1,7 +1,7 @@
 -- @entry main
 -- Keep the forty PR front-end trials and executable runtime observations
 -- separate. Runtime inputs and results use the same verified PR plan.
-import "native_anvil_runtime.ouro", "native_anvil_minimize.ouro", "native_anvil_process.ouro";
+import "native_anvil_saved.ouro", "native_anvil_runtime.ouro", "native_anvil_minimize.ouro", "native_anvil_process.ouro";
 
 private def nap_tag : String := "NATIVE_ANVIL_POSITIVE";
 
@@ -113,6 +113,14 @@ private def nap_roundtrip (image dir core : String) (item : AnvilPositive) : IO 
     do nman_write nap_tag messy dirty;
        run "fmt-check-dirty" messy dirty NapDirty restore
 
+private def nap_checked (image dir source : String) (accepted : String -> IO AnvilTrial) : IO AnvilTrial :=
+    let path := fs_child dir "main.ouro" in
+    do nman_mkdir nap_tag dir;
+       nman_write nap_tag path source;
+       let! verdict := nap_step image dir "check" path source (NapChecked (fs_child dir "main.checked") (Nothing String)) accepted;
+       nman_expect nap_tag path source;
+       io_pure AnvilTrial verdict
+
 private def nap_trial (image dir : String) (item : AnvilPositive) : IO AnvilTrial :=
     let path := fs_child dir "main.ouro" in
     let source := AnvilPositive_source item in
@@ -122,15 +130,37 @@ private def nap_trial (image dir : String) (item : AnvilPositive) : IO AnvilTria
       let clean (_ : String) := run "fmt-check-clean" NapClean messy in
       let layout (_ : String) := run "fmt-layout" (NapLayout source) clean in
       run "lint-clean" NapSilent layout in
-    do nman_mkdir nap_tag dir;
-       nman_write nap_tag path source;
-       let! verdict := run "check" (NapChecked (fs_child dir "main.checked") (Nothing String)) accepted;
-       nman_expect nap_tag path source;
-       io_pure AnvilTrial verdict
+    nap_checked image dir source accepted;
 
-private def nap_input (item : AnvilPositive) : Json :=
-    JObj [MkPair String Json "ast" (nap_ast (AnvilPositive_tree item)), qr_jstr "source" (AnvilPositive_source item),
-      qr_jnum "expected" (AnvilPositive_value item)];
+-- forms.run_forms rechecks the formatted file, compares the checked core
+-- and formats once more. Keep the two checked artifacts distinct. Bind
+-- the formatted bytes to the exact body used by the runtime image.
+private def nap_form (image dir source : String) : IO AnvilTrial :=
+    let path := fs_child dir "main.ouro" in
+    let finish (_ : String) := io_pure AnvilTrial TrialPassed in
+    let accepted (core : String) :=
+      let recheck (formatted : String) :=
+        let same := NapChecked (fs_child dir "formatted.checked") (Just String core) in
+        let again (_ : String) :=
+          nap_step image dir "form-format-idempotent" path formatted (NapLayout formatted) finish in
+        do nman_write nap_tag path formatted;
+           nap_step image dir "form-format-core" path formatted same again
+      in
+      nap_step image dir "form-format" path source (NapLayout source) recheck in
+    nap_checked image dir source accepted;
+
+-- Saved replay reports the original failure without shrinking a new seed.
+private def nap_saved_front (image work lambda_case : String) (item : AnvilPositive)
+    (form_case source : String) : IO Unit :=
+    let require (trial : AnvilTrial) := match trial with
+      | TrialPassed => io_unit
+      | TrialFailed property _ issue => nman_fail nap_tag (str_cat3 property " " issue)
+      end in
+    do nman_mkdir nap_tag work;
+       let! first := nap_trial image (fs_child work lambda_case) item;
+       require first;
+       let! second := nap_form image (fs_child work form_case) source;
+       require second
 
 private def nap_shrink (image dir : String) (item : AnvilPositive) (failure : AnvilTrial) : IO Unit :=
     match failure with
@@ -169,6 +199,10 @@ private def nap_runtime (generate : Bool) (_image root : String) : IO Unit :=
     do nap_require_plan;
        nart_batch nap_tag root generate (nap_cases nas_seeds)
 
+private def nap_saved (generate : Bool) (image root : String) : IO Unit :=
+    do nap_require_plan;
+       naps_batch nap_tag root generate (nap_saved_front image)
+
 private def nap_batch (image root : String) : IO Unit :=
     let work := fs_child root "_build/anvil_positive" in
     do nap_require_plan;
@@ -192,11 +226,13 @@ def main : IO Unit :=
        let words := tail String raw in
        if list_eq String str_eq words ["--self-test"] then
          do let! shrunk := nash_laws;
-            nman_require nap_tag (nap_laws && shrunk && nart_laws) "self-test";
+            nman_require nap_tag (nap_laws && shrunk && nart_laws && naps_laws) "self-test";
             println "ANVIL_POSITIVE_LAWS: PASS"
        else if list_eq String str_eq words ["--positive-inputs"] then println (nap_inputs (nap_cases nas_seeds))
        else if list_eq String str_eq words ["--run"] then nasr_launch nap_tag nap_workers nap_batch
        else if list_eq String str_eq words ["--runtime-inputs"] then nasr_launch nap_tag [] (nap_runtime True)
        else if list_eq String str_eq words ["--runtime"] then nasr_launch nap_tag [] (nap_runtime False)
-       else do eprintln "usage: ouro-suite-anvil-positive --self-test | --positive-inputs | --run | --runtime-inputs | --runtime";
+       else if list_eq String str_eq words ["--saved-inputs"] then nasr_launch nap_tag [] (nap_saved True)
+       else if list_eq String str_eq words ["--saved"] then nasr_launch nap_tag nap_workers (nap_saved False)
+       else do eprintln "usage: ouro-suite-anvil-positive --self-test | --positive-inputs | --run | --runtime-inputs | --runtime | --saved-inputs | --saved";
                exit 2

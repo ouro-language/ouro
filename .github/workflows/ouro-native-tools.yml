@@ -119,7 +119,7 @@ jobs:
           retention-days: 7
 
   runtime-images:
-    name: Build the 40 Anvil PR runtime references with P
+    name: Build 40 Anvil PR programs and four saved regressions with P
     needs: dev-producer
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -153,7 +153,10 @@ jobs:
           from pathlib import Path
           from native_selfhost import emission_argv, inputs, inspect, require, sha256_file
           from ourosmith.limits import run_limited_bytes
-          from ourosmith.surface import gen
+          from ourosmith.host import BUILD_TIMEOUT_S
+          from ourosmith.surface import forms, gen
+          from ourosmith.surface.corpus import validate_input
+          from ourosmith.surface.library import FAMILIES
 
           producer = Path("_build/dev/P")
           digest = os.environ["PRODUCER_SHA"]
@@ -190,29 +193,81 @@ jobs:
 
           def main : Runtime Unit := anvil_write (prim_string_concat (anvil_show result) " : Nat\n");
           '''
-          base = Path("_build/anvil_runtime")
-          src, dest = base / "src", base / "bin"
-          base.mkdir()
-          src.mkdir()
-          dest.mkdir()
-          plans = []
-          for item in positives:
-              case, source = item["case"], item["source"]
-              require(source.startswith(gen.PRELUDE), f"missing PR prelude: {case}")
-              body = (imports + source[len(gen.PRELUDE):] + "\n" + printer).encode()
-              path = src / (case + ".ouro")
+
+          def regression(name, profile, seed):
+              data = json.loads((Path("quality/smith/regressions") / (name + ".json")).read_bytes())
+              require(data["kind"] == "ouro.smith-surface-regression.v1" and data["name"] == name and
+                      data["profile"] == profile and data["seed"] == seed, f"incorrect regression: {name}")
+              validate_input(data["input"])
+              return data["input"]
+
+          def render(name, source, prefix):
+              require(source.startswith(prefix), f"missing runtime prelude: {name}")
+              return (imports + source[len(prefix):] + "\n" + printer).encode()
+
+          def plan(group, name, seed, body, count, timeout):
+              base = Path("_build/anvil_" + group)
+              src, dest = base / "src", base / "bin"
+              path = src / (name + ".ouro")
               with path.open("xb") as target:
                   target.write(body)
               graph = inputs(path.as_posix())
               units = graph["units"]
-              require(len(units) == len(set(units)) == 20 and units[-1] == graph["entry"] == path.as_posix()
+              require(len(units) == len(set(units)) == count and units[-1] == graph["entry"] == path.as_posix()
                       and graph["sources"][graph["entry"]] == hashlib.sha256(body).hexdigest(),
-                      f"unexpected runtime graph: {case}")
-              plans.append((case, item["seed"], graph, dest / (case + ".exe")))
+                      f"unexpected runtime graph: {name}")
+              return (name, seed, graph, dest / (name + ".exe"), timeout)
+
+          def saved_programs():
+              rows, plans = [], []
+              for name, profile, seed, case in (
+                      ("applied_lambda_match", "nightly", 100248, "regression-applied_lambda_match"),
+                      ("do_case_binding", "pr", 1, "surface-1-form-do-case-binding")):
+                  data = regression(name, profile, seed)
+                  source, expected = data["source"], data["expected"]
+                  prefix = gen.PRELUDE
+                  if name == "applied_lambda_match":
+                      tree = gen.Expr.from_json(data["ast"])
+                      require(gen.program(tree) == source and gen.evaluate(tree) == expected, "stale saved expression")
+                  else:
+                      require(data["recipe"] == "form-do-case-binding" and
+                              ("do-case-binding", source, expected, False) in forms.programs(seed), "stale saved form")
+                      prefix += "inductive Unit : Type := | MkUnit : Unit;\n"
+                  rows.append(dict(name=name, seed=seed, profile=profile, case=case, input=data,
+                                   runtime_output=gen.nat_output(expected)))
+                  plans.append(plan("saved", name, seed, render(name, source, prefix), 20, 20))
+              text = json.dumps(rows, sort_keys=True, indent=2) + "\n"
+              return plans, hashlib.sha256(text.encode()).hexdigest()
+
+          def saved_recipes():
+              rows, plans = [], []
+              analyzer = ["tools/analyze/" + module + ".ouro"
+                          for module in ("ast", "expr_adapt", "minimal", "bounds", "duplication", "dataflow")]
+              for name, recipe, modules, count in (
+                      ("extract_large_literal", "analyzer_ast", analyzer, 76),
+                      ("json_array_trailing_comma", "stdlib_protocols", FAMILIES["protocols"][1], 80)):
+                  data = regression(name, "pr", 1)
+                  require(data["recipe"] == recipe and data["seed"] == 1, f"wrong saved recipe: {name}")
+                  header = "".join(f'import "../../../{p}";\n' for p in ("std/io.ouro", "std/format.ouro", *modules))
+                  rows.append(dict(recipe=recipe, seed=1, source=data["source"], expected_stdout=data["expected_stdout"]))
+                  plans.append(plan("recipes", name, 1, (header + data["source"]).encode(), count, BUILD_TIMEOUT_S))
+              text = json.dumps(rows, separators=(",", ":"), ensure_ascii=False) + "\n"
+              return plans, hashlib.sha256(text.encode()).hexdigest()
+
+          groups = {"runtime": 40, "saved": 2, "recipes": 2}
+          for group in groups:
+              base = Path("_build/anvil_" + group)
+              base.mkdir()
+              (base / "src").mkdir()
+              (base / "bin").mkdir()
+          plans = [plan("runtime", item["case"], item["seed"],
+                        render(item["case"], item["source"], gen.PRELUDE), 20, 20) for item in positives]
+          saved, saved_inputs = saved_programs()
+          recipes, recipe_inputs = saved_recipes()
 
           # Each fresh worker accounts for exactly one child with Linux wait usage.
           # The child inherits one allowed CPU. The observer restores its own mask.
-          def measure(command):
+          def measure(command, timeout):
               allowed = os.sched_getaffinity(0)
               cpu = min(allowed)
               def monitor(pid):
@@ -221,7 +276,7 @@ jobs:
                   return nullcontext()
               require(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss == 0, "dirty resource counter")
               os.sched_setaffinity(0, {cpu})
-              result = run_limited_bytes(command, timeout_s=20, memory_mb=2048, observe_process=monitor)
+              result = run_limited_bytes(command, timeout_s=timeout, memory_mb=2048, observe_process=monitor)
               peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
               return result, cpu, peak
 
@@ -229,35 +284,44 @@ jobs:
               require(sha256_file(producer) == digest and inputs(graph["entry"]) == graph,
                       f"changed producer or source graph: {graph['entry']}")
 
-          def emit(case, seed, graph, image):
+          def emit(case, seed, graph, image, timeout):
               stable(graph)
               require(not image.exists() and not image.is_symlink(), f"stale PE: {case}")
               command = emission_argv(producer, image, graph)
               with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("fork")) as worker:
-                  result, cpu, peak = worker.submit(measure, command).result()
+                  result, cpu, peak = worker.submit(measure, command, timeout).result()
               stable(graph)
               require(result.status == "ok" and result.returncode == 0 and result.argv == command
                       and result.stdout == (image.as_posix()+"\n").encode() and not result.stderr,
                       f"{case}: {result.status} {result.returncode} {result.stdout!r} {result.stderr!r}")
-              require(0 < result.elapsed_s <= 20 and 0 < peak <= 2048 * 1024, f"invalid resource usage: {case}")
+              require(0 < result.elapsed_s <= timeout and 0 < peak <= 2048 * 1024, f"invalid resource usage: {case}")
               require(image.is_file() and not image.is_symlink(), f"missing PE: {case}")
               info = inspect(image)
               require(info["imports"] == ["kernel32.dll"], f"unexpected runtime imports: {case}")
               print(case, info["sha256"], result.elapsed_s, peak, flush=True)
               return dict(case=case, seed=seed, argv=command, graph=graph, image=info,
-                          timeout_s=20, memory_mb=2048, cpu_count=1, cpu_id=cpu, elapsed_s=result.elapsed_s,
+                          timeout_s=timeout, memory_mb=2048, cpu_count=1, cpu_id=cpu, elapsed_s=result.elapsed_s,
                           peak_rss_kib=peak, exit_code=result.returncode, stdout=result.stdout.decode(), stderr="")
 
-          rows = [emit(*plan) for plan in plans]
-          require(len(rows) == 40 and set(src.iterdir()) == {Path(row["graph"]["entry"]) for row in rows}
-                  and set(dest.iterdir()) == {Path(row["argv"][2]) for row in rows}, "runtime inventory drift")
-          for row in rows:
-              stable(row["graph"])
-              image = Path(row["argv"][2])
-              require(not image.is_symlink() and sha256_file(image) == row["image"]["sha256"], f"changed PE: {image}")
-          report = base / "build.json"
-          receipt = dict(source_revision=os.environ["GITHUB_SHA"], producer_sha256=digest,
-                         surface_positives=reference, rows=rows)
+          bundle = Path("_build/anvil_images")
+          bundle.mkdir()
+          def collect(group, plans):
+              rows = [emit(*item) for item in plans]
+              base = Path("_build/anvil_" + group)
+              src, dest = base / "src", base / "bin"
+              require(len(rows) == groups[group] and set(src.iterdir()) == {Path(row["graph"]["entry"]) for row in rows}
+                      and set(dest.iterdir()) == {Path(row["argv"][2]) for row in rows}, "runtime inventory drift")
+              for row in rows:
+                  stable(row["graph"])
+                  image = Path(row["argv"][2])
+                  require(not image.is_symlink() and sha256_file(image) == row["image"]["sha256"], f"changed PE: {image}")
+              dest.rename(bundle / group)
+              return rows
+
+          report = bundle / "build.json"
+          receipt = dict(source_revision=os.environ["GITHUB_SHA"], producer_sha256=digest, surface_positives=reference,
+                         saved_inputs=saved_inputs, recipe_inputs=recipe_inputs, rows=collect("runtime", plans),
+                         saved=collect("saved", saved), recipes=collect("recipes", recipes))
           with report.open("xb") as output:
               output.write((json.dumps(receipt, separators=(",", ":")) + "\n").encode())
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as output:
@@ -268,8 +332,10 @@ jobs:
         with:
           name: dev-anvil-runtime
           path: |
-            _build/anvil_runtime/build.json
-            _build/anvil_runtime/bin/*.exe
+            _build/anvil_images/build.json
+            _build/anvil_images/runtime/*.exe
+            _build/anvil_images/saved/*.exe
+            _build/anvil_images/recipes/*.exe
           if-no-files-found: error
           retention-days: 7
 
@@ -1348,7 +1414,7 @@ jobs:
         with:
           name: dev-anvil-runtime
           path: _build/runtime-images
-      - name: Compare all 40 programs with the independently generated Anvil results
+      - name: Compare 40 PR programs and four saved cases with the independent Anvil results
         if: >-
           ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'surface' &&
               needs.assembly.outputs.development == 'success' }}
@@ -2698,11 +2764,18 @@ jobs:
             _build/anvil_positive/
             _build/anvil_documentation/
             _build/anvil_runtime/
+            _build/anvil_saved/
+            _build/anvil_saved_frontend/
+            _build/anvil_recipes/
             _build/runtime-images/build.json
             _build/generate.log
             _build/generate.err
             _build/execute.log
             _build/execute.err
+            _build/saved-generate.*
+            _build/saved-execute.*
+            _build/recipes-generate.*
+            _build/recipes-execute.*
             _build/clippy-probes/
           if-no-files-found: error
           retention-days: 7
