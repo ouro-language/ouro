@@ -841,6 +841,21 @@ The client saves the smallest reproducer it found in
 error. The hosted gate continues to compile and run the runtime reference
 for each expression and to aggregate the complete Anvil report.
 
+The [source law supervisor](../tests/native_source_laws.ouro) runs
+11 child processes with an empty PATH. Each gets one CPU, 30 seconds,
+3072 MiB and 16 MiB per output stream. Independent checks bind the
+ordered output to the source files and the expected stream digests.
+Each child leaves its arguments, working directory, status, elapsed
+time, peak Job memory and raw streams under `_build/results/source-laws/`.
+
+The toolchain section covers 18 reader and 19 subprocess checks.
+The release section covers 71 model and 12 staging checks. It also
+[compares every file and directory](../tests/native_release_tree.ouro)
+in the completed and partially written release trees. The pure section
+covers 149 CLI argument cases, 53 process capture results, 16 bounded
+read laws and three cleanup faults. Each fault must print its own marker
+and exit with code 73. The live process and disk probes remain separate.
+
 The [projection client](../tests/native_analyze_projection.ouro) checks
 18 import and 38 API header cases on LF and CRLF inputs. It compares
 the staged bytes and exported signatures, including fingerprints and
