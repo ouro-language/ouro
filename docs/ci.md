@@ -705,8 +705,12 @@ The [runtime IO client](../tests/native_runtime_suite.ouro) first checks
 [4,840 binary string pairs](../tests/native_runtime_search.ouro) in both
 execution modes. A byte-list search supplies the expected presence and
 first offset for every input and pattern, including empty strings, NUL
-and byte 255. The client then checks four programs and all 255 lines
-against the independent seed-one expected outputs. The IO program starts
+and byte 255. It checks [byte-list reversal and concatenation](../tests/native_runtime_codes.ouro)
+on short inputs and 320 two-byte chunks. It also checks the runtime JSON
+decoder on a 600,000-byte string and verifies the error offset of a
+Unicode escape that this single-byte decoder rejects. The client then
+checks four programs and all 255 lines against the independent seed-one
+expected outputs. The IO program starts
 its own image to exercise child processes
 with an empty search path. The Windows job runs the 159 interoperability
 checks in 54 consecutive groups using one compiled program. Each process
