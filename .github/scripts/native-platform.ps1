@@ -163,14 +163,16 @@ function Invoke-Probe {
             if ($Name -eq 'zero' -and $times.ASYNC_AFTER - $times.ASYNC_CONSTRUCTED -gt 0.80) {
                 throw 'Zero sleep waited'
             }
+            $minimum = if ($Name -eq 'two') { 1.85 } else { 0.85 }
             $previous = $times.ASYNC_CONSTRUCTED
             foreach ($target in $(switch ($Name) {
                 'short' { 'ASYNC_AFTER' }
+                'two' { 'ASYNC_AFTER' }
                 'delay' { 'ASYNC_ACTION' }
                 'reused' { 'ASYNC_FIRST'; 'ASYNC_AFTER' }
             })) {
                 $interval = $times[$target] - $previous
-                if ($interval -lt 0.85 -or $interval -gt 12) { throw "$Name interval $interval outside limits" }
+                if ($interval -lt $minimum -or $interval -gt 12) { throw "$Name interval $interval outside limits" }
                 $previous = $times[$target]
             }
         }
@@ -198,10 +200,51 @@ function Build-Probe([string]$Name, [string]$Entry) {
     return (Get-Item -LiteralPath $image).FullName
 }
 
+function Assert-SleepInventory([string]$Image, [string]$Digest) {
+    # Cross-check the ordered observations independently of the invocation loop.
+    $start = 'ASYNC_BEFORE', 'ASYNC_CONSTRUCTED'
+    $finish = $start + 'ASYNC_AFTER'
+    $markers = [ordered]@{
+        'build-sleep' = @()
+        zero = $finish
+        short = $finish
+        two = $finish
+        delay = $start + 'ASYNC_ACTION' + 'ASYNC_AFTER'
+        reused = $start + 'ASYNC_FIRST' + 'ASYNC_AFTER'
+        wide32 = $start
+        wide64 = $start
+        values = @()
+        usage = @()
+    }
+    $expected = @($markers.Keys)
+    if ($observations.Count -ne $expected.Count) { throw 'Incomplete sleep observations' }
+    if ((Get-FileHash -LiteralPath $Image -Algorithm SHA256).Hash -cne $Digest) { throw 'Sleep image changed' }
+    for ($i = 0; $i -lt $expected.Count; $i++) {
+        $name = $expected[$i]
+        $row = $observations[$i]
+        $hash = if ($i -eq 0) { $initialCompiler } else { $Digest }
+        $held = $name -in 'wide32', 'wide64'
+        $code = if ($name -eq 'usage') { 64 } else { 0 }
+        [string[]]$words = switch ($name) {
+            'build-sleep' { $compilerPath; 'tests/native_async_sleep_probe.ouro'; $Image.Replace('\', '/') }
+            'usage' { $Image }
+            default { $Image; $name }
+        }
+        if ($row.case -cne $name -or $row.image_sha256 -cne $hash -or $row.cwd -cne $root -or
+            $row.posts -ne 0 -or $row.cancelled_by_observer -ne $held -or (!$held -and $row.exit -ne $code) -or
+            ![Collections.StructuralComparisons]::StructuralEqualityComparer.Equals(
+                [string[]]$row.markers.Keys, [string[]]$markers[$name]) -or
+            ![Collections.StructuralComparisons]::StructuralEqualityComparer.Equals([string[]]$row.argv, $words)) {
+            throw "Unexpected sleep observation at index $i for $name"
+        }
+    }
+}
+
 function Invoke-SleepSuite {
     $image = Build-Probe 'sleep' 'tests/native_async_sleep_probe.ouro'
+    $digest = (Get-FileHash -LiteralPath $image -Algorithm SHA256).Hash
     $begin = @('ASYNC_BEFORE', 'ASYNC_CONSTRUCTED')
-    foreach ($mode in @('zero', 'short', 'delay', 'reused', 'wide32', 'wide64')) {
+    foreach ($mode in @('zero', 'short', 'two', 'delay', 'reused', 'wide32', 'wide64')) {
         $markers = $begin
         if ($mode -eq 'delay') { $markers += 'ASYNC_ACTION' }
         if ($mode -eq 'reused') { $markers += 'ASYNC_FIRST' }
@@ -216,8 +259,9 @@ function Invoke-SleepSuite {
     $text = ''
     foreach ($value in $values) { $text += "PRECISION_OK async-sleep/$value`n" }
     Invoke-Probe -Name 'values' -Image $image -Words 'values' -Stdout "${text}PRECISION_SUITE async-sleep rows=8`n"
-    $usage = "usage: native-async-sleep zero|short|delay|reused|wide32|wide64|values`n"
+    $usage = "usage: native-async-sleep zero|short|two|delay|reused|wide32|wide64|values`n"
     Invoke-Probe -Name 'usage' -Image $image -ExitCode 64 -Stderr $usage
+    Assert-SleepInventory $image $digest
 }
 
 $httpCases = @('declared', 'invalid_utf8', 'deferred', 'injection', 'roundtrip', 'status', 'timeout', 'failure')
