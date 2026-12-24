@@ -1318,6 +1318,30 @@ static ouro_v *case_arm_marker(ouro_env *env, ouro_v *unused)
 	return env->v;
 }
 
+/* Complete partial results outside the match as well as inside it. The
+   three-field constructor carries its own function as the first field. */
+static void check_case_fields(void)
+{
+	ouro_v *left = ouro_nat(17);
+	ouro_v *right = ouro_nat(23);
+	ouro_v *fields[] = {ouro_clos(pair_first, 0), left, right};
+	int count;
+	for (count = 0; count <= 3; count++) {
+		ouro_v *input = ouro_ctor(0, count, count == 3 ? fields : fields + 1);
+		ouro_v *arm = ouro_clos(count == 3 ? nat_predecessor : pair_first, 0);
+		ouro_v *result = ouro_case(input, 1, &arm);
+		if (count == 0)
+			result = ouro_app(result, left);
+		if (count <= 1)
+			result = ouro_app(result, right);
+		if (result == 0 || result->tag != 9 || result->n != 2 ||
+		    OURO_F(result, 0) != left || OURO_F(result, 1) != right) {
+			fprintf(stderr, "rt_selftest: case field order at arity %d\n", count);
+			exit(1);
+		}
+	}
+}
+
 /* Fresh arms that are exactly the newest phase cells are released in either
    array order; a repeated arm or a newer cell above them keeps every arm. */
 static void check_case_arm_release(void)
@@ -1624,6 +1648,7 @@ int main(int argc, char **argv)
 	check_wide_word_shifts();
 	check_wide_naturals();
 	check_nat_subtraction();
+	check_case_fields();
 	check_case_arm_release();
 	check_static_nat_pack();
 	check_ctor_fields();

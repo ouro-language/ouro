@@ -416,6 +416,13 @@ heap. Alignment overflow fails before allocation. Clone
 ownership, allocation counters, checker authority and native acceptance remain
 separate from this reserved-block policy.
 
+For an ordinary constructor, the C runtime passes fields to the selected
+branch from left to right. It returns a nullary value unchanged or forces
+the selected thunk once. The last field application is in tail position.
+Optimized GCC builds enable sibling calls for `ouro_case` even at `-O1`,
+so recursive matches can release the dispatch frame before descending.
+The branch, field order, heap release rules and compiler limits stay fixed.
+
 The C runtime shares chains of up to 255 unary tag-1 constructors rooted at
 the shared tag-0 nullary. It allocates the table on first use in the static
 bank. Each cell keeps its original tag, arity and child pointer, including
