@@ -2398,6 +2398,21 @@ duplicated, unknown, or malformed selections fail. Omitting
 `--shard` runs the full inventory. Each hosted shard has its own output directory
 and retains the same checker, build, execution, and failure requirements.
 
+The [source-span fixture](../tests/source_span_tests.ouro) and its
+[preprocessor](../tests/source_span_prepare.ouro) have separate import
+closures. The runner checks and builds both entries, saving the second
+entry's logs as `source_spans.prepare.check` and `source_spans.prepare.build`.
+Each check and build keeps the 1800-second native limit. The same 300-second
+limit covers the entire test process tree, including preprocessing.
+The [wire format](../tests/source_span_wire.ouro) quotes NUL and percent
+bytes so the C stream writer can carry the full source. The reader checks
+the requested case or path, the encoding and the original byte count.
+The parser checks all inline cases and repository partitions against the
+expanded bytes. A missing companion fails the fixture.
+For an explicit `coil test` invocation, the runner recognizes this fixture
+by its filename and the first line `-- Test companion source_span_prepare.ouro`.
+A file with the same name and no marker runs normally.
+
 ### Compare shard layouts
 
 Calculate a candidate order from completed native timings. Set

@@ -903,6 +903,9 @@ def affected_compiler_gates(paths: Sequence[str], root: Path = ROOT) -> set[str]
         import_tokens, _comments = lex(source, "ouro", only_lexeme="import", collect_comments=False)
         if len(import_tokens) > len(dependencies):
             raise ValueError(f"unsupported import layout in {path}")
+        if path == "tests/source_span_tests.ouro":
+            # Compiled as a sibling by test_fixture_companion, not an import.
+            dependencies.append("tests/source_span_prepare.ouro")
         imports[path] = dependencies
         pending.extend(reversed(dependencies))
         if path == "tests/source_span_tests.ouro":
@@ -3832,6 +3835,11 @@ def routing_contract_failures() -> list[str]:
         (root / "sample.txt").write_text("runtime input\n", encoding="utf-8")
         (root / "tests/source_span_tests.ouro").write_text(
             'import "../tools/isolated.ouro";\ndef ss_files : List String := ["sample.txt"];\n', encoding="utf-8")
+        (root / "tests/source_span_prepare.ouro").write_text('import "expand.ouro";\n', encoding="utf-8")
+        (root / "tests/expand.ouro").write_text("def expand : Nat := 0;\n", encoding="utf-8")
+        for dependency in ("tests/source_span_prepare.ouro", "tests/expand.ouro"):
+            if affected_compiler_gates([dependency], root) != {f"compiler-checking-{COMPILER_SHARDS}"}:
+                failures.append("source-span preprocessor lost its compiler shard: " + dependency)
         if affected_compiler_gates(["sample.txt"], root) != {f"compiler-checking-{COMPILER_SHARDS}"}:
             failures.append("runtime source-span input lost its compiler shard")
         if affected_compiler_gates(["tests/case_0.golden"], root) != {"compiler-checking-1"}:
