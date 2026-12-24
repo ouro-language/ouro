@@ -1786,8 +1786,13 @@ Use the plan's `profile` and `selection_reason` to distinguish these cases.
 | `complete-critical` | Manual **CI** dispatch requests `--full`. It includes nightly Anvil, all four production lint shards, both lint fixture phases and extended analyzer precision. |
 
 The planner treats a missing revision, failed Git command, timeout, empty
-diff, invalid path or oversized diff as unavailable. If only the source-head
-diff is unavailable, the tested diff can still select validation groups and
+diff, invalid path or oversized diff as unavailable. When the tested path list
+exceeds 32,768 characters in its JSON encoding, the expanded PR also runs all
+production lint shards, both lint fixture phases, extended analyzer precision,
+all analyzer contracts and parity smoke. The shards cover changed sources.
+The selection key distinguishes this route from an empty diff without sending
+the oversized list to workers. Nightly Anvil still requires manual CI dispatch.
+If only the source-head diff is unavailable, the tested diff still selects groups and
 dependency review is required. The separate [Full workflow](#hosted-workflows)
 provides release evidence for the candidate commit.
 

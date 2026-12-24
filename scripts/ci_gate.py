@@ -1395,6 +1395,20 @@ def hosted_pr_selection(paths: Sequence[str], *, full: bool = False, docs_text: 
                    analyzer_families=families, analyzer_cores=cores)
 
 
+HOSTED_OVERSIZED = "oversized tested diff"
+
+
+def hosted_oversized_selection() -> PathSelection:
+    from quality_shadow import ANALYZER_CORES
+
+    # Full production shards cover changed-source lint. Extended precision
+    # runs all cases, but only the contracts gate publishes per-case results.
+    selection = hosted_pr_selection(())
+    names = {*selection.gates, *PR_FALLBACK_LINT_GROUPS, "analyze-precision", "analyze-precision-affected", "parity-smoke"}
+    return replace(selection, gates=hosted_gate_ids(names), reason=HOSTED_OVERSIZED,
+                   analyzer_families=("all",), analyzer_cores=tuple(sorted(ANALYZER_CORES)))
+
+
 def hosted_gate_owners(selection: PathSelection, *, mode: str | None = None,
                        pull_request: bool = False) -> dict[str, tuple[str, ...]]:
     from ci_prepared_tools import prepared_tools_mode
@@ -1518,6 +1532,8 @@ def hosted_diff(base: str, head: str, pr_head: str | None) -> tuple[list[str], s
     for revision in dict.fromkeys((head,) if pr_head is None else (head, pr_head)):
         paths, reason = changed_paths(base, revision)
         if not paths or len(json.dumps(paths)) > 32768:
+            if paths and revision == head:
+                return [], HOSTED_OVERSIZED, pr_head is not None
             return diffs.get(head, []), reason or "empty or oversized diff", pr_head is not None
         if any(not valid_changed_path(path) or "\\" in path for path in paths):
             return diffs.get(head, []), "invalid repository path in diff", pr_head is not None
@@ -1619,15 +1635,17 @@ def hosted_job_plan(selection: PathSelection, base: str, head: str, *, pr_head: 
     for gate, owner in HOSTED_CONTRACT_OWNERS.items():
         if owner in selected_gates and gate not in selected_gates:
             omitted_gates[gate] = f"{owner} runs and reports these contract cases"
-    omitted_gates["lint-changed"] = ("the selected production shards run the full sweep" if selection.complete
-                                     else "the hosted PR selects fast source lint and explicit semantic contracts")
+    if PR_FALLBACK_LINT_GROUPS.keys() <= set(selected_gates):
+        omitted_gates["lint-changed"] = omitted_gates["lint-changed-fast"] = "the selected production shards run the full sweep"
+    else:
+        omitted_gates["lint-changed"] = "the hosted PR selects fast source lint and explicit semantic contracts"
     for group in PR_FALLBACK_LINT_GROUPS:
         if group not in selected_gates:
-            omitted_gates[group] = ("production lint shards require explicit full validation"
+            omitted_gates[group] = ("production lint shards require explicit full validation or an oversized tested diff"
                                     if group.startswith("lint-production-") else "outside the selected lint contract scope")
     if "analyze-precision" not in selected_gates:
         omitted_gates["analyze-precision"] = (
-            "the extended precision suite runs in Full, on an indeterminate diff, or on formatter and fixer entries"
+            "the extended precision suite runs in Full, on an oversized tested diff, or on formatter and fixer entries"
         )
     omitted_gates["lint"] = "hosted lint uses the selected changed-source and phase gates"
     flags = {
@@ -1683,6 +1701,8 @@ def hosted_selection(base: str, tested: str, pr_head: str | None, *, full: bool 
     from docs_text_gate import text_only_git_changes
 
     paths, reason, manifests = hosted_diff(base, tested, pr_head)
+    if not full and reason == HOSTED_OVERSIZED:
+        return hosted_oversized_selection(), manifests, reason
     if paths and pr_head is not None and not contains_integration_base(base, tested):
         paths, reason, manifests = [], "cannot verify the base of the tested integration commit", True
     docs_text = not full and not reason and text_only_git_changes(ROOT, base, tested, paths)
@@ -6305,8 +6325,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         pull_request = os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
         try:
             if args.hosted_plan:
-                selection = hosted_pr_selection(changed_paths_json(args.changed_paths_json), full=args.full,
-                                                docs_text=args.docs_text)
+                paths = changed_paths_json(args.changed_paths_json)
+                selection = hosted_pr_selection(paths, full=args.full, docs_text=args.docs_text)
+                # Both pathless PR routes publish []. Replay only a known
+                # selection and still require an exact match below.
+                if not paths and not args.full and not args.docs_text:
+                    oversized = hosted_oversized_selection()
+                    if hosted_selection_key(oversized, pull_request=pull_request) == args.selection_key:
+                        selection = oversized
                 groups = hosted_gate_owners(selection, pull_request=pull_request)
                 digest = hosted_selection_key(selection, pull_request=pull_request)
             else:
