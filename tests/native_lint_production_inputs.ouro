@@ -1,0 +1,129 @@
+-- The caller owns an installed snapshot under _build and runs in the checkout.
+-- Keep the package root explicit. Discovery skips nested _build and bench
+-- directories, but both the snapshot and the bench program are required.
+import "../tools/lint_worker.ouro" as Worker exposing (gather);
+import "../tools/lint_shard.ouro", "../tools/quality/input_error.ouro", "../tools/native_windows_paths.ouro",
+  "../std/fs.ouro", "../std/pathx.ouro", "../std/stringx.ouro", "../std/collections.ouro";
+
+record NativeLintProductionInputs : Type where
+    words : List String;
+    inventory : List String;
+    files : List String;
+end;
+
+private def nlp_bench : String := "samples/bench/core_suite.ouro";
+
+def nlp_package (path : String) : Bool :=
+    native_release_path_valid path && str_starts path "_build/" && str_ends path "/samples/pkg" &&
+      leb_nat 4 (length String (path_split path));
+
+def nlp_selection (shard : String) : Either String (Maybe LintShard) :=
+    let ok := Right String (Maybe LintShard) in
+    if str_null shard then ok (Nothing LintShard) else
+    match find Nat (fun (n : Nat) => str_eq shard (str_concat (str_of_nat n) "/4")) [1, 2, 3, 4] with
+    | Nothing => Left String (Maybe LintShard) (str_concat "invalid production lint shard: " shard)
+    | Just n => ok (Just LintShard (MkLintShard n 4))
+    end;
+
+-- samples/* is a single shell glob. A top-level regular file is never a
+-- sample root, even if its name ends in .ouro. A directory can have that suffix.
+def nlp_sample (name : String) (kind : FsPathKind) : Either String Bool :=
+    let ignore := Right String Bool False in
+    if str_starts name "." then ignore else
+    match kind with
+    | FsRegularFile => ignore
+    | FsDirectory => Right String Bool (notb (elem String str_eq name ["pkg", "bench"]))
+    | FsPathUnavailable | FsUnsafeEntry => Left String Bool (str_concat "unsafe sample: samples/" name)
+    end;
+
+private def nlp_samples : List String -> List String -> IO (Either String (List String)) :=
+    fix scan (names rev : List String) : IO (Either String (List String)) :=
+      let bad := fun (error : String) => io_pure (Either String (List String)) (Left String (List String) error) in
+      match names with
+      | Nil => io_pure (Either String (List String)) (Right String (List String) (reverse_lin String rev))
+      | Cons name rest =>
+          if str_starts name "." then scan rest rev
+          else if notb (native_release_segment_valid name) then bad (str_concat "invalid sample name: " name)
+          else let path := fs_child "samples" name in
+            match! fs_kind_checked path with
+            | Left error => bad (fs_error_message error)
+            | Right kind => match nlp_sample name kind with
+              | Left error => bad error
+              | Right chosen => scan rest (if chosen then Cons String path rev else rev)
+              end
+            end
+      end;
+
+-- Check every directory in the explicit path. A link in a parent would
+-- otherwise be followed before the quality walker sees the package root.
+private def nlp_directories (package : String) : IO (Either String Unit) :=
+    (fix walk (parts : List String) (parent : String) : IO (Either String Unit) :=
+      let bad := fun (msg : String) => io_pure (Either String Unit) (Left String Unit msg) in
+      match parts with
+      | Nil => io_pure (Either String Unit) (Right String Unit MkUnit)
+      | Cons name rest => let path := if str_null parent then name else fs_child parent name in
+          match! fs_kind_checked path with
+          | Left error => bad (fs_error_message error)
+          | Right kind => if let FsDirectory := kind then walk rest path
+              else bad (str_concat "missing or unsafe directory: " path)
+          end
+      end) (path_split package) "";
+
+def nlp_roots (package : String) (samples : List String) : List String :=
+    flatten String [["std", "compiler", "tools"], samples, [package, nlp_bench]];
+
+-- The child receives the original roots, never a pre-sharded list of files.
+def nlp_plan (selected : Maybe LintShard) (roots : List String)
+    (inventory : Either QualityInputError (List String)) : Either String NativeLintProductionInputs :=
+    let options : List String := match selected with
+      | Nothing => []
+      | Just item => let (MkLintShard i count) := item in
+          ["--shard", str_cat3 (str_of_nat i) "/" (str_of_nat count)]
+      end in
+    let words := flatten String [["lint", "--deny"], options, roots] in
+    let bad := Left String NativeLintProductionInputs in
+    match inventory with
+    | Left cause => bad (quality_input_message cause)
+    | Right files => match lint_shard_inventory selected inventory with
+      | Left cause => bad (quality_input_message cause)
+      | Right part => Right String NativeLintProductionInputs (MkNativeLintProductionInputs words files part)
+      end
+    end;
+
+private def nlp_discover (package : String) (selected : Maybe LintShard)
+    : IO (Either String NativeLintProductionInputs) :=
+    let result := io_pure (Either String NativeLintProductionInputs) in
+    let bad := fun (reason : String) => result (Left String NativeLintProductionInputs reason) in
+    do let! listable := prim_fs_listable "samples";
+       if notb listable then bad "cannot enumerate samples" else
+       match! fs_list_checked "samples" with
+       | Left error => bad (fs_error_message error)
+       | Right names => match! nlp_samples (str_sort names) [] with
+         | Left error => bad error
+         | Right samples =>
+             let roots := nlp_roots package samples in
+             do let! files := Worker.gather roots;
+                result (nlp_plan selected roots files)
+         end
+       end;
+
+def nlp_inputs (package shard : String) : IO (Either String NativeLintProductionInputs) :=
+    let bad (reason : String) := io_pure (Either String NativeLintProductionInputs)
+      (Left String NativeLintProductionInputs reason) in
+    if notb (nlp_package package) then bad (str_concat "invalid package snapshot: " package) else
+    match nlp_selection shard with
+    | Left error => bad error
+    | Right selected =>
+      (fix check (paths : List String) : IO (Either String NativeLintProductionInputs) :=
+        match paths with
+        | Cons path rest => match! nlp_directories path with
+          | Left error => bad error
+          | Right _ => check rest
+          end
+        | Nil => match! fs_kind_checked nlp_bench with
+          | Left error => bad (fs_error_message error)
+          | Right kind => if let FsRegularFile := kind then nlp_discover package selected
+              else bad (str_concat "missing or unsafe source: " nlp_bench)
+          end
+        end) ["std", "compiler", "tools", "samples/bench", package]
+    end;

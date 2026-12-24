@@ -1680,6 +1680,15 @@ literals, input selection and edits. Its
 of directory junctions and verifies NTFS attributes and alternate data
 streams across a write, check and repeated write.
 
+The [production lint runner](../tests/native_lint_production.ouro)
+uses the same [shard selection](../tools/lint_shard.ouro) as the lint
+driver. It captures the sample app's transitive imports, installs its
+registry packages in a fresh directory and checks the lock and installed
+files. The [Windows observer](../.github/scripts/native-production-lint.ps1)
+compares all four `--list` results with an independent directory walk.
+These checks cover input selection only. The hosted production lint
+jobs still run all three diagnostic families.
+
 For the Anvil user test and the syntax suite, the workflow
 [samples child processes](../.github/scripts/native-client-timing.ps1)
 and saves up to 1 MiB per suite in `_build/results/*-process-timing.jsonl`.

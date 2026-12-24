@@ -1189,6 +1189,24 @@ try {
 These profiles keep the legacy packer self-test, structural analysis and
 host-specific integration checks separate. Run the required CI jobs as well.
 
+To select or run one production lint shard, use the Windows
+[lint suite](../tests/native_lint_suite.ouro) from the checkout root.
+Keep the checkout and output parent immutable to other writers. The
+suite needs the package installer beside it. Execution also needs
+`coil.exe`, the lint driver and its style and semantic companions.
+
+```powershell
+_build/bin/ouro-suite-lint.exe --production 1/4 --out _build/inspect-lint --list
+_build/bin/ouro-suite-lint.exe --production 1/4 --out _build/check-lint
+```
+
+Choose `1/4` through `4/4` and a fresh output directory for each call.
+Both commands install the sample package in a private copy and write
+`inventory.txt` and `selection.txt`. The first prints the selected paths.
+The second runs `coil lint --deny --shard 1/4` on the original roots and
+the prepared package, then checks the inventory again. Only a successful
+execution prints `NATIVE_LINT_PRODUCTION_OK 1/4`.
+
 ### Native release checks
 
 `coil toolchain release check --root .` checks the pinned generated C
