@@ -1506,6 +1506,16 @@ references. Other files, including binary archives, contribute only their
 paths to the inventory digest. The mandatory hosted check still reads
 the Git checkout and validates the production report.
 
+The [native checkout reader](../tools/structural/checkout.ouro) runs
+Git twice and compares the second inventory and every input byte
+against the first snapshot. An untracked file counts even if it is
+omitted from release packages. The [scan command](../tools/structural/scan.ouro)
+publishes the full report under `_build` and runs the existing report
+verifier before returning success. The [Windows test](../.github/scripts/native-structural-scan.ps1)
+compares all three reports from a small Git project against the hosted
+reference, including an untracked Python file with two blocking findings.
+This test leaves the full hosted repository gate in place.
+
 The [replay](../tools/structural/python_control_replay.ouro) scans all
 production Python sources in the checked Git inventory, including files
 with no reported findings. It merges repeated evidence and compares the

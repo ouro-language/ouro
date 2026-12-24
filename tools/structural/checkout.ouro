@@ -1,0 +1,146 @@
+-- Read only names from the original guarded Git inventory. The checkout
+-- must remain immutable. Every path is reopened under the same root with
+-- the original byte count as its cap, including binary and ignored text.
+import "python_project.ouro", "python_source.ouro", "python_scan.ouro", "python_module.ouro",
+  "python_references.ouro", "python_branches.ouro", "python_fallback.ouro", "errors.ouro",
+  "metrics_finding.ouro", "../native_release_archive_zip.ouro", "../native_release_package_cli.ouro",
+  "../native_release_sources.ouro", "../native_windows_paths.ouro",
+  "../../std/collections.ouro", "../../std/io.ouro", "../../std/json.ouro",
+  "../../std/pathx.ouro", "../../std/process.ouro", "../../std/stringx.ouro";
+
+inductive STCheckoutFault : Type :=
+  | STCheckoutRoot : STCheckoutFault
+  | STCheckoutGit : Bool -> String -> STCheckoutFault
+  | STCheckoutNames : STCheckoutFault
+  | STCheckoutPath : String -> STCheckoutFault
+  | STCheckoutRead : Bool -> String -> String -> STCheckoutFault
+  | STCheckoutLimit : String -> STCheckoutFault
+  | STCheckoutChanged : String -> STCheckoutFault
+  | STCheckoutAnalysis : STProjectProblem -> STCheckoutFault;
+
+private def stco_module (cause : STPythonModuleError) : String :=
+    match cause with
+    | STPyModuleSource => "invalid Python source"
+    | STPyModuleShape tag => str_concat "invalid Python AST node " tag
+    | STPyModuleLocation tag start stop => str_join " " ["invalid Python span", tag, str_of_nat start, str_of_nat stop]
+    | STPyModuleMarker line => str_concat "invalid Python marker at line " (str_of_nat line)
+    | STPyModuleFunction name _ => str_concat "Python normalization failed for " name
+    | STPyModuleDepth => "Python module traversal exhausted"
+    end;
+
+private def stco_scan (cause : STPythonScanError) : String :=
+    str_join " " ["Python scan failed at byte", str_of_nat (STPythonScanError_offset cause), STPythonScanError_reason cause];
+
+private def stco_source (cause : STPythonSourceError) : String :=
+    match cause with
+    | STPySourceParse problem => stco_scan problem
+    | STPySourceReference problem => match problem with
+      | STPyReferenceModule detail => stco_module detail
+      | STPyReferenceScan detail => stco_scan detail
+      end
+    | STPySourceCall key => str_concat "invalid Python surface call in " key
+    | STPySourceOwners => "inconsistent Python surface ownership"
+    end;
+
+private def stco_analysis (cause : STProjectProblem) : String :=
+    let issue (path detail : String) := str_cat3 path ": " detail in
+    match cause with
+    | STProjectPath path => issue path "invalid structural source path"
+    | STProjectFailure detail => st_error_message detail
+    | STProjectParse path problem => issue path (stco_source problem)
+    | STProjectOwnership path problem => issue path (stco_module problem)
+    | STProjectControl path problem => issue path (stco_scan problem)
+    | STProjectWork path => issue path "unsupported Python work analysis"
+    | STProjectBranches problem => st_branch_problem problem
+    | STProjectFallback problem => st_fallback_problem problem
+    end;
+
+def st_checkout_message (fault : STCheckoutFault) : String :=
+    let phase (again : Bool) := if again then "recheck" else "snapshot" in
+    match fault with
+    | STCheckoutRoot => "could not resolve checkout"
+    | STCheckoutGit again detail => str_join " " ["Git", phase again, detail]
+    | STCheckoutNames => "invalid or changed Git inventory"
+    | STCheckoutPath path => str_concat "unsafe structural input " path
+    | STCheckoutRead again path reason => str_join " " [phase again, path, reason]
+    | STCheckoutLimit path => str_concat "structural input byte limit exceeded at " path
+    | STCheckoutChanged path => str_concat "structural input changed at " path
+    | STCheckoutAnalysis cause => stco_analysis cause
+    end;
+
+private def stco_result (A : Type) (item : Either STCheckoutFault A) : IO (Either STCheckoutFault A) :=
+    io_pure (Either STCheckoutFault A) item;
+
+private def stco_fail (A : Type) (cause : STCheckoutFault) : IO (Either STCheckoutFault A) :=
+    stco_result A (Left STCheckoutFault A cause);
+
+-- Use the existing per-file and total archive bounds. Retain the exact
+-- bytes so the second pass never has to trust a reported digest.
+private def stco_collect (read : String -> Nat -> IO (Either String String)) (paths : List String)
+    : IO (Either STCheckoutFault (List (Pair String String))) :=
+    let fail := stco_fail (List (Pair String String)) in
+    (fix scan (pending : List String) (left : Nat) (rev : List (Pair String String))
+        : IO (Either STCheckoutFault (List (Pair String String))) := match pending with
+      | Nil => stco_result (List (Pair String String)) (Right STCheckoutFault (List (Pair String String))
+          (reverse_lin (Pair String String) rev))
+      | Cons path more =>
+          if notb (native_release_path_valid path) then fail (STCheckoutPath path) else
+          let cap := if left < archive_zip_file_cap then left else archive_zip_file_cap in
+          match! read path cap with
+          | Left cause => fail (STCheckoutRead False path cause)
+          | Right bytes =>
+              let size := str_len bytes in
+              if cap < size then fail (STCheckoutLimit path)
+              else scan more (left - size) (Cons (Pair String String) (MkPair String String path bytes) rev)
+          end
+      end) paths archive_zip_size_cap [];
+
+private def stco_confirm (read : String -> Nat -> IO (Either String String))
+    : List (Pair String String) -> IO (Either STCheckoutFault Unit) :=
+  fix check (files : List (Pair String String)) : IO (Either STCheckoutFault Unit) := match files with
+    | Nil => stco_result Unit (Right STCheckoutFault Unit MkUnit)
+    | Cons entry more =>
+        let (MkPair path expected) := entry in
+        match! read path (str_len expected) with
+        | Left cause => stco_fail Unit (STCheckoutRead True path cause)
+        | Right observed => if prim_string_eq expected observed then check more
+            else stco_fail Unit (STCheckoutChanged path)
+        end
+    end;
+
+-- The second inventory is only compared. It can never select an input.
+-- A complete report may still contain blocking findings. Preserve it for
+-- publication and validation by the caller.
+def st_checkout_with (inventory : Bool -> IO (Either String (List String)))
+    (read : Bool -> String -> Nat -> IO (Either String String)) : IO (Either STCheckoutFault Json) :=
+    let fail := stco_fail Json in
+    match! inventory False with
+    | Left reason => fail (STCheckoutGit False reason)
+    | Right paths =>
+        if nullb String paths || notb (list_eq String prim_string_eq paths (st_sorted_unique paths))
+          then fail STCheckoutNames else
+        match! stco_collect (read False) paths with
+        | Left cause => fail cause
+        | Right files => match st_inventory_project paths files with
+          | Left cause => fail (STCheckoutAnalysis cause)
+          | Right doc => match! stco_confirm (read True) files with
+            | Left cause => fail cause
+            | Right _ => match! inventory True with
+              | Left reason => fail (STCheckoutGit True reason)
+              | Right after =>
+                if list_eq String prim_string_eq paths after then stco_result Json (Right STCheckoutFault Json doc)
+                else fail STCheckoutNames
+              end
+            end
+          end
+        end
+    end;
+
+def st_checkout_project (git : String) : IO (Either STCheckoutFault Json) :=
+    do let! actual := prim_fs_realpath ".";
+       let root := path_from_host actual in
+       if notb (process_directory_valid root && native_release_archive_drive root) then stco_fail Json STCheckoutRoot
+       else let prefix := if str_ends root "/" then root else str_concat root "/" in
+         let names (_again : Bool) := native_checkout_names_checked root git in
+         let read (_again : Bool) (name : String) := native_release_archive_read (str_concat prefix name) in
+         st_checkout_with names read

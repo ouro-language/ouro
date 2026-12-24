@@ -1,0 +1,64 @@
+-- Full checkout mode. Never take a selection or a pre-existing report as
+-- scan input. A successful publication must pass the independent verifier.
+import "checkout.ouro", "report_check.ouro", "../native_report_file.ouro",
+  "../native_windows_paths.ouro", "../quality/json_report.ouro",
+  "../../std/collections.ouro", "../../std/fs.ouro", "../../std/io.ouro", "../../std/listx.ouro",
+  "../../std/json.ouro", "../../std/stringx.ouro";
+
+def structural_scan_options (words : List String) : Bool :=
+    let word (n : Nat) := nth String "" n words in
+    eq_nat (length String words) 5 && str_eq (word 0) "--structural" &&
+      str_eq (word 1) "--report" && native_report_path (word 2) &&
+      str_eq (word 3) "--git" && native_release_git_valid (word 4);
+
+def structural_scan_incomplete (issue : String) : Json :=
+    JObj [qr_jstr "kind" "ouro.structural-quality.v1",qr_jbool "complete" False,qr_jbool "pass" False,
+      qr_jnum "actionable_findings" 0,qr_jnum "files_scanned" 0,qr_jnum "symbols_scanned" 0,
+      qr_jnum "clone_groups" 0,qr_jnum "intentional_cases" 0,qr_jnum "informational_candidates" 0,
+      qr_jarr "files" [],qr_jarr "findings" [],qr_jarr "issues" [JStr issue]];
+
+def structural_scan_diagnostic (row : Json) : List String :=
+    let field (name : String) := qr_str_or row name "" in
+    let related := take String 8 (filter_map Json String qr_as_str (qr_arr row "related_symbols")) in
+    let line := json_print (qr_get_or row "line" JNull) in
+    let raw := if let JNull := qr_get_or row "classification" JNull then True else False in
+    if raw && str_eq (field "severity") "error" then
+      [str_join "" [field "rule_id"," ",field "path",":",line," ",field "symbol"],
+       str_concat "  " (field "reason"),str_concat "  related: " (str_join ", " related),
+       str_concat "  " (field "suggestion")]
+    else [];
+
+def structural_scan_summary (path : String) (doc : Json) : String :=
+    let number (name : String) := json_print (qr_get_or doc name JNull) in
+    str_join "" ["STRUCTURAL_QUALITY ",if qr_bool_or doc "pass" False then "PASS" else "FAIL",
+      " blocking=",number "actionable_findings"," intentional=",number "intentional_cases",
+      " candidates=",number "informational_candidates"," report=",path];
+
+private def stscan_print (path : String) (doc : Json) : IO Unit :=
+    let diagnostics := concat_map Json String structural_scan_diagnostic (qr_arr doc "findings") in
+    let problem (text : String) := eprintln (str_concat "STRUCT_SCAN_INCOMPLETE " text) in
+    do io_foreach String println diagnostics;
+       io_foreach String problem (filter_map Json String qr_as_str (qr_arr doc "issues"));
+       let! absolute := prim_fs_realpath path;
+       println (structural_scan_summary absolute doc);
+       if qr_bool_or doc "pass" False then io_unit else exit 1
+
+private def stscan_fail (reason : String) : IO Unit :=
+    do eprintln (str_concat "NATIVE_STRUCTURAL_FAIL " reason); exit 1
+
+private def stscan_publish (git path : String) (doc : Json) : IO Unit :=
+    let body := qr_dumps doc in
+    if notb (leb_nat (str_len body) structural_report_limit) then stscan_fail "report exceeds limit" else
+    do native_report_publish stscan_fail path body;
+       if qr_bool_or doc "pass" False then structural_report_validate git path (Just String body) else io_unit;
+       stscan_print path doc
+
+def structural_scan_run (words : List String) : IO Unit :=
+    let git := nth String "" 4 words in
+    let path := nth String "" 2 words in
+    if notb (structural_scan_options words) then
+      do eprintln "usage: ouro-ci-check --structural --report _build/REPORT.json --git ABSOLUTE_GIT_EXE"; exit 2
+    else match! st_checkout_project git with
+      | Left cause => stscan_publish git path (structural_scan_incomplete (st_checkout_message cause))
+      | Right doc => stscan_publish git path doc
+      end;

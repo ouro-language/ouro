@@ -1191,11 +1191,17 @@ starting with 1970-01-01 and `false` on other days. Supply
 `--date YYYY-MM-DD` after the switch to check a specific date. An invalid
 date exits with status 1. This query does not publish a release.
 
-To verify a completed structural report from the same immutable checkout,
-run the following command at the repository root.
+Run the [native structural scan](../tools/structural/scan.ouro) at the root
+of an immutable Windows checkout. Supply Git by absolute path. The scan
+reads every Git input, including untracked files outside ignore rules,
+and checks the original files again before publication. It accepts a
+JSON destination under `_build/`. A failed scan or a blocking finding
+returns 1. Invalid arguments return 2. A passing scan also verifies its
+report. Use the second command to recheck a completed report separately.
 
 ```powershell
 $git = (Get-Command git.exe -CommandType Application -TotalCount 1 -ErrorAction Stop).Source
+coil toolchain check --structural --report _build/quality/structural-quality.json --git $git
 coil toolchain check --verify-structural --report _build/quality/structural-quality.json --git $git
 ```
 
