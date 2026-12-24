@@ -141,7 +141,13 @@ function Invoke-LawSupervisor([string]$Mode=$Section, [int]$Rows=$labels.Count, 
     $start.Environment['OURO_ROOT'] = $repo
     foreach ($key in 'OURO_TEST_CHECK','OURO_TEST_BUILD','OURO_PKG_CHECK','OURO_HOSTED_COMPILER_WRAPPER',
                      'OURO_HOSTED_FMT','OURO_TOOLCHAIN_PROTOCOL') { [void]$start.Environment.Remove($key) }
-    if ($Mode -ceq 'toolchain') { $start.Environment['OURO_TOOLCHAIN_PROTOCOL'] = 'owned 雪' }
+    if ($Mode -ceq 'toolchain') {
+        $start.ArgumentList.Add('--startup')
+        $start.Environment['OURO_TOOLCHAIN_PROTOCOL'] = 'owned 雪'
+        $start.Environment['OURO_STARTUP_TEST_ПУТЬ'] = 'owned 雪 😀'
+        $start.Environment['OURO_STARTUP_TEST_EMPTY'] = ''
+        [void]$start.Environment.Remove('OURO_STARTUP_TEST_MISSING')
+    }
     foreach ($key in 'OURO_JOBS','OURO_FRONTEND_JOBS') { $start.Environment[$key] = '1' }
     foreach ($key in 'OURO_CACHE','OURO_MEM_TRACE') { $start.Environment[$key] = '0' }
     $start.Environment['OURO_CCACHE'] = 'disabled'

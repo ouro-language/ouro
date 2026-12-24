@@ -3,6 +3,8 @@
 -- Every mode owns a fixed set of siblings and exact result streams.
 import "native_release_tree.ouro", "native_anvil_process.ouro",
   "../std/num.ouro", "../std/stringx.ouro", "../std/text.ouro";
+import "native_managed/temp_directory_reused_gc.ouro" as TempFixture exposing (temp_directory_reused);
+import "native_managed/source_file_copy_reused.ouro" as CopyFixture exposing (source_file_copy_reused);
 
 private def nsl_tag : String := "NATIVE_SOURCE_LAWS";
 private def nsl_reader : String := "ouro-suite-toolchain-reader.exe";
@@ -214,7 +216,61 @@ private def nsl_stdin (image out cwd : String) (cases : List (Pair String String
        let! child := nsl_image image nsl_child;
        io_foreach (Pair String String) (nsl_stdin_case child out cwd) cases
 
-private def nsl_run (section image root : String) : IO Unit :=
+-- Only the Windows observer supplies this startup environment. A missing
+-- value and a present empty value must remain distinguishable.
+private def nsl_startup_environment : IO Unit :=
+    do let! unicode := env_get "OURO_STARTUP_TEST_ПУТЬ";
+       let! empty := env_get "OURO_STARTUP_TEST_EMPTY";
+       let! missing := env_get "OURO_STARTUP_TEST_MISSING";
+       let! unnamed := env_get "";
+       nsl_expect (if let Just text := unicode then prim_string_eq text "owned 雪 😀" else False) "Unicode environment";
+       nsl_expect (if let Just text := empty then str_null text else False) "empty environment value";
+       nsl_expect (if let Nothing := missing then True else False) "unexpected environment value";
+       nsl_expect (if let Nothing := unnamed then True else False) "empty environment name"
+
+-- Compare the returned paths against a complete listing before using them.
+private def nsl_temp_inventory (dir : String) (paths : List String) : IO Unit :=
+    match! fs_list_checked dir with
+    | Left cause => nman_fail nsl_tag (fs_error_message cause)
+    | Right names =>
+        let actual := map String String (fs_child (path_from_host dir)) names in
+        let expected := map String String path_from_host paths in
+        nsl_expect (list_eq String str_eq (str_sort actual) (str_sort expected)) "temporary file inventory"
+    end
+
+private def nsl_remove (path : String) : IO Unit :=
+    do fs_remove path;
+       nsl_absent path
+
+-- Exercise the existing renamed intrinsic, including partial application.
+private def nsl_copy_reused (dir : String) : IO Unit :=
+    let source := fs_child dir "reused-source" in
+    let target := fs_child dir "reused-target" in
+    let observe (bytes : String) : IO Unit :=
+      do nman_expect nsl_tag source bytes;
+         nman_expect nsl_tag target bytes in
+    do nsl_absent source;
+       nsl_absent target;
+       CopyFixture.source_file_copy_reused source target observe;
+       nsl_remove target;
+       nsl_remove source
+
+private def nsl_startup_files (temp : String) : IO Unit :=
+    let reserve (path : String) : IO Unit :=
+      do nsl_temp_inventory temp [path];
+         nman_expect nsl_tag path "" in
+    let observe (dir first second : String) : IO Unit :=
+      do nrt_directory dir;
+         nsl_temp_inventory dir [first, second];
+         nman_expect nsl_tag second "";
+         nsl_copy_reused dir;
+         nsl_temp_inventory dir [first, second] in
+    do nrt_directory temp;
+       nsl_temp_inventory temp [];
+       TempFixture.temp_directory_reused reserve observe;
+       nsl_temp_inventory temp []
+
+private def nsl_run (section : String) (startup : Bool) (image root : String) : IO Unit :=
     let pure := str_eq section "pure" in
     let input := str_eq section "stdin" in
     let results := fs_child root "_build/results" in
@@ -227,6 +283,7 @@ private def nsl_run (section image root : String) : IO Unit :=
        nman_mkdir nsl_tag out;
        if pure then io_unit else nman_mkdir nsl_tag cwd;
        nsl_absent fixture;
+       if startup then nsl_startup_files (fs_child parent "toolchain-tmp") else io_unit;
        if pure then nsl_pure image root out
        else if str_eq section "release-stage" then nsl_release image out cwd fixture
        else if input then nsl_stdin image out cwd nsl_stdin_cases
@@ -241,12 +298,14 @@ def main : IO Unit :=
        let! override := prim_env_get "OURO_HOSTED_FMT";
        nsl_expect (if let Nothing := override then True else False) "refused OURO_HOSTED_FMT";
        let args := tail String raw in
+       let startup := list_eq String str_eq args ["--toolchain", "--startup"] in
        if list_eq String str_eq args ["--release-stage"] then
-         nasr_launch nsl_tag [nsl_model, nsl_stage] (nsl_run "release-stage")
-       else if list_eq String str_eq args ["--toolchain"] then
-         nasr_launch nsl_tag [nsl_reader, nsl_io, nsl_child] (nsl_run "toolchain")
+         nasr_launch nsl_tag [nsl_model, nsl_stage] (nsl_run "release-stage" False)
+       else if startup || list_eq String str_eq args ["--toolchain"] then
+         do if startup then nsl_startup_environment else io_unit;
+            nasr_launch nsl_tag [nsl_reader, nsl_io, nsl_child] (nsl_run "toolchain" startup)
        else if list_eq String str_eq args ["--stdin"] then
-         nasr_launch nsl_tag [nsl_child] (nsl_run "stdin")
+         nasr_launch nsl_tag [nsl_child] (nsl_run "stdin" False)
        else if list_eq String str_eq args ["--pure"] then
-         nasr_launch nsl_tag [nsl_args, nsl_api, nsl_fs, nsl_order] (nsl_run "pure")
+         nasr_launch nsl_tag [nsl_args, nsl_api, nsl_fs, nsl_order] (nsl_run "pure" False)
        else do eprintln "usage: ouro-suite-source-laws --toolchain | --stdin | --release-stage | --pure"; exit 2

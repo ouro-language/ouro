@@ -1237,6 +1237,13 @@ the raw inputs and outputs, command arguments, process status and
 resource observations under `_build/results/source-laws/stdin/`.
 
 The toolchain section covers 18 reader and 19 subprocess checks.
+The Windows observer also passes `--startup` with `--toolchain`.
+The supervisor checks Unicode in environment names and values and
+distinguishes an empty variable from a missing one. In a private
+temporary directory it runs a saved file creation action twice and
+checks that the paths differ. It reuses the same copy action with
+binary, empty and replacement content, then verifies cleanup.
+
 The release section covers 71 model and 12 staging checks. It also
 [compares every file and directory](../tests/native_release_tree.ouro)
 in the completed and partially written release trees. The pure section
