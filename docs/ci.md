@@ -693,6 +693,11 @@ The [release preflight verifier](../tests/native_release_preflight.ouro)
 checks the source manifest and report against the checkout revision and
 extension version. It reads the three output files and both captured
 streams, recomputes the digests and rejects extra files or stale results.
+The [source replay](../.github/scripts/native-release-replay.ps1) runs
+`coil toolchain release-check --verify-source` with the workflow revision.
+It requires the complete inventory from Git. It also checks refusal of a
+wrong revision and a replacement file name with the original file count
+and fresh checksums.
 The [package fixture](../tests/native_release_package_cli_tests.ouro)
 verifies the first archive, rejects the partial update and requires a new
 checksum digest after the report and archive have both changed.

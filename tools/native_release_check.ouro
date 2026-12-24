@@ -54,8 +54,7 @@ def native_release_check_stage0 (tag : Maybe String) : IO (Either String String)
       end
     end;
 
-private def check_store (root name content : String) : IO (Either String String) :=
-    let path := fs_child root name in
+private def check_digest (path content : String) : IO (Either String String) :=
     let size := str_len content in
     let confirm (observed : Nat) := if eq_nat observed size then
         match! native_release_archive_read path size with
@@ -64,16 +63,21 @@ private def check_store (root name content : String) : IO (Either String String)
             else release_fail Unit "release output bytes changed"
         end
       else release_fail Unit "release output size changed" in
+    native_release_hash_file_windows path size confirm;
+
+private def check_store (root name content : String) : IO (Either String String) :=
     match! native_release_pack_write root name content with
     | Left cause => release_fail String cause
-    | Right _ => native_release_hash_file_windows path size confirm
+    | Right _ => check_digest (fs_child root name) content
     end;
+
+private def check_sums (manifest_hash report_hash : String) : String :=
+    str_concat (native_release_sum_row native_release_check_manifest_name manifest_hash)
+      (native_release_sum_row native_release_check_report_name report_hash);
 
 private def check_store_inventory (out : String) (count : Nat) (manifest_hash report_hash : String)
     : IO (Either String String) :=
-    let sums := str_concat (native_release_sum_row native_release_check_manifest_name manifest_hash)
-      (native_release_sum_row native_release_check_report_name report_hash) in
-    match! check_store out "SHA256SUMS" sums with
+    match! check_store out "SHA256SUMS" (check_sums manifest_hash report_hash) with
     | Left cause => release_fail String cause
     | Right digest => match! native_release_package_verify_report out digest with
       | Left reason => release_fail String reason
@@ -93,22 +97,63 @@ private def check_write (out : String) (count : Nat) (manifest report : String) 
       end
     end;
 
+-- The first bounded read rejects unsafe parents and the wrong content
+-- before opening the hash stream. Its callback repeats the byte comparison
+-- with a read handle held. Neither lookup uses a name from the receipt.
+private def check_existing (root name content : String) : IO (Either String String) :=
+    let path := fs_child root name in
+    match! native_release_archive_read path (str_len content) with
+    | Left cause => release_fail String cause
+    | Right before => if prim_string_eq before content then check_digest path content
+        else release_fail String (str_concat "release replay mismatch: " name)
+    end;
+
+private def check_replay (out revision : String) (count : Nat) (manifest report : String) : IO (Either String String) :=
+    match! check_existing out native_release_check_manifest_name manifest with
+    | Left cause => release_fail String cause
+    | Right source_hash => match! check_existing out native_release_check_report_name report with
+      | Left cause => release_fail String cause
+      | Right report_hash => match! check_existing out "SHA256SUMS" (check_sums source_hash report_hash) with
+        | Left cause => release_fail String cause
+        | Right digest => match! fs_list_checked out with
+          | Left cause => release_fail String (fs_error_message cause)
+          | Right names => if native_release_verify_inventory names then
+            match! native_release_package_verify_report out digest with
+            | Left cause => release_fail String cause
+            | Right _ => release_ok String
+                (str_join "" ["NATIVE_RELEASE_SOURCE_OK revision=", revision, " files=", str_of_nat count, "\n"])
+            end
+            else release_fail String "unexpected release check inventory"
+          end
+        end
+      end
+    end;
+
 private def check_documents (out revision : String) (dirty : Bool) (names : List String) (seed : String)
+    (expected : Maybe String)
     : IO (Either String String) :=
     let count := length String names in
     match native_release_check_manifest revision dirty names seed with
     | Left reason => release_fail String (native_release_check_error_message reason)
     | Right manifest => match native_release_check_report out dirty count with
       | Left reason => release_fail String (native_release_check_error_message reason)
-      | Right report => check_write out count manifest report
+      | Right report => match expected with
+        | Nothing => check_write out count manifest report
+        | Just _ => check_replay out revision count manifest report
+        end
       end
     end;
 
-private def check_sources (root git out : String) (tag : Maybe String) (checkout : CheckCheckout)
+private def check_sources (root git out : String) (tag expected : Maybe String) (checkout : CheckCheckout)
     : IO (Either String String) :=
     let (CheckCheckoutOf revision dirty status) := checkout in
     let tagged := match tag with | Nothing => False | Just _ => True end in
-    if andb tagged dirty then release_fail String "refusing tagged release from dirty checkout"
+    let matches := match expected with
+      | Nothing => True
+      | Just pin => native_release_verify_checkout pin revision dirty
+      end in
+    if notb matches then release_fail String "expected a clean checkout at the supplied revision"
+    else if andb tagged dirty then release_fail String "refusing tagged release from dirty checkout"
     else match! native_release_source_names_checked root git with
       | Left reason => release_fail String reason
       | Right names => match! native_release_check_stage0 tag with
@@ -118,13 +163,13 @@ private def check_sources (root git out : String) (tag : Maybe String) (checkout
           | Right final =>
             let (CheckCheckoutOf head_id _ changes) := final in
             if andb (str_eq revision head_id) (str_eq status changes) then
-              check_documents out revision dirty names seed
+              check_documents out revision dirty names seed expected
             else release_fail String "release checkout changed"
           end
         end
       end;
 
-def native_release_check_run (options : NativePackageCheckOptions) : IO (Either String String) :=
+private def check_execute (expected : Maybe String) (options : NativePackageCheckOptions) : IO (Either String String) :=
     let (NativePackageCheckOf git out tag) := options in
     if andb (native_release_git_valid git) (native_release_pack_output_valid out) then
       match! fs_kind_checked git with
@@ -133,9 +178,15 @@ def native_release_check_run (options : NativePackageCheckOptions) : IO (Either 
           do let! root := prim_fs_realpath ".";
              if process_directory_valid root then match! check_checkout root git with
                | Left reason => release_fail String reason
-               | Right checkout => check_sources root git out tag checkout
+               | Right checkout => check_sources root git out tag expected checkout
                end
              else release_fail String "could not resolve release checkout"
         else release_fail String "missing or unsafe git.exe"
       end
     else release_fail String "invalid release tool or output";
+
+def native_release_check_run : NativePackageCheckOptions -> IO (Either String String) :=
+    check_execute (Nothing String);
+
+def native_release_verify_run (revision : String) : NativePackageCheckOptions -> IO (Either String String) :=
+    check_execute (Just String revision);

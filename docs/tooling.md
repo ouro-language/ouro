@@ -1312,6 +1312,15 @@ version in a release manifest, writes the report and `SHA256SUMS`, then
 rechecks the files. Add `--expect-tag TAG` to require a matching tag and a
 clean checkout. This command neither creates a tag nor publishes anything.
 
+Use `--verify-source REVISION` to check a saved preflight against a clean
+checkout of the expected revision. Supply the complete lowercase Git ID
+independently of the manifest. The verifier obtains the ordered file list
+from Git, reruns the version and stage0 checks and reconstructs the
+manifest and report. It checks all three files byte for byte, including
+`SHA256SUMS`, without writing to the output directory. The manifest
+records source names. Git supplies the revision and clean working tree
+check. Keep both the checkout and the report directory immutable.
+
 For an independent check on Windows, use the test clients with a clean
 checkout and PowerShell 7.4 or newer. Capture the streams on the first
 run in a fresh directory. Pass the expected commit from the checkout.
@@ -1321,6 +1330,8 @@ $revision = & $git rev-parse HEAD
 $dir = "_build/preflight"
 coil toolchain release-check --git $git --out $dir 1> "$dir.log" 2> "$dir.err"
 if ($LASTEXITCODE -ne 0) { throw "Release check failed" }
+coil toolchain release-check --verify-source $revision --git $git --out $dir
+if ($LASTEXITCODE -ne 0) { throw "Release inputs differ from the checkout" }
 ouro-suite-assemble.exe --verify-check-laws
 if ($LASTEXITCODE -ne 0) { throw "Preflight tests failed" }
 ouro-suite-assemble.exe --verify-check $dir --source-sha $revision
