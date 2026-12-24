@@ -146,6 +146,26 @@ function Test-SyntheticNeeds {
         }
         Invoke-ResultsCase $case $file ($needs | ConvertTo-Json -Depth 64 -Compress) $reason
     }
+    # Reordering IDs preserves the worker's sorted case digest. Recompute
+    # the plan digest so that only the profile inventory distinguishes it.
+    foreach ($case in 'smith-order', 'smith-missing', 'smith-extra') {
+        $copy = $raw | ConvertFrom-Json -AsHashtable -Depth 64
+        $seeds = $copy.smith_surface_seed_cases
+        if ($seeds['ouro-smith'].Count -lt 2) { throw 'Expected the PR surface inventory' }
+        switch ($case) {
+            'smith-order' {
+                $ids = $seeds['ouro-smith']
+                $ids[0], $ids[1] = $ids[1], $ids[0]
+            }
+            'smith-missing' { $copy.Remove('smith_surface_seed_cases') }
+            'smith-extra' { $seeds.Add('unexpected', @()) }
+        }
+        $file = Join-Path $Out "$case.json"
+        $needs = $json | ConvertFrom-Json -AsHashtable -Depth 64
+        $needs.paths.outputs.plan_digest = Write-CompactPlan $file $copy
+        if ($needs.paths.outputs.plan_digest -ceq $expectedDigest) { throw "Mutation did not change $case" }
+        Invoke-ResultsCase $case $file ($needs | ConvertTo-Json -Depth 64 -Compress) 'Anvil seed cases differ'
+    }
 }
 # A small synthetic matrix keeps the SHA check cheap. Reuse an actual
 # compiler shard. The latest attempts differ between jobs after a rerun.

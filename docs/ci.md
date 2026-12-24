@@ -1965,8 +1965,11 @@ _build/probes/native_shard_summary.exe --verify-workflow-results \
 The [native results check](../tools/ci_gate/coverage_results.ouro)
 requires the complete job inventory, `success` for selected jobs and
 `skipped` for the rest. It checks Paths outputs, the plan digest, matrix
-assignments, selection flags and compiler key. The Windows development
-job exercises this interface with synthetic job results.
+assignments, selection flags and compiler key. It compares each selected
+Anvil profile with its [ordered case list](../tools/ci_gate/native_anvil_surface_plan.ouro).
+A digest of sorted case IDs alone cannot detect a change in execution
+order. The Windows development job exercises this interface with synthetic
+job results.
 
 To check the downloaded gate reports too, supply the directory from
 Kernel's artifact download, the run ID and the current attempt number.
