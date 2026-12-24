@@ -1860,6 +1860,23 @@ explain omissions. Check each scoped gate's arguments in the owning job's
 `planned_commands`. If routing omits a required gate, restore the broader
 route and run CI for the affected SHA. `Kernel` requires verified GitHub results.
 
+The [native shard tests](../tests/native_shard_summary_tests.ouro) also compare
+the plan's job assignments against the original Paths outputs. To exercise
+this check, pass `--github-output _build/ci/paths.txt` to **one** of the
+planning commands above with a fresh output file. For the targeted plan,
+run the following command with the Windows test binary from the same commit.
+
+```sh
+_build/probes/native_shard_summary.exe --verify-plan-coverage \
+  _build/ci/targeted-plan.json _build/ci/paths.txt "$TESTED_SHA"
+```
+
+The [coverage calculation](../tools/ci_gate/coverage.ouro) derives each
+selected compiler shard's ordered fixtures from the native test inventory.
+It checks job, gate and fixture IDs, including services outside the matrices.
+This test trusts the planner's selection and checkout. Kernel still verifies
+the plan digest, tool requirements, provenance and execution results.
+
 ### Shared tools and compiler budgets
 
 For a prepared-tool rollback, set the Actions repository variable

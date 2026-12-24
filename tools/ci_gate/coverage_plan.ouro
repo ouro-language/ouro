@@ -1,0 +1,191 @@
+-- Read the two outputs of ci_gate.py --select-paths. Compare the plan's
+-- coverage to the independently supplied Paths matrices, including ordered
+-- fixture IDs. Scheduling, artifact provenance and results stay separate.
+import "coverage.ouro", "../test/suites.ouro", "../../std/jsonx.ouro", "../../std/json.ouro",
+  "../../std/collections.ouro", "../../std/char.ouro", "../../std/text.ouro";
+
+private def cp_bool_eq (a b : Bool) : Bool := if a then b else notb b;
+
+private def cp_max_object_fields : Nat := 1024;
+
+private def cp_json_limits : JsonCodecLimits :=
+    MkJsonCodecLimits (pow_nat 2 22) 32 (pow_nat 2 18) (pow_nat 2 19) 64 cp_max_object_fields (pow_nat 2 26);
+
+private def cp_json (text : String) : Maybe Json :=
+    match parse_json_checked cp_json_limits text with
+    | Left _ => Nothing Json
+    | Right doc => Just Json doc
+    end;
+
+private def cp_get (doc : Json) (name : String) : Json :=
+    fromMaybe Json JNull (json_lookup doc name);
+
+private def cp_text (doc : Json) (name : String) : String :=
+    fromMaybe String "" (jsonx_get_string doc name);
+
+private def cp_ids (doc : Json) (name : String) : Maybe (List String) :=
+    match jsonx_get_array doc name with
+    | Nothing => Nothing (List String)
+    | Just ids => list_traverse_maybe Json String jsonx_as_string ids
+    end;
+
+private def cp_exact (doc : Json) (name : String) (expected : List String) : Bool :=
+    match cp_ids doc name with
+    | Nothing => False
+    | Just ids => list_eq String str_eq ids expected
+    end;
+
+private def cp_output (rows : List (Pair String String)) (name : String) : String :=
+    fromMaybe String "" (lookup String String str_eq name rows);
+
+private def cp_true (rows : List (Pair String String)) (name : String) : Bool :=
+    str_eq (cp_output rows name) "true";
+
+private def cp_flag (rows : List (Pair String String)) (flags : Json) (name : String) : Bool :=
+    match jsonx_get_bool flags name with
+    | Nothing => False
+    | Just yes => str_eq (cp_output rows name) (if yes then "true" else "false")
+    end;
+
+-- Fast, direct and stage matrices precede the prepared families in matrix.include.
+private def cp_routes : List String :=
+    ["fast", "direct", "stage_fixpoint", "prepared_smith", "prepared_nightly", "prepared_production_lint",
+     "prepared_lint", "prepared_lint_collector", "prepared_analyzer_drive", "prepared_analyzer_drive_collector",
+     "prepared_analyzer_drive_repo_gate", "prepared_analyzer_drive_collector_repo_gate", "prepared_language_tools",
+     "prepared_collector", "prepared_repo_gate", "prepared_test_collector", "prepared_collector_repo_gate", "prepared_all"];
+
+private def cp_services : List String :=
+    ["host_compiler", "dependency_manifests", "editor", "site", "portable", "windows",
+     "prepare_test", "prepare_collector", "prepare_lint", "prepare_analyzer_drive",
+     "prepare_repo_gate", "prepare_smith", "prepare_production_lint"];
+
+private def cp_service (flag : String) : CiGateOwner :=
+    let name := if str_eq flag "dependency_manifests" then "dependency-review"
+        else if str_eq flag "portable" then "portable-kernel-smoke"
+        else if str_eq flag "windows" then "windows-validation"
+        else str_replace flag "_" "-" in
+    MkCiGateOwner name name (str_starts flag "prepare_") [];
+
+private def cp_extra (rows : List (Pair String String)) : List CiGateOwner :=
+    let enabled := cp_true rows in
+    let docs : List CiGateOwner := if enabled "docs" && notb (enabled "core") then
+      [MkCiGateOwner "docs" "docs" True ["doc", "docs-examples", "github-project-gate", "github-workflow-gate"]]
+      else [] in
+    let kernel_jobs : List CiGateOwner := if enabled "kernel" then
+      [MkCiGateOwner "kernel-validation" "kernel-validation" True ["ouro-smith-kernel"]] else [] in
+    append CiGateOwner (map String CiGateOwner cp_service (Cons String "paths" (filter String enabled cp_services)))
+      (append CiGateOwner docs kernel_jobs);
+
+private def cp_matrix (text : String) : Maybe (List Json) :=
+    match cp_json text with
+    | Nothing => Nothing (List Json)
+    | Just doc => if list_eq String str_eq (jsonx_object_keys doc) ["include"] then jsonx_get_array doc "include"
+        else Nothing (List Json)
+    end;
+
+private def cp_row (mode workflow : String) (item : Json) : Maybe CiGateOwner :=
+    let name := cp_text item "group" in
+    let bad := Nothing CiGateOwner in
+    if str_null name || notb (str_eq mode (cp_text item "prepared_tools_mode")) then bad else
+    match cp_ids item "gates" with
+    | Nothing => bad
+    | Just gates => if nullb String gates || notb (list_eq String str_eq gates (ci_coverage_order gates)) then bad
+        else Just CiGateOwner (MkCiGateOwner name workflow (notb (str_eq workflow "fast-host")) gates)
+    end;
+
+private def cp_route (rows : List (Pair String String)) (mode key : String) : Either CiCoverageError (List CiGateOwner) :=
+    let workflow := if str_eq key "fast" then "fast-host" else if str_eq key "direct" then "quick-firewall"
+        else str_replace key "_" "-" in
+    let bad := Left CiCoverageError (List CiGateOwner) (CiCoverageBadPathsMatrix key) in
+    match cp_matrix (cp_output rows (str_concat key "_matrix")) with
+    | Nothing => bad
+    | Just items => if cp_bool_eq (nullb Json items) (cp_true rows (str_concat key "_required")) then bad else
+        match list_traverse_maybe Json CiGateOwner (cp_row mode workflow) items with
+        | Nothing => bad
+        | Just owners => Right CiCoverageError (List CiGateOwner) owners
+        end
+    end;
+
+private def cp_matrix_matches (rows : List (Pair String String)) (owners : List CiGateOwner) : Bool :=
+    match cp_matrix (cp_output rows "matrix") with
+    | Nothing => False
+    | Just items =>
+        let same (owner : CiGateOwner) (item : Json) :=
+          str_eq (CiGateOwner_name owner) (cp_text item "group") &&
+            cp_exact item "gates" (CiGateOwner_gates owner) in
+        eq_nat (length CiGateOwner owners) (length Json items) &&
+          all Bool (fun (ok : Bool) => ok) (zip_with CiGateOwner Json Bool same owners items)
+    end;
+
+private def cp_job_matches (entries : Json) (job : CiCoverageJob) : Bool :=
+    let (MkCiCoverageJob owner fixtures) := job in
+    let (MkCiGateOwner name workflow compiler gates) := owner in
+    let item := cp_get entries name in
+    match jsonx_get_bool item "compiler_required" with
+    | Nothing => False
+    | Just required => cp_bool_eq compiler required && str_eq workflow (cp_text item "workflow_job") &&
+        cp_exact item "gate_ids" gates && cp_exact item "fixture_ids" fixtures
+    end;
+
+-- Both broad profiles own the entire compiler inventory. Checking the
+-- aggregate as well catches a shard omitted from both scheduler outputs.
+private def cp_full_inventory (profile : String) (fixtures : List String) : Bool :=
+    if elem String str_eq profile ["expanded-pr", "complete-critical"] then
+      list_eq String str_eq fixtures (ci_coverage_order
+        (map SuiteFixture String suite_fixture_path compiler_check_suite_fixtures))
+    else True;
+
+private def cp_compare (plan : Json) (owners : List CiGateOwner) : Either CiCoverageError (List CiCoverageJob) :=
+    let bad := Left CiCoverageError (List CiCoverageJob) in
+    let entries := cp_get plan "jobs" in
+    let names := ci_coverage_order (map CiGateOwner String CiGateOwner_name owners) in
+    if notb (cp_exact plan "required_jobs" names &&
+        list_eq String str_eq (ci_coverage_order (jsonx_object_keys entries)) names) then bad CiCoverageBadJobInventory else
+    match ci_coverage_jobs owners with
+    | Left reason => bad reason
+    | Right jobs =>
+        let fixtures := ci_coverage_fixture_ids jobs in
+        if notb (all CiCoverageJob (cp_job_matches entries) jobs) then bad CiCoverageBadAssignment
+        else if notb (cp_exact plan "selected_gate_ids" (ci_coverage_gate_ids jobs)) then bad CiCoverageBadGateInventory
+        else if notb (cp_exact plan "selected_fixture_ids" fixtures && cp_full_inventory (cp_text plan "profile") fixtures)
+          then bad CiCoverageBadFixtureInventory
+        else Right CiCoverageError (List CiCoverageJob) jobs
+    end;
+
+private def cp_verify (tested : String) (plan : Json) (rows : List (Pair String String))
+    : Either CiCoverageError (List CiCoverageJob) :=
+    let bad := Left CiCoverageError (List CiCoverageJob) in
+    let key := cp_output rows "selection_key" in
+    let flags := cp_get plan "selection_flags" in
+    let mode := cp_text plan "prepared_tools_mode" in
+    let required := map String String (fun (route : String) => str_concat route "_required") cp_routes in
+    let profile := cp_text plan "profile" in
+    let names := append String ["core", "docs", "kernel", "full"] (append String cp_services required) in
+    let version := if let JNum value := cp_get plan "schema_version" then str_eq value "1" else False in
+    if notb (version && eq_nat (str_len tested) 40 && str_char_all is_hex tested &&
+        str_eq tested (str_lower tested) && str_eq tested (cp_text plan "tested_sha")) then bad CiCoverageBadRevision
+    else if notb (str_eq profile (cp_output rows "mode") &&
+        elem String str_eq profile ["fast", "targeted", "expanded-pr", "complete-critical"] &&
+        cp_bool_eq (str_eq profile "complete-critical") (cp_true rows "full")) then bad CiCoverageBadProfile
+    else if notb (ci_coverage_identifiers (map (Pair String String) String (fst String String) rows) &&
+        eq_nat (str_len key) 64 && str_char_all is_hex key && str_eq key (cp_text plan "selection_key") &&
+        notb (str_null mode) && all String (cp_flag rows flags) names) then bad CiCoverageBadPathsOutputs
+    else match list_traverse_result CiCoverageError String (List CiGateOwner) (cp_route rows mode) cp_routes with
+      | Left cause => bad cause
+      | Right groups =>
+          let owners := flatten CiGateOwner groups in
+          if notb (cp_matrix_matches rows owners) then bad CiCoverageBadAggregate
+          else cp_compare plan (append CiGateOwner owners (cp_extra rows))
+      end;
+
+def ci_plan_coverage (tested plan outputs : String) : Either CiCoverageError (List CiCoverageJob) :=
+    let bad := Left CiCoverageError (List CiCoverageJob) in
+    let split (line : String) := str_split_first (str_chomp line) "=" in
+    let lines := filter String (fun (line : String) => notb (str_null line)) (str_lines outputs) in
+    match list_traverse_maybe String (Pair String String) split lines with
+    | Nothing => bad CiCoverageBadPathsFormat
+    | Just rows => match cp_json plan with
+      | Nothing => bad CiCoverageBadPlanJson
+      | Just doc => cp_verify tested doc rows
+      end
+    end;

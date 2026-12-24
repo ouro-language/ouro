@@ -1,6 +1,7 @@
 -- Construct worker output using the production suite inventory, reports and
 -- child argv. Independent changes to any one file must invalidate the set.
-import "../tools/test/sample_cases.ouro", "../std/listx.ouro",
+import "../tools/ci_gate/coverage.ouro", "../tools/ci_gate/coverage_plan.ouro",
+  "../tools/test/suites.ouro", "../std/collections.ouro", "../tools/test/sample_cases.ouro", "../std/listx.ouro",
   "../tools/ci_gate/native_shard_summary.ouro", "../tools/ci_gate/native_check_model.ouro",
   "../tools/ci_gate/report.ouro", "../std/process.ouro", "../std/processx.ouro",
   "../std/fs.ouro", "analyze/precision/assertions.ouro";
@@ -228,9 +229,73 @@ private def shard_parallel_laws : List (Pair String Bool) :=
     , MkPair String Bool "shards/parallel-stderr" (wrong receipt summary (str_concat log "error"))
     ];
 
+-- Exercise the planner separately from the worker-receipt checks above.
+-- The plan never supplies the expected compiler fixture inventory.
+private def coverage_laws : List (Pair String Bool) :=
+    let owner (group : String) (gates : List String) := MkCiGateOwner group "quick-firewall" True gates in
+    let row := MkPair String Bool in
+    let reject (items : List CiGateOwner) :=
+      match ci_coverage_jobs items with | Left _ => True | Right _ => False end in
+    let first := owner "compiler-1" ["compiler-checking-1"] in
+    let final := owner "compiler-16" ["compiler-checking-16"] in
+    let other := owner "checks" ["pkg", "doc"] in
+    let shard (i : Nat) (_x : Nat) := let number := str_of_nat (S i) in
+        owner (str_concat "compiler-" number) [str_concat "compiler-checking-" number] in
+    let all_shards := map_indexed Nat CiGateOwner shard (replicate Nat 0 16) in
+    let plan := ci_coverage_jobs [other, final] in
+    let correct := match plan with
+      | Left _ => False
+      | Right jobs => precision_strings (ci_coverage_gate_ids jobs) ["compiler-checking-16", "doc", "pkg"] &&
+          precision_strings (ci_coverage_fixture_ids jobs) ["tests/source_span_tests.ouro"]
+      end in
+    let complete := match ci_coverage_jobs all_shards with
+      | Left _ => False
+      | Right jobs => let paths := map SuiteFixture String suite_fixture_path compiler_check_suite_fixtures in
+          eq_nat (length String paths) 174 &&
+            precision_strings (ci_coverage_fixture_ids jobs) (ci_coverage_order paths)
+      end in
+    [ row "coverage/selected" correct
+    , row "coverage/complete" complete
+    , row "coverage/empty" (reject [])
+    , row "coverage/empty-job" (reject [owner "" ["fmt"]])
+    , row "coverage/empty-gate" (reject [owner "checks" [""]])
+    , row "coverage/duplicate-job" (reject [other, owner "checks" ["fmt"]])
+    , row "coverage/duplicate-gate" (reject [owner "checks" ["doc", "doc"]])
+    , row "coverage/shared-gate" (reject [other, owner "other" ["doc"]])
+    , row "coverage/misbound" (reject [owner "compiler-2" ["compiler-checking-1"]])
+    , row "coverage/unknown" (reject [owner "compiler-17" ["compiler-checking-17"]])
+    , row "coverage/mixed" (reject [owner "compiler-1" ["compiler-checking-1", "fmt"]])
+    , row "coverage/non-shard" (reject [first, owner "checks" ["compiler-checking-16"]])
+    ];
+
+-- Read the original Paths outputs from a trusted checkout. This test client
+-- verifies assignment only, never the CI result or the revision's provenance.
+private def coverage_fail (reason : String) : IO Unit :=
+    do eprintln (str_concat "CI_COVERAGE_FAIL " reason); exit 1
+
+private def coverage_check (plan outputs tested : String) : IO Unit :=
+    match! fs_read_checked plan with
+    | Left error => coverage_fail (fs_error_message error)
+    | Right text => match! fs_read_checked outputs with
+      | Left error => coverage_fail (fs_error_message error)
+      | Right fields => match ci_plan_coverage tested text fields with
+        | Left reason => coverage_fail (ci_coverage_error_message reason)
+        | Right jobs => println (str_join ""
+          ["CI_COVERAGE_OK jobs=", str_of_nat (length CiCoverageJob jobs),
+           " gates=", str_of_nat (length String (ci_coverage_gate_ids jobs)),
+           " fixtures=", str_of_nat (length String (ci_coverage_fixture_ids jobs))])
+        end
+      end
+    end
+
 -- @entry main
-def main : IO Unit := precision_run "native-shard-summary"
-    (append (Pair String Bool) shard_test_compiler
-      (append (Pair String Bool)
-        (shard_test_samples (shard_test_fixture "samples" 1) (shard_test_fixture "samples" 2))
-        shard_parallel_laws));
+def main : IO Unit :=
+    do let! raw := argv;
+       let words := tail String raw in
+       if nullb String words then precision_run "native-shard-summary"
+         (flatten (Pair String Bool) [shard_test_compiler,
+           shard_test_samples (shard_test_fixture "samples" 1) (shard_test_fixture "samples" 2),
+           shard_parallel_laws, coverage_laws])
+       else if eq_nat (length String words) 4 && str_eq (head String "" words) "--verify-plan-coverage" then
+         coverage_check (nth String "" 1 words) (nth String "" 2 words) (nth String "" 3 words)
+       else do eprintln "usage: native_shard_summary [--verify-plan-coverage PLAN OUTPUTS TESTED_SHA]"; exit 2
