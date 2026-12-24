@@ -1132,10 +1132,16 @@ through the managed file API. This assumes immutable parent directories.
 Two matching scans detect drift between observations. They cannot establish
 the origin of the expected manifest or authenticate the publisher.
 
-The bounded reader assembles managed strings from aligned little-endian
-words only where eight complete bytes remain in its owned range. Prefix
-and suffix bytes use one-byte reads. This relies on Win64 alignment and
-the adapter's live-buffer and checked-length invariants.
+The bounded reader owns a readable span until its deferred copy completes.
+It checks the size conversion, unit stride and offset addition. The native
+lowerer recognizes the entire replayed recursive action, including its type,
+the Nat and List roles, specialized U8 load, pointer step, byte conversion,
+empty result and concatenation order. A mismatch retains ordinary lowering.
+The fused action captures the count and pointer, checks the count at
+execution, allocates a managed string and copies exactly that many bytes.
+No read is widened. The recognizer and equivalence of this copy with the
+checked action are part of the native execution trust boundary.
+The caller remains responsible for the lifetime and bounds of raw storage.
 
 The inbound Windows adapter uses Winsock 2.2 through `ws2_32.dll`.
 Only the checked `ouro.loopback.serve` identity selects the closure. The
