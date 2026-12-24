@@ -827,7 +827,7 @@ and observed exit codes. The Windows job requires the current commit,
 
 The [Windows precision runner](../tests/native_precision_cores.ouro) launches
 each of the eleven core executables with its original entry point. The
-[ordered inventory](../tests/native_precision_core_model.ouro) binds 601
+[ordered inventory](../tests/native_precision_core_model.ouro) binds 602
 assertions to their positions and suite names. It includes both occurrences
 of the trailing-comma formatting check. Keep these lists in sync when a
 suite changes. The development job verifies all twelve images against the
