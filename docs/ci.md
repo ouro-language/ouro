@@ -919,8 +919,10 @@ regressions. The observer verifies the inputs and build records for
 the archived programs. Its [coverage counts](../tests/native_anvil_replay_model.ouro)
 include only the tested syntax and properties. For example, the saved
 analyzer case covers `AVar`. It cannot establish coverage for the rest
-of the analyzer expression generator. The observer compares the report
-with a separate calculation from the form generator and regression files.
+of the analyzer expression generator. The [coverage merger](../tests/native_anvil_totals.ouro)
+checks the owner and count of each analyzer feature and property before
+combining sections. The observer compares the report with a separate
+calculation from the form generator and regression files.
 These reports exclude C emission and native compilation. The full Anvil
 verdict stays separate.
 
