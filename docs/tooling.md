@@ -1216,6 +1216,13 @@ The second runs `coil lint --deny --shard 1/4` on the original roots and
 the prepared package, then checks the inventory again. Only a successful
 execution prints `NATIVE_LINT_PRODUCTION_OK 1/4`.
 
+To run a smaller part within the same process limits, use
+`_build/bin/ouro-suite-lint.exe --production-slice 1/128 --out _build/lint-part`.
+This form always runs lint and accepts indices from `1/128` to `128/128`.
+For quarter `q`, run the indices `q`, `q + 4`, …, `q + 124` with separate
+output directories. The [Windows jobs](ci.md#native-tool-acceptance)
+check the partition against the complete ordered inventory.
+
 ### Native release checks
 
 `coil toolchain release check --root .` checks the pinned generated C
