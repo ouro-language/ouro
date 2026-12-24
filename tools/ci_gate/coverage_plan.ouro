@@ -213,6 +213,9 @@ private def cp_provenance (plan : Json) : Bool :=
       qt_sha256_hex (qr_str_or plan "inventory_digest" "") &&
       cp_reason reason;
 
+private def cp_result_flags : List String :=
+    ["docs_text", "python_lint", "shell_lint", "compiler_matrix_required", "prepared_required"];
+
 -- Nothing denotes the original line-based Paths file. A checked needs
 -- object has no mode or aggregate matrix and cannot fall back to that file.
 private def cp_verify (needs : Maybe Json) (tested : String) (plan : Json) (rows : List (Pair String String))
@@ -224,9 +227,8 @@ private def cp_verify (needs : Maybe Json) (tested : String) (plan : Json) (rows
     let required := map String String (fun (route : String) => str_concat route "_required") ci_matrix_routes in
     let profile := qr_str_or plan "profile" "" in
     let common := append String ["core", "docs", "kernel", "full"] (append String ci_service_flags required) in
-    let extra : List String := ["docs_text", "python_lint", "shell_lint", "compiler_matrix_required", "prepared_required"] in
     let hosted := if let Just _ := needs then True else False in
-    let names := if hosted then append String extra common else common in
+    let names := if hosted then append String cp_result_flags common else common in
     let known := if let Just doc := needs then ci_results_fields doc flags names && cp_changed_paths plan rows else True in
     let profile_matches := hosted || str_eq profile (cp_output rows "mode") in
     let version := if let JNum value := qr_get_or plan "schema_version" JNull then str_eq value "1" else False in
@@ -246,17 +248,40 @@ private def cp_verify (needs : Maybe Json) (tested : String) (plan : Json) (rows
       | Right _ => cp_routes False plan rows mode
       end;
 
-def ci_plan_coverage (tested plan outputs : String) : Either CiCoverageError (List CiCoverageJob) :=
-    let bad := Left CiCoverageError (List CiCoverageJob) in
+-- Retain the checked document so that dispatch uses the same parsed
+-- selection. The inventory-only command also accepts older Paths files.
+record CiLocalPlan : Type where
+    document : Json;
+    jobs : List CiCoverageJob;
+end;
+
+private def cp_local (run : Bool) (tested plan outputs : String) : Either CiCoverageError CiLocalPlan :=
+    let bad := Left CiCoverageError CiLocalPlan in
     let split (line : String) := str_split_first (str_chomp line) "=" in
     let lines := filter String (fun (line : String) => notb (str_null line)) (str_lines outputs) in
     match list_traverse_maybe String (Pair String String) split lines with
     | Nothing => bad CiCoverageBadPathsFormat
     | Just rows => match ci_coverage_json plan with
       | Nothing => bad CiCoverageBadPlanJson
-      | Just doc => cp_verify (Nothing Json) tested doc rows
+      | Just doc => match cp_verify (Nothing Json) tested doc rows with
+        | Left cause => bad cause
+        | Right jobs =>
+          let flags := qr_get_or doc "selection_flags" JNull in
+          if run && notb (all String (cp_flag rows flags) cp_result_flags &&
+              ci_results_flags doc jobs && cp_changed_paths doc rows) then bad CiCoverageBadFlags
+          else Right CiCoverageError CiLocalPlan (MkCiLocalPlan doc jobs)
+        end
       end
     end;
+
+def ci_plan_coverage (tested plan outputs : String) : Either CiCoverageError (List CiCoverageJob) :=
+    match cp_local False tested plan outputs with
+    | Left cause => Left CiCoverageError (List CiCoverageJob) cause
+    | Right checked => Right CiCoverageError (List CiCoverageJob) (CiLocalPlan_jobs checked)
+    end;
+
+def ci_execution_plan (tested plan outputs : String) : Either CiCoverageError CiLocalPlan :=
+    cp_local True tested plan outputs;
 
 -- Keep the checked inputs for downstream report verification. The plan
 -- digest has already been checked on every successful return.

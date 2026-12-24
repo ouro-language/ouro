@@ -24,7 +24,12 @@ try {
     if (!$child.Start()) { throw "Cannot start $Program" }
     $stdout = $child.StandardOutput.BaseStream.CopyToAsync($out)
     $stderr = $child.StandardError.BaseStream.CopyToAsync($err)
-    if (!$child.WaitForExit(60000)) {
+    # The new plan command also hashes the complete CI plan. Ordinary
+    # stream assertions keep their original one-minute deadline.
+    $planGroup = $Words.Count -ge 3 -and $Words[0] -ceq 'toolchain' -and
+        $Words[1] -ceq 'check' -and $Words[2] -ceq '--run-plan-group'
+    $deadline = if ($planGroup) { 180000 } else { 60000 }
+    if (!$child.WaitForExit($deadline)) {
         $child.Kill($true)
         throw "Timed out waiting for $Log"
     }

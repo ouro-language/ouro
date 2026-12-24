@@ -1,8 +1,12 @@
+import "../tools/ci_gate/native_check_group.ouro", "../tools/ci_gate/coverage.ouro",
+  "../tools/quality/json_report.ouro", "../std/collections.ouro", "../std/listx.ouro",
+  "../std/json.ouro", "../std/json_types.ouro", "../std/stringx.ouro",
+  "../std/process.ouro", "../std/runtime.ouro", "../std/args.ouro";
 import "../tools/ci_gate/native_check_clients.ouro", "../tools/ci_gate/native_check_model.ouro",
   "../tools/test/sample_cases.ouro", "../tools/native_sibling_model.ouro",
   "../tools/native_tools_model.ouro", "../tools/ci_gate/gates.ouro",
   "../tools/ci_gate/native_host_bound_model.ouro", "../tools/repo_gate/report.ouro",
-  "analyze/precision/assertions.ouro", "../std/process.ouro", "../std/runtime.ouro", "../std/args.ouro";
+  "analyze/precision/assertions.ouro";
 
 def ci_check_cli_case (words : List String) : Bool :=
     let raw : List String := Cons String "ouro-ci-check.exe" words in
@@ -415,6 +419,121 @@ private def ci_client_checks : List (Pair String Bool) :=
           , ci_client_count "lint-native" 9, ci_client_count "syntax-native" 15 ])
     ];
 
+-- Exercise the checked-job projection independently of the hosted planner.
+private def ci_group_key : String := str_repeat "b" 64;
+
+private def ci_group_plan (name mode : String) (fields : List (Pair String Json))
+    (tests collectors : List String) : Json :=
+    JObj [qr_jstr "compiler_input_key" ci_group_key, qr_jstr "prepared_tools_mode" mode,
+      qr_jobj "jobs" [qr_jobj name fields],
+      qr_jobj "prepared_consumers" [qr_jarr "test" (qr_str_items tests),
+        qr_jarr "collector" (qr_str_items collectors), qr_jarr "repo-gate" [],
+        qr_jarr "analyzer-drive" [], qr_jarr "lint" [], qr_jarr "smith" [], qr_jarr "production-lint" []]];
+
+private def ci_group_outputs (name mode route : String) (test collector : Bool) : String :=
+    let gate := if str_starts name "compiler-" then str_concat "compiler-checking-" (str_after name "-") else name in
+    let fields : List (Pair String Json) := [
+      qr_jstr "group" name, qr_jstr "prepared_tools_mode" mode, qr_jarr "gates" [JStr gate],
+      qr_jbool "test" test, qr_jbool "collector" collector, qr_jbool "repo_gate" False, qr_jbool "lint" False,
+      qr_jbool "analyzer_drive" False, qr_jbool "smith" False, qr_jbool "production_lint" False] in
+    let body := json_print (JObj [qr_jarr "include" [JObj fields]]) in
+    str_unlines ["host_compiler=true", str_concat "compiler_input_key=" ci_group_key,
+      str_cat3 route "_matrix=" body, str_concat "matrix=" body];
+
+private def ci_group_accept (profile shard : String) (result : Either NativeCheckGroupError (Pair String String)) : Bool :=
+    match result with
+    | Left _ => False
+    | Right pair => str_eq profile (fst String String pair) && str_eq shard (snd String String pair)
+    end;
+
+private def ci_group_direct (prefix profile : String) (count : Nat) : Bool :=
+    let valid (i : Nat) (_unused : Nat) :=
+      let index := str_of_nat (S i) in
+      let name := str_cat3 prefix "-" index in
+      let gate := str_cat3 profile "-" index in
+      let expected := str_cat3 index "/" (str_of_nat count) in
+      match ci_coverage_jobs [MkCiGateOwner name "quick-firewall" True [gate]] with
+      | Left _ => False
+      | Right jobs => ci_group_accept profile expected (native_check_group_selection name
+          (ci_group_plan name "disabled" [] [] []) jobs (ci_group_outputs name "disabled" "direct" False False))
+      end in
+    all Bool (fun (ok : Bool) => ok) (map_indexed Nat Bool valid (replicate Nat 0 count));
+
+private def ci_group_laws : List (Pair String Bool) :=
+    let name := "samples-2" in
+    let sample (workflow : String) := MkCiCoverageJob (MkCiGateOwner name workflow True [name]) [] in
+    let job := sample "quick-firewall" in
+    let fields (extra : List (Pair String Json)) := ci_group_plan name "enabled" extra [] [] in
+    let plan := fields [] in
+    let output := ci_group_outputs name "enabled" "direct" False False in
+    let test := native_check_group_selection name in
+    let reject (cause : NativeCheckGroupError) (result : Either NativeCheckGroupError (Pair String String)) :=
+      match result with
+      | Left error => str_eq (native_check_group_error cause) (native_check_group_error error)
+      | Right _ => False
+      end in
+    let invalid (group : String) (gates files : List String) :=
+      let other := MkCiCoverageJob (MkCiGateOwner group "quick-firewall" True gates) files in
+      reject NativeGroupUnsupported (native_check_group_selection group plan [other] output) in
+    let command (value : Json) :=
+      reject NativeGroupCommands (test (fields [MkPair String Json "planned_commands" value]) [job] output) in
+    let row := MkPair String Bool in
+    [ row "native-ci/group-compiler" (ci_group_direct "compiler" "compiler-checking" 16)
+    , row "native-ci/group-samples" (ci_group_direct "samples" "samples" 2)
+    , row "native-ci/group-unselected" (reject NativeGroupMissing (test plan [] output))
+    , row "native-ci/group-duplicate" (reject NativeGroupMissing (test plan [job, job] output))
+    , row "native-ci/group-unsupported" (invalid "checks" ["fmt"] [] && invalid "paths" [] [])
+    , row "native-ci/group-selectors" (all String (fun (value : String) => invalid value [value] [])
+        ["samples-0", "samples-01", "samples-3", "samples-all", "samples-1/4"] &&
+        invalid "compiler-01" ["compiler-checking-01"] [] && invalid "compiler-all" ["compiler-checking-all"] [])
+    , row "native-ci/group-mixed" (invalid name [name, "fmt"] [] && invalid name ["samples-1"] [])
+    , row "native-ci/group-fixtures" (invalid name [name] ["extra"] &&
+        invalid "compiler-16" ["compiler-checking-16"] ["other.ouro"])
+    , row "native-ci/group-commands-empty" (ci_group_accept "samples" "2/2"
+        (test (fields [qr_jobj "planned_commands" []]) [job] output))
+    , row "native-ci/group-commands" (command JNull && command (JArr []) &&
+        command (JObj [qr_jarr name [JStr "other"]]) && command (JObj [qr_jarr "fmt" []]))
+    , row "native-ci/group-host" (reject NativeGroupCompiler
+        (test plan [job] (str_replace output "host_compiler=true" "host_compiler=false")))
+    , row "native-ci/group-key" (reject NativeGroupCompiler
+        (test plan [job] (str_replace output ci_group_key (str_repeat "a" 64))))
+    , row "native-ci/group-workflow" (reject NativeGroupRoute (test plan [sample "prepared-collector"] output))
+    , row "native-ci/group-foreign-family" (reject NativeGroupRoute
+        (test plan [job] (str_replace output "\"repo_gate\":false" "\"repo_gate\":true")))
+    , row "native-ci/group-plan-refusal" (reject (NativeGroupCoverage CiCoverageBadPlanJson)
+        (native_check_group name "test" "{" "mode=targeted"))
+    ];
+
+private def ci_group_prepared_laws : List (Pair String Bool) :=
+    let name := "samples-1" in
+    let job (key workflow : String) (gates : List String) := MkCiCoverageJob (MkCiGateOwner key workflow True gates) [] in
+    let producer (key : String) := job key key [] in
+    let collector := producer "prepare-collector" in
+    let tests := producer "prepare-test" in
+    let group := job name "prepared-collector" [name] in
+    let analysis := job "analysis" "prepared-collector" ["pkg"] in
+    let both (key : String) := job key "prepared-test-collector" [key] in
+    let users : List String := [name, "samples-2"] in
+    let one := ci_group_plan name "enabled" [] [] ["analysis", name] in
+    let shared := ci_group_plan name "with-smith" [] users users in
+    let first := ci_group_outputs name "enabled" "prepared_collector" False True in
+    let second := ci_group_outputs name "with-smith" "prepared_test_collector" True True in
+    let test := native_check_group_selection name in
+    let forged := job "prepare-collector" "quick-firewall" ["fmt"] in
+    let absent (jobs : List CiCoverageJob) :=
+      if let Left NativeGroupDemand := test one jobs first then True else False in
+    let ok := ci_group_accept "samples" "1/2" in
+    let pair : List CiCoverageJob := [both name, both "samples-2", collector, tests] in
+    let row := MkPair String Bool in
+    [ row "native-ci/group-collector" (ok (test one [group, analysis, collector] first))
+    , row "native-ci/group-both" (ok (test shared pair second))
+    , row "native-ci/group-disabled" (ok (test (ci_group_plan name "disabled" [] [] [])
+        [job name "quick-firewall" [name], job "samples-2" "quick-firewall" ["samples-2"]]
+        (ci_group_outputs name "disabled" "direct" False False)))
+    , row "native-ci/group-producer" (absent [group, analysis] && absent [group, analysis, forged])
+    , row "native-ci/group-demand" (if let Left NativeGroupDemand := test one pair first then True else False)
+    ];
+
 -- @entry main
 def main : IO Unit := precision_run "native-check"
     (append (Pair String Bool) ci_check_selection_laws
@@ -422,4 +541,6 @@ def main : IO Unit := precision_run "native-check"
         (append (Pair String Bool) ci_check_suite_laws
           (append (Pair String Bool) ci_parallel_laws
             (append (Pair String Bool) ci_gate_stream_laws
-              (append (Pair String Bool) ci_retained_laws ci_client_checks))))));
+              (append (Pair String Bool) ci_retained_laws
+                (append (Pair String Bool) ci_client_checks
+                  (append (Pair String Bool) ci_group_laws ci_group_prepared_laws))))))));

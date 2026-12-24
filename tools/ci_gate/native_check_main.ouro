@@ -3,6 +3,8 @@
 import "../../std/process.ouro",
   "../structural/report_check.ouro", "../structural/scan.ouro";
 import "../native_release_hash_windows.ouro", "native_shard_reader.ouro", "native_shard_summary.ouro",
+  "../../std/fs_bounded_model.ouro", "native_check_group.ouro",
+  "../native_release_pack_io.ouro", "../native_windows_paths.ouro",
   "native_check_clients.ouro", "../native_release_cli.ouro",
   "native_check_model.ouro", "native_host_bound_model.ouro", "host_bound.ouro",
   "gates.ouro", "report.ouro", "../native_sibling_model.ouro", "../repo_gate/paths.ouro",
@@ -388,9 +390,69 @@ def native_check_dispatch (args : Args) : IO Unit :=
       else native_check_usage
     end;
 
+-- A checked plan selects one fixed suite partition. Never run commands
+-- from the plan or let additional CLI options narrow the selected group.
+private def native_group_launch (profile shard out : String) : IO Unit :=
+    let listing := str_null out in
+    let route : List String := ["ouro-ci-check", "--profile", profile, "--shard", shard] in
+    let options : List String := if listing then ["--list"] else ["--out", out] in
+    let args := args_of_argv_bools native_check_switches (append String route options) in
+    match native_check_suite profile shard with
+    | Nothing => native_check_suite_block "invalid native group selection"
+    | Just suite => native_check_suite_dispatch args out shard suite
+    end;
+
+private def native_group_run (name tested plan outputs out : String) : IO Unit :=
+    match native_check_group name tested plan outputs with
+    | Left reason => native_check_suite_block (native_check_group_error reason)
+    | Right selected =>
+      let (MkPair profile shard) := selected in
+      if str_null out then native_group_launch profile shard out else
+      -- Keep the exact, checked inputs beside the existing suite reports.
+      -- These files describe the selection even when the suite later fails.
+      let selection := str_join "\n" [tested, name, profile, shard, ""] in
+      let record_input (file text : String) : IO Unit :=
+          match! native_release_pack_write out file text with
+          | Left reason => native_check_suite_block reason
+          | Right _ => io_unit
+          end in
+      match! native_release_pack_prepare out with
+      | Left reason => native_check_suite_block reason
+      | Right _ =>
+        do record_input "plan.json" plan;
+           record_input "paths.txt" outputs;
+           record_input "selection.txt" selection;
+           native_group_launch profile shard out
+      end
+    end;
+
+private def native_group_read (name tested plan paths out : String) : IO Unit :=
+    let cap := pow_nat 2 22 in
+    let fail (path : String) (cause : FsBoundedReadError) : IO Unit :=
+        native_check_suite_block (str_cat3 path ": " (fs_bounded_read_error_message cause)) in
+    match! fs_read_bounded_checked cap plan with
+    | Left cause => fail plan cause
+    | Right text => match! fs_read_bounded_checked cap paths with
+      | Left cause => fail paths cause
+      | Right fields => native_group_run name tested text fields out
+      end
+    end;
+
+private def native_group_cli (words : List String) : IO Unit :=
+    let at := fun (i : Nat) => nth String "" i words in
+    let count := length String words in
+    let listing := eq_nat count 6 && str_eq (at 5) "--list" in
+    let run := eq_nat count 7 && str_eq (at 5) "--out" && native_release_pack_output_valid (at 6) in
+    let valid (word : String) := notb (str_null word || is_dashed word) in
+    if (listing || run) && all String valid [at 1, at 2, at 3, at 4] &&
+        native_release_path_valid (at 2) && native_release_path_valid (at 3)
+      then native_group_read (at 1) (at 4) (at 2) (at 3) (at 6)
+    else do eprintln "usage: ouro-ci-check --run-plan-group JOB PLAN PATHS TESTED_SHA (--list | --out NEW_DIR)"; exit 2
+
 def main : IO Unit :=
     do let! raw := argv;
        let words := tail String raw in
+       if str_eq (head String "" words) "--run-plan-group" then native_group_cli words else
        if str_eq (head String "" words) "--structural" then structural_scan_run words else
        if str_eq (head String "" words) "--verify-structural" then structural_report_run words else
        let args : Args := args_of_argv_bools native_check_switches raw in

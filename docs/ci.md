@@ -1958,6 +1958,17 @@ _build/probes/native_shard_summary.exe --verify-plan-coverage \
   _build/ci/targeted-plan.json _build/ci/paths.txt "$TESTED_SHA"
 ```
 
+To list or run one complete compiler or sample group locally, pass the
+same plan, Paths output and tested SHA to
+[`coil toolchain check --run-plan-group`](tooling.md#native-repository-checks).
+The [Windows check](../.github/scripts/native-plan-group.ps1) compares the
+last compiler shard with its exact fixture path. It rejects a stale SHA,
+unselected and unsupported groups, conflicting matrix flags, extra
+selectors, duplicate switches and unsafe output paths. A refused test
+environment override must leave
+only the checked selection and the original inputs. Hosted planning,
+report verification and Kernel remain required.
+
 The [coverage calculation](../tools/ci_gate/coverage.ouro) derives each
 selected compiler shard's ordered fixtures from the native test inventory.
 It checks job, gate and fixture IDs, including services outside the matrices.

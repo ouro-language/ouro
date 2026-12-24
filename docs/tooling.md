@@ -1066,6 +1066,38 @@ The runner compares the selected list and all result rows with the built-in
 inventory, checks the child exit and error stream and compares the runner,
 launcher and compiler images before and after execution.
 
+Use `--run-plan-group` to take a complete shard from a
+[CI plan](ci.md#reproduce-a-pr-plan). Run from the checkout that supplied the
+plan and the original Paths output. Provide the tested commit's full
+lowercase SHA. Use repository-relative input paths with forward slashes.
+Each input file can contain up to 4 MiB. This example uses the full plan
+with its matching Paths file and an existing `_build/compiler` directory.
+
+```powershell
+$tested = git rev-parse HEAD
+$group = "compiler-16", "_build/ci/broad-plan.json", "_build/ci/paths.txt", $tested
+coil toolchain check --run-plan-group @group --list
+coil toolchain check --run-plan-group @group --out _build/compiler/16
+```
+
+The [selector](../tools/ci_gate/native_check_group.ouro) accepts
+`compiler-1` through `compiler-16` and `samples-1` or `samples-2` when the
+plan selects that group. Use the current planner to export all selection
+flags. The command checks those flags
+against the original Paths output and the selected jobs. It verifies
+the plan digest, matrix, compiler input key, prepared tool assignments
+and fixture order. The selected
+group must use the built-in command. Extra gate and shard options are
+rejected. Listing runs the sibling test tool without writing a report.
+
+For execution, choose a fresh directory under `_build` with existing
+parents. The runner saves `plan.json`, `paths.txt` and `selection.txt`
+before launching the suite. The four lines of `selection.txt` give the
+tested SHA, logical job, profile and shard. These files record the
+request even if execution fails. Check the suite result and use the
+same trusted inputs for all groups. This local command does not
+authenticate the checkout or publish a GitHub result.
+
 For a split run, give each shard a separate numbered subdirectory of a
 trusted output root. Use the same checkout, runner and path spelling for
 all shards. The read-only verifier requires both shards of `samples`,
