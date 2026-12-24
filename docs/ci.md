@@ -1991,8 +1991,10 @@ requires the complete job inventory, `success` for selected jobs and
 assignments, selection flags and compiler key. It compares each selected
 Anvil profile with its [ordered case list](../tools/ci_gate/native_anvil_surface_plan.ouro).
 A digest of sorted case IDs alone cannot detect a change in execution
-order. The Windows development job exercises this interface with synthetic
-job results.
+order. Both omission maps must be present. An omitted job or gate cannot
+also appear in the selection, and each reason must contain at least one
+non-whitespace character. The Windows development job exercises this
+interface with synthetic job results.
 
 To check the downloaded gate reports too, supply the directory from
 Kernel's artifact download, the run ID and the current attempt number.

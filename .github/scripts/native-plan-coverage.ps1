@@ -167,6 +167,34 @@ function Test-SyntheticNeeds {
         Invoke-ResultsCase $case $file ($needs | ConvertTo-Json -Depth 64 -Compress) 'Anvil seed cases differ'
     }
 }
+# Use the small, valid matrix below to isolate both omission maps. A
+# selected logical job can have a different name from its workflow.
+function Test-SyntheticOmissions([string] $File, [string] $Results) {
+    $original = [IO.File]::ReadAllText($File)
+    $exported = [IO.File]::ReadAllText($Results)
+    foreach ($group in 'jobs', 'gates') {
+        $field = "not_applicable_$group"
+        $selected = if ($group -ceq 'jobs') { 'compiler-16' } else { 'compiler-checking-16' }
+        foreach ($case in 'missing', 'shape', 'selected', 'blank', 'value') {
+            $name = "omitted-$group-$case"
+            $copy = $original | ConvertFrom-Json -AsHashtable -Depth 64
+            switch ($case) {
+                'missing' { $copy.Remove($field) }
+                'shape' { $copy[$field] = @() }
+                'selected' { $copy[$field].Add($selected, 'Outside scope') }
+                'blank' { $copy[$field].Add('unused', " `t`r`n") }
+                'value' { $copy[$field].Add('unused', $true) }
+            }
+            $changed = Join-Path $Out "$name.json"
+            $needs = $exported | ConvertFrom-Json -AsHashtable -Depth 64
+            $digest = Write-CompactPlan $changed $copy
+            if ($digest -ceq $needs.paths.outputs.plan_digest) { throw "Mutation did not change $name" }
+            $needs.paths.outputs.plan_digest = $digest
+            Invoke-ResultsCase $name $changed ($needs | ConvertTo-Json -Depth 64 -Compress) `
+                "invalid not-applicable $group or missing selection reason"
+        }
+    }
+}
 # A small synthetic matrix keeps the SHA check cheap. Reuse an actual
 # compiler shard. The latest attempts differ between jobs after a rerun.
 function Test-SyntheticReports {
@@ -198,6 +226,8 @@ function Test-SyntheticReports {
         compiler_input_key = $reference.compiler_input_key
         inventory_digest = $reference.inventory_digest
         jobs = $jobs
+        not_applicable_gates = @{}
+        not_applicable_jobs = @{}
         policy_digest = $reference.policy_digest
         prepared_consumers = $consumers
         prepared_tools_mode = 'with-smith'
@@ -235,6 +265,7 @@ function Test-SyntheticReports {
     }
     $results = Join-Path $Out 'report-needs.json'
     [IO.File]::WriteAllText($results, ($needs | ConvertTo-Json -Depth 64 -Compress))
+    Test-SyntheticOmissions $file $results
     $root = Join-Path $Out 'reports'
     foreach ($attempt in '2', '9', '10') {
         $name = if ($attempt -ceq '9') { 'fast-host' } else { 'compiler-16' }
