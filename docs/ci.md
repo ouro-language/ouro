@@ -685,6 +685,11 @@ rejects a stale edit and checks completion, hover and definition results.
 It also opens an imported file with a different declaration line. Workspace
 symbols must use the buffer for that file as a root and its on-disk bytes
 when reached through an import.
+The diagnostics sessions check that an oversized open dependency blocks
+its importer, older or equal document versions cannot restore it, and
+a newer edit restores diagnostics. A file watcher event must preserve an
+unsaved error even when the file on disk is valid.
+
 The [package suite](../tests/native_pkg_suite.ouro) takes `--out` with
 a fresh directory under the checkout. It tests an offline registry,
 lock migration, invalid dependencies, binary data and digest failures.

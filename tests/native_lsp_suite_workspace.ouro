@@ -34,6 +34,8 @@ private def suite_nav_dep (comment : String) : String :=
 
 private def suite_nav_disk : String := suite_nav_dep "-- Old doc. \n";
 
+private def suite_independent : String := "axiom Independent : Type;\n";
+
 def lsp_suite_fixtures : List (Pair String String) :=
     [ suite_source suite_unicode_name suite_unicode_source
     , suite_source "base.ouro" "inductive LspNavNat : Type := | LspNavZero : LspNavNat;\n"
@@ -51,6 +53,7 @@ def lsp_suite_fixtures : List (Pair String String) :=
         , "def lsp_group_left : LspGroupNat := LspGroupZero;\n" ])
     , suite_source "right.ouro"
         "import \"left.ouro\", \"right-leaf.ouro\";\ndef lsp_group_right : LspGroupNat := LspGroupZero;\n"
+    , suite_source "independent.ouro" suite_independent
     , suite_source "dependency.ouro" "axiom OldOverlay : Type;\n"
     , suite_source "bridge.ouro" "import \"dependency.ouro\"; axiom from_overlay : NewOverlay;\n" ];
 
@@ -108,6 +111,17 @@ private def suite_error (uri version code : String) (line column : Nat) (message
 
 private def suite_failure (uri version : String) : Json -> Bool :=
     suite_error uri version "CHECK_FAIL" 0 0;
+
+private def suite_diagnostic_text (message : Json) : String :=
+    let rows := json_items (json_field (rpc_params message) "diagnostics") in
+    json_field_str (head Json JNull rows) "message" "";
+
+private def suite_failure_text (uri version detail : String) (message : Json) : Bool :=
+    suite_failure uri version message && str_contains (suite_diagnostic_text message) detail;
+
+private def suite_unavailable (uri version : String) (message : Json) : Bool :=
+    suite_error uri version "TOOL_ERROR" 0 0 message &&
+      str_eq (suite_diagnostic_text message) "open document source is unavailable";
 
 private def suite_hover (signature docs : String) (result : Json) : Bool :=
     let content := json_field result "contents" in
@@ -188,17 +202,41 @@ private def suite_group (out base : String) : IO Unit :=
       , lsp_suite_value 202 (suite_location right 1), lsp_suite_result 204 (suite_names "name" names)
       , suite_clear uri "" ];
 
+private def suite_limit_padding : String :=
+    (fix double (n : Nat) (s : String) : String := match n with
+      | Z => s | S rest => double rest (str_concat s s) end) 19 " ";
+
+private def suite_oversized_change (uri : String) : String :=
+    let prefix := str_cat3
+      "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":"
+      (json_print (JStr uri)) ",\"version\":2},\"contentChanges\":[{\"text\":\"--" in
+    rpc_frame (str_cat3 prefix suite_limit_padding "\"}]}}");
+
+-- A rejected buffer still shadows disk. Neither an older nor an equal
+-- version may restore it, and unrelated checks must continue to work.
 private def suite_overlay (out base : String) : IO Unit :=
     let uri := str_concat base "unsaved-root.ouro" in
     let dep := str_concat base "dependency.ouro" in
+    let other := str_concat base "independent.ouro" in
     let source := "import \"bridge.ouro\"; axiom RootMarker : Type;\n" in
+    let edited := "axiom NewOverlay : Type;\n" in
+    let stale := "axiom Stale : Type;\n" in
+    let missing := str_concat "import \"missing-peer.ouro\"; " suite_independent in
     let save := suite_save uri in
     let clean := suite_clear uri "0" in
+    let blocked (message : Json) :=
+      suite_failure_text uri "0" "open workspace document is unavailable" message &&
+        str_contains (suite_diagnostic_text message) "dependency.ouro" in
     lsp_suite_session out "overlay"
-      [ suite_open uri "-1" source, suite_open dep "1" "axiom NewOverlay : Type;\n"
-      , suite_change uri "0" source, suite_change uri "-1" "axiom Stale : Type;\n"
-      , save, suite_close dep, save, suite_close uri ]
+      [ suite_open uri "-1" source, suite_open dep "1" edited
+      , suite_change uri "0" source, suite_change uri "-1" stale, suite_change uri "0" stale, save
+      , suite_oversized_change dep, suite_change dep "1" edited, suite_change dep "2" edited, save
+      , suite_open other "1" suite_independent, suite_change other "2" missing, suite_close other
+      , suite_change dep "3" edited, save, suite_close dep, save, suite_close uri ]
       [ suite_failure uri "-1", suite_clear uri "-1", suite_clear dep "1", clean, clean
+      , clean, suite_unavailable dep "2", blocked
+      , suite_clear other "1", suite_failure_text other "2" "missing-peer.ouro", suite_clear other ""
+      , clean, suite_clear dep "3", clean
       , suite_clear dep "", clean, suite_failure uri "0", suite_clear uri "" ];
 
 -- An open dependency contributes its own buffer as a workspace root.
@@ -385,17 +423,21 @@ private def suite_arm_limit (out base : String) : IO Unit :=
 -- bytes. This ASCII payload requires no JSON escaping.
 private def suite_document_limit (out base : String) : IO Unit :=
     let uri := str_concat base "large.ouro" in
-    let pad := (fix double (n : Nat) (s : String) : String := match n with
-      | Z => s | S rest => double rest (str_concat s s) end) 19 " " in
     let packet := str_join ""
       [ "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":"
-      , json_print (JStr uri), ",\"languageId\":\"ouro\",\"version\":1,\"text\":\"--", pad, "\"}}}" ] in
-    let unavailable (message : Json) : Bool :=
-      suite_error uri "1" "TOOL_ERROR" 0 0 message &&
-        str_contains (json_print message) "open document source is unavailable" in
+      , json_print (JStr uri), ",\"languageId\":\"ouro\",\"version\":1,\"text\":\"--", suite_limit_padding, "\"}}}" ] in
+    -- A sibling change must recheck the unsaved error, not the clean file.
+    let dirty := str_concat base "messy.ouro" in
+    let broken := "-- @entry broken\n\ndef broken : Nat := no_such_name Z;\n" in
+    let changed := JObj [suite_uri (str_concat base "other.ouro"), lsp_suite_field "type" (json_num 2)] in
+    let watch := lsp_suite_notify "workspace/didChangeWatchedFiles"
+      (JObj [lsp_suite_field "changes" (JArr [changed])]) in
+    let error := suite_failure_text dirty "2" "no_such_name" in
     lsp_suite_session out "document-limit"
-      [ rpc_frame packet, suite_at uri 0 1 107 "completion", suite_close uri ]
-      [ unavailable, lsp_suite_value 107 (JArr []), suite_clear uri "" ];
+      [ rpc_frame packet, suite_at uri 0 1 107 "completion", suite_close uri
+      , suite_open dirty "1" suite_nat, suite_change dirty "2" broken, watch ]
+      [ suite_unavailable uri "1", lsp_suite_value 107 (JArr []), suite_clear uri ""
+      , suite_clear dirty "1", error, error ];
 
 -- Anvil surface language_server, PR seed 1. Keep the fixture and the
 -- declaration and use positions tied to the same generated document.
