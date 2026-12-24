@@ -1719,10 +1719,13 @@ compares all four `--list` results with an independent directory walk.
 Eight Windows jobs also run `--production-slice N/128 --out _build/NEW_DIR`
 for 16 selections each. They split each quarter into 32 disjoint parts in
 inventory order and [run four workers](../.github/scripts/native-production-batch.ps1)
-at a time on distinct CPUs. Every worker invokes `coil lint --deny` on
-the full roots with its shard argument, then rediscovers the inventory.
-The observer checks both selections, the five package sources and clean
-process results against the verified tools. Each lint invocation retains
+at a time on distinct CPUs. Each worker subdivides its selection into
+one child per source, up to 128 children. Larger selections distribute
+the remaining sources cyclically. Every child invokes `coil lint --deny`
+on the full roots with both `--shard` and `--subshard`. After the last
+child the worker rediscovers the inventory. The observer checks each
+child's selected paths, status and both output streams, the whole slice
+and the five installed package sources. Each lint invocation retains
 its 900 second, 3072 MiB and one CPU limits. The four hosted production
 lint jobs continue to check all three diagnostic families.
 

@@ -85,10 +85,16 @@ try {
         $selection = ($part -join "`n") + "`n"
         if ($Group) {
             if ($n % 4 -eq 1) { Invoke-ProductionBatch $program $prefix $n }
-            Confirm-Folder $out 9
-            Confirm-Bytes "$out/production-lint.out" ''
-            Confirm-Bytes "$out/production-lint.err" ''
-            Confirm-Bytes "$out/production-lint.status" '0'
+            $children = [Math]::Min(128, $part.Count)
+            Confirm-Folder $out (6 + 4 * $children)
+            for ($child = 1; $child -le $children; $child++) {
+                $base = "$out/production-lint-$child"
+                $expected = @(for ($i = $child - 1; $i -lt $part.Count; $i += $children) { $part[$i] })
+                Confirm-Bytes "$base.txt" (($expected -join "`n") + "`n")
+                Confirm-Bytes "$base.out" ''
+                Confirm-Bytes "$base.err" ''
+                Confirm-Bytes "$base.status" '0'
+            }
         } else {
             if (Test-Path -LiteralPath $out) { throw "Reused production output $out" }
             $words = '--production',"$n/4",'--out',$out,'--list'

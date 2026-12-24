@@ -1096,8 +1096,10 @@ For production lint, `--list` prints the blocking suite command with an
 example output path. It creates no package snapshot and runs no workers.
 Use `--out` to install the sample packages, collect the full inventory
 and run the selected quarter through `coil lint --deny`. The runner checks
-the suite's result, installer and lint logs, and the selected paths in
-`cases/selection.txt` against `cases/inventory.txt`.
+the suite's result, installer logs and the selected paths in
+`cases/selection.txt` against `cases/inventory.txt`. It derives every
+child selection from that quarter and verifies each path list, exit
+status and pair of output streams. Missing and extra files fail the check.
 
 For execution, choose a fresh directory under `_build` with existing
 parents. The runner saves `plan.json`, `paths.txt` and `selection.txt`
@@ -1213,15 +1215,20 @@ Choose `1/4` through `4/4` and a fresh output directory for each call.
 Both commands install the sample package in a private copy and write
 `inventory.txt` and `selection.txt`. The first prints the selected paths.
 The second runs `coil lint --deny --shard 1/4` on the original roots and
-the prepared package, then checks the inventory again. Only a successful
-execution prints `NATIVE_LINT_PRODUCTION_OK 1/4`.
+the prepared package, splitting the quarter with `--subshard` across
+up to 128 consecutive invocations. It checks the inventory again after
+the last invocation. Each child records its paths in `production-lint-I.txt`
+and its result in the corresponding `.status`, `.out` and `.err` files.
+Only a successful execution prints `NATIVE_LINT_PRODUCTION_OK 1/4`.
 
 To run a smaller part within the same process limits, use
 `_build/bin/ouro-suite-lint.exe --production-slice 1/128 --out _build/lint-part`.
 This form always runs lint and accepts indices from `1/128` to `128/128`.
 For quarter `q`, run the indices `q`, `q + 4`, …, `q + 124` with separate
-output directories. The [Windows jobs](ci.md#native-tool-acceptance)
-check the partition against the complete ordered inventory.
+output directories. The runner invokes all three families for each part of
+a slice with `--subshard`, recording the selected paths, exit status, stdout
+and stderr for each invocation. The [Windows jobs](ci.md#native-tool-acceptance)
+check both levels against the complete ordered inventory.
 
 ### Native release checks
 
@@ -1736,6 +1743,12 @@ in its stable order. Shard 1 receives the first file, shard 2 the second, and
 so on cyclically. Run all shards over the same roots and source revision to
 cover the complete inventory. Each selected file retains all requested families.
 Indices satisfy `1 <= N <= M <= 128`. Invalid or empty shard selections fail.
+To subdivide one shard, add `--subshard I/J` with the same index bounds.
+For example, `coil lint --shard 1/4 --subshard 2/2 std` checks positions
+5, 13, 21 and so on in the one-based inventory. Each invocation still
+discovers all roots. A subshard requires a parent shard and cannot be
+combined with the hosted worker split.
+
 Both tools prune build and dependency directories during discovery. The analyzer
 defaults to `std`, `compiler`, `tools/analyze`, and `samples`. Give an explicit
 scope and `--include-fixtures` to include analyzer diagnostic fixtures. The
