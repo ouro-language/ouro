@@ -7,10 +7,9 @@ import "../compiler/source_spans.ouro",
   "../compiler/preprocess_import.ouro",
   "../std/stringx.ouro",
   "../std/listx.ouro",
-  "../std/fs.ouro",
-  "../std/processx.ouro",
+  "source_span_host.ouro", "source_span_process.ouro",
   "../std/text.ouro",
-  "analyze/precision/assertions.ouro",
+  "precision_results.ouro",
   "character_literal_cases.ouro", "source_span_wire.ouro";
 
 -- Tagged, length-prefixed codes: equal code lists mean equal trees. ESpan keeps
@@ -939,11 +938,12 @@ private def ss_prepared (program mode name : String) : IO (List Nat) :=
       do eprintln (str_cat4 "source-spans: " name ": " message);
          exit 1;
          io_pure (List Nat) (Nil Nat) in
-    match! process_run_spec_checked (command_spec (str_concat program ".prepare.exe") [mode, name]) with
-    | Left error => fail (process_error_message error)
-    | Right result =>
-        if notb (str_null (proc_stderr result)) then fail (proc_stderr result) else
-        match ss_unpack name (proc_stdout result) with
+    match! ss_capture_checked (str_concat program ".prepare.exe") [mode, name] with
+    | Left error => fail error
+    | Right streams =>
+        let (MkPair output errors) := streams in
+        if notb (str_null errors) then fail errors else
+        match ss_unpack name output with
         | Nothing => fail "invalid preprocessor output"
         | Just bytes => io_pure (List Nat) bytes
         end
@@ -1422,7 +1422,7 @@ private def ss_check_laws (program : String) : IO Unit :=
        let! offsets := prepare "offsets";
        let! malformed := prepare "malformed";
        let! parse_error := prepare "parse-error";
-       precision_run "source-spans" (ss_laws update nested pun offsets malformed parse_error)
+       precision_batch "source-spans" (ss_laws update nested pun offsets malformed parse_error)
 
 -- Repository sources after the same import and record preprocessing that
 -- tools apply before lexing.
@@ -1433,13 +1433,6 @@ def ss_files : List String :=
     , "samples/examples/handler_demo.ouro", "samples/tutorial/06_effects.ouro", "samples/examples/nat.ouro"
     ];
 
-def ss_progress (phase : String) : IO Unit :=
-    do let! written := fs_write_checked "_build/source_spans.progress" phase;
-       match written with
-       | Left error => do eprintln (fs_error_message error); exit 1
-       | Right _ => io_unit
-       end
-
 def ss_file_parts (path : String) : List Nat :=
     match str_eq path "compiler/desugar_match.ouro" with
     | True => [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
@@ -1447,19 +1440,11 @@ def ss_file_parts (path : String) : List Nat :=
     end;
 
 def ss_run_child (program : String) (args : List String) (label : String) : IO Unit :=
-    do let! result := process_run_spec_checked (command_spec program args);
+    do let! result := ss_capture_checked program args;
        match result with
-       | Left error => do eprintln (str_concat label (process_error_message error)); exit 1
-       | Right child => do print (proc_stdout child); eprint (proc_stderr child)
+       | Left error => do eprintln (str_concat label error); exit 1
+       | Right streams => let (MkPair output errors) := streams in do print output; eprint errors
        end
-
--- precision_run exits after its first summary. Keep every partition's
--- individual verdict and summary, then continue only on success.
-private def ss_partition_report (rows : List (Pair String Bool)) : IO Unit :=
-    if nullb (Pair String Bool) rows then precision_run "source-spans" rows else
-    do let! ok := io_fold (Pair String Bool) Bool precision_report True rows;
-       println (str_concat "PRECISION_SUITE source-spans rows=" (show_nat (length (Pair String Bool) rows)));
-       if ok then io_unit else exit 1
 
 -- One child per repository source bounds the lifetime of the prepared
 -- bytes, token stream and parse tree. Explicit part requests follow the
@@ -1479,13 +1464,13 @@ private def ss_file_checks (program path : String) (selected : List Nat) : IO Un
          do let! agreement := if eqNat part Z then
                 do ss_progress (str_concat "agree " name);
                    io_pure (List (Pair String Bool))
-                     [MkPair String Bool (concat "file/agree " path) (ss_agrees_lexed codes fuel lexed)]
+                     [MkPair String Bool (str_concat "file/agree " path) (ss_agrees_lexed codes fuel lexed)]
               else io_pure (List (Pair String Bool)) [];
             ss_progress (str_concat "spans " name);
             let! spans := io_pure Bool (matched && check part parts);
             ss_progress (str_concat "done " name);
-            ss_partition_report (append (Pair String Bool) agreement
-              [MkPair String Bool (concat "file/spans " name) spans]) in
+            precision_batch "source-spans" (append (Pair String Bool) agreement
+              [MkPair String Bool (str_concat "file/spans " name) spans]) in
        io_foreach Nat run selected
 
 def ss_run_file (program path : String) : IO Unit :=
@@ -1496,7 +1481,7 @@ def ss_run_laws (program : String) : IO Unit :=
 
 -- @entry main
 def main : IO Unit :=
-    do let! argv := prim_argv;
+    do let! argv := ss_host_arguments;
        match argv with
        | Nil => do eprintln "source-spans: missing executable path"; exit 2
        | Cons program rest =>

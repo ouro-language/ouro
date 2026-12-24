@@ -2450,6 +2450,12 @@ closures. The runner checks and builds both entries, saving the second
 entry's logs as `source_spans.prepare.check` and `source_spans.prepare.build`.
 Each check and build keeps the 1800-second native limit. The same 300-second
 limit covers the entire test process tree, including preprocessing.
+The fixture binds its [arguments and file checks](../tests/source_span_host.ouro)
+and [process capture](../tests/source_span_process.ouro) to the existing
+runtime operations and their checked Windows providers. The preprocessor
+checks the file kind and read status. The parent checks each child status,
+both streams and the progress file. Windows also exercises missing files,
+directories and out-of-range partitions.
 The [wire format](../tests/source_span_wire.ouro) quotes NUL and percent
 bytes so the C stream writer can carry the full source. The reader checks
 the requested case or path, the encoding and the original byte count.
