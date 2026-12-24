@@ -1350,7 +1350,7 @@ The [admission checker](../tools/native_release_admission.ouro) reads
 Snapshot decisions also use `workflow_listing` and `jobs_pages`. The
 [examples](../.github/scripts/native-admission.ps1) show both forms.
 The check retains the existing snapshot owner restriction to
-`eluvane/ouro`. It validates the supplied records offline and cannot certify
+`ouro-language/ouro`. It validates the supplied records offline and cannot certify
 their origin or freshness. It neither contacts GitHub nor publishes a release.
 
 For a retained platform observation, supply the platform name, the checked

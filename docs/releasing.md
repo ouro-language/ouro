@@ -163,6 +163,8 @@ SHA-256 digest of its coverage manifest.
 
 For both scheduled and manually published snapshots, assembly checks the latest
 [CI](../.github/workflows/ouro-pr.yml) push run on `main` for that exact SHA.
+The triggering repository, CI run and head repository must all name
+`ouro-language/ouro`. Repository redirects do not grant release authority.
 The run, its `Kernel` job and the step that verifies all selected jobs must
 have succeeded on the same attempt. Missing or incomplete evidence blocks
 publication. The release manifest records the workflow, run, attempt and job.
@@ -256,8 +258,8 @@ download directory and replace the example filename with the archive for
 your version and platform. Stop before extraction if verification fails.
 
 ```sh
-gh attestation verify ouro-0.1.0-linux.tar.zst --repo eluvane/ouro \
-  --signer-workflow eluvane/ouro/.github/workflows/ouro-release.yml
+gh attestation verify ouro-0.1.0-linux.tar.zst --repo ouro-language/ouro \
+  --signer-workflow ouro-language/ouro/.github/workflows/ouro-release.yml
 ```
 
 To require a particular source commit, add `--source-digest` with its full
