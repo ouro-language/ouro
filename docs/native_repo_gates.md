@@ -124,9 +124,15 @@ Keep `wrapper-only` paths limited to CLI compatibility and delegate policy
 logic to its owner. Record the concrete host capability or reviewed trust or
 parity blocker for every `not-removable` path before considering removal.
 
-The host inventory includes the [Markdown prose gate](ci.md#validation-matrix)
-and its tests. The gate uses Git and Python to check repository documentation
-before compiler tools are available.
+The inventory links the [Markdown prose gate](ci.md#validation-matrix) to
+`docs-native`. The hosted planner still needs Git change detection and
+runs the Python check before compiler tools are available.
+
+The [native release checks](tooling.md#native-release-checks) verify the
+source inventory against a clean revision and replay candidate, platform
+and assembly evidence offline. The release workflow still obtains GitHub
+records, packages the hosted compilers and tests each on its own platform.
+The inventory keeps all three scripts host-bound.
 
 ### Retirement checks
 
