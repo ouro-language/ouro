@@ -147,6 +147,129 @@ function Test-SyntheticNeeds {
         Invoke-ResultsCase $case $file ($needs | ConvertTo-Json -Depth 64 -Compress) $reason
     }
 }
+# A small synthetic matrix keeps the SHA check cheap. Reuse an actual
+# compiler shard. The latest attempts differ between jobs after a rerun.
+function Test-SyntheticReports {
+    $jobs = [ordered]@{}
+    foreach ($name in 'compiler-16', 'fast-host', 'host-compiler', 'paths') {
+        $jobs.Add($name, [ordered]@{
+            compiler_required = $false
+            fixture_ids = @()
+            gate_ids = @()
+            workflow_job = $name
+        })
+    }
+    $compiler = $jobs['compiler-16']
+    $compiler.compiler_required = $true
+    $compiler.fixture_ids = $reference.jobs['compiler-16'].fixture_ids
+    $compiler.gate_ids = @('compiler-checking-16')
+    $compiler.workflow_job = 'quick-firewall'
+    $jobs['fast-host'].gate_ids = @('ci-runner-selftest', 'python-syntax')
+    $copy = $raw | ConvertFrom-Json -AsHashtable -Depth 64
+    $flags = $copy.selection_flags
+    foreach ($key in @($flags.Keys)) {
+        $flags[$key] = $key -cin 'core', 'host_compiler', 'fast_required', 'direct_required', 'compiler_matrix_required'
+    }
+    $consumers = $copy.prepared_consumers
+    foreach ($family in @($consumers.Keys)) { $consumers[$family] = @() }
+    $small = [ordered]@{
+        changed_paths = @()
+        compiler_input_key = $reference.compiler_input_key
+        jobs = $jobs
+        prepared_consumers = $consumers
+        prepared_tools_mode = 'with-smith'
+        profile = 'targeted'
+        required_jobs = @($jobs.Keys)
+        schema_version = 1
+        selected_fixture_ids = $compiler.fixture_ids
+        selected_gate_ids = @('ci-runner-selftest', 'compiler-checking-16', 'python-syntax')
+        selection_flags = $flags
+        selection_key = 'e' * 64
+        tested_sha = $TestedSHA
+        workflow_jobs = $reference.workflow_jobs
+    }
+    $file = Join-Path $Out 'report-plan.json'
+    $needs = New-SyntheticNeeds
+    foreach ($name in $needs.Keys) {
+        if ($name -cin 'paths', 'host-compiler') { continue }
+        $needs[$name].result = if ($name -cin 'fast-host', 'quick-firewall') { 'success' } else { 'skipped' }
+        $needs[$name].outputs = @{}
+    }
+    $fields = $needs.paths.outputs
+    $fields.plan_digest = Write-CompactPlan $file $small
+    $fields.changed_paths = '[]'
+    $fields.selection_key = $small.selection_key
+    foreach ($key in $flags.Keys) { $fields[$key] = $flags[$key].ToString().ToLowerInvariant() }
+    foreach ($key in @($fields.Keys)) {
+        if ($key.EndsWith('_matrix')) { $fields[$key] = '{"include":[]}' }
+    }
+    foreach ($name in 'compiler-16', 'fast-host') {
+        $key = if ($name -ceq 'fast-host') { 'fast_matrix' } else { 'direct_matrix' }
+        $row = @{ group = $name; gates = $jobs[$name].gate_ids; prepared_tools_mode = $small.prepared_tools_mode }
+        foreach ($family in $consumers.Keys) { $row.Add($family.Replace('-', '_'), $false) }
+        $fields[$key] = @{ include = @($row) } | ConvertTo-Json -Depth 64 -Compress
+    }
+    $results = Join-Path $Out 'report-needs.json'
+    [IO.File]::WriteAllText($results, ($needs | ConvertTo-Json -Depth 64 -Compress))
+    $root = Join-Path $Out 'reports'
+    foreach ($attempt in '2', '9', '10') {
+        $name = if ($attempt -ceq '9') { 'fast-host' } else { 'compiler-16' }
+        $job = $jobs[$name]
+        $build = @{ run_id = '123'; run_attempt = $attempt; compiler_sha256 = $null }
+        if ($job.compiler_required) { $build.compiler_sha256 = $needs['host-compiler'].outputs.sha256 }
+        $gates = @($job.gate_ids | ForEach-Object {
+            @{ name = $_; blocking = $true; status = 'pass'; returncode = 0; fixture_ids = $job.fixture_ids }
+        })
+        [array]::Reverse($gates) # fast-host reports registry order, not sorted plan IDs.
+        $report = @{
+            kind = 'ouro.ci-gate-report.v1'; job_id = $name; workflow_job = $job.workflow_job
+            profile = 'pr'; group = $name; tested_sha = $TestedSHA; plan_digest = $fields.plan_digest
+            build_identity = $build; pass = $true; gates = $gates; preparation = @()
+            not_run = @(); blocking_failures = @(); informational_skips = @()
+        }
+        $dir = New-Item -ItemType Directory -Path (Join-Path $root "ci-result-$attempt-$name")
+        [IO.File]::WriteAllText((Join-Path $dir.FullName 'ci-summary.json'), ($report | ConvertTo-Json -Depth 64 -Compress))
+    }
+    foreach ($case in 'original', 'future', 'order', 'attempt', 'digest', 'failed', 'fixture', 'duplicate') {
+        $leaf = if ($case -ceq 'order') { 'ci-result-9-fast-host' } else { 'ci-result-10-compiler-16' }
+        $path = Join-Path $root "$leaf/ci-summary.json"
+        $text = [IO.File]::ReadAllText($path)
+        $row = $text | ConvertFrom-Json -AsHashtable -Depth 64
+        $current = '10'
+        $reason = ''
+        switch ($case) {
+            'future' { $current = '9'; $reason = 'future report attempt: compiler-16' }
+            'order' { [array]::Reverse($row.gates); $reason = 'gate coverage or order differs: fast-host' }
+            'attempt' { $row.build_identity.run_attempt = '2'; $reason = 'build identity differs: compiler-16' }
+            'digest' { $row.build_identity.compiler_sha256 = 'f' * 64; $reason = 'build identity differs: compiler-16' }
+            'failed' { $row.gates[0].returncode = 1; $reason = 'failed or incomplete report: compiler-16' }
+            'fixture' { $row.gates[0].fixture_ids = @(); $reason = 'ordered fixtures differ: compiler-16' }
+            'duplicate' { $reason = 'invalid report JSON: compiler-16' }
+        }
+        $json = $row | ConvertTo-Json -Depth 64 -Compress
+        if ($case -ceq 'duplicate') { $json = '{"pass":true,' + $json.Substring(1) }
+        $outFile = Join-Path $Out "report-$case.out"
+        $errFile = Join-Path $Out "report-$case.err"
+        [IO.File]::WriteAllText($path, $json)
+        try {
+            & $Client --verify-report-coverage $file $results $root $TestedSHA 123 $current 1> $outFile 2> $errFile
+            $code = $LASTEXITCODE
+        } finally {
+            [IO.File]::WriteAllText($path, $text)
+        }
+        $stdout = [IO.File]::ReadAllText($outFile)
+        $stderr = [IO.File]::ReadAllText($errFile)
+        if (!$reason) {
+            if ($code -ne 0 -or $stdout -cne "CI_REPORT_COVERAGE_OK reports=2 gates=3 fixtures=1`n" -or $stderr) {
+                throw "Synthetic reports failed ($code) $stdout $stderr"
+            }
+        } elseif ($code -ne 1 -or $stdout -or $stderr -cnotmatch (
+            '\ACI_REPORT_COVERAGE_FAIL ' + [regex]::Escape($reason) + '\r?\n\z')) {
+            throw "Wrong report refusal for $case ($code) $stderr"
+        }
+        Write-Output "REPORT_COVERAGE_CASE_OK synthetic-$case"
+    }
+}
 $oldPath = $env:PATH
 try {
     $env:PATH = ''
@@ -193,6 +316,7 @@ try {
         Invoke-CoverageCase $case $file $inputFile $reason
     }
     Test-SyntheticNeeds
+    Test-SyntheticReports
 } finally {
     $env:PATH = $oldPath
 }

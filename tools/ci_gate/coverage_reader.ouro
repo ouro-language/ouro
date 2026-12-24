@@ -1,0 +1,78 @@
+-- Read a completed download directory. Check all top-level entries,
+-- including earlier attempts, but open only each job's latest summary.
+import "coverage.ouro", "coverage_plan.ouro", "coverage_attempts.ouro", "coverage_tools.ouro",
+  "coverage_reports.ouro", "../../std/fs.ouro", "../../std/collections.ouro";
+
+private def cv_directory (path : String) : IO (Maybe (List String)) :=
+    let unavailable := Nothing (List String) in
+    match! fs_kind_checked path with
+    | Left _ => io_pure (Maybe (List String)) unavailable
+    | Right kind => if let FsDirectory := kind then
+        do let! readable := prim_fs_listable path;
+           if notb readable then io_pure (Maybe (List String)) unavailable
+           else match! fs_list_checked path with
+           | Left _ => io_pure (Maybe (List String)) unavailable
+           | Right entries => io_pure (Maybe (List String)) (Just (List String) entries)
+           end
+      else io_pure (Maybe (List String)) unavailable
+    end
+
+private def cv_directories (root : String) : List String -> IO Bool :=
+    fix check (entries : List String) : IO Bool :=
+      match entries with
+      | Nil => io_pure Bool True
+      | Cons entry rest => match! fs_kind_checked (fs_child root entry) with
+        | Left _ => io_pure Bool False
+        | Right kind => if let FsDirectory := kind then check rest else io_pure Bool False
+        end
+      end
+
+private def cv_bad (cause : CiReportError) : IO (Either CiReportError Nat) :=
+    io_pure (Either CiReportError Nat) (Left CiReportError Nat cause)
+
+private def cv_report (checked : CiWorkflowCoverage) (run root : String) (row : CiReportAttempt)
+    : IO (Either CiReportError Unit) :=
+    let name := ci_report_name (CiReportAttempt_job row) in
+    let bad := Left CiReportError Unit (CiReportUnsafe name) in
+    let dir := fs_child root (ci_report_directory row) in
+    let file := fs_child dir "ci-summary.json" in
+    match! cv_directory dir with
+    | Nothing => io_pure (Either CiReportError Unit) bad
+    | Just entries => if notb (list_eq String str_eq entries ["ci-summary.json"]) then
+        io_pure (Either CiReportError Unit) bad else
+      match! fs_kind_checked file with
+      | Left _ => io_pure (Either CiReportError Unit) bad
+      | Right kind => if let FsRegularFile := kind then
+          match! fs_read_checked file with
+          | Left _ => io_pure (Either CiReportError Unit) bad
+          | Right text => match ci_coverage_json text with
+            | Nothing => io_pure (Either CiReportError Unit) (Left CiReportError Unit (CiReportBadJson name))
+            | Just report => io_pure (Either CiReportError Unit) (ci_check_report checked run row report)
+            end
+          end
+        else io_pure (Either CiReportError Unit) bad
+      end
+    end
+
+private def cv_verify (checked : CiWorkflowCoverage) (run root : String)
+    : List CiReportAttempt -> Nat -> IO (Either CiReportError Nat) :=
+    fix visit (rows : List CiReportAttempt) (count : Nat) : IO (Either CiReportError Nat) :=
+      match rows with
+      | Nil => io_pure (Either CiReportError Nat) (Right CiReportError Nat count)
+      | Cons row rest => match! cv_report checked run root row with
+        | Left cause => cv_bad cause
+        | Right _ => visit rest (S count)
+        end
+      end
+
+def ci_verify_reports (checked : CiWorkflowCoverage) (run current root : String) : IO (Either CiReportError Nat) :=
+    if notb (ci_report_demand checked) then cv_bad CiReportBadDemand else
+    match! cv_directory root with
+    | Nothing => cv_bad CiReportBadDirectory
+    | Just entries => match ci_report_attempts checked run current entries with
+      | Left cause => cv_bad cause
+      | Right rows =>
+          do let! safe := cv_directories root entries;
+             if safe then cv_verify checked run root rows 0 else cv_bad CiReportBadDirectory
+      end
+    end

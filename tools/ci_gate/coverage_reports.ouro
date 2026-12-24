@@ -1,0 +1,139 @@
+-- Validate the hosted report envelope and coverage. Kernel still verifies
+-- checkout, policy receipts, registered commands and tool-specific evidence.
+import "coverage.ouro", "coverage_plan.ouro", "coverage_results.ouro", "coverage_digest.ouro",
+  "coverage_attempts.ouro", "coverage_registry.ouro", "coverage_tools.ouro", "../quality/json_report.ouro",
+  "../../std/collections.ouro", "../../std/jsonx.ouro", "../../std/char.ouro", "../../std/pathx.ouro",
+  "../../std/json_types.ouro", "../../std/json.ouro", "../../std/text.ouro";
+
+private def cs_owner (checked : CiWorkflowCoverage) (report : Json) (job : CiCoverageJob) : Bool :=
+    let name := ci_report_name job in
+    let special := str_eq name "kernel-validation" in
+    let fields := ci_result_outputs (CiWorkflowCoverage_needs checked) "paths" in
+    let matches (key value : String) := str_eq value (qr_str_or report key "") in
+    matches "kind" "ouro.ci-gate-report.v1" && matches "job_id" name &&
+      matches "workflow_job" (CiGateOwner_workflow (CiCoverageJob_owner job)) &&
+      matches "profile" (if special then "kernel-extra" else "pr") &&
+      matches "group" (if special then "all" else name) &&
+      matches "tested_sha" (qr_str_or (CiWorkflowCoverage_plan checked) "tested_sha" "") &&
+      matches "plan_digest" (qr_str_or fields "plan_digest" "");
+
+private def cs_passed (row : Json) : Bool :=
+    let success := if let JNum code := qr_get_or row "returncode" JNull then str_eq code "0" else False in
+    success && qr_bool_or row "blocking" False && str_eq "pass" (qr_str_or row "status" "");
+
+private def cs_finished (report : Json) : Bool :=
+    let empty (field : String) := match jsonx_get_array report field with
+      | Nothing => False
+      | Just values => nullb Json values
+      end in
+    qr_bool_or report "pass" False && all String empty ["not_run", "blocking_failures", "informational_skips"];
+
+private def cs_name (row : Json) : String := qr_str_or row "name" "";
+
+private def cs_preparation (rows : List Json) (gates : List String) : Bool :=
+    let names := map Json String cs_name rows in
+    all Json cs_passed rows && all String (str_char_all is_print) names &&
+      ci_coverage_identifiers (append String names gates);
+
+private def cs_fixture_ids (row : Json) : Maybe (List String) :=
+    let compiler := str_starts (cs_name row) "compiler-checking-" in
+    let empty := Nothing (List String) in
+    match json_lookup row "fixture_ids" with
+    | Nothing => if compiler then empty else Just (List String) []
+    | Just _ => match ci_coverage_ids row "fixture_ids" with
+      | Nothing => empty
+      | Just ids =>
+          let valid := if compiler then notb (nullb String ids) else nullb String ids in
+          if valid then Just (List String) ids else empty
+      end
+    end;
+
+private def cs_fixtures (gates : List Json) (expected : List String) : Bool :=
+    match list_traverse_maybe Json (List String) cs_fixture_ids gates with
+    | Nothing => False
+    | Just rows => list_eq String str_eq (flatten String rows) expected
+    end;
+
+private def cs_smith (checked : CiWorkflowCoverage) (name : String) (row : Json) : Bool :=
+    let plan := CiWorkflowCoverage_plan checked in
+    let gate := cs_name row in
+    let smith := elem String str_eq gate ["ouro-smith", "ouro-smith-nightly"] in
+    let digest := qr_get_or row "prepared_tool_archive_sha256" JNull in
+    if notb (smith && ci_report_consumes plan name "smith") then
+      if let JNull := digest then True else False
+    else
+      let outputs := ci_result_outputs (CiWorkflowCoverage_needs checked) "prepare-smith" in
+      let expected := qr_str_or outputs "sha256" "" in
+      let seed_hash := qr_str_or row "surface_seed_cases_sha256" "" in
+      match ci_coverage_ids (qr_get_or plan "smith_surface_seed_cases" JNull) gate with
+      | Nothing => False
+      | Just ids =>
+          let values := JArr (map String Json JStr (ci_coverage_order ids)) in
+          str_eq expected (qr_str_or row "prepared_tool_archive_sha256" "") &&
+            notb (nullb String ids) && ci_coverage_identifiers ids &&
+            (if let Right _ := ci_check_plan_digest values seed_hash then True else False)
+      end;
+
+private def cs_python (runner : String) : Bool :=
+    let path := path_from_host runner in
+    str_starts runner "/" || (path_has_drive path && str_is_alpha_text (str_slice path 0 1) && str_eq (str_slice path 2 1) "/") ||
+      (str_starts path "//" && leb_nat 3 (length String (path_split path)));
+
+private def cs_scoped (commands : Json) (runner : String) (row : Json) : Bool :=
+    let name := cs_name row in
+    if notb (elem String str_eq name ci_report_scoped) then True else
+    match ci_coverage_ids commands name with
+    | Nothing => False
+    | Just expected => match ci_coverage_ids row "command" with
+      | Nothing => False
+      | Just actual =>
+          let python := elem String str_eq name ["docs-text", "compiler-depth-contracts"] in
+          let first := head String "" expected in
+          let same := list_eq String str_eq actual in
+          notb (any String str_null expected) &&
+            (if python then str_eq first "python" && cs_python runner &&
+                same (Cons String runner (tail String expected))
+             else str_eq first "sh" && same expected)
+      end
+    end;
+
+private def cs_commands (plan report : Json) (name : String) (gates : List Json) : Bool :=
+    let job := qr_get_or (qr_get_or plan "jobs" JNull) name JNull in
+    let commands := qr_get_or job "planned_commands" (JObj []) in
+    let runner := qr_str_or report "runner_python" "" in
+    let selected (row : Json) := elem String str_eq (cs_name row) ci_report_scoped in
+    let ids := map Json String cs_name (filter Json selected gates) in
+    if let JObj _ := commands then
+      list_eq String str_eq ids (str_sort (jsonx_object_keys commands)) && all Json (cs_scoped commands runner) gates
+    else False;
+
+private def cs_rows (checked : CiWorkflowCoverage) (job : CiCoverageJob) (report : Json)
+    (gates preparation : List Json) : Either CiReportError Unit :=
+    let name := ci_report_name job in
+    let expected := CiGateOwner_gates (CiCoverageJob_owner job) in
+    let observed := map Json String cs_name gates in
+    let bad := Left CiReportError Unit in
+    if nullb Json gates || notb (all Json cs_passed gates) then bad (CiReportIncomplete name)
+    else if notb (eq_nat (length String expected) (length Json gates) &&
+        list_eq String str_eq observed (ci_report_gate_order expected)) then bad (CiReportBadGates name)
+    else if notb (cs_preparation preparation expected) then bad (CiReportBadPreparation name)
+    else if notb (cs_commands (CiWorkflowCoverage_plan checked) report name gates) then bad (CiReportBadCommand name)
+    else if notb (cs_fixtures gates (CiCoverageJob_fixtures job)) then bad (CiReportBadFixtures name)
+    else if notb (all Json (cs_smith checked name) gates) then bad (CiReportBadSmith name)
+    else Right CiReportError Unit MkUnit;
+
+def ci_check_report (checked : CiWorkflowCoverage) (run : String) (row : CiReportAttempt) (report : Json)
+    : Either CiReportError Unit :=
+    let job := CiReportAttempt_job row in
+    let name := ci_report_name job in
+    let bad := Left CiReportError Unit in
+    if notb (cs_owner checked report job) then bad (CiReportBadOwner name)
+    else if notb (ci_report_build checked run row report) then bad (CiReportBadBuild name)
+    else if notb (cs_finished report) then bad (CiReportIncomplete name)
+    else match jsonx_get_array report "gates" with
+      | Nothing => bad (CiReportIncomplete name)
+      | Just gates => match jsonx_get_array report "preparation" with
+        | Nothing => bad (CiReportBadPreparation name)
+        | Just preparation => cs_rows checked job report gates preparation
+        end
+      end;

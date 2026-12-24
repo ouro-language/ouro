@@ -1,0 +1,82 @@
+-- Derive the archive consumers independently from the selected gate IDs,
+-- then bind each report to the digests exported by its own producers.
+import "coverage.ouro", "coverage_plan.ouro", "coverage_results.ouro", "coverage_attempts.ouro",
+  "workflow_jobs.ouro", "../quality/json_report.ouro", "../quality/digest.ouro",
+  "../../std/jsonx.ouro", "../../std/collections.ouro", "../../std/text.ouro",
+  "../../std/json_types.ouro", "../../std/json.ouro";
+
+private def ct_families : List String :=
+    let family (key : String) := str_after (ci_service_job key) "prepare-" in
+    map String String family (filter String (fun (key : String) => str_starts key "prepare_") ci_service_flags);
+
+-- ci_prepared_tools.consumes excludes production shards from shared lint.
+private def ct_uses (family gate : String) : Bool :=
+    let one := elem String str_eq gate in
+    let runner := str_starts gate "compiler-checking-" || one ["test", "runtime-io", "samples-1", "samples-2"] in
+    if str_eq family "test" then runner
+    else if str_eq family "collector" then runner ||
+      one ["analyze-precision", "lint-clippy", "parity", "parity-smoke", "pkg", "memory-budget"]
+    else if str_eq family "repo-gate" then
+      one ["github-workflow-gate", "github-project-gate", "host-bound-inventory", "compiler-boundary",
+           "docs-examples", "memory-budget"]
+    else if str_eq family "analyzer-drive" then one ["analyze-precision", "analyze-precision-affected", "fix", "memory-budget"]
+    else if str_eq family "lint" then one ["lint-fixtures", "lint-clippy", "lint-semantic-contracts", "fix"]
+    else if str_eq family "production-lint" then one ["lint-production-1", "lint-production-2", "lint-production-3", "lint-production-4"]
+    else str_eq family "smith" && one ["ouro-smith", "ouro-smith-nightly"];
+
+private def ct_shared (jobs : List CiCoverageJob) (mode family : String) : List String :=
+    let uses (job : CiCoverageJob) := any String (ct_uses family) (CiGateOwner_gates (CiCoverageJob_owner job)) in
+    let owners := map CiCoverageJob String ci_report_name (filter CiCoverageJob uses jobs) in
+    if str_eq mode "disabled" || (str_eq family "smith" && notb (str_eq mode "with-smith")) ||
+        nullb String (tail String owners) then []
+    else ci_coverage_order owners;
+
+def ci_report_demand (checked : CiWorkflowCoverage) : Bool :=
+    let plan := CiWorkflowCoverage_plan checked in
+    let demand := qr_get_or plan "prepared_consumers" JNull in
+    let mode := qr_str_or plan "prepared_tools_mode" "" in
+    let matches (family : String) := match ci_coverage_ids demand family with
+      | Nothing => False
+      | Just owners => list_eq String str_eq owners (ct_shared (CiWorkflowCoverage_jobs checked) mode family)
+      end in
+    elem String str_eq mode ["with-smith", "enabled", "disabled"] && all String matches ct_families;
+
+def ci_report_consumes (plan : Json) (name family : String) : Bool :=
+    match ci_coverage_ids (qr_get_or plan "prepared_consumers" JNull) family with
+    | Nothing => False
+    | Just ids => elem String str_eq name ids
+    end;
+
+private def ct_matches (needs doc : Json) (producer field : String) : Bool :=
+    let expected := qr_str_or (ci_result_outputs needs producer) "sha256" "" in
+    qt_sha256_hex expected && str_eq expected (qr_str_or doc field "");
+
+private def ct_compiler (needs build : Json) (required : Bool) : Bool :=
+    if required then ct_matches needs build "host-compiler" "compiler_sha256"
+    else match json_lookup build "compiler_sha256" with
+      | Nothing => False
+      | Just value => if let JNull := value then True else False
+      end;
+
+private def ct_exports (needs build : Json) (families : List String) : Bool :=
+    let tools := qr_get_or build "prepared_tools" JNull in
+    let matches (key : String) := ct_matches needs tools (str_concat "prepare-" key) key in
+    eq_nat (length String families) (length String (jsonx_object_keys tools)) && all String matches families;
+
+def ci_report_build (checked : CiWorkflowCoverage) (run : String) (row : CiReportAttempt) (report : Json) : Bool :=
+    let job := CiReportAttempt_job row in
+    let owner := CiCoverageJob_owner job in
+    let needs := CiWorkflowCoverage_needs checked in
+    let expected := ci_report_consumes (CiWorkflowCoverage_plan checked) (ci_report_name job) in
+    let tools := filter String expected ct_families in
+    let stage := str_eq (CiGateOwner_workflow owner) "prepared-nightly" in
+    let build := qr_get_or report "build_identity" JNull in
+    let required : List String := ["run_id", "run_attempt", "compiler_sha256"] in
+    let with_stage := if stage then Cons String "stage_archive_sha256" required else required in
+    let fields := if nullb String tools then with_stage else Cons String "prepared_tools" with_stage in
+    list_eq String str_eq (str_sort fields) (str_sort (jsonx_object_keys build)) &&
+      str_eq run (qr_str_or build "run_id" "") &&
+      str_eq (CiReportAttempt_attempt row) (qr_str_or build "run_attempt" "") &&
+      ct_compiler needs build (CiGateOwner_compiler owner) &&
+      (notb stage || ct_matches needs build "stage-fixpoint" "stage_archive_sha256") &&
+      ct_exports needs build tools;

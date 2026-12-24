@@ -1941,9 +1941,33 @@ The [native results check](../tools/ci_gate/coverage_results.ouro)
 requires the complete job inventory, `success` for selected jobs and
 `skipped` for the rest. It checks Paths outputs, the plan digest, matrix
 assignments, selection flags and compiler key. The Windows development
-job uses synthetic job results to exercise this interface. The hosted
-[results verifier](../scripts/ci_results.py) still binds real run and
-attempt identities, artifacts and individual reports.
+job exercises this interface with synthetic job results.
+
+To check the downloaded gate reports too, supply the directory from
+Kernel's artifact download, the run ID and the current attempt number.
+Use the tested merge commit for a PR.
+
+```sh
+_build/probes/native_shard_summary.exe --verify-report-coverage \
+  _build/ci/targeted-plan.json _build/ci/needs.json _build/ci/results \
+  "$TESTED_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+```
+
+The [attempt selector](../tools/ci_gate/coverage_attempts.ouro) accepts
+only `ci-result-ATTEMPT-JOB` directories for planned jobs with gates.
+It takes the latest attempt for each job, including earlier successes
+after a partial rerun. A future attempt, missing job or invalid latest
+report fails the check. Each selected directory must contain exactly
+one regular `ci-summary.json` file.
+
+The [report verifier](../tools/ci_gate/coverage_reports.ouro) checks job
+ownership, build identity, gate results, ordered fixtures and scoped
+commands against the supplied inputs. It also checks which jobs require
+each prepared tool family and compares artifact hashes. A successful
+run prints `CI_REPORT_COVERAGE_OK` with report, gate and fixture counts.
+The hosted [results verifier](../scripts/ci_results.py) remains required
+to establish provenance, derive commands from the checkout and verify
+policy receipts, quality reports and individual gate evidence.
 
 ### Shared tools and compiler budgets
 
