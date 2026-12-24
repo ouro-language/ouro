@@ -1,9 +1,59 @@
-# Keep the acceptance inventory independent of the provisioning catalog.
-# Each group has four clients. Larger source closures share a group with
-# smaller ones. Group zero requests the complete inventory for assembly.
-param([ValidateRange(0,20)][int]$Group = 0)
+# Independent expectations for the Windows builders and the receiver.
+# Keep the largest source closures in separate groups of four.
+param(
+    [Parameter(Mandatory)][ValidateSet('tool','client')][string]$Family,
+    [ValidateRange(0,20)][int]$Group = 0
+)
 $ErrorActionPreference = 'Stop'
-$groups = @(
+if ($Family -eq 'tool') {
+    $count = 7
+    $groups = @(
+    [ordered]@{
+        "ouro-eval" = "tools/native_eval_main.ouro"
+        "ouro-clippy-grade-firewall" = "tools/clippy/main.ouro"
+        "ouro-fmt" = "tools/fmt.ouro"
+        "ouro-hygiene" = "tools/native_hygiene.ouro"
+    }
+    [ordered]@{
+        "ouro-fix-check" = "tools/fix/check_main.ouro"
+        "ouro-release" = "tools/native_release_main.ouro"
+        "ouro-test" = "tools/test/main.ouro"
+        "ouro-quality-inputs" = "tools/quality/inventory.ouro"
+    }
+    [ordered]@{
+        "ouro-ci-check" = "tools/ci_gate/native_check_main.ouro"
+        "ouro-release-archive" = "tools/native_release_archive_main.ouro"
+        "ouro-strict-quality-firewall" = "tools/strict/main.ouro"
+        "ouro-api-baseline" = "tools/native_api_baseline.ouro"
+    }
+    [ordered]@{
+        "ouro-clippy-structural" = "tools/clippy/structural_main.ouro"
+        "ouro-fix" = "tools/fix/main.ouro"
+        "ouro-pkg" = "tools/pkg/main.ouro"
+        "ouro-doc" = "tools/doc.ouro"
+    }
+    [ordered]@{
+        "ouro-analyze-drive" = "tools/analyze/drive_main.ouro"
+        "ouro-repo-gate" = "tools/repo_gate/main.ouro"
+        "ouro-toolchain" = "tools/native_toolchain.ouro"
+        "ouro-lint-style" = "tools/lint_style.ouro"
+    }
+    [ordered]@{
+        "ouro-lint" = "tools/lint.ouro"
+        "ouro-release-admission" = "tools/native_release_admission_main.ouro"
+        "ouro-analyze-base" = "tools/analyze/main.ouro"
+        "ouro-shed" = "tools/native_shed.ouro"
+    }
+    [ordered]@{
+        "ouro-lsp" = "tools/lsp.ouro"
+        "ouro-analyze" = "tools/analyze/native_main.ouro"
+        "ouro-release-check" = "tools/native_release_check_main.ouro"
+        "ouro-ci-host-bound" = "tools/ci_gate/native_host_bound_main.ouro"
+    }
+    )
+} else {
+    $count = 20
+    $groups = @(
     [ordered]@{
         "ouro-suite-quickstart" = "tests/native_quickstart.ouro"
         "ouro-suite-fs-calls" = "tests/native_fs_bounded_calls.ouro"
@@ -124,20 +174,20 @@ $groups = @(
         "ouro-suite-analyze-projection" = "tests/native_analyze_projection.ouro"
         "ouro-fix-laws" = "tests/fix_laws.ouro"
     }
-)
+    )
+}
 
-$clients = [ordered]@{}
-if ($groups.Count -ne 20) { throw 'Unexpected client group count' }
-for ($i = 0; $i -lt $groups.Count; $i++) {
-    $items = $groups[$i]
-    if ($items.Count -ne 4) { throw 'Incomplete client group' }
+$all = [ordered]@{}
+if ($groups.Count -ne $count -or $Group -gt $count) { throw "Invalid $Family group count or index" }
+foreach ($items in $groups) {
+    if ($items.Count -ne 4) { throw "Incomplete $Family group" }
     foreach ($name in $items.Keys) {
         if ($name -cnotmatch '^ouro-[a-z0-9-]+$' -or
             $items[$name] -cnotmatch '^(tools|tests)/([A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.ouro$') {
-            throw "Invalid native client $name"
+            throw "Invalid native $Family $name"
         }
-        $clients.Add($name, $items[$name])
+        $all.Add($name, $items[$name])
     }
 }
 if ($Group) { return $groups[$Group - 1] }
-return $clients
+return $all

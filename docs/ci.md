@@ -663,18 +663,24 @@ or the compiler changes, refresh both pins and the run ID together from
 a new accepted P7 run. This does not promote a seed.
 
 On Windows, N3 builds `coil.exe` and `ouro-tools.exe` using its internal
-source collector. Each matrix job runs `coil toolchain tools` with an
-empty PATH and a fresh destination. The workflow retains snapshots and
-streams, checks refusal of unknown tools and occupied output directories,
-and exercises accepted and rejected formatting. The full run assembles
-the compiler and thirty tools in a clean directory, compares the native
-manifest with independently computed SHA-256 digests and rejects a mutated
-manifest. Twenty Windows jobs each build four [acceptance clients](../.github/scripts/native-clients.ps1)
-using `ouro-tools --only` and the checked N3. The jobs verify the compiler,
-driver and source entry and retain the snapshots, arguments and streams.
-Assembly checks all 80 assignments, image hashes, revisions and compiler
-identities before placing the clients beside the verified tools. The
-final job requires all native probes, tools and clients on the N3 route.
+source collector. Seven [tool groups](../.github/scripts/native-groups.ps1)
+run `coil toolchain tools`. Twenty client groups run `ouro-tools --only`.
+Each [group](../.github/scripts/native-snapshots.ps1) launches four drivers
+with an empty PATH, distinct processor masks and fresh destinations. Each
+driver passes its mask to its bounded compiler child. The formatter smoke
+run builds only the formatter after the two drivers.
+
+The workflow checks the compiler, drivers, ordered arguments, source
+snapshots and entry points. It retains the inputs and child streams, checks
+refusal of unknown tools and occupied output directories and exercises
+accepted and rejected formatting. [Assembly](../.github/scripts/native-transfers.ps1)
+checks the assignments, image hashes, revisions and compiler identities
+of all 28 tools and 80 clients. It assembles the compiler and thirty tools
+in a clean directory, compares the native manifest with independently
+computed SHA-256 digests and rejects a mutated manifest before placing
+the clients beside the verified tools.
+
+The final job requires all native probes, tools and clients on the N3 route.
 The development route requires its platform probes, runtime images,
 Anvil seed cases and Clippy summary. Both require the acceptance matrix.
 The native clients exercise
