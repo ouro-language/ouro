@@ -143,9 +143,12 @@ paths and reference definitions. A separate pass checks inline destinations
 in prose. It skips same-line code spans, reports unclosed links and rejects
 empty destinations or malformed titles. Inline and reference links are
 checked for unsupported URI schemes, missing HTTP hosts and literal
-backslashes. The gate never contacts a link target. Ambiguous parentheses
-and encoded paths still require the hosted Markdown check. Local path
-checks use the original line.
+backslashes. The gate never contacts a link target. For a local destination,
+the [path check](../tools/repo_gate/markdown_path.ouro) removes the query
+and fragment, decodes percent escapes once as UTF-8 and preserves literal
+plus signs. Both the relative path and its resolved target must stay inside
+the checkout. Diagnostics keep the original spelling. Ambiguous parentheses
+still require the hosted Markdown check.
 
 `scripts/docs_examples_gate.py`, `scripts/github_project_gate.py`, and
 `scripts/github_workflow_gate.py` remove any previous native report before
