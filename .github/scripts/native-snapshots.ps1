@@ -2,7 +2,8 @@
 # bounded descendant. The compiler still runs inside the driver's Job.
 param(
     [Parameter(Mandatory)][ValidateSet('tool','client')][string]$Family,
-    [Parameter(Mandatory)][string]$Group
+    [Parameter(Mandatory)][string]$Group,
+    [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$DevelopmentCompiler
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/native-anvil-observation.ps1"
@@ -15,12 +16,19 @@ if ($Group -ceq 'fmt' -and $Family -eq 'tool') {
 }
 
 $env:PATH = ''
-$seed = (Get-Item _build/p8/ouro-native-build.exe).FullName
-$driver = (Get-Item _build/p8/ouro-tools.exe).FullName
-$hashes = @{ $seed = $env:P7_COMPILER_SHA256; $driver = (Get-FileHash $driver).Hash }
+$bin = '_build/p8'
+$compilerHash = $env:P7_COMPILER_SHA256
+if ($PSBoundParameters.ContainsKey('DevelopmentCompiler')) {
+    if ($Family -cne 'tool' -or $Group -cne 'fmt') { throw 'Development replay requires the formatter' }
+    $bin = '_build/bin'
+    $compilerHash = $DevelopmentCompiler
+}
+$seed = (Get-Item "$bin/ouro-native-build.exe").FullName
+$driver = (Get-Item "$bin/ouro-tools.exe").FullName
+$hashes = @{ $seed = $compilerHash; $driver = (Get-FileHash $driver).Hash }
 $prefix = @()
 if ($Family -eq 'tool') {
-    $driver = (Get-Item _build/p8/coil.exe).FullName
+    $driver = (Get-Item "$bin/coil.exe").FullName
     $hashes.Add($driver, (Get-FileHash $driver).Hash)
     $prefix = @('toolchain', 'tools')
 }
@@ -165,7 +173,7 @@ try {
         Test-Producers
         $rows.Add($name, [ordered]@{
             revision = $env:GITHUB_SHA
-            compiler = $env:P7_COMPILER_SHA256
+            compiler = $compilerHash
             entry = $entry
             sha256 = $digest
         })

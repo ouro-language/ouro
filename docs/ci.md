@@ -638,6 +638,12 @@ The assembled tools and separate test binaries must match the expected
 paths and hashes before transfer. Windows test jobs verify the images
 before and after execution and save the receipt as `results/tool-images.json`.
 
+The development formatting job runs `coil toolchain tools --only fmt`
+with the assembled Windows compiler and an empty PATH. It compares the
+complete unsigned formatter image with the Linux producer's SHA-256,
+retains the snapshot and exercises the same refusals as the native build.
+The full native workflow uses the compiler pinned by the P7 report.
+
 The [native HTTP test](../tests/native_http_suite.ouro) runs beside
 `validate_http.exe` with an empty `PATH`. Both images stay open for reading
 and their hashes must match the transfer record before and after the test.
