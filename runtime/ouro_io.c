@@ -2653,6 +2653,36 @@ static void proc_argv_free(char **argv, size_t argc)
 	free(argv);
 }
 
+/* Both capture backends own a seekable binary file. A successful child
+   may emit NUL-delimited records. Never publish a partial stream as success.
+   The stored String length is an int. */
+static ouro_v *read_capture_stream(FILE *file)
+{
+	char chunk[8192];
+	char *acc = NULL;
+	size_t used = 0;
+	size_t got;
+	ouro_v *result = NULL;
+	if (file == NULL)
+		return NULL;
+	while ((got = fread(chunk, 1, sizeof chunk, file)) != 0) {
+		char *grown;
+		if (got > (size_t)INT_MAX - used)
+			goto done;
+		grown = (char *)realloc(acc, used + got);
+		if (grown == NULL)
+			goto done;
+		acc = grown;
+		memcpy(acc + used, chunk, got);
+		used += got;
+	}
+	if (!ferror(file))
+		result = ouro_str_copy_prefix(acc != NULL ? acc : "", (unsigned long)used);
+done:
+	free(acc);
+	return fclose(file) == 0 ? result : NULL;
+}
+
 #ifdef _WIN32
 static char *shell_quote_alloc(const char *s)
 {
@@ -2724,36 +2754,6 @@ static int create_empty_private_file(const char *path)
 	return 1;
 }
 
-static ouro_v *read_whole_file(const char *path)
-{
-	FILE *f = fopen(path, "rb");
-	char chunk[8192];
-	char *acc = (char *)malloc(1U);
-	size_t used = 0;
-	size_t got;
-	ouro_v *result;
-	if (f == 0 || acc == 0) {
-		if (f != 0)
-			fclose(f);
-		free(acc);
-		return owned_str("");
-	}
-	acc[0] = 0;
-	while ((got = fread(chunk, 1, sizeof chunk, f)) > 0) {
-		char *grown = (char *)realloc(acc, used + got + 1U);
-		if (grown == 0)
-			break;
-		acc = grown;
-		memcpy(acc + used, chunk, got);
-		used += got;
-		acc[used] = 0;
-	}
-	fclose(f);
-	result = owned_str(acc);
-	free(acc);
-	return result;
-}
-
 static unsigned long proc_exec_host(char **argv, size_t argc,
 	ouro_v **out_v, ouro_v **err_v)
 {
@@ -2803,8 +2803,8 @@ static unsigned long proc_exec_host(char **argv, size_t argc,
 	status = system_posix(line, script_path);
 	ready = 1;
 cleanup_files:
-	*out_v = ready ? read_whole_file(out_path) : owned_str("");
-	*err_v = ready ? read_whole_file(err_path) : owned_str("");
+	*out_v = ready ? read_capture_stream(fopen(out_path, "rb")) : owned_str("");
+	*err_v = ready ? read_capture_stream(fopen(err_path, "rb")) : owned_str("");
 	remove(script_path);
 	remove(out_path);
 	remove(err_path);
@@ -2836,27 +2836,14 @@ static int posix_capture_fd(void)
 
 static ouro_v *read_capture_fd(int fd)
 {
-	char chunk[8192];
-	char *acc = (char *)malloc(1U);
-	size_t used = 0;
-	ssize_t got;
-	ouro_v *result;
-	if (acc == 0)
-		return owned_str("");
-	acc[0] = 0;
-	(void)lseek(fd, 0, SEEK_SET);
-	while ((got = read(fd, chunk, sizeof chunk)) > 0) {
-		char *grown = (char *)realloc(acc, used + (size_t)got + 1U);
-		if (grown == 0)
-			break;
-		acc = grown;
-		memcpy(acc + used, chunk, (size_t)got);
-		used += (size_t)got;
-		acc[used] = 0;
+	FILE *file;
+	if (fd < 0)
+		return NULL;
+	if (lseek(fd, 0, SEEK_SET) < 0 || (file = fdopen(fd, "rb")) == NULL) {
+		close(fd);
+		return NULL;
 	}
-	result = owned_str(acc);
-	free(acc);
-	return result;
+	return read_capture_stream(file);
 }
 
 static unsigned long proc_exec_host(char **argv, size_t argc,
@@ -2895,12 +2882,8 @@ static unsigned long proc_exec_host(char **argv, size_t argc,
 			code = 128UL + (unsigned long)WTERMSIG(status);
 	}
 done:
-	*out_v = out_fd < 0 ? owned_str("") : read_capture_fd(out_fd);
-	*err_v = err_fd < 0 ? owned_str("") : read_capture_fd(err_fd);
-	if (out_fd >= 0)
-		close(out_fd);
-	if (err_fd >= 0)
-		close(err_fd);
+	*out_v = read_capture_fd(out_fd);
+	*err_v = read_capture_fd(err_fd);
 	return code;
 }
 #endif
@@ -2926,6 +2909,11 @@ static ouro_v *proc_exec_run(ouro_env *env, ouro_v *u)
 	fields[2] = owned_str("");
 	if (argv != 0 && argc > 0 && argv[0][0] != 0)
 		code = proc_exec_host(argv, argc, &fields[1], &fields[2]);
+	if (fields[1] == NULL || fields[2] == NULL) {
+		code = 127UL;
+		fields[1] = owned_str("");
+		fields[2] = owned_str("");
+	}
 	fields[0] = ouro_nat(code);
 	proc_argv_free(argv, argc);
 	return ouro_ctor(0, 3, fields);

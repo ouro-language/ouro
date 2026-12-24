@@ -393,7 +393,8 @@ This API has no timeout or cancellation argument. For a finite budget, use
 
 `prim_process_capture` returns the exit code and separate
 stdout/stderr strings as `Pair Nat (Pair String String)`. `prim_proc_exec`
-wraps that result in `ProcResult`. The transitional C Windows adapter uses
+wraps that result in `ProcResult`. Captured streams preserve embedded and
+trailing NUL bytes, including Git's NUL-delimited paths. The transitional C Windows adapter uses
 a private-directory command launcher. The typed scientific examples build
 their execution evidence on this API.
 
