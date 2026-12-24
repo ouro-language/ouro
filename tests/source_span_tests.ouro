@@ -612,15 +612,13 @@ def ss_token_index_span_bytes (total : Nat) (tree : SsTokenIndex) (first : Nat) 
     end;
 
 
--- Check each span before folding its exact byte slice. A partition runs in a
--- separate process so the runtime can release its arena between partitions.
--- A saved observation must come from ss_lex_spans applied to the same bytes.
-private def ss_fold_slices_part (A : Type) (codes : List Nat) (part : Nat) (parts : Nat)
+-- Parse the exact snapshot and construct its suffix index once. Each
+-- partition still checks bounds, reparses every assigned expression and
+-- re-lexes each byte slice. The returned function owns this snapshot.
+private def ss_slice_folder (A : Type) (codes : List Nat)
     (observation : Maybe (Pair Nat LexSpanned))
-    (step : String -> A -> A) (initial : A) : Maybe A :=
-    match ltb_nat part parts with
-    | False => Nothing A
-    | True =>
+    (step : String -> A -> A) (initial : A) : Nat -> Nat -> Maybe A :=
+    let fail (_part _parts : Nat) := Nothing A in
     let text : String := prim_string_of_char_codes codes in
     let (MkPair fuel lexed) := match observation with
       | Nothing => ss_lex_spans codes
@@ -628,7 +626,7 @@ private def ss_fold_slices_part (A : Type) (codes : List Nat) (part : Nat) (part
       end in
     if let LexOk tokens _ := (lex_spanned_result lexed : LexResult) then
       match parse_file parse_spanned fuel tokens 0 with
-      | PErr _ => Nothing A
+      | PErr _ => fail
       | POk decls _ _ =>
           let count : Nat := length Token tokens in
           let ranges : List SsRange :=
@@ -636,8 +634,9 @@ private def ss_fold_slices_part (A : Type) (codes : List Nat) (part : Nat) (part
               (Nil SsRange) decls in
           let (MkTokenSpans total marks) := lex_spanned_tokens lexed in
           match ss_token_index_make_with_count tokens marks (fun (_ : Unit) => count) with
-          | Nothing => Nothing A
-          | Just indexed =>
+          | Nothing => fail
+          | Just indexed => fun (part parts : Nat) =>
+              if notb (ltb_nat part parts) then Nothing A else
               (fix go (rs : List SsRange) (acc : A) (slot : Nat) : Maybe A :=
                 match rs with
                 | Nil => Just(A, acc)
@@ -677,12 +676,11 @@ private def ss_fold_slices_part (A : Type) (codes : List Nat) (part : Nat) (part
                 end) ranges initial Z
           end
       end
-    else Nothing A
-    end;
+    else fail;
 
 def ss_fold_slices_codes_part (A : Type) (codes : List Nat) (part : Nat) (parts : Nat)
     (step : String -> A -> A) (initial : A) : Maybe A :=
-    ss_fold_slices_part A codes part parts (Nothing (Pair Nat LexSpanned)) step initial;
+    ss_slice_folder A codes (Nothing (Pair Nat LexSpanned)) step initial part parts;
 
 -- Byte slices of all spans, or Nothing when any check above fails.
 def ss_slices_codes (codes : List Nat) : Maybe (List String) :=
@@ -695,16 +693,18 @@ def ss_slices_codes (codes : List Nat) : Maybe (List String) :=
 def ss_slices (text : String) : Maybe (List String) :=
     ss_slices_codes (prim_string_to_char_codes text);
 
-private def ss_well_formed_part (codes : List Nat) (part : Nat) (parts : Nat)
-    (observation : Maybe (Pair Nat LexSpanned)) : Bool :=
-    match ss_fold_slices_part Bool codes part parts observation
-        (fun (slice : String) (ok : Bool) => andb(ss_trimmed slice, ok)) True with
-    | Nothing => False
-    | Just ok => ok
-    end;
+private def ss_range_checks (codes : List Nat) (observation : Maybe (Pair Nat LexSpanned))
+    : Nat -> Nat -> Bool :=
+    let fold := ss_slice_folder Bool codes observation
+      (fun (slice : String) (ok : Bool) => andb(ss_trimmed slice, ok)) True in
+    fun (part parts : Nat) =>
+      match fold part parts with
+      | Nothing => False
+      | Just ok => ok
+      end;
 
 def ss_well_formed_codes_part (codes : List Nat) (part : Nat) (parts : Nat) : Bool :=
-    ss_well_formed_part codes part parts (Nothing (Pair Nat LexSpanned));
+    ss_range_checks codes (Nothing (Pair Nat LexSpanned)) part parts;
 
 def ss_well_formed_codes (codes : List Nat) : Bool :=
     ss_well_formed_codes_part codes Z 1;
@@ -724,10 +724,10 @@ def ss_parts_agree_with_whole (text : String) : Bool :=
     let codes : List Nat := prim_string_to_char_codes text in
     let parts : Bool := all Nat
       (fun (part : Nat) => ss_well_formed_codes_part codes part 4) [0, 1, 2, 3] in
-    match ss_well_formed_codes codes with
-    | True => parts
-    | False => notb parts
-    end;
+    let shared := ss_range_checks codes (Just (Pair Nat LexSpanned) (ss_lex_spans codes)) in
+    let same (part : Nat) := compiler_bool_equal (shared part 4) (ss_well_formed_codes_part codes part 4) in
+    notb (shared 4 4) && notb (shared 0 0) && all Nat same [0,1,2,3] &&
+      compiler_bool_equal (ss_well_formed_codes codes) parts;
 
 -- Well-formed spans that include every expected slice and none of the absent ones.
 def ss_spans_expect (text : String) (present : List String) (absent : List String) : Bool :=
@@ -1440,33 +1440,6 @@ def ss_progress (phase : String) : IO Unit :=
        | Right _ => io_unit
        end
 
-def ss_file_rows_part (program path : String) (part : Nat) (parts : Nat)
-    : IO (List (Pair String Bool)) :=
-    let label : String := str_cat4 path "#" (show_nat part) (str_concat "/" (show_nat parts)) in
-    do ss_progress (str_concat "file " label);
-       let! codes := ss_prepared program "--file" path;
-       let packed : List Nat := ss_pack_source codes in
-       do let! observation := match eqNat part Z with
-            | True => do ss_progress (str_concat "agree " label);
-                         io_pure (Maybe (Pair Nat LexSpanned))
-                           (Just (Pair Nat LexSpanned) (ss_lex_spans packed))
-            | False => io_pure (Maybe (Pair Nat LexSpanned)) (Nothing (Pair Nat LexSpanned))
-            end;
-          let! agree_rows := io_pure (List (Pair String Bool))
-            (match observation with
-             | Nothing => Nil (Pair String Bool)
-             | Just observed => let (MkPair fuel lexed) := observed in
-                 [MkPair String Bool (concat "file/agree " path) (ss_agrees_lexed codes fuel lexed)]
-             end);
-          ss_progress (str_concat "spans " label);
-          let! spans := io_pure Bool
-            (if source_bytes_equal codes packed then ss_well_formed_part packed part parts observation
-             else False);
-          ss_progress (str_concat "done " label);
-          io_pure (List (Pair String Bool))
-            (append (Pair String Bool) agree_rows
-              [MkPair String Bool (concat "file/spans " label) spans])
-
 def ss_file_parts (path : String) : List Nat :=
     match str_eq path "compiler/desugar_match.ouro" with
     | True => [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
@@ -1480,14 +1453,43 @@ def ss_run_child (program : String) (args : List String) (label : String) : IO U
        | Right child => do print (proc_stdout child); eprint (proc_stderr child)
        end
 
-def ss_run_part (program : String) (path : String) (parts : Nat) (part : Nat) : IO Unit :=
-    let part_text : String := show_nat part in
-    ss_run_child program ["--source-span-part", path, part_text, show_nat parts]
-      (str_cat4 "source-spans: failed " path " part " (str_concat part_text ": "));
+-- precision_run exits after its first summary. Keep every partition's
+-- individual verdict and summary, then continue only on success.
+private def ss_partition_report (rows : List (Pair String Bool)) : IO Unit :=
+    if nullb (Pair String Bool) rows then precision_run "source-spans" rows else
+    do let! ok := io_fold (Pair String Bool) Bool precision_report True rows;
+       println (str_concat "PRECISION_SUITE source-spans rows=" (show_nat (length (Pair String Bool) rows)));
+       if ok then io_unit else exit 1
 
-def ss_run_file (program : String) (path : String) : IO Unit :=
-    let parts : List Nat := ss_file_parts path in
-    io_foreach Nat (ss_run_part program path (length Nat parts)) parts;
+-- One child per repository source bounds the lifetime of the prepared
+-- bytes, token stream and parse tree. Explicit part requests follow the
+-- same path with only the requested partition selected.
+private def ss_file_checks (program path : String) (selected : List Nat) : IO Unit :=
+    let parts : Nat := length Nat (ss_file_parts path) in
+    let label (part : Nat) := str_cat4 path "#" (show_nat part) (str_concat "/" (show_nat parts)) in
+    do ss_progress (str_concat "file " (label (head Nat 0 selected)));
+       let! codes := ss_prepared program "--file" path;
+       let packed : List Nat := ss_pack_source codes in
+       let observed := ss_lex_spans packed in
+       let (MkPair fuel lexed) := observed in
+       let check := ss_range_checks packed (Just (Pair Nat LexSpanned) observed) in
+       let matched := source_bytes_equal codes packed in
+       let run (part : Nat) :=
+         let name := label part in
+         do let! agreement := if eqNat part Z then
+                do ss_progress (str_concat "agree " name);
+                   io_pure (List (Pair String Bool))
+                     [MkPair String Bool (concat "file/agree " path) (ss_agrees_lexed codes fuel lexed)]
+              else io_pure (List (Pair String Bool)) [];
+            ss_progress (str_concat "spans " name);
+            let! spans := io_pure Bool (matched && check part parts);
+            ss_progress (str_concat "done " name);
+            ss_partition_report (append (Pair String Bool) agreement
+              [MkPair String Bool (concat "file/spans " name) spans]) in
+       io_foreach Nat run selected
+
+def ss_run_file (program path : String) : IO Unit :=
+    ss_run_child program ["--source-span-file",path] (str_cat3 "source-spans: failed " path ": ");
 
 def ss_run_laws (program : String) : IO Unit :=
     ss_run_child program ["--source-span-laws"] "source-spans: laws failed: ";
@@ -1526,8 +1528,7 @@ def main : IO Unit :=
                                        | Just parts =>
                                            match andb(eqNat parts (length Nat (ss_file_parts path)), ltb_nat part parts) with
                                            | False => do eprintln "source-spans: invalid partition"; exit 2
-                                           | True => do let! rows := ss_file_rows_part program path part parts;
-                                                        precision_run("source-spans", rows)
+                                           | True => ss_file_checks program path [part]
                                            end
                                        end
                                    end
@@ -1536,7 +1537,10 @@ def main : IO Unit :=
                            end
                        | Nil => do eprintln "source-spans: invalid arguments"; exit 2
                        end
-                   | Nil => do eprintln "source-spans: invalid arguments"; exit 2
+                   | Nil =>
+                       if str_eq mode "--source-span-file" && elem String prim_string_eq path ss_files
+                       then ss_file_checks program path (ss_file_parts path)
+                       else do eprintln "source-spans: invalid arguments"; exit 2
                    end
                end
            end

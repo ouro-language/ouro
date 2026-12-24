@@ -2453,8 +2453,12 @@ limit covers the entire test process tree, including preprocessing.
 The [wire format](../tests/source_span_wire.ouro) quotes NUL and percent
 bytes so the C stream writer can carry the full source. The reader checks
 the requested case or path, the encoding and the original byte count.
-The parser checks all inline cases and repository partitions against the
-expanded bytes. A missing companion fails the fixture.
+One child per repository file shares its expanded bytes, parse tree and
+token index across partitions. Each partition still reparses the assigned
+expressions and checks their byte slices. The runner requires the complete
+[transcript](../tests/source_span_tests.golden) with 128 passing rows and
+31 summaries. Windows also checks the exact bytes and empty standard error.
+A missing companion or partition fails the fixture.
 For an explicit `coil test` invocation, the runner recognizes this fixture
 by its filename and the first line `-- Test companion source_span_prepare.ouro`.
 A file with the same name and no marker runs normally.
