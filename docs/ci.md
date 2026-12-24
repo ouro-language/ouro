@@ -825,6 +825,24 @@ both outputs with the hosted reference. Run
 from the repository root to check the recorded surface coverage against
 the PR seed sequence, cases, declared strategies and exceptions.
 
+The [recorded verdict](../tests/native_anvil_report.ouro) checks that the
+layer counts, finding counts and pass flag agree with the recorded run.
+Use `ouro-suite-anvil-surface.exe --verdict FILE` to print the same summary
+line as Anvil. A consistent failed run prints a failure summary and exits
+with status 1. A malformed or contradictory report exits with status 1
+and writes a diagnostic to stderr. Focused runs may pass with advisory
+gaps. Skips, abstentions, blocking gaps, findings and empty runs prevent
+a pass. The PR `--report` command also checks this verdict.
+
+For a prepared worker, `--bundle GATE SHA256 FILE` accepts `ouro-smith`
+or `ouro-smith-nightly` and the selected tool archive digest. The
+[bundle check](../tests/native_anvil_bundle.ouro) requires a passing
+report, the complete ordered seed sequence and exactly one occurrence
+of every expected surface seed ID. It emits the archive and case
+digests used by the CI result. These commands inspect recorded data.
+The producer and observer still own freshness, provenance, execution
+of the individual checks and verification of the full fingerprint.
+
 The [negative input generator](../tests/native_anvil_surface_negative.ouro)
 prints 216 cases with `--negative-inputs`. It checks the full surface
 layer of the [strategy registry](../quality/smith/strategies.json) against

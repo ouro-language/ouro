@@ -16,6 +16,9 @@ try {
     ./.github/scripts/native-streams.ps1 -Program $program -Log "$log-mismatch" `
         -Words @('--report','quality/smith/seeds.json') -ExitCode 1 `
         -StderrText "expected Anvil PR profile and complete seed sequence`n"
+    ./.github/scripts/native-streams.ps1 -Program $program -Log "$log-verdict" `
+        -Words @('--verdict','quality/smith/seeds.json') -ExitCode 1 `
+        -StderrText "invalid Anvil report header`n"
     ./.github/scripts/native-streams.ps1 -Program $generator -Log "$log-negative-self" `
         -Words @('--self-test') -ExitCode 0 -StderrText '' -StdoutText "ANVIL_NEGATIVE_INPUT_LAWS: PASS`n"
     foreach ($key in 'plan','inventory','negative-inputs') {
