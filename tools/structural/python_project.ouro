@@ -1,16 +1,17 @@
 -- Analyze supplied sources without external syntax or ownership facts.
 -- Only a complete repository inventory enables manifest-owned boundaries.
 import "analyze.ouro", "project_boundaries.ouro", "boundaries.ouro", "boundary_inputs.ouro",
-  "../native_release_cli.ouro", "python_ast_bindings.ouro", "python_bindings.ouro",
+  "../native_release_cli.ouro", "../native_release_digest.ouro", "python_ast_bindings.ouro", "python_bindings.ouro",
   "python_branches.ouro", "python_control.ouro", "python_convergence.ouro", "python_fallback.ouro",
   "python_module.ouro", "python_references.ouro", "python_scan.ouro", "python_source.ouro",
   "python_work_analysis.ouro", "metrics.ouro", "metrics_index.ouro", "metrics_rows.ouro",
   "references.ouro", "report.ouro", "surface.ouro", "symbols.ouro",
-  "../quality/json_report.ouro", "../../std/crypto.ouro", "../../std/stringx.ouro",
+  "../quality/json_report.ouro", "../../std/crypto.ouro", "../../std/io.ouro", "../../std/assoc.ouro", "../../std/stringx.ouro",
   "../../std/collections.ouro", "../../std/json.ouro", "../../std/pathx.ouro", "../../std/process.ouro";
 
 inductive STProjectProblem : Type :=
   | STProjectPath : String -> STProjectProblem
+  | STProjectDigest : String -> String -> STProjectProblem
   | STProjectFailure : STError -> STProjectProblem
   | STProjectParse : String -> STPythonSourceError -> STProjectProblem
   | STProjectOwnership : String -> STPythonModuleError -> STProjectProblem
@@ -147,7 +148,7 @@ private def stpp_document (paths : List String) (result : STProjectResult) : Jso
 
 -- Only derive exclusions from the exact input bytes. A well-formed
 -- checksum manifest alone does not establish a generated file's digest.
-private def stpp_boundaries (paths : List String) (ordered : List (Pair String String))
+private def stpp_boundaries (paths : List String) (ordered : List (Pair String String)) (verified : Maybe String)
     : Either STError (List STBoundary) :=
     let lookup := stm_lookup (Pair String String) (fst String String) ordered in
     let read (name : String) : Either STError String :=
@@ -163,11 +164,14 @@ private def stpp_boundaries (paths : List String) (ordered : List (Pair String S
     | Left cause => fail cause
     | Right files => match st_structural_boundaries paths files with
       | Left cause => fail cause
-      | Right bounds => match list_traverse_result STError String String generated native_release_generated_paths with
-        | Left cause => fail cause
-        | Right rows => if str_eq (str_join "" rows) (nth String "" 0 files)
-            then Right STError (List STBoundary) bounds else fail STDigestMismatch
-        end
+      | Right bounds =>
+          let check (sums : String) := if prim_string_eq sums (nth String "" 0 files)
+            then Right STError (List STBoundary) bounds else fail STDigestMismatch in
+          if let Just sums := verified then check sums else
+          match list_traverse_result STError String String generated native_release_generated_paths with
+          | Left cause => fail cause
+          | Right rows => check (str_join "" rows)
+          end
       end
     end;
 
@@ -193,7 +197,7 @@ private def stpp_inventory_text (input : Pair String String) : Pair String Strin
     if structural_source_path path || elem String str_eq (path_ext path) [".json",".md",".yml",".yaml",".seal",".tsv"]
     then input else MkPair String String path "";
 
-private def stpp_inputs (inventory : Maybe (List String)) (files : List (Pair String String))
+private def stpp_inputs (inventory : Maybe (List String)) (verified : Maybe String) (files : List (Pair String String))
     : Either STProjectProblem Json :=
     let fail (cause : STError) := Left STProjectProblem Json (STProjectFailure cause) in
     match st_project_order files with
@@ -204,7 +208,7 @@ private def stpp_inputs (inventory : Maybe (List String)) (files : List (Pair St
       | Nothing => stpp_ordered paths ordered []
       | Just expected =>
         if notb (list_eq String prim_string_eq paths expected) then fail STCoverageMismatch else
-        match stpp_boundaries paths ordered with
+        match stpp_boundaries paths ordered verified with
         | Left cause => fail cause
         | Right bounds =>
             let sources := map (Pair String String) (Pair String String) stpp_inventory_text ordered in
@@ -214,7 +218,27 @@ private def stpp_inputs (inventory : Maybe (List String)) (files : List (Pair St
     end;
 
 def st_supplied_project : List (Pair String String) -> Either STProjectProblem Json :=
-    stpp_inputs (Nothing (List String));
+    stpp_inputs (Nothing (List String)) (Nothing String);
 
 def st_inventory_project (paths : List String) : List (Pair String String) -> Either STProjectProblem Json :=
-    stpp_inputs (Just (List String) paths);
+    stpp_inputs (Just (List String) paths) (Nothing String);
+
+-- The caller keeps the checkout and all its ancestors immutable. Only the
+-- two fixed generated paths can use the native release verifier. It compares
+-- their full contents to this snapshot while holding the hashing handle.
+-- No caller can supply a precomputed sum in place of the files.
+def st_checkout_analyze (prefix : String) (paths : List String) (files : List (Pair String String))
+    : IO (Either STProjectProblem Json) :=
+    let result := io_pure (Either STProjectProblem Json) in
+    let fail := Left STProjectProblem Json in
+    (fix collect (remaining : List String) (rows : String) : IO (Either STProjectProblem Json) :=
+      match remaining with
+      | Nil => result (stpp_inputs (Just (List String) paths) (Just String rows) files)
+      | Cons path more =>
+          if let Just bytes := str_assoc_get path files then
+            match! native_release_text_digest (str_concat prefix path) bytes with
+            | Left reason => result (fail (STProjectDigest path reason))
+            | Right digest => collect more (str_concat rows (native_release_sum_row path digest))
+            end
+          else result (fail (STProjectFailure (STMissingSource path)))
+      end) native_release_generated_paths "";

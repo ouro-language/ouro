@@ -90,6 +90,19 @@ try {
         (Get-FileHash $report).Hash -cne (Get-FileHash _build/blocked.json).Hash) {
         throw 'Unexpected result for a relative Git path'
     }
+    # A same-size edit cannot inherit the prior report or manifest digest.
+    Write-ScanInput 'compiler/stage0/backend_u.c' "int ouro_export_count = 2;`n"
+    & $program --structural --report $report --git $git 1> _build/stale.out 2> _build/stale.err
+    if ($LASTEXITCODE -ne 1) { throw 'Accepted modified generated source' }
+    $rejected = [IO.File]::ReadAllLines((Join-Path $dir '_build/stale.err'))
+    $issue = 'structural inventory digest mismatch'
+    $failed = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
+    if ($rejected.Count -ne 1 -or $rejected[0] -cne "STRUCT_SCAN_INCOMPLETE $issue" -or
+        $failed.complete -isnot [bool] -or $failed.complete -or $failed.pass -isnot [bool] -or $failed.pass -or
+        $failed.issues.Count -ne 1 -or $failed.issues[0] -cne $issue -or $failed.files.Count) {
+        throw 'Missing generated digest refusal'
+    }
+    Copy-Item -LiteralPath $report -Destination '_build/stale.json'
 } finally {
     $env:PATH = $old
     Pop-Location

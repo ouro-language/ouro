@@ -1527,12 +1527,17 @@ the Git checkout and validates the production report.
 The [native checkout reader](../tools/structural/checkout.ouro) runs
 Git twice and compares the second inventory and every input byte
 against the first snapshot. An untracked file counts even if it is
-omitted from release packages. The [scan command](../tools/structural/scan.ouro)
+omitted from release packages. For the two generated C files, the
+[release digest reader](../tools/native_release_digest.ouro) computes
+SHA-256 using Windows CNG. It compares every byte with the snapshot
+while the file handle denies writes and deletion. The checkout and its
+parent directories must stay immutable. The [scan command](../tools/structural/scan.ouro)
 publishes the full report under `_build` and runs the existing report
 verifier before returning success. The [Windows test](../.github/scripts/native-structural-scan.ps1)
 compares all three reports from a small Git project against the hosted
 reference, including an untracked Python file with two blocking findings.
-This test leaves the full hosted repository gate in place.
+It also changes one byte of a generated file and requires an incomplete
+report with a digest error. The full hosted repository gate stays in place.
 
 The [replay](../tools/structural/python_control_replay.ouro) scans all
 production Python sources in the checked Git inventory, including files
