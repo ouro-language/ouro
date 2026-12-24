@@ -701,9 +701,13 @@ imports, language ergonomics, formatting, lint, syntax, samples and the
 strict release firewall. The acceptance job requires successful assembly
 through the selected producer. For a full or development run, the final
 job fails if assembly or acceptance failed or was skipped.
-The [runtime IO client](../tests/native_runtime_suite.ouro) checks four
-programs and all 255 lines against the independent seed-one expected
-outputs. The IO program starts its own image to exercise child processes
+The [runtime IO client](../tests/native_runtime_suite.ouro) first checks
+[4,840 binary string pairs](../tests/native_runtime_search.ouro) in both
+execution modes. A byte-list search supplies the expected presence and
+first offset for every input and pattern, including empty strings, NUL
+and byte 255. The client then checks four programs and all 255 lines
+against the independent seed-one expected outputs. The IO program starts
+its own image to exercise child processes
 with an empty search path. The Windows job runs the 159 interoperability
 checks in 54 consecutive groups using one compiled program. Each process
 has the standard runtime limits. The client checks every group's status,

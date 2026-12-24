@@ -1110,7 +1110,7 @@ client streams. Only the sample and compiler suites accept `--shard`.
 | `fmt-native`, `replace-native` | Formatting and file replacement, including recovery |
 | `fix-native` | Checked edits, rejection cases, repeated edits and quality checks |
 | `pkg-native`, `lsp-native` | Offline packages and editor protocol sessions |
-| `runtime-io-native` | Run all four runtime IO programs, in order, with the 159 interoperability checks split across 54 processes |
+| `runtime-io-native` | Check 4,840 byte-search pairs and run all four runtime IO programs with 159 interoperability checks split across 54 processes |
 | `user-native`, `imports-native` | User tests and positive and negative import examples |
 | `analyze-contracts-native` | All 63 analyzer contracts with exact exit codes and a case report |
 | `analyze-inputs-native` | Seven file read checks, 50 analyzer input and command-line checks and 18 style review checks |
