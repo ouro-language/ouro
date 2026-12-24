@@ -1063,6 +1063,13 @@ count use a width-masked immediate count. A masked count of zero needs no shift 
 counts use the count register. Right shifts copy the sign bit for signed types.
 [x64 instruction selection](../compiler/native/codegen_ops.ouro)
 
+The [Windows acceptance suite](ci.md#native-tool-acceptance) exercises
+these operations with runtime operands. It checks wrapping results,
+overflow at signed and unsigned boundaries, and division by zero.
+Signed division truncates toward zero and a nonzero remainder takes
+the sign of the dividend. Checked signed division and remainder both
+return `Nothing` for the minimum value divided by `-1`.
+
 The C host implements the registered integer truncations, extensions,
 reinterpretations and checked conversions. A checked conversion returns
 `Nothing` when the mathematical value falls outside the destination range.

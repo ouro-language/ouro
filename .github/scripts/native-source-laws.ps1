@@ -1,7 +1,7 @@
 #requires -Version 7.4
 # The Ouro supervisor owns the bounded jobs and the fixture checks. Bind
 # the observations to the assembled images, source order and exact bytes.
-param([Parameter(Mandatory)][ValidateSet('toolchain','release-stage','pure',IgnoreCase=$false)][string]$Section)
+param([Parameter(Mandatory)][ValidateSet('toolchain','release-stage','pure','machine',IgnoreCase=$false)][string]$Section)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . ./.github/scripts/native-client-inputs.ps1
@@ -18,9 +18,12 @@ $lf = [char]10
 $transport = $Section -ceq 'toolchain'
 
 $pure = $Section -ceq 'pure'
+$machine = $Section -ceq 'machine'
 
 # SHA-256 covers the entire expected byte stream, including the final LF.
-if ($pure) {
+if ($machine) {
+    . ./.github/scripts/native-machine-cases.ps1
+} elseif ($pure) {
     $labels = 'native-cli-args','process-capture','fs-bounded','fs-bounded-order',
               'close-failure','release-failure','close-payload-failure'
     $images = '_build/bin/ouro-suite-cli-args.exe','_build/bin/ouro-suite-capture-laws.exe',
@@ -127,7 +130,7 @@ function Get-LawOutput([int]$Index) {
     return $expected
 }
 
-function Invoke-LawSupervisor([string]$Mode=$Section, [int]$Rows=$labels.Count, [int]$Limit=30000) {
+function Invoke-LawSupervisor([string]$Mode=$Section, [int]$Rows=$labels.Count, [int]$BudgetMs=($Rows * 30000)) {
     $dest = "$parent/$Mode"
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = (Get-Item -LiteralPath $program).FullName
@@ -163,7 +166,7 @@ function Invoke-LawSupervisor([string]$Mode=$Section, [int]$Rows=$labels.Count, 
         $jobs = [Threading.Tasks.Task[]]@($proc.StandardOutput.BaseStream.CopyToAsync($stdout),
                                          $proc.StandardError.BaseStream.CopyToAsync($stderr))
         # Allow each child its own deadline and another 30 for setup and reporting.
-        $deadline = $Rows * $Limit + 30000
+        $deadline = $BudgetMs + 30000
         if (!$proc.WaitForExit($deadline)) { $proc.Kill($true); throw "Supervisor timed out for $Mode" }
         if (![Threading.Tasks.Task]::WaitAll($jobs,10000)) { throw "Incomplete supervisor streams for $Mode" }
         [IO.File]::WriteAllBytes("$dest.log",$stdout.ToArray())
@@ -181,10 +184,6 @@ function Invoke-LawSupervisor([string]$Mode=$Section, [int]$Rows=$labels.Count, 
 
 function Confirm-LawCapture([int]$Index, [string]$Expected) {
     $prefix = "$out/$($labels[$Index])"
-    foreach ($suffix in 'out','err','json') { Lock-ClientFile $locks "$prefix.$suffix" }
-    if (!$encoding.GetString([IO.File]::ReadAllBytes("$prefix.out")).Equals($Expected,[StringComparison]::Ordinal) -or
-        (Get-FileHash -LiteralPath "$prefix.out").Hash -cne $digests[$Index] -or
-        (Get-Item -LiteralPath "$prefix.err").Length -ne 0) { throw "Wrong raw child streams for $prefix" }
     $fault = $pure -and $Index -ge 4
     $code = if ($fault) { 73 } else { 0 }
     $wd = if ($pure -or ($Index -eq 0 -and $transport)) { $repo } else { (Get-Item -LiteralPath $other).FullName }
@@ -196,6 +195,19 @@ function Confirm-LawCapture([int]$Index, [string]$Expected) {
         if ($transport) { $words += (Get-Item -LiteralPath $child).FullName }
         $words += (Get-Item -LiteralPath $fixture).FullName
     }
+    Confirm-LawMeasurement $prefix $Expected '' $code 30000 $wd $words $fault
+    if ((Get-FileHash -LiteralPath "$prefix.out").Hash -cne $digests[$Index]) {
+        throw "Wrong child stream digest for $prefix"
+    }
+}
+
+function Confirm-LawMeasurement([string]$prefix, [string]$Expected, [string]$Errors, [int]$code,
+                                [int]$TimeoutMs, [string]$wd, [string[]]$words, [bool]$fault=$false) {
+    foreach ($suffix in 'out','err','json') { Lock-ClientFile $locks "$prefix.$suffix" }
+    if (!$encoding.GetString([IO.File]::ReadAllBytes("$prefix.out")).Equals($Expected,[StringComparison]::Ordinal) -or
+        !$encoding.GetString([IO.File]::ReadAllBytes("$prefix.err")).Equals($Errors,[StringComparison]::Ordinal)) {
+        throw "Wrong raw child streams for $prefix"
+    }
     $json = $encoding.GetString([IO.File]::ReadAllBytes("$prefix.json"))
     $doc = [Text.Json.JsonDocument]::Parse($json,[Text.Json.JsonDocumentOptions]::new())
     try {
@@ -204,7 +216,7 @@ function Confirm-LawCapture([int]$Index, [string]$Expected) {
         foreach ($field in $row.EnumerateObject()) {
             if (!$seen.Add($field.Name)) { throw "Duplicate field in $prefix" }
         }
-        $strings = @{ capture_status='ok'; capture_message=''; status='ok'; peak_status='measured'; stdout=$Expected; stderr='' }
+        $strings = @{ capture_status='ok'; capture_message=''; status='ok'; peak_status='measured'; stdout=$Expected; stderr=$Errors }
         foreach ($key in $strings.Keys) {
             $value = $row.GetProperty($key)
             if ($value.ValueKind -ne [Text.Json.JsonValueKind]::String -or
@@ -212,7 +224,7 @@ function Confirm-LawCapture([int]$Index, [string]$Expected) {
                 throw "Incorrect $key in $prefix"
             }
         }
-        $limits = @{ exit_code=$code; timeout_ms=30000; memory_mib=3072; cpu_count=1; stdout_limit=16777216; stderr_limit=16777216 }
+        $limits = @{ exit_code=$code; timeout_ms=$TimeoutMs; memory_mib=3072; cpu_count=1; stdout_limit=16777216; stderr_limit=16777216 }
         foreach ($key in $limits.Keys) {
             if ($row.GetProperty($key).GetInt64() -ne $limits[$key]) { throw "Incorrect $key in $prefix" }
         }
@@ -229,7 +241,7 @@ function Confirm-LawCapture([int]$Index, [string]$Expected) {
         $i = 0
         foreach ($arg in $arguments.EnumerateArray()) {
             $actual = $arg.GetString()
-            $same = if ($fault -and $i -eq 1) {
+            $same = if (($fault -and $i -eq 1) -or ($machine -and $i -gt 0)) {
                 $actual.Equals($words[$i],[StringComparison]::Ordinal)
             } else {
                 $actual.Replace('\','/').Equals($words[$i].Replace('\','/'),[StringComparison]::OrdinalIgnoreCase)
@@ -253,6 +265,11 @@ try {
     if ($transport) { $programs += $child }
     Confirm-ClientInputs $locks $programs $sources[0]
     foreach ($sourceFile in $sources[1..($sources.Count-1)]) { Lock-ClientFile $locks $sourceFile }
+    if ($machine) {
+        Confirm-MachineCases
+        Write-Host "Verified $Section source laws, $($labels.Count) processes"
+        return
+    }
     if ($transport) {
         Lock-ClientFile $locks 'tests/native_managed/toolchain_protocol_child.ouro'
         Lock-ClientFile $locks 'tests/native_build_import_lib.ouro'
@@ -282,7 +299,7 @@ try {
         foreach ($name in 'stdin','stdin.log','stdin.err','stdin-tmp') {
             if (Test-Path -LiteralPath "$parent/$name") { throw "Stale stdin observation $name" }
         }
-        Invoke-LawSupervisor -Mode stdin -Rows 24 -Limit 10000
+        Invoke-LawSupervisor -Mode stdin -Rows 24 -BudgetMs (24 * 10000)
         Confirm-SourceStdin "$parent/stdin" $child $locks
         Write-Host 'Verified 23 stdin payloads and the one-byte header'
     }

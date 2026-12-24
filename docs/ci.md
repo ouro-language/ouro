@@ -1275,6 +1275,27 @@ ordered output to the source files and the expected stream digests.
 Each child leaves its arguments, working directory, status, elapsed
 time, peak Job memory and raw streams under `_build/results/source-laws/`.
 
+The `--machine` section asks the assembled native compiler to resolve
+imports from each entry point. Twelve programs check machine arithmetic,
+typed literals, static arrays, browser integer helpers, proof erasure,
+heap accounting and immutable views. Each must return 42 with the
+expected streams within 300 seconds. A thread test reports two pairs of
+distinct workers with the same controller. A binary64 test runs the
+[19 boundary cases](../tests/native_stage/binary64.golden) from the
+[integer reference](../scripts/native_binary64_suite.py), then rejects
+an incorrect sum and missing arguments. These last four executions have
+30 seconds each. All images must retain their bytes. Only `kernel32.dll`
+is allowed, plus `shell32.dll` for binary64 argument handling.
+
+Five invalid programs cover nominal types, out-of-range literals,
+unchecked division and mixed operator widths. Each must exit 1 during
+compilation, leave no image and write the complete expected diagnostic
+to stderr with empty stdout. Each compile gets 1800 seconds. All 35
+processes have one CPU, 3072 MiB and 16 MiB per output stream.
+The [Windows observer](../.github/scripts/native-machine-cases.ps1)
+pins the diagnostic files and binary64 vectors by SHA-256 and checks
+the image inventory, arguments, measurements and raw streams.
+
 A separate `--stdin` invocation runs the [toolchain child](../tests/native_managed/toolchain_protocol_child.ouro)
 on all 23 binary payloads from [the C reference suite](../scripts/fs_read_suite.py).
 It reads two chunks of up to eight bytes with the same deferred action
