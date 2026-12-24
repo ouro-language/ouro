@@ -77,7 +77,9 @@ function Confirm-Frontend($Dir, [string] $Layout, [bool] $Form, [bool] $Unit, [s
 
 function Confirm-FixerFrontend($Case) {
     $dir = (Get-Item -LiteralPath $fixerFront).FullName
-    Confirm-Folder $dir 15
+    Confirm-Folder $dir 16
+    Lock-ClientFile $locks "$dir/review-after.ouro"
+    Confirm-Bytes "$dir/review-after.ouro" $Case.original
     $source = (Get-Item -LiteralPath "$dir/fixable.ouro").FullName
     $target = (Get-Item -LiteralPath "$dir/fixable.checked").FullName
     Confirm-Bytes $source $Case.source

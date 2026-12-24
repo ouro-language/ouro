@@ -880,6 +880,18 @@ program in the requested group. The observer checks the build records
 and compares each report with the generator's counts. These groups add
 runtime properties without increasing the seed or typed-check counts.
 
+The [typed client](../tests/native_anvil_typed.ouro) checks the nine
+library programs on one Windows runner and the three frontend programs
+plus two saved recipes on another. It invokes `coil check` with fuel
+999999 and an empty `PATH`. Each child gets one CPU, 2048 MiB and
+900 seconds. The [live observer](../.github/scripts/native-anvil-typed.ps1)
+locks the sources and checks all 14 command lines and raw outputs.
+The [replay observer](../.github/scripts/native-anvil-typed-replay.ps1)
+requires both archives from the same run and the exact sources used
+for the runtime images. Only these separate invocations can add the
+14 `accepts-typed-source` checks. Hosted C emission and compilation
+remain independent.
+
 The [runtime IO report](../tests/native_anvil_io_coverage.ouro) checks
 both the typed check and the IO program. It verifies the source files,
 arguments, limits, stdin bytes, clock window, 66 protocol values and
@@ -912,6 +924,14 @@ upload and checks hashes of all six final images. A timeout, missing
 build or nested failure cannot earn partial credit. The report counts
 two native builds and excludes the hosted shell entry points.
 
+The [module report](../tests/native_anvil_module_coverage.ouro)
+checks ten suffix commands, four cache phases and the two complete
+checked programs from before and after the edit. The observer verifies
+the two emitted C streams, reconstructs all four cache reports and
+checks the seven cache artifacts. The 16 process records contribute
+28 properties. Replay does not claim C compilation or execution of the
+Python reference tool.
+
 The [import report](../tests/native_anvil_import_coverage.ouro) checks
 the two dependency lists and three checked programs from the import
 recipe. It verifies both job counts for each command. The direct and
@@ -919,7 +939,7 @@ dotted paths must produce identical output, with the dependency first.
 The local open and the alias must produce the same checked program
 across one and four jobs. These five observations cover 13 properties.
 
-After all ten reports match their expected hashes, the observer locks
+After all thirteen reports match their expected hashes, the observer locks
 their files and runs `ouro-suite-anvil-surface.exe --coverage`. The
 [coverage check](../tests/native_anvil_totals.ouro) combines the counters
 and checks the 256 seed IDs, the negative strategies, generator features
@@ -1132,6 +1152,16 @@ the three source versions with the hosted recipe and binds the corrected
 body to the executable. It retains the process records and both checked
 programs in `_build/anvil_fixer_frontend/` and the executable and its
 inputs and output in `_build/anvil_fixer/`.
+
+The [tool report](../tests/native_anvil_tool_coverage.ouro) checks 20
+observations from the fixer, documentation, language server and three
+missing golden tests. Its 31 checks include both dirty fixer runs and
+the two typed snapshots. The [fixer replay](../tests/native_anvil_fixer_coverage.ouro)
+requires `review-after.ouro`, a copy read immediately after `--write`.
+It rejects older archives missing this proof. The live test also checks
+that the syntax rejection leaves no snapshot before the next write.
+Artifact transport can omit empty result directories for the formatter
+and fixer self-tests. The documentation output must remain complete.
 
 On failure the [minimizer](../tests/native_anvil_minimize.ouro) tries
 up to 40 [smaller inputs](../tests/native_anvil_shrink.ouro) from the
