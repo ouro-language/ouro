@@ -3,7 +3,7 @@
 import "../../std/process.ouro",
   "../structural/report_check.ouro", "../structural/scan.ouro";
 import "../native_release_hash_windows.ouro", "native_shard_reader.ouro", "native_shard_summary.ouro",
-  "../../std/fs_bounded_model.ouro", "native_check_group.ouro",
+  "../../std/fs.ouro", "../../std/fs_bounded_model.ouro", "native_check_group.ouro",
   "../native_release_pack_io.ouro", "../native_windows_paths.ouro",
   "native_check_clients.ouro", "../native_release_cli.ouro",
   "native_check_model.ouro", "native_host_bound_model.ouro", "host_bound.ouro",
@@ -162,7 +162,7 @@ def native_check_suite_block (issue : String) : IO Unit :=
     do eprintln (str_concat "native suite: " issue); exit 1
 
 def native_check_suite_finish (args : Args) (out : String) (command : CommandSpec) (duration : Duration)
-    (child : ProcResult) (expected : String) (stable : Bool) : IO Unit :=
+    (child : ProcResult) (expected : String) (stable : Bool) (evidence : List String) : IO Unit :=
     let name : String := native_check_profile args in
     let log : String := fs_child out (str_concat name ".log") in
     let receipt : String := fs_child out (str_concat name ".json") in
@@ -170,7 +170,7 @@ def native_check_suite_finish (args : Args) (out : String) (command : CommandSpe
     let timing : List String := host_bound_bool_issue (native_retained_time_ok name (duration_ms duration))
         (str_cat4 "invalid or over-budget retained wall time " (duration_show_ms duration)
           ", limit " (str_cat3 (str_of_nat native_retained_limit_ms) "ms in " native_retained_budget_path)) in
-    let issues : List String := append String timing (append String
+    let issues : List String := append String (append String timing evidence) (append String
       (host_bound_bool_issue stable "native suite image changed or became unreadable")
       (host_bound_bool_issue (native_check_suite_ok child expected)
         "native suite failed or did not produce the complete selected output")) in
@@ -252,7 +252,7 @@ def native_check_suite_execute (args : Args) (program : String) (out : String) (
                             end
                           end in
                         native_check_suite_finish args out run duration child
-                          (native_check_expected plan cases) stable
+                          (native_check_expected plan cases) stable []
                    end
                end
            else do eprint (proc_stderr listed);
@@ -277,6 +277,37 @@ private def native_check_read_budget (profile : String) : IO String :=
       end
     else io_pure String "";
 
+-- Preserve the child's streams and exit code even if its evidence differs.
+private def native_lint_evidence (out shard : String) : IO (List String) :=
+    let root := fs_child out "cases" in
+    let read (leaf : String) := fs_read_bounded_checked native_sibling_capture_bytes (fs_child root leaf) in
+    let fail (name : String) := io_pure (List String) [str_concat "invalid production lint evidence: " name] in
+    let logs : List (Pair String String) := [MkPair String String "production-package.status" "0",
+      MkPair String String "production-package.log" "installed greet 0.1.0\ninstalled hello 0.1.0\nwrote Ouro.lock\n",
+      MkPair String String "production-package.err" "", MkPair String String "production-lint.status" "0",
+      MkPair String String "production-lint.out" "", MkPair String String "production-lint.err" ""] in
+    match! fs_kind_checked root with
+    | Left _ => fail root
+    | Right kind => if let FsDirectory := kind then
+        (fix verify (pending : List (Pair String String)) : IO (List String) := match pending with
+          | Cons item rest =>
+              let (MkPair leaf expected) := item in
+              match! read leaf with
+              | Left _ => fail leaf
+              | Right body => if str_eq body expected then verify rest else fail leaf
+              end
+          | Nil => match! read "inventory.txt" with
+            | Left _ => fail "inventory.txt"
+            | Right inventory => match! read "selection.txt" with
+              | Left _ => fail "selection.txt"
+              | Right files => if native_group_lint_files root shard inventory files
+                  then io_pure (List String) [] else fail "selection differs from inventory"
+              end
+            end
+          end) logs
+      else fail root
+    end;
+
 private def native_check_client_run (args : Args) (out : String) (bin : String)
     (command : CommandSpec) (images : List String) (expected : String) : IO Unit :=
     let profile : String := native_check_profile args in
@@ -296,7 +327,9 @@ private def native_check_client_run (args : Args) (out : String) (bin : String)
              | Left _ => False
              | Right current => prim_string_eq before current
              end in
-           native_check_suite_finish args out command duration child expected stable
+           do let! evidence := if str_eq profile "lint-production" && native_check_suite_ok child expected
+                  then native_lint_evidence out (args_opt_or args "shard" "") else io_pure (List String) [];
+              native_check_suite_finish args out command duration child expected stable evidence
     end
 
 private def native_check_client_dispatch (args : Args) (out : String) (client : NativeCheckClient) : IO Unit :=
@@ -397,7 +430,14 @@ private def native_group_launch (profile shard out : String) : IO Unit :=
     let route : List String := ["ouro-ci-check", "--profile", profile, "--shard", shard] in
     let options : List String := if listing then ["--list"] else ["--out", out] in
     let args := args_of_argv_bools native_check_switches (append String route options) in
-    match native_check_suite profile shard with
+    if str_eq profile "lint-production" then
+      -- A client listing shows the exact command without installing packages.
+      let root := if listing then str_concat "_build/lint-production-" (str_before shard "/") else out in
+      match native_group_lint_client shard (fs_child root "cases") with
+      | Nothing => native_check_suite_block "invalid production lint selection"
+      | Just client => native_check_client_dispatch args root client
+      end
+    else match native_check_suite profile shard with
     | Nothing => native_check_suite_block "invalid native group selection"
     | Just suite => native_check_suite_dispatch args out shard suite
     end;

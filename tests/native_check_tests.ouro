@@ -422,20 +422,26 @@ private def ci_client_checks : List (Pair String Bool) :=
 -- Exercise the checked-job projection independently of the hosted planner.
 private def ci_group_key : String := str_repeat "b" 64;
 
-private def ci_group_plan (name mode : String) (fields : List (Pair String Json))
-    (tests collectors : List String) : Json :=
+private def ci_group_consumers (name mode : String) (fields : List (Pair String Json))
+    (tests collectors production : List String) : Json :=
     JObj [qr_jstr "compiler_input_key" ci_group_key, qr_jstr "prepared_tools_mode" mode,
       qr_jobj "jobs" [qr_jobj name fields],
       qr_jobj "prepared_consumers" [qr_jarr "test" (qr_str_items tests),
         qr_jarr "collector" (qr_str_items collectors), qr_jarr "repo-gate" [],
-        qr_jarr "analyzer-drive" [], qr_jarr "lint" [], qr_jarr "smith" [], qr_jarr "production-lint" []]];
+        qr_jarr "analyzer-drive" [], qr_jarr "lint" [], qr_jarr "smith" [],
+        qr_jarr "production-lint" (qr_str_items production)]];
+
+private def ci_group_plan (name mode : String) (fields : List (Pair String Json))
+    (tests collectors : List String) : Json :=
+    ci_group_consumers name mode fields tests collectors [];
 
 private def ci_group_outputs (name mode route : String) (test collector : Bool) : String :=
     let gate := if str_starts name "compiler-" then str_concat "compiler-checking-" (str_after name "-") else name in
     let fields : List (Pair String Json) := [
       qr_jstr "group" name, qr_jstr "prepared_tools_mode" mode, qr_jarr "gates" [JStr gate],
       qr_jbool "test" test, qr_jbool "collector" collector, qr_jbool "repo_gate" False, qr_jbool "lint" False,
-      qr_jbool "analyzer_drive" False, qr_jbool "smith" False, qr_jbool "production_lint" False] in
+      qr_jbool "analyzer_drive" False, qr_jbool "smith" False,
+      qr_jbool "production_lint" (str_eq route "prepared_production_lint")] in
     let body := json_print (JObj [qr_jarr "include" [JObj fields]]) in
     str_unlines ["host_compiler=true", str_concat "compiler_input_key=" ci_group_key,
       str_cat3 route "_matrix=" body, str_concat "matrix=" body];
@@ -480,6 +486,12 @@ private def ci_group_laws : List (Pair String Bool) :=
     let row := MkPair String Bool in
     [ row "native-ci/group-compiler" (ci_group_direct "compiler" "compiler-checking" 16)
     , row "native-ci/group-samples" (ci_group_direct "samples" "samples" 2)
+    , row "native-ci/group-lint-direct" (ci_group_direct "lint-production" "lint-production" 4)
+    , row "native-ci/group-lint-selectors" (all String (fun (value : String) => invalid value [value] [])
+        ["lint-production-0", "lint-production-01", "lint-production-5", "lint-production-all", "lint-production-1/4"] &&
+        invalid "lint-production-2" ["lint-production-1"] [] &&
+        invalid "lint-production-2" ["lint-production-2", "lint-clippy"] [] &&
+        invalid "lint-production-2" ["lint-production-2"] ["extra"])
     , row "native-ci/group-unselected" (reject NativeGroupMissing (test plan [] output))
     , row "native-ci/group-duplicate" (reject NativeGroupMissing (test plan [job, job] output))
     , row "native-ci/group-unsupported" (invalid "checks" ["fmt"] [] && invalid "paths" [] [])
@@ -534,6 +546,54 @@ private def ci_group_prepared_laws : List (Pair String Bool) :=
     , row "native-ci/group-demand" (if let Left NativeGroupDemand := test one pair first then True else False)
     ];
 
+private def ci_group_lint_laws : List (Pair String Bool) :=
+    let name := "lint-production-1" in
+    let other := "lint-production-4" in
+    let job (key : String) := MkCiCoverageJob (MkCiGateOwner key "prepared-production-lint" True [key]) [] in
+    let producer := "prepare-production-lint" in
+    let jobs : List CiCoverageJob := [job name, job other, MkCiCoverageJob (MkCiGateOwner producer producer True []) []] in
+    let plan := ci_group_consumers name "with-smith" [] [] [] [name, other] in
+    let output := ci_group_outputs name "with-smith" "prepared_production_lint" False False in
+    let test := native_check_group_selection name plan in
+    let out := "_build/check 雪/cases" in
+    let package := str_concat out "/production/samples/pkg/" in
+    let copy (leaf : String) := str_concat package leaf in
+    let installed := copy "app/_ouro_pkgs/hello/src/lib.ouro" in
+    let bench := "samples/bench/core_suite.ouro" in
+    let inventory := str_join "\n" [copy "app/_ouro_pkgs/greet/src/lib.ouro", installed, copy "app/src/main.ouro",
+      copy "registry/greet/src/lib.ouro", copy "registry/hello/src/lib.ouro", "compiler/test.ouro", bench,
+      "samples/hello/main.ouro", "std/io.ouro", "tools/lint.ouro", ""] in
+    let selection := str_join "\n" [installed, "compiler/test.ouro", "tools/lint.ouro", ""] in
+    let valid := native_group_lint_files out "2/4" in
+    let row := MkPair String Bool in
+    [ row "native-ci/group-lint-prepared" (ci_group_accept "lint-production" "1/4" (test jobs output))
+    , row "native-ci/group-lint-route"
+        ((if let Left NativeGroupDemand := test [job name, job other] output then True else False) &&
+         (if let Left NativeGroupRoute := test jobs (str_replace output "\"production_lint\":true" "\"production_lint\":false")
+          then True else False))
+    , row "native-ci/group-lint-launch" (match native_group_lint_client "2/4" out with
+        | Nothing => False
+        | Just request =>
+          let (NativeCheckClientOf image tools words expected) := request in
+          str_eq image "ouro-suite-lint.exe" && precision_strings tools
+            ["ouro-pkg.exe", "coil.exe", "ouro-lint.exe", "ouro-lint-style.exe", "ouro-clippy-grade-firewall.exe",
+             "ouro-clippy-structural.exe"] && precision_strings words ["--production", "2/4", "--out", out] &&
+            str_eq expected "NATIVE_LINT_PRODUCTION_OK 2/4\n" &&
+            notb (native_check_suite_ok (MkProcResult 1 expected "") expected) &&
+            notb (native_check_suite_ok (MkProcResult 0 expected "extra") expected) &&
+            notb (native_check_suite_ok (MkProcResult 0 "NATIVE_LINT_PRODUCTION_OK 1/4\n" "") expected)
+        end)
+    , row "native-ci/group-lint-selection" (valid inventory selection &&
+        notb (native_group_lint_files out "1/4" inventory selection) &&
+        notb (valid inventory (str_concat selection "\n")) && notb (valid inventory ""))
+    , row "native-ci/group-lint-inventory"
+        (notb (valid (str_replace inventory bench "samples/lib.ouro") selection) &&
+         notb (valid (str_replace inventory "std/io.ouro" "tools/lint.ouro") selection) &&
+         notb (valid (str_replace inventory "std/io.ouro" "tools/z.ouro") selection) &&
+         notb (valid (str_replace inventory "std/io.ouro" "std/../io.ouro") selection) &&
+         notb (native_group_lint_files "_build/other/cases" "2/4" inventory selection))
+    ];
+
 -- @entry main
 def main : IO Unit := precision_run "native-check"
     (append (Pair String Bool) ci_check_selection_laws
@@ -543,4 +603,5 @@ def main : IO Unit := precision_run "native-check"
             (append (Pair String Bool) ci_gate_stream_laws
               (append (Pair String Bool) ci_retained_laws
                 (append (Pair String Bool) ci_client_checks
-                  (append (Pair String Bool) ci_group_laws ci_group_prepared_laws))))))));
+                  (append (Pair String Bool) ci_group_laws
+                    (append (Pair String Bool) ci_group_prepared_laws ci_group_lint_laws)))))))));

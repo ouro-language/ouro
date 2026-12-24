@@ -1081,14 +1081,23 @@ coil toolchain check --run-plan-group @group --out _build/compiler/16
 ```
 
 The [selector](../tools/ci_gate/native_check_group.ouro) accepts
-`compiler-1` through `compiler-16` and `samples-1` or `samples-2` when the
-plan selects that group. Use the current planner to export all selection
+`compiler-1` through `compiler-16`, `samples-1` and `samples-2`, and
+`lint-production-1` through `lint-production-4` when the plan selects
+that group. Use the current planner to export all selection
 flags. The command checks those flags
 against the original Paths output and the selected jobs. It verifies
 the plan digest, matrix, compiler input key, prepared tool assignments
 and fixture order. The selected
 group must use the built-in command. Extra gate and shard options are
-rejected. Listing runs the sibling test tool without writing a report.
+rejected. Listing compiler and sample groups runs the sibling test tool
+without writing a report.
+
+For production lint, `--list` prints the blocking suite command with an
+example output path. It creates no package snapshot and runs no workers.
+Use `--out` to install the sample packages, collect the full inventory
+and run the selected quarter through `coil lint --deny`. The runner checks
+the suite's result, installer and lint logs, and the selected paths in
+`cases/selection.txt` against `cases/inventory.txt`.
 
 For execution, choose a fresh directory under `_build` with existing
 parents. The runner saves `plan.json`, `paths.txt` and `selection.txt`

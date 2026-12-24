@@ -1,7 +1,8 @@
 -- The original Paths outputs select a logical job. Only complete, fixed
--- native test partitions have a local execution route.
+-- native test and production lint partitions have a local execution route.
 import "coverage.ouro", "coverage_plan.ouro", "coverage_tools.ouro", "coverage_results.ouro",
   "workflow_jobs.ouro", "native_check_model.ouro", "native_shard_summary.ouro",
+  "native_check_clients.ouro", "../lint_shard.ouro", "../quality/source.ouro", "../native_windows_paths.ouro",
   "../quality/json_report.ouro", "../quality/digest.ouro",
   "../../std/collections.ouro", "../../std/listx.ouro", "../../std/stringx.ouro",
   "../../std/text.ouro", "../../std/json_types.ouro", "../../std/jsonx.ouro";
@@ -26,6 +27,50 @@ def native_check_group_error (cause : NativeCheckGroupError) : String :=
     | NativeGroupRoute => "test shard workflow or matrix differs"
     end;
 
+private def ng_lint_shard (selector : String) : Maybe LintShard :=
+    let same (index : Nat) := str_eq selector (str_concat (str_of_nat index) "/4") in
+    match find Nat same [1, 2, 3, 4] with
+    | Nothing => Nothing LintShard
+    | Just index => Just LintShard (MkLintShard index 4)
+    end;
+
+-- Reuse the provisioned lint workers and include the package installer in
+-- both image manifests. This command is available only through a checked job.
+def native_group_lint_client (selector out : String) : Maybe NativeCheckClient :=
+    if let Nothing := ng_lint_shard selector then Nothing NativeCheckClient else
+    match native_check_client "lint-native" out with
+    | Nothing => Nothing NativeCheckClient
+    | Just client =>
+        let (NativeCheckClientOf image tools _ _) := client in
+        Just NativeCheckClient (NativeCheckClientOf image (Cons String "ouro-pkg.exe" tools)
+          ["--production", selector, "--out", out] (str_cat3 "NATIVE_LINT_PRODUCTION_OK " selector "\n"))
+    end;
+
+-- The suite checks discovery before and after the run. Bind the persisted
+-- selection to the same shard and to a strictly ordered source inventory.
+def native_group_lint_files (out selector inventory selection : String) : Bool :=
+    let package := str_concat out "/production/samples/pkg/" in
+    let copies := map String String (str_concat package)
+      ["app/_ouro_pkgs/greet/src/lib.ouro", "app/_ouro_pkgs/hello/src/lib.ouro", "app/src/main.ouro",
+       "registry/greet/src/lib.ouro", "registry/hello/src/lib.ouro"] in
+    let snapshot (file : String) := str_starts file "_build/" in
+    match ng_lint_shard selector with
+    | Nothing => False
+    | Just shard => match str_strip_suffix inventory "\n" with
+      | Nothing => False
+      | Just body =>
+          let files := str_lines body in
+          let source (file : String) := str_ends file ".ouro" && native_release_path_valid file &&
+            (snapshot file || any String (str_starts file) ["compiler/", "std/", "tools/"] ||
+              (str_starts file "samples/" && notb (str_starts file "samples/pkg/"))) in
+          let selected := lint_shard_paths shard files in
+          list_eq String str_eq (filter String snapshot files) copies &&
+            all String source files && quality_paths_increasing String (fun (path : String) => path) files &&
+            elem String str_eq "samples/bench/core_suite.ouro" files && notb (nullb String selected) &&
+            str_eq body (str_unlines files) && str_eq selection (str_concat (str_unlines selected) "\n")
+      end
+    end;
+
 private def ng_target (job : CiCoverageJob) : Maybe (Pair String String) :=
     let (MkCiCoverageJob owner fixtures) := job in
     let name := CiGateOwner_name owner in
@@ -34,7 +79,12 @@ private def ng_target (job : CiCoverageJob) : Maybe (Pair String String) :=
     let index := str_after name "-" in
     let selector := str_cat3 index "/" (str_of_nat (native_shard_count profile)) in
     let bad := Nothing (Pair String String) in
-    if notb (compiler || str_starts name "samples-") then bad
+    if str_starts name "lint-production-" then
+      let part := str_concat (str_after name "lint-production-") "/4" in
+      if notb (list_eq String str_eq (CiGateOwner_gates owner) [name] && nullb String fixtures) then bad
+      else if let Just _ := ng_lint_shard part then Just (Pair String String) (MkPair String String "lint-production" part)
+      else bad
+    else if notb (compiler || str_starts name "samples-") then bad
     else if notb (list_eq String str_eq (CiGateOwner_gates owner) [str_cat3 profile "-" index]) then bad
     else match native_check_suite profile selector with
       | Nothing => bad
@@ -74,7 +124,8 @@ private def ng_consistent (plan : Json) (jobs : List CiCoverageJob) : Bool :=
 private def ng_workflow (owner : CiGateOwner) (plan : Json) (lines : List String) : Bool :=
     let name := CiGateOwner_name owner in
     let uses := ci_report_consumes plan name in
-    let route := if uses "test" then "prepared_test_collector"
+    let route := if uses "production-lint" then "prepared_production_lint"
+      else if uses "test" then "prepared_test_collector"
       else if uses "collector" then "prepared_collector" else "direct" in
     let same (row : Json) := str_eq (qr_str_or row "group" "") name in
     let checked (key : String) := match ci_coverage_json (ng_field lines key) with

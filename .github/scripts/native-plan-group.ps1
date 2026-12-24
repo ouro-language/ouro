@@ -21,6 +21,16 @@ $job = 'compiler-16', $plan, $paths, $sha
 $other = if ($sha -ceq ('0' * 40)) { '1' * 40 } else { '0' * 40 }
 $target = "$root/attempt"
 Assert-Group 'fixture' ($job + '--list') 0 "tests/source_span_tests.ouro`n" ''
+$lint = 'lint-production-1', $plan, $paths, $sha
+$example = '_build/lint-production-1'
+if (Test-Path -LiteralPath $example) { throw 'Unexpected production lint output before listing' }
+$listed = @(Get-ChildItem -Force -Name -LiteralPath $root) + @('lint.log', 'lint.err')
+Assert-Group 'lint' ($lint + '--list') 0 `
+    "BLOCKING lint-production ouro-suite-lint.exe --production 1/4 --out $example/cases`n" ''
+if ((Test-Path -LiteralPath $example) -or
+    (Compare-Object -CaseSensitive $listed @(Get-ChildItem -Force -Name -LiteralPath $root))) {
+    throw 'Listing installed packages or started the lint suite'
+}
 Assert-Group 'stale' @('compiler-16', $plan, $paths, $other, '--out', $target) 1 '' "native suite: wrong version or tested SHA`n"
 Assert-Group 'missing' @('compiler-016', $plan, $paths, $sha, '--out', $target) 1 '' "native suite: expected one selected plan group`n"
 Assert-Group 'unknown' @('paths', $plan, $paths, $sha, '--out', $target) 1 '' "native suite: expected a complete compiler or sample shard`n"
@@ -41,6 +51,10 @@ if (Test-Path Env:OURO_TEST_SUITE_DISPLAY_OUT) { throw 'Unexpected test override
 try {
     $env:OURO_TEST_SUITE_DISPLAY_OUT = 'forbidden'
     Assert-Group 'refused' ($job + @('--out', $target)) 1 '' "native suite: refused environment override OURO_TEST_SUITE_DISPLAY_OUT`n"
+    $lintTarget = "$root/lint-attempt"
+    $refused = @(Get-ChildItem -Force -Name -LiteralPath $root) + @('lint-refused.log', 'lint-refused.err', 'lint-attempt')
+    Assert-Group 'lint-refused' ($lint + @('--out', $lintTarget)) 1 '' `
+        "native suite: refused environment override OURO_TEST_SUITE_DISPLAY_OUT`n"
 } finally {
     Remove-Item Env:OURO_TEST_SUITE_DISPLAY_OUT
 }
@@ -51,6 +65,16 @@ if ((Get-FileHash -LiteralPath "$target/plan.json").Hash -cne $before[3] -or
     [Convert]::ToBase64String($selection) -cne [Convert]::ToBase64String($expectedSelection) -or
     @(Get-ChildItem -Force -LiteralPath $target).Count -ne 3) {
     throw 'The worker started or its selected inputs differ'
+}
+$expectedLint = [Text.Encoding]::UTF8.GetBytes("$sha`nlint-production-1`nlint-production`n1/4`n")
+$selectedLint = [IO.File]::ReadAllBytes("$lintTarget/selection.txt")
+if ((Test-Path -LiteralPath $example) -or
+    (Compare-Object -CaseSensitive $refused @(Get-ChildItem -Force -Name -LiteralPath $root)) -or
+    (Get-FileHash -LiteralPath "$lintTarget/plan.json").Hash -cne $before[3] -or
+    (Get-FileHash -LiteralPath "$lintTarget/paths.txt").Hash -cne $before[4] -or
+    [Convert]::ToBase64String($selectedLint) -cne [Convert]::ToBase64String($expectedLint) -or
+    @(Get-ChildItem -Force -LiteralPath $lintTarget).Count -ne 3) {
+    throw 'The lint worker started or its selected inputs differ'
 }
 $after = @($inputs | ForEach-Object { (Get-FileHash -LiteralPath $_).Hash })
 if (($before -join ',') -cne ($after -join ',')) { throw 'Native group input changed' }
