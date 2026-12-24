@@ -1082,6 +1082,7 @@ jobs:
           PYTHONPATH=scripts python3 -B - <<'PY'
           import json, os, re, subprocess, time
           from frontend_native_process import inspect_image, source_law_image
+          from local_scheduler import Task, available_memory_mib, configured_jobs, run_tasks
           from pathlib import Path
           from native_selfhost import emission_argv, inputs, inspect, require, sha256_file
 
@@ -1089,17 +1090,24 @@ jobs:
           dest = Path("_build/images")
           dest.mkdir()
           group = os.environ["GROUP"]
-          reports = {}
-          for pair in os.environ["ENTRIES"].split():
-              name, entry = pair.split("=")
+          digest = os.environ["PRODUCER_SHA"]
+          entries = [pair.split("=") for pair in os.environ["ENTRIES"].split()]
+          require(entries and all(len(pair) == 2 and re.fullmatch(r"[A-Za-z0-9_-]+", pair[0]) and pair[1]
+                                  for pair in entries), "invalid image list")
+          require(len({name.casefold() for name, _ in entries}) == len(entries), "duplicate Windows image name")
+          graphs = {name: inputs(entry) for name, entry in entries}
+
+          def emit(task, allocation):
+              name = task.name
               image = dest / (name + ".exe")
-              graph = inputs(entry)
+              graph = graphs[name]
+              entry = graph["entry"]
               command = emission_argv(producer, image, graph)
-              digest = os.environ["PRODUCER_SHA"]
               require(not image.exists() and sha256_file(producer) == digest, "stale output or wrong producer")
               start = time.monotonic()
               print("Compiling", entry, flush=True)
-              result = subprocess.run(command, capture_output=True, timeout=3600)
+              result = subprocess.run(command, capture_output=True, timeout=3600,
+                                      env={**os.environ, **allocation.environment()})
               require(result.returncode == 0 and result.stdout == (image.as_posix()+"\n").encode()
                       and not result.stderr, f"unexpected producer result {result.returncode} {result.stdout!r} {result.stderr!r}")
               require(inputs(entry) == graph and sha256_file(producer) == digest, "changed build inputs")
@@ -1147,9 +1155,18 @@ jobs:
                   require(verified["sha256"] == info["sha256"], "changed law image")
               else:
                   info = inspect(image, compiler=(name == "ouro-native-build"))
-              reports[name] = dict(source_revision=os.environ["GITHUB_SHA"], producer_sha256=digest, argv=command,
-                                   graph=graph, image=info, seconds=time.monotonic()-start)
               print(name, info["sha256"], info["imports"], flush=True)
+              return dict(source_revision=os.environ["GITHUB_SHA"], producer_sha256=digest, argv=command,
+                          graph=graph, image=info, seconds=time.monotonic()-start)
+
+          # P is single-threaded. Reserve space for its live graph and PE inspection.
+          memory = available_memory_mib()
+          jobs = configured_jobs() if memory is not None else 1
+          tasks = [Task(name, max_jobs=1, memory_mib=4096) for name in graphs]
+          results, stats = run_tasks(tasks, jobs=jobs, memory_mib=memory, run=emit)
+          require(results.keys() == graphs.keys(), "incomplete emission")
+          reports = {name: results[name] for name in graphs}
+          print("Scheduler", stats, flush=True)
           if group == "source-law-tests":
               from frontend_native_process import REJECTIONS
               from fs_read_suite import NATIVE_REJECTIONS
@@ -1180,6 +1197,12 @@ jobs:
                           f"wrong adapter refusal {entry} {result.stderr!r}")
                   require(inputs(entry) == graph and sha256_file(producer) == digest, "changed rejection inputs")
                   print(entry, result.stderr, flush=True)
+          require(sha256_file(producer) == digest and set(dest.iterdir()) == {dest / (n+".exe") for n in graphs},
+                  "changed producer or output inventory")
+          for name, entry in entries:
+              image = dest / (name + ".exe")
+              require(not image.is_symlink() and sha256_file(image) == reports[name]["image"]["sha256"]
+                      and inputs(entry) == graphs[name], f"changed image or inputs: {name}")
           (dest / (group + ".json")).write_text(json.dumps(reports, indent=2))
           (dest / "entries.txt").write_text(os.environ["ENTRIES"], encoding="utf-8")
           PY
@@ -2915,10 +2938,9 @@ jobs:
           }
           Test-PackageCommand "inventory-64" "REPORT" $boundary
           [void][IO.Directory]::CreateDirectory("$inventory/extra-64")
-          Test-PackageCommand "inventory-65" "" $boundary
-          if ([IO.File]::ReadAllText("$dir/inventory-65.err") -cne "release-archive: missing or oversized release report inventory`n") {
-            throw "Unexpected inventory boundary failure"
-          }
+          ./.github/scripts/native-streams.ps1 -Program _build/bin/coil.exe -Log "$dir/inventory-65" `
+            -Words (@("toolchain", "archive") + $boundary) -ExitCode 1 `
+            -StderrText "release-archive: missing or oversized release report inventory`n"
           [IO.File]::AppendAllText("$dir/report/toolchain.zip","drift")
           Test-PackageCommand "changed" "" $verify
           exit 0
@@ -3216,7 +3238,7 @@ jobs:
           $env:PATH = ""
           if (Test-Path _build/dev-pe) {
             $probes = "_build/dev-pe/dev-pe-probes"
-            $counts = @{native_tools=9; native_check=109; native_config=16; native_shard_summary=72; native_toolchain_model=69; native_release_cli=30; native_analyze_executor=40}
+            $counts = @{native_tools=9; native_check=116; native_config=16; native_shard_summary=72; native_toolchain_model=69; native_release_cli=30; native_analyze_executor=40}
             foreach ($suite in $counts.Keys) {
               $log = "_build/results/$suite.log"
               $err = "_build/results/$suite.err"

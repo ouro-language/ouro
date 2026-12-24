@@ -623,6 +623,13 @@ selectors, nine dynamic products up to 321 bits and malformed arguments.
 The product cases cover both operand orders and partially applied functions.
 This development route makes no claim about native stage equality.
 
+Each Linux development shard schedules one producer process per output
+with the [local scheduler](../scripts/local_scheduler.py). Each process
+uses one CPU slot and reserves 4096 MiB in the schedule. The shard runs
+serially when memory capacity is unknown. It rejects duplicate Windows
+names before launch, then rechecks the producer, complete image inventory,
+input graphs and output hashes after all workers and negative cases finish.
+
 Each Linux job transfers its assigned names and entry points with the
 images and producer records. Windows checks that each name has exactly
 one record and one executable. It compares the producer command with the
