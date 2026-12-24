@@ -2,7 +2,7 @@
 -- Run the Windows source laws as separate, bounded PE processes.
 -- Every mode owns a fixed set of siblings and exact result streams.
 import "native_release_tree.ouro", "native_anvil_process.ouro",
-  "../std/stringx.ouro", "../std/text.ouro";
+  "../std/num.ouro", "../std/stringx.ouro", "../std/text.ouro";
 
 private def nsl_tag : String := "NATIVE_SOURCE_LAWS";
 private def nsl_reader : String := "ouro-suite-toolchain-reader.exe";
@@ -44,9 +44,12 @@ private def nsl_stream (source label prefix : String) (count : Nat) : IO String 
        do nsl_expect (eq_nat (length String names) count && eq_nat (length String (str_sort_uniq names)) count) label;
           io_pure String (str_join "\n" (append String names [footer, ""]))
 
-private def nsl_record (file cwd : String) (words : List String) (elapsed : Nat)
-    (observed : NativeAnvilObservation) : IO Unit :=
-    let fields := native_capture_fields_with_limits nsl_limits words elapsed observed in
+private def nsl_record (limits : ProcessCaptureLimits) (binary : Bool) (file cwd : String)
+    (words : List String) (elapsed : Nat) (observed : NativeAnvilObservation) : IO Unit :=
+    let raw := native_capture_fields_with_limits limits words elapsed observed in
+    -- NUL and non-UTF-8 streams are kept in the raw files only.
+    let metadata (field : Pair String Json) := notb (elem String str_eq (fst String Json field) ["stdout", "stderr"]) in
+    let fields := if binary then filter (Pair String Json) metadata raw else raw in
     let row := JObj (Cons (Pair String Json) (qr_jstr "cwd" cwd) fields) in
     do nman_write nsl_tag (str_concat file ".out") (NativeAnvilObservation_output observed);
        nman_write nsl_tag (str_concat file ".err") (NativeAnvilObservation_errors observed);
@@ -64,7 +67,7 @@ private def nsl_check (image out cwd name : String) (args : List String)
        let! start := nasr_time nsl_tag;
        let! observation := native_capture_bounded nsl_limits cwd (command_spec program args);
        let! stop := nasr_time nsl_tag;
-       nsl_record (fs_child out label) cwd (Cons String program args) (sub stop start) observation;
+       nsl_record nsl_limits False (fs_child out label) cwd (Cons String program args) (sub stop start) observation;
        nsl_expect (leb_nat start stop && nsl_measurement observation) (str_concat label " measurement");
        match native_anvil_process observation with
        | NativeAnvilStopped category _ _ => nman_fail nsl_tag (str_cat3 label " " category)
@@ -165,8 +168,55 @@ private def nsl_toolchain (image root out cwd fixture : String) : IO Unit :=
        nsl_test image out cwd nsl_io [child, fixture] "tests/native_toolchain_io_tests.ouro"
          "native-toolchain-io" "native-toolchain-io" 19
 
+-- Match the 23 payloads in fs_read_suite.stdin_cases. A separate pipe
+-- supplies the four one-byte reads that the C observer feeds with ungetc.
+private def nsl_stdin_cases : List (Pair String String) :=
+    let row := MkPair String String in
+    let nul := str_of_codes [0] in
+    let reused := str_cat3 "A" nul "BCDEFG12345678" in
+    let block (id : Nat) := row (str_concat "byte-values-" (str_pad_left (str_of_nat id) 2 48))
+      (str_of_codes (nat_range_count (mul 16 id) 16)) in
+    append (Pair String String)
+      [ row "single-header" (str_of_codes [0,13,10,255])
+      , row "empty-eof" ""
+      , row "short-eof" (str_of_codes [0,65,255,13,10,26,90])
+      , row "second-short-eof" (str_concat "12345678x" (str_of_codes [0,255]))
+      , row "deferred-reuse" reused
+      , row "all-nul" (str_repeat nul 16)
+      , row "binary-controls" (str_of_codes [0,255,128,13,10,26,0,65,66,0,67,255,13,10,128,90])
+      , row "bounded-prefix" (str_cat3 reused nul "excess") ]
+      (map Nat (Pair String String) block (nat_range_count 0 16));
+
+private def nsl_stdin_timeout : Nat := 10000;
+private def nsl_stdin_limits : ProcessCaptureLimits := ProcessCaptureLimitsOf nsl_stdin_timeout nsl_memory 1 16 16;
+
+private def nsl_stdin_case (program out cwd : String) (item : Pair String String) : IO Unit :=
+    let (MkPair label input) := item in
+    let file := fs_child out label in
+    let flag := if str_eq label "single-header" then "--stdin-header" else "--stdin-bytes" in
+    do nsl_expect (str_len input <= 23) label;
+       nman_write nsl_tag (str_concat file ".in") input;
+       let! start := nasr_time nsl_tag;
+       let! observed := native_capture_bounded_input nsl_stdin_limits cwd (command_spec program [flag]) input;
+       let! stop := nasr_time nsl_tag;
+       nsl_record nsl_stdin_limits True file cwd [program, flag] (sub stop start) observed;
+       nsl_expect (start <= stop && nsl_measurement observed) (str_concat label " measurement");
+       match native_anvil_process observed with
+       | NativeAnvilStopped category _ _ => nman_fail nsl_tag (str_cat3 label " " category)
+       | NativeAnvilExit code _ _ =>
+         nsl_expect (eq_nat code 0 && str_null (NativeAnvilObservation_errors observed) &&
+           prim_string_eq (NativeAnvilObservation_output observed) (str_take input 16)) label
+       end
+
+private def nsl_stdin (image out cwd : String) (cases : List (Pair String String)) : IO Unit :=
+    let names := map (Pair String String) String (fst String String) cases in
+    do nsl_expect (eq_nat (length String names) 24 && eq_nat (length String (str_sort_uniq names)) 24) "stdin inventory";
+       let! child := nsl_image image nsl_child;
+       io_foreach (Pair String String) (nsl_stdin_case child out cwd) cases
+
 private def nsl_run (section image root : String) : IO Unit :=
     let pure := str_eq section "pure" in
+    let input := str_eq section "stdin" in
     let results := fs_child root "_build/results" in
     let parent := fs_child results "source-laws" in
     let out := fs_child parent section in
@@ -179,8 +229,10 @@ private def nsl_run (section image root : String) : IO Unit :=
        nsl_absent fixture;
        if pure then nsl_pure image root out
        else if str_eq section "release-stage" then nsl_release image out cwd fixture
+       else if input then nsl_stdin image out cwd nsl_stdin_cases
        else nsl_toolchain image root out cwd fixture;
-       println (str_cat3 "SOURCE_LAWS_OK " section (if pure then " rows=7" else " rows=2"))
+       let rows := if pure then " rows=7" else if input then " rows=24" else " rows=2" in
+       println (str_cat3 "SOURCE_LAWS_OK " section rows)
 
 def main : IO Unit :=
     do let! raw := argv;
@@ -193,6 +245,8 @@ def main : IO Unit :=
          nasr_launch nsl_tag [nsl_model, nsl_stage] (nsl_run "release-stage")
        else if list_eq String str_eq args ["--toolchain"] then
          nasr_launch nsl_tag [nsl_reader, nsl_io, nsl_child] (nsl_run "toolchain")
+       else if list_eq String str_eq args ["--stdin"] then
+         nasr_launch nsl_tag [nsl_child] (nsl_run "stdin")
        else if list_eq String str_eq args ["--pure"] then
          nasr_launch nsl_tag [nsl_args, nsl_api, nsl_fs, nsl_order] (nsl_run "pure")
-       else do eprintln "usage: ouro-suite-source-laws --toolchain | --release-stage | --pure"; exit 2
+       else do eprintln "usage: ouro-suite-source-laws --toolchain | --stdin | --release-stage | --pure"; exit 2

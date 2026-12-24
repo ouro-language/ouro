@@ -1205,11 +1205,22 @@ error. The hosted gate continues to compile and run the runtime reference
 for each expression and to aggregate the complete Anvil report.
 
 The [source law supervisor](../tests/native_source_laws.ouro) runs
-11 child processes with an empty PATH. Each gets one CPU, 30 seconds,
+11 child processes across the toolchain, release and pure sections
+with an empty PATH. Each gets one CPU, 30 seconds,
 3072 MiB and 16 MiB per output stream. Independent checks bind the
 ordered output to the source files and the expected stream digests.
 Each child leaves its arguments, working directory, status, elapsed
 time, peak Job memory and raw streams under `_build/results/source-laws/`.
+
+A separate `--stdin` invocation runs the [toolchain child](../tests/native_managed/toolchain_protocol_child.ouro)
+on all 23 binary payloads from [the C reference suite](../scripts/fs_read_suite.py).
+It reads two chunks of up to eight bytes with the same deferred action
+and compares the output to the first 16 input bytes. A 24th process reads
+the four header bytes individually and checks EOF. These cases use one
+CPU, 10 seconds, 3072 MiB and a 16-byte cap on each output stream.
+The [Windows observer](../.github/scripts/native-stdin-cases.ps1) checks
+the raw inputs and outputs, command arguments, process status and
+resource observations under `_build/results/source-laws/stdin/`.
 
 The toolchain section covers 18 reader and 19 subprocess checks.
 The release section covers 71 model and 12 staging checks. It also

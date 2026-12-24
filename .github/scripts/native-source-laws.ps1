@@ -127,11 +127,12 @@ function Get-LawOutput([int]$Index) {
     return $expected
 }
 
-function Invoke-LawSupervisor {
+function Invoke-LawSupervisor([string]$Mode=$Section, [int]$Rows=$labels.Count, [int]$Limit=30000) {
+    $dest = "$parent/$Mode"
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = (Get-Item -LiteralPath $program).FullName
     $start.WorkingDirectory = $repo
-    $start.ArgumentList.Add("--$Section")
+    $start.ArgumentList.Add("--$Mode")
     $start.UseShellExecute = $false
     $start.RedirectStandardInput = $true
     $start.RedirectStandardOutput = $true
@@ -140,11 +141,11 @@ function Invoke-LawSupervisor {
     $start.Environment['OURO_ROOT'] = $repo
     foreach ($key in 'OURO_TEST_CHECK','OURO_TEST_BUILD','OURO_PKG_CHECK','OURO_HOSTED_COMPILER_WRAPPER',
                      'OURO_HOSTED_FMT','OURO_TOOLCHAIN_PROTOCOL') { [void]$start.Environment.Remove($key) }
-    if ($transport) { $start.Environment['OURO_TOOLCHAIN_PROTOCOL'] = 'owned 雪' }
+    if ($Mode -ceq 'toolchain') { $start.Environment['OURO_TOOLCHAIN_PROTOCOL'] = 'owned 雪' }
     foreach ($key in 'OURO_JOBS','OURO_FRONTEND_JOBS') { $start.Environment[$key] = '1' }
     foreach ($key in 'OURO_CACHE','OURO_MEM_TRACE') { $start.Environment[$key] = '0' }
     $start.Environment['OURO_CCACHE'] = 'disabled'
-    $temp = (New-Item -ItemType Directory -Path "$parent/$Section-tmp").FullName
+    $temp = (New-Item -ItemType Directory -Path "$parent/$Mode-tmp").FullName
     foreach ($key in 'TMP','TEMP','TMPDIR') { $start.Environment[$key] = $temp }
     $proc = [Diagnostics.Process]::new()
     $proc.StartInfo = $start
@@ -155,15 +156,15 @@ function Invoke-LawSupervisor {
         $proc.StandardInput.Close()
         $jobs = [Threading.Tasks.Task[]]@($proc.StandardOutput.BaseStream.CopyToAsync($stdout),
                                          $proc.StandardError.BaseStream.CopyToAsync($stderr))
-        # Allow 30 seconds per supervised child and another 30 for setup and reporting.
-        $deadline = ($labels.Count + 1) * 30000
-        if (!$proc.WaitForExit($deadline)) { $proc.Kill($true); throw "Supervisor timed out for $Section" }
-        if (![Threading.Tasks.Task]::WaitAll($jobs,10000)) { throw "Incomplete supervisor streams for $Section" }
-        [IO.File]::WriteAllBytes("$out.log",$stdout.ToArray())
-        [IO.File]::WriteAllBytes("$out.err",$stderr.ToArray())
+        # Allow each child its own deadline and another 30 for setup and reporting.
+        $deadline = $Rows * $Limit + 30000
+        if (!$proc.WaitForExit($deadline)) { $proc.Kill($true); throw "Supervisor timed out for $Mode" }
+        if (![Threading.Tasks.Task]::WaitAll($jobs,10000)) { throw "Incomplete supervisor streams for $Mode" }
+        [IO.File]::WriteAllBytes("$dest.log",$stdout.ToArray())
+        [IO.File]::WriteAllBytes("$dest.err",$stderr.ToArray())
         if ($proc.ExitCode -ne 0 -or $stderr.Length -ne 0 -or
-            !$encoding.GetString($stdout.ToArray()).Equals("SOURCE_LAWS_OK $Section rows=$($labels.Count)$lf",[StringComparison]::Ordinal)) {
-            throw "Unexpected supervisor status or streams for $Section"
+            !$encoding.GetString($stdout.ToArray()).Equals("SOURCE_LAWS_OK $Mode rows=$Rows$lf",[StringComparison]::Ordinal)) {
+            throw "Unexpected supervisor status or streams for $Mode"
         }
     } finally {
         $stdout.Dispose()
@@ -270,6 +271,15 @@ try {
     for ($n=0; $n -lt $labels.Count; $n++) { Confirm-LawCapture $n $expectedOutput[$n] }
     if ($transport -and (Test-Path -LiteralPath "$collection/missing/absent.ouro")) { throw 'Missing-file fixture appeared' }
     Write-Host "Verified $Section source laws, $($labels.Count) processes"
+    if ($transport) {
+        . ./.github/scripts/native-stdin-cases.ps1
+        foreach ($name in 'stdin','stdin.log','stdin.err','stdin-tmp') {
+            if (Test-Path -LiteralPath "$parent/$name") { throw "Stale stdin observation $name" }
+        }
+        Invoke-LawSupervisor -Mode stdin -Rows 24 -Limit 10000
+        Confirm-SourceStdin "$parent/stdin" $child $locks
+        Write-Host 'Verified 23 stdin payloads and the one-byte header'
+    }
 } finally {
     foreach ($handle in $locks) { $handle.Dispose() }
 }
