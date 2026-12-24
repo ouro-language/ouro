@@ -1639,9 +1639,14 @@ byte for byte with the hosted report from the same commit. The hosted
 repository gate stays in place.
 
 The [structural report suite](../tests/native_structural_report_tests.ouro)
-checks 667 ordered results. These include 25 groups covering 146 distinct
-scanner inputs and 15 additional token and ownership checks. Run the same
-executable with `--runtime-sources` from the checkout root to test the
+checks 669 ordered results. These include 25 groups covering 146 distinct
+scanner inputs and 15 additional token and ownership checks.
+The [Python projection](../tools/structural/python_projection.ouro) preserves
+isolated surrogate escapes in string literals and distinguishes them from
+literal backslashes. It checks the original tuple byte for byte after
+decoding. Identifiers and report JSON still require Unicode scalars.
+Run the same executable with `--runtime-sources` from the checkout root
+to test the
 [platform-specific declarations](../tests/native_structural_scan_io.ouro)
 in `runtime/ouro_io.c` and `runtime/ouro_io_selftest.c`. Both files
 must be readable and contain the required symbols.
@@ -1650,8 +1655,8 @@ The [replay](../tools/structural/python_control_replay.ouro) scans all
 production Python sources in the checked Git inventory, including files
 with no reported findings. It merges repeated evidence and compares the
 four rules in report order. Each file must fit within 1 MiB and remain
-identical on a second read. Python still owns the full AST, marker
-classification and blocking suite.
+identical on a second read. The hosted check still runs Python's independent
+AST analysis, marker classification and blocking suite.
 
 The [quality laws](../tests/native_quality_suite.ouro)
 run the five checked input, diagnostic and semantic programs.

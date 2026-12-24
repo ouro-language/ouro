@@ -53,7 +53,27 @@ private def stpp_close (loose : Bool) (items : List Json) (before after : STProj
     let (MkSTProjectionParts raw owned _ deps) := closed in
     MkSTProjectionParts raw owned (Cons String "[\"Constant\"]" (STProjectionParts_shape before)) deps;
 
-private def stpp_visit (resolve : String -> Pair String (Maybe String)) (loose : Bool)
+-- Python permits isolated surrogate code points in a literal. The canonical
+-- tuple spells them as ASCII escapes. For that case only, carry each \udxxx
+-- through the checked JSON reader as ~1 followed by the scalar \uexxx.
+-- Quote literal tildes first and protect escaped backslashes so "\\udcff"
+-- stays distinct from "\udcff". The reader still checks all four hex digits.
+private def stpp_protect (text : String) : String :=
+    let quoted := str_replace (str_replace text "~" "~0") "\\\\" "\\u005c" in
+    str_replace quoted "\\ud" "~1\\ue";
+
+private def stpp_restore (text : String) : String :=
+    str_replace (str_replace text "~1\\ue" "\\ud") "~0" "~";
+
+-- Identifiers must still decode to a Unicode string. Restore them before
+-- resolving ownership, leaving replacement names outside the encoding.
+private def stpp_identifier (protected : Bool) (name : String) : Maybe String :=
+    if notb protected then Just String name else
+    let original := stpp_restore (qt_py_escape name) in
+    let (MkPair value next) := json_string_parse original 0 in
+    if eq_nat next (str_len original) then value else Nothing String;
+
+private def stpp_visit (resolve : String -> Pair String (Maybe String)) (loose protected : Bool)
     : Nat -> Json -> STProjectionParts -> Maybe STProjectionParts :=
   fix visit (depth : Nat) (node : Json) (parts : STProjectionParts) : Maybe STProjectionParts :=
     let none := Nothing STProjectionParts in
@@ -62,7 +82,9 @@ private def stpp_visit (resolve : String -> Pair String (Maybe String)) (loose :
     | S remaining =>
       if let JObj _ := node then none else
       if let JArr items := node then
-        if let Just name := stpp_id items then stpp_name name (resolve name) parts else
+        if let Just encoded := stpp_id items then
+          if let Just name := stpp_identifier protected encoded then stpp_name name (resolve name) parts else none
+        else
         (fix children (pending : List Json) (first : Bool) (acc : STProjectionParts) : Maybe STProjectionParts :=
           match pending with
           | Nil => Just STProjectionParts (stpp_close loose items parts acc)
@@ -70,7 +92,8 @@ private def stpp_visit (resolve : String -> Pair String (Maybe String)) (loose :
             if let Just next := visit remaining item (if first then acc else stpp_emit "," acc)
             then children rest False next else none
           end) items True (stpp_emit "[" parts)
-      else Just STProjectionParts (stpp_emit (qr_pretty_scalar node) parts)
+      else let text := qr_pretty_scalar node in
+        Just STProjectionParts (stpp_emit (if protected then stpp_restore text else text) parts)
     end;
 
 private def stpp_frame (items : List Json) : Bool :=
@@ -85,15 +108,16 @@ private def stpp_frame (items : List Json) : Bool :=
 
 private def stpp_function (resolve : String -> Pair String (Maybe String)) (symbol : STSymbol)
     (normalized : String) (operations : List String) : Maybe STPythonProjection :=
-    let size := str_len normalized in
-    let limits := MkJsonCodecLimits size json_max_depth size size size 0 size in
+    let read (text : String) :=
+      let size := str_len text in
+      parse_json_checked (MkJsonCodecLimits size json_max_depth size size size 0 size) text in
     let none := Nothing STPythonProjection in
-    if let Right tree := parse_json_checked limits normalized then
+    let project (protected : Bool) (tree : Json) :=
       if let JArr items := tree then
         if notb (stpp_frame items) then none else
         let loose := st_metric_loose_shape symbol (length String (STSymbol_tokens symbol)) in
         let body := JArr (tail Json items) in
-        if let Just parts := stpp_visit resolve loose json_max_depth body (MkSTProjectionParts [] [] [] []) then
+        if let Just parts := stpp_visit resolve loose protected json_max_depth body (MkSTProjectionParts [] [] [] []) then
           let (MkSTProjectionParts raw owned shape deps) := parts in
           let render (rev : List String) := str_join "" (reverse_lin String rev) in
           let prefix := str_cat3 "[" (qt_py_escape (stpp_tag items)) "," in
@@ -102,8 +126,10 @@ private def stpp_function (resolve : String -> Pair String (Maybe String)) (symb
           let metric := MkSTPythonMetric (st_symbol_key symbol) normalized (full owned) (render shape) operations in
           Just STPythonProjection (MkSTPythonProjection metric (st_sorted_unique deps))
         else none
-      else none
-    else none;
+      else none in
+    if let Right tree := read normalized then project False tree else
+    if notb (str_contains normalized "\\ud") then none else
+    if let Right tree := read (stpp_protect normalized) then project True tree else none;
 
 -- Build the scope lookup once per file. A missing representative must map
 -- to the original owner. Reject invalid frames and lossy JSON conversions.
