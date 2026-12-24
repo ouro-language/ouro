@@ -1657,8 +1657,13 @@ blocking sleep, action reuse and conversion limits, and exercises WinHTTP
 against a local IPv4 listener. Up to four compiler processes build the
 eight HTTP probes in separate directories. The observer waits for all
 builds, rechecks the images and runs the HTTP cases in their declared
-order. It records binary streams, image hashes,
-request bodies and marker times. All HTTP traffic stays on `127.0.0.1`.
+order. It records binary streams, image hashes, request bodies and marker
+times. All HTTP traffic stays on `127.0.0.1`. The client checks that
+`http_post` preserves status 207 and 418 and their binary bodies, returns
+empty headers and distinguishes an HTTP error from a transport failure.
+A refused connection and a rejected header must return status zero with
+an empty body and a nonempty reason. The rejected header must produce
+the same reason as the underlying primitive without sending a request.
 Clearing PATH cannot establish host isolation. These runs cover individual
 contracts and leave the full PR and release checks in force.
 
