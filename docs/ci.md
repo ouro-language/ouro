@@ -663,7 +663,7 @@ and exercises accepted and rejected formatting. The full run assembles
 the compiler and thirty tools in a clean directory, compares the native
 manifest with independently computed SHA-256 digests and rejects a mutated
 manifest. The native clients run beside the verified tools. They exercise
-the public CLI, formatter, package manager, 23 framed LSP sessions,
+the public CLI, formatter, package manager, 25 framed LSP sessions,
 repository checks and one compiler test shard. Repository inventory checks
 receive the absolute path of Git through `OURO_REPO_GIT`. The Windows
 job clears PATH before running these checks.
@@ -680,6 +680,11 @@ For the [editor suite](../tests/native_lsp_suite.ouro), pass a fresh
 directory to `--out` and set `OURO_ROOT` to its absolute `workspace` child.
 The client creates the workspace, checks unsaved documents, formatting,
 paths, completion limits and protocol errors, and records the raw streams.
+The navigation session replaces a document with an edit of equal length,
+rejects a stale edit and checks completion, hover and definition results.
+It also opens an imported file with a different declaration line. Workspace
+symbols must use the buffer for that file as a root and its on-disk bytes
+when reached through an import.
 The [package suite](../tests/native_pkg_suite.ouro) takes `--out` with
 a fresh directory under the checkout. It tests an offline registry,
 lock migration, invalid dependencies, binary data and digest failures.
