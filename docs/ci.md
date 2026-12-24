@@ -1632,7 +1632,11 @@ verifier before returning success. The [Windows test](../.github/scripts/native-
 compares all three reports from a small Git project against the hosted
 reference, including an untracked Python file with two blocking findings.
 It also changes one byte of a generated file and requires an incomplete
-report with a digest error. The full hosted repository gate stays in place.
+report with a digest error. A [separate Windows job](../.github/scripts/native-structural-checkout.ps1)
+runs the native scanner on the complete checkout and reopens its report
+through the verifier. Development builds also compare the full report
+byte for byte with the hosted report from the same commit. The hosted
+repository gate stays in place.
 
 The [structural report suite](../tests/native_structural_report_tests.ouro)
 checks 667 ordered results. These include 25 groups covering 146 distinct
@@ -1707,8 +1711,15 @@ driver. It captures the sample app's transitive imports, installs its
 registry packages in a fresh directory and checks the lock and installed
 files. The [Windows observer](../.github/scripts/native-production-lint.ps1)
 compares all four `--list` results with an independent directory walk.
-These checks cover input selection only. The hosted production lint
-jobs still run all three diagnostic families.
+Eight Windows jobs also run `--production-slice N/128 --out _build/NEW_DIR`
+for 16 selections each. They split each quarter into 32 disjoint parts in
+inventory order and [run four workers](../.github/scripts/native-production-batch.ps1)
+at a time on distinct CPUs. Every worker invokes `coil lint --deny` on
+the full roots with its shard argument, then rediscovers the inventory.
+The observer checks both selections, the five package sources and clean
+process results against the verified tools. Each lint invocation retains
+its 900 second, 3072 MiB and one CPU limits. The four hosted production
+lint jobs continue to check all three diagnostic families.
 
 For the Anvil user test and the syntax suite, the workflow
 [samples child processes](../.github/scripts/native-client-timing.ps1)
