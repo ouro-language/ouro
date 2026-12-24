@@ -37,7 +37,7 @@ typechecking the source.
 - [std/http_request.ouro](std_http_request.md) — 4 declarations
 - [std/http_server.ouro](std_http_server.md) — 2 declarations
 - [std/import_alias_demo.ouro](std_import_alias_demo.md) — 2 declarations
-- [std/io.ouro](std_io.md) — 28 declarations
+- [std/io.ouro](std_io.md) — 21 declarations
 - [std/io_hype_inline.ouro](std_io_hype_inline.md) — 2 declarations
 - [std/iter.ouro](std_iter.md) — 9 declarations
 - [std/json.ouro](std_json.md) — 40 declarations
@@ -55,6 +55,8 @@ typechecking the source.
 - [std/natx.ouro](std_natx.md) — 41 declarations
 - [std/nested_demo.ouro](std_nested_demo.md) — 5 declarations
 - [std/num.ouro](std_num.md) — 21 declarations
+- [std/output.ouro](std_output.md) — 7 declarations
+- [std/output_prims.ouro](std_output_prims.md) — 6 declarations
 - [std/parse.ouro](std_parse.md) — 28 declarations
 - [std/pathx.ouro](std_pathx.md) — 27 declarations
 - [std/practical.ouro](std_practical.md) — 0 declarations
@@ -66,7 +68,7 @@ typechecking the source.
 - [std/record_demo.ouro](std_record_demo.md) — 6 declarations
 - [std/report.ouro](std_report.md) — 23 declarations
 - [std/result.ouro](std_result.md) — 19 declarations
-- [std/runtime.ouro](std_runtime.md) — 34 declarations
+- [std/runtime.ouro](std_runtime.md) — 28 declarations
 - [std/semver.ouro](std_semver.md) — 29 declarations
 - [std/string.ouro](std_string.md) — 36 declarations
 - [std/string_prims.ouro](std_string_prims.md) — 17 declarations

@@ -1771,6 +1771,12 @@ strips carriage returns from both texts before comparing them. Other files
 receive a type check. See [the example](../samples/examples/test_demo.ouro)
 and [test helpers](../std/test.ouro).
 
+`std/test.ouro` imports [`std/output.ouro`](../std/output.ouro) for reporting
+and exit. Import [`std/io.ouro`](../std/io.ouro) explicitly in tests using
+`argv`, `readLine`, `io_fold` or other general IO helpers. See the
+[selective import migrations](practical_stdlib.md#selective-import-migrations)
+for the direct owners of the output functions.
+
 On Windows x86-64, provision `coil.exe`, its checked build backend, and the
 standalone test runner before running these PowerShell examples.
 [Standalone native tools](#standalone-native-tools)

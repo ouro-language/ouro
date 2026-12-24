@@ -323,7 +323,7 @@ HOSTED_SYSTEM_STDLIB = {
     "std/async.ouro", "std/fs.ouro", "std/fs_bounded.ouro", "std/fs_bounded_model.ouro",
     "std/fs_create.ouro", "std/fs_create_model.ouro", "std/fs_replace.ouro", "std/fs_walk.ouro",
     "std/fsx.ouro", "std/http.ouro", "std/http_server.ouro", "std/io.ouro", "std/process.ouro",
-    "std/processx.ouro", "std/runtime.ouro", "std/string_prims.ouro",
+    "std/output.ouro", "std/output_prims.ouro", "std/processx.ouro", "std/runtime.ouro", "std/string_prims.ouro",
 }
 HOSTED_COMPILER_GATES = {
     *PR_BASE_GATES, "compiler-boundary", "frontend-security", "kernel-hardening", "runtime-io",

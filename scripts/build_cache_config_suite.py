@@ -4467,11 +4467,17 @@ def test_native_suite_tools_protocol(tmp: Path) -> None:
 
 
 def test_native_runtime_gc_imports() -> None:
-    """The retained IO sample needs one checked owner for each native runtime provider."""
+    """Full IO and output-only programs need one checked owner per native provider."""
     import frontend_regen as frontend
     from structural_quality import lex
 
     providers = {
+        ("def", "IO"): "std/output_prims.ouro",
+        ("def", "io_pure"): "std/output_prims.ouro",
+        ("def", "io_bind"): "std/output_prims.ouro",
+        ("intrinsic", "prim_stdout_write"): "std/output_prims.ouro",
+        ("intrinsic", "prim_stderr_write"): "std/output_prims.ouro",
+        ("intrinsic", "prim_exit"): "std/output_prims.ouro",
         ("def", "managed_allocate_raw"): "runtime/managed.ouro",
         ("def", "managed_collect"): "runtime/managed_collect.ouro",
         ("def", "managed_release_all"): "runtime/managed.ouro",
@@ -4490,13 +4496,22 @@ def test_native_runtime_gc_imports() -> None:
         return owners
 
     sample = "samples/examples/io_hello.ouro"
+    demo = "samples/examples/test_demo.ouro"
     with patch.object(frontend, "ROOT", ROOT):
         sample_units = frontend.collect_units(sample)
+        demo_units = frontend.collect_units(demo)
         runtime_units = frontend.collect_units("std/runtime.ouro")
         io_units = frontend.collect_units("std/io.ouro")
+        output_units = frontend.collect_units("std/output.ouro")
+        test_units = frontend.collect_units("std/test.ouro")
     assert "runtime/managed.ouro" in sample_units, (sample, sample_units)
-    assert set(io_units) == set(runtime_units) | {"std/io.ouro"}, (runtime_units, io_units)
-    for root, units in ((sample, sample_units), ("std/runtime.ouro", runtime_units), ("std/io.ouro", io_units)):
+    assert set(io_units) == set(runtime_units) | set(output_units) | {"std/io.ouro"}, (runtime_units, io_units)
+    assert set(output_units) < set(test_units) <= set(demo_units), demo_units
+    assert "runtime/platform/windows_stderr.ouro" in output_units, output_units
+    assert not {"std/io.ouro", "std/runtime.ouro", "runtime/platform/windows_temp.ouro"}.intersection(demo_units)
+    assert not any(unit.startswith("runtime/platform/windows_process") for unit in demo_units), demo_units
+    for root, units in ((sample, sample_units), (demo, demo_units), ("std/runtime.ouro", runtime_units),
+                        ("std/io.ouro", io_units), ("std/output.ouro", output_units), ("std/test.ouro", test_units)):
         assert units[-1] == root and len(units) == len(set(units)), (root, units)
         owners = provider_owners(units)
         for key, owner in providers.items():

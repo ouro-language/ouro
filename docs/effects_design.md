@@ -69,8 +69,11 @@ name and exits with status 70.
 | Exchange HTTP messages | [`std/http.ouro`](../std/http.ouro) and [`std/http_server.ouro`](../std/http_server.ouro) | [Native POST](#networking) · [Loopback service](#inbound-loopback-service) |
 
 [`std/string_prims.ouro`](../std/string_prims.ouro) declares `String` and
-its checked intrinsics. `std/runtime.ouro` imports those declarations and
-defines the stream, exit, argument, environment, clock, filesystem,
+its checked intrinsics. [`std/output_prims.ouro`](../std/output_prims.ouro)
+defines `IO`, `io_pure`, `io_bind`, `prim_stdout_write`, `prim_stderr_write`
+and `prim_exit`. [`std/output.ouro`](../std/output.ouro) uses these for
+printing and test reporting. `std/runtime.ouro` imports the output primitives
+and defines the input, flush, argument, environment, clock, filesystem,
 temporary-file, and process intrinsics.
 
 Importing `std/io.ouro` also loads the checked Windows providers and

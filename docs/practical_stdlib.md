@@ -1003,6 +1003,20 @@ The [sample suite](ci.md#validation-matrix) also checks registered examples.
 
 ## Selective import migrations
 
+Plain imports of `std/io.ouro` and `std/runtime.ouro` retain their existing
+names. For aliases and `exposing` lists, import the moved declarations from
+their direct owners.
+
+| Former module | Direct owner | Declarations |
+|---|---|---|
+| `std/io.ouro` | [`std/output.ouro`](../std/output.ouro) | `io_unit`, `print`, `eprint`, `println`, `eprintln`, `exit`, `io_foreach` |
+| `std/runtime.ouro` | [`std/output_prims.ouro`](../std/output_prims.ouro) | `IO`, `io_pure`, `io_bind`, `prim_stdout_write`, `prim_stderr_write`, `prim_exit` |
+
+[`std/test.ouro`](../std/test.ouro) now imports the output helpers and
+string utilities. Test programs that also need the rest of `std/io.ouro`
+must import it explicitly. This keeps argument, filesystem and process
+providers out of standalone assertion programs.
+
 The public API baseline at `d394c757` still listed the 26 entries below under
 paths that no longer exported them. A selective import needs the direct
 owner of a declaration. The generated `Point_x` and `Point_y` projections in
