@@ -2369,8 +2369,10 @@ int main(int argc, char **argv)
 	}
 #endif
 	if (argc == 2 && (strcmp(argv[1], "--stdin-over-limit") == 0 ||
-	                  strcmp(argv[1], "--stdin-read-error") == 0)) {
-		unsigned long want = strcmp(argv[1], "--stdin-over-limit") == 0 ? (unsigned long)INT_MAX + 1UL : 1UL;
+	                  strcmp(argv[1], "--stdin-read-error") == 0 ||
+	                  strcmp(argv[1], "--stdin-heap-error") == 0)) {
+		unsigned long want = strcmp(argv[1], "--stdin-over-limit") == 0 ? (unsigned long)INT_MAX + 1UL :
+		                     strcmp(argv[1], "--stdin-heap-error") == 0 ? 8UL : 1UL;
 		ouro_v *action = ouro_apply(ouro_io_prim_req("prim_stdin_read_bytes"), ouro_nat(want));
 		ouro_apply(action, ouro_ctor(0, 0, 0));
 		return fail("invalid stdin read returned a value");

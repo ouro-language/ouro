@@ -2502,15 +2502,13 @@ static ouro_v *stdin_bytes_run(ouro_env *env, ouro_v *u)
 		exit(70);
 	}
 	got = fread(buf, 1, (size_t)want, stdin);
-	if (ferror(stdin)) {
-		if (buf != &byte)
-			free(buf);
+	r = ferror(stdin) ? 0 : ouro_packed(buf, (unsigned long)got);
+	if (buf != &byte)
+		free(buf);
+	if (r == 0) {
 		fputs("ouro run: stdin_read_bytes: read failed\n", stderr);
 		exit(73);
 	}
-	r = ouro_packed(buf, (unsigned long)got);
-	if (buf != &byte)
-		free(buf);
 	return r;
 }
 

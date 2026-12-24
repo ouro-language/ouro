@@ -59,7 +59,7 @@ with tempfile.TemporaryDirectory(prefix="ouro-io-selftest-") as directory:
         raise SystemExit("OURO_IO_SELFTEST: FAIL malformed U32 payload returned " +
                          str(invalid_word.returncode))
     with open(os.devnull, "wb") as write_only:
-        for flag, code in (("--stdin-read-error", 73), ("--stdin-over-limit", 70)):
+        for flag, code in (("--stdin-read-error", 73), ("--stdin-heap-error", 73), ("--stdin-over-limit", 70)):
             result = subprocess.run([str(program), flag], cwd=directory, stdin=write_only,
                                     capture_output=True, timeout=10)
             if result.returncode != code or result.stdout or b"stdin_read_bytes" not in result.stderr:

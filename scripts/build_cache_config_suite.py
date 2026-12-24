@@ -6535,7 +6535,7 @@ def test_runtime_io_host_selection(tmp: Path) -> None:
         '        return 0;\n'
         '    }\n'
         '    if (argc == 2 && strcmp(argv[1], "--invalid-u32") == 0) return 70;\n'
-        '    if (argc == 2 && strcmp(argv[1], "--stdin-read-error") == 0) {\n'
+        '    if (argc == 2 && (strcmp(argv[1], "--stdin-read-error") == 0 || strcmp(argv[1], "--stdin-heap-error") == 0)) {\n'
         '        fputs("ouro run: stdin_read_bytes: read failed\\n", stderr);\n'
         '        return 73;\n'
         '    }\n'
