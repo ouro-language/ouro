@@ -141,8 +141,11 @@ The local docs, project, and workflow policy lives in `tools/repo_gate/`.
 The [Markdown checks](../tools/repo_gate/checks.ouro) verify local link
 paths and reference definitions. A separate pass checks inline destinations
 in prose. It skips same-line code spans, reports unclosed links and rejects
-empty destinations or malformed titles. Ambiguous closing parentheses
-still require the hosted Markdown check. Path checks use the original line.
+empty destinations or malformed titles. Inline and reference links are
+checked for unsupported URI schemes, missing HTTP hosts and literal
+backslashes. The gate never contacts a link target. Ambiguous parentheses
+and encoded paths still require the hosted Markdown check. Local path
+checks use the original line.
 
 `scripts/docs_examples_gate.py`, `scripts/github_project_gate.py`, and
 `scripts/github_workflow_gate.py` remove any previous native report before
