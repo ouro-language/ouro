@@ -106,6 +106,50 @@ private def stpp_frame (items : List Json) : Bool :=
     elem String str_eq (stpp_tag items) ["FunctionDef", "AsyncFunctionDef"] &&
       eq_nat (length Json items) 5 && args && result && array (at 3) && array (at 4);
 
+-- The canonical writer emits compact arrays. Recognize their common
+-- unescaped ASCII subset without scanning the entire tuple for UTF-8
+-- before parsing it. A quote, control, escape or non-ASCII byte must
+-- never become part of a verbatim slice.
+private def stpp_plain (input : String) (start size : Nat) : ParseR :=
+    (fix scan (left offset : Nat) : ParseR := match left with
+      | Z => PErr offset
+      | S rest =>
+        let byte := prim_string_byte_at input offset in
+        if eq_nat byte 34 then POk (JStr (str_slice input start (sub offset start))) (add offset 1)
+        else if byte < 32 || 126 < byte || eq_nat byte 92 then PErr offset
+        else scan rest (add offset 1)
+      end) (sub size start) start;
+
+-- Each node consumes at least one byte, no object keys are admitted,
+-- and the depth bound counts scalars as well as arrays, like the general
+-- reader. Reuse its scalar grammar. Any miss, including a string escape,
+-- goes back through the checked decoder and the surrogate handling below.
+private def stpp_compact (input : String) (size : Nat) : Nat -> Nat -> ParseR :=
+  fix parse (depth offset : Nat) : ParseR := match depth with
+    | Z => PErr offset
+    | S remaining =>
+      let byte := prim_string_byte_at input offset in
+      let start := add offset 1 in
+      if eq_nat byte 34 then stpp_plain input start size else
+      if eq_nat byte 91 then
+        if eq_nat (prim_string_byte_at input start) 93 then POk (JArr []) (add start 1) else
+        (fix array (left pos : Nat) (rev : List Json) : ParseR := match left with
+          | Z => PErr pos
+          | S rest => match parse remaining pos with
+            | PErr index => PErr index
+            | POk value stop =>
+              let acc := Cons Json value rev in
+              let delimiter := prim_string_byte_at input stop in
+              if eq_nat delimiter 93 then POk (JArr (reverse_lin Json acc)) (add stop 1)
+              else if eq_nat delimiter 44 then array rest (add stop 1) acc else PErr stop
+            end
+          end) (sub size start) start []
+      else if eq_nat byte 45 || is_digit byte then parse_num input offset
+      else if eq_nat byte 110 || eq_nat byte 116 || eq_nat byte 102 then
+        if let PHReady result := parse_head size input offset then result else PErr offset
+      else PErr offset
+    end;
+
 private def stpp_function (resolve : String -> Pair String (Maybe String)) (symbol : STSymbol)
     (normalized : String) (operations : List String) : Maybe STPythonProjection :=
     let read (text : String) :=
@@ -127,9 +171,15 @@ private def stpp_function (resolve : String -> Pair String (Maybe String)) (symb
           Just STPythonProjection (MkSTPythonProjection metric (st_sorted_unique deps))
         else none
       else none in
-    if let Right tree := read normalized then project False tree else
-    if notb (str_contains normalized "\\ud") then none else
-    if let Right tree := read (stpp_protect normalized) then project True tree else none;
+    let checked (_unit : Unit) :=
+      if let Right tree := read normalized then project False tree else
+      if notb (str_contains normalized "\\ud") then none else
+      if let Right tree := read (stpp_protect normalized) then project True tree else none in
+    let size := str_len normalized in
+    match stpp_compact normalized size json_max_depth 0 with
+    | POk tree stop => if eq_nat stop size then project False tree else checked MkUnit
+    | PErr _ => checked MkUnit
+    end;
 
 -- Build the scope lookup once per file. A missing representative must map
 -- to the original owner. Reject invalid frames and lossy JSON conversions.
