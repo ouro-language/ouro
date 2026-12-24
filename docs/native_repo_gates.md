@@ -92,8 +92,17 @@ explicit `remove` rows for retired scripts. Each row records `kind`, `path`,
 For a `migrate` row, read `native_replacement` with `parity_status` and
 `blocker`. A partial replacement can cover only one execution path.
 For example, [native Strict](../tools/strict/main.ouro) checks sources and
-writes reports. Its [Python launcher](../scripts/strict_quality_firewall.py)
-still runs the [structural gate](quality.md#repository-structural-gate).
+writes reports. The [Windows structural scanner](../tools/structural/scan.ouro)
+reads the checkout, derives findings and verifies its report. The hosted
+[Python launcher](../scripts/strict_quality_firewall.py) still runs the
+[structural gate](quality.md#repository-structural-gate) and supplies the
+comparison report for the Windows development run. Both rows stay in
+`migrate` while those callers depend on Python.
+
+The [native Shed coordinator](../tools/native_shed.ouro) runs the
+[Clippy reporter](../tools/clippy/main.ouro) and checks the worker reports.
+The inventory names the coordinator as the replacement for
+[`scripts/shed.py`](../scripts/shed.py) and lists the reporter as evidence.
 
 Inspect `ci-summary.json` for the overall result and `host-bound-report.json`
 for the gate result. The delegated repository profile `control-plane-native`
