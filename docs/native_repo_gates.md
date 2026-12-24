@@ -138,6 +138,12 @@ startup, report and rebuild failures.
 ### Compatibility wrapper reports
 
 The local docs, project, and workflow policy lives in `tools/repo_gate/`.
+The [Markdown checks](../tools/repo_gate/checks.ouro) verify local link
+paths and reference definitions. A separate pass checks inline destinations
+in prose. It skips same-line code spans, reports unclosed links and rejects
+empty destinations or malformed titles. Ambiguous closing parentheses
+still require the hosted Markdown check. Path checks use the original line.
+
 `scripts/docs_examples_gate.py`, `scripts/github_project_gate.py`, and
 `scripts/github_workflow_gate.py` remove any previous native report before
 delegating. Their [shared validator](../scripts/repo_support.py) requires a
