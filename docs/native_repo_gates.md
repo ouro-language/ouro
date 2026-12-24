@@ -172,6 +172,12 @@ names, unsafe cache save paths and unsupported `scripts/ci_gate.py` invocations.
 The scanner checks native asynchronous steps in workflow jobs. Local
 composite actions and publishing jobs require synchronous steps.
 
+For [PR validation](../.github/workflows/ouro-pr.yml), the scanner checks
+every validation job against the [PR job registry](../tools/ci_gate/workflow_jobs.ouro)
+and requires Kernel to depend on all of them. Removing a job and its
+dependency together fails the check. Kernel and the separate notification
+for a cancelled Portable job are outside this inventory.
+
 The permitted reusable workflow call is the release candidate's exact-SHA
 call to Full. Assembly depends on
 the candidate, Full and the platform toolchains. The scanner limits

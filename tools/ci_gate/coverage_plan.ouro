@@ -1,8 +1,9 @@
 -- Read the two outputs of ci_gate.py --select-paths. Compare the plan's
 -- coverage to the independently supplied Paths matrices, including ordered
 -- fixture IDs. Scheduling, artifact provenance and results stay separate.
-import "coverage.ouro", "coverage_digest.ouro", "../test/suites.ouro", "../../std/jsonx.ouro", "../../std/json.ouro",
-  "../../std/collections.ouro", "../../std/char.ouro", "../../std/text.ouro";
+import "../quality/digest.ouro",
+  "coverage.ouro", "coverage_digest.ouro", "workflow_jobs.ouro", "../test/suites.ouro",
+  "../../std/jsonx.ouro", "../../std/json.ouro", "../../std/collections.ouro", "../../std/char.ouro", "../../std/text.ouro";
 
 private def cp_bool_eq (a b : Bool) : Bool := if a then b else notb b;
 
@@ -47,23 +48,8 @@ private def cp_flag (rows : List (Pair String String)) (flags : Json) (name : St
     | Just yes => str_eq (cp_output rows name) (if yes then "true" else "false")
     end;
 
--- Fast, direct and stage matrices precede the prepared families in matrix.include.
-private def cp_routes : List String :=
-    ["fast", "direct", "stage_fixpoint", "prepared_smith", "prepared_nightly", "prepared_production_lint",
-     "prepared_lint", "prepared_lint_collector", "prepared_analyzer_drive", "prepared_analyzer_drive_collector",
-     "prepared_analyzer_drive_repo_gate", "prepared_analyzer_drive_collector_repo_gate", "prepared_language_tools",
-     "prepared_collector", "prepared_repo_gate", "prepared_test_collector", "prepared_collector_repo_gate", "prepared_all"];
-
-private def cp_services : List String :=
-    ["host_compiler", "dependency_manifests", "editor", "site", "portable", "windows",
-     "prepare_test", "prepare_collector", "prepare_lint", "prepare_analyzer_drive",
-     "prepare_repo_gate", "prepare_smith", "prepare_production_lint"];
-
 private def cp_service (flag : String) : CiGateOwner :=
-    let name := if str_eq flag "dependency_manifests" then "dependency-review"
-        else if str_eq flag "portable" then "portable-kernel-smoke"
-        else if str_eq flag "windows" then "windows-validation"
-        else str_replace flag "_" "-" in
+    let name := ci_service_job flag in
     MkCiGateOwner name name (str_starts flag "prepare_") [];
 
 private def cp_extra (rows : List (Pair String String)) : List CiGateOwner :=
@@ -73,7 +59,7 @@ private def cp_extra (rows : List (Pair String String)) : List CiGateOwner :=
       else [] in
     let kernel_jobs : List CiGateOwner := if enabled "kernel" then
       [MkCiGateOwner "kernel-validation" "kernel-validation" True ["ouro-smith-kernel"]] else [] in
-    append CiGateOwner (map String CiGateOwner cp_service (Cons String "paths" (filter String enabled cp_services)))
+    append CiGateOwner (map String CiGateOwner cp_service (Cons String "paths" (filter String enabled ci_service_flags)))
       (append CiGateOwner docs kernel_jobs);
 
 private def cp_matrix (text : String) : Maybe (List Json) :=
@@ -94,8 +80,7 @@ private def cp_row (mode workflow : String) (item : Json) : Maybe CiGateOwner :=
     end;
 
 private def cp_route (rows : List (Pair String String)) (mode key : String) : Either CiCoverageError (List CiGateOwner) :=
-    let workflow := if str_eq key "fast" then "fast-host" else if str_eq key "direct" then "quick-firewall"
-        else str_replace key "_" "-" in
+    let workflow := ci_matrix_job key in
     let bad := Left CiCoverageError (List CiGateOwner) (CiCoverageBadPathsMatrix key) in
     match cp_matrix (cp_output rows (str_concat key "_matrix")) with
     | Nothing => bad
@@ -139,7 +124,9 @@ private def cp_compare (plan : Json) (owners : List CiGateOwner) : Either CiCove
     let bad := Left CiCoverageError (List CiCoverageJob) in
     let entries := cp_get plan "jobs" in
     let names := ci_coverage_order (map CiGateOwner String CiGateOwner_name owners) in
-    if notb (cp_exact plan "required_jobs" names &&
+    let workflows := fromMaybe (List String) (Nil String) (cp_ids plan "workflow_jobs") in
+    if notb (ci_workflow_jobs_match workflows) then bad CiCoverageBadWorkflowJobs
+    else if notb (cp_exact plan "required_jobs" names &&
         list_eq String str_eq (ci_coverage_order (jsonx_object_keys entries)) names) then bad CiCoverageBadJobInventory else
     match ci_coverage_jobs owners with
     | Left reason => bad reason
@@ -158,9 +145,9 @@ private def cp_verify (tested : String) (plan : Json) (rows : List (Pair String 
     let key := cp_output rows "selection_key" in
     let flags := cp_get plan "selection_flags" in
     let mode := cp_text plan "prepared_tools_mode" in
-    let required := map String String (fun (route : String) => str_concat route "_required") cp_routes in
+    let required := map String String (fun (route : String) => str_concat route "_required") ci_matrix_routes in
     let profile := cp_text plan "profile" in
-    let names := append String ["core", "docs", "kernel", "full"] (append String cp_services required) in
+    let names := append String ["core", "docs", "kernel", "full"] (append String ci_service_flags required) in
     let version := if let JNum value := cp_get plan "schema_version" then str_eq value "1" else False in
     if notb (version && eq_nat (str_len tested) 40 && str_char_all is_hex tested &&
         str_eq tested (str_lower tested) && str_eq tested (cp_text plan "tested_sha")) then bad CiCoverageBadRevision
@@ -168,11 +155,11 @@ private def cp_verify (tested : String) (plan : Json) (rows : List (Pair String 
         elem String str_eq profile ["fast", "targeted", "expanded-pr", "complete-critical"] &&
         cp_bool_eq (str_eq profile "complete-critical") (cp_true rows "full")) then bad CiCoverageBadProfile
     else if notb (ci_coverage_identifiers (map (Pair String String) String (fst String String) rows) &&
-        ci_plan_hex_digest key && str_eq key (cp_text plan "selection_key") &&
+        qt_sha256_hex key && str_eq key (cp_text plan "selection_key") &&
         notb (str_null mode) && all String (cp_flag rows flags) names) then bad CiCoverageBadPathsOutputs
     else match ci_check_plan_digest plan (cp_output rows "plan_digest") with
       | Left cause => bad cause
-      | Right _ => match list_traverse_result CiCoverageError String (List CiGateOwner) (cp_route rows mode) cp_routes with
+      | Right _ => match list_traverse_result CiCoverageError String (List CiGateOwner) (cp_route rows mode) ci_matrix_routes with
         | Left cause => bad cause
         | Right groups =>
             let owners := flatten CiGateOwner groups in

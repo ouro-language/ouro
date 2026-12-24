@@ -52,7 +52,7 @@ $oldPath = $env:PATH
 try {
     $env:PATH = ''
     Invoke-CoverageCase 'original' $Plan $Outputs ''
-    foreach ($case in 'order', 'shard', 'gate', 'owner', 'service', 'stale', 'uppercase') {
+    foreach ($case in 'order', 'shard', 'gate', 'owner', 'service', 'stale', 'uppercase', 'workflow') {
         $copy = $raw | ConvertFrom-Json -AsHashtable -Depth 64
         $reason = 'gate owner or ordered fixtures differ'
         $fields = $paths
@@ -68,6 +68,10 @@ try {
             'gate' { $copy.jobs['compiler-1'].gate_ids = @('compiler-checking-2') }
             'owner' { $copy.jobs['compiler-1'].workflow_job = 'fast-host' }
             'service' { $copy.jobs.paths.compiler_required = $true }
+            'workflow' {
+                $copy.workflow_jobs = @($copy.workflow_jobs | Where-Object { $_ -cne 'prepared-all' })
+                $reason = 'workflow job inventory differs'
+            }
             'stale' {
                 $copy.selection_reason += ' (changed)'
                 $reason = 'plan digest differs'
