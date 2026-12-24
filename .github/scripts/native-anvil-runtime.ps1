@@ -160,7 +160,7 @@ function Read-Case($Section, $Item, [int] $Index) {
         }
     } elseif ($Section -ceq 'frontend') {
         $name = @('analyzer_ast','analyzer_lines','parser_contract')[$Index]
-        $units = @(76,111,83)[$Index]
+        $units = @(78,113,85)[$Index]
         $seed = 1
         $expected = $Item.expected_stdout
         if ($Item.Count -ne 4 -or $Item.recipe -cne $name -or $Item.source -isnot [string] -or
@@ -170,7 +170,7 @@ function Read-Case($Section, $Item, [int] $Index) {
         }
     } elseif ($Section -ceq 'library') {
         $name = @('strings','paths','data','crypto','protocols','tables','helpers','workflow','application')[$Index]
-        $units = @(69,66,69,70,80,74,66,96,98)[$Index]
+        $units = @(71,68,71,72,82,76,68,98,100)[$Index]
         $seed = 1
         $expected = $Item.expected_stdout
         if ($Item.Count -ne 4 -or $Item.recipe -cne "stdlib_$name" -or $Item.source -isnot [string] -or
@@ -217,7 +217,7 @@ function Read-Case($Section, $Item, [int] $Index) {
     } else {
         $name = @('extract_large_literal','json_array_trailing_comma')[$Index]
         $seed = 1
-        $units = @(76,80)[$Index]
+        $units = @(78,82)[$Index]
         $expected = @("1`n","false`n")[$Index]
         if ($Item.Count -ne 4 -or $Item.recipe -cne @('analyzer_ast','stdlib_protocols')[$Index] -or
             $Item.expected_stdout -cne $expected) {

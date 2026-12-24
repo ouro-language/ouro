@@ -55,7 +55,7 @@ function Confirm-IOReplay([string] $Base, $Build) {
         throw 'Unexpected runtime_io replay inventory'
     }
     Confirm-Source "$Base/inputs.json" $Build.io_inputs
-    $cases = @(@{name='main';seed=1;units=86}, @{name='helper';seed=1;units=69})
+    $cases = @(@{name='main';seed=1;units=88}, @{name='helper';seed=1;units=71})
     foreach ($i in 0,1) { Confirm-Build $Base $rows[$i] $cases[$i] }
     Confirm-Source "$Base/bin/process helper.exe" $rows[1].image.sha256
     Confirm-Source "$Base/results/stdin.bin" 'a77109e8e1c5c40c6e041418910bf5a2b67b7c91cc099a6516c1eff5cfa06b6a'
@@ -92,12 +92,12 @@ function Confirm-ReplayPrograms([string[]] $Sections) {
                     @{ name = @('applied_lambda_match','do_case_binding')[$i]; seed = @(100248,1)[$i]; units = 20 }
                 }
                 recipes {
-                    @{ name = @('extract_large_literal','json_array_trailing_comma')[$i]; seed = 1; units = @(76,80)[$i] }
+                    @{ name = @('extract_large_literal','json_array_trailing_comma')[$i]; seed = 1; units = @(78,82)[$i] }
                 }
                 library {
                     $name = @('strings','paths','data','crypto','protocols','tables','helpers','workflow','application')[$i]
                     if ($items[$i].recipe -cne "stdlib_$name") { throw "Wrong library recipe at index $i" }
-                    @{ name = $name; seed = 1; units = @(69,66,69,70,80,74,66,96,98)[$i] }
+                    @{ name = $name; seed = 1; units = @(71,68,71,72,82,76,68,98,100)[$i] }
                 }
                 parity_runtime {
                     $name = $items[$i].name
@@ -116,7 +116,7 @@ function Confirm-ReplayPrograms([string[]] $Sections) {
                 frontend {
                     $name = @('analyzer_ast','analyzer_lines','parser_contract')[$i]
                     if ($items[$i].recipe -cne $name) { throw "Wrong frontend recipe at index $i" }
-                    @{ name = $name; seed = 1; units = @(76,111,83)[$i] }
+                    @{ name = $name; seed = 1; units = @(78,113,85)[$i] }
                 }
             }
             Confirm-Build $base $rows[$i] $case

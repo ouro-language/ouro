@@ -116,7 +116,7 @@ function Invoke-AnvilIO($Inventory) {
     Confirm-Source "$out/src/helper.ouro" 'e792227d0b28c90642f7d545f2b1a0c0e233cf68fa84789fd47255ed7d7a9ddc'
     $oracle = Get-Content -LiteralPath "$out/inputs.json" -Raw | ConvertFrom-Json -AsHashtable
     Move-Item -LiteralPath "$bundle/io" -Destination $bin
-    $cases = @(@{name='main';seed=1;units=86}, @{name='helper';seed=1;units=69})
+    $cases = @(@{name='main';seed=1;units=88}, @{name='helper';seed=1;units=71})
     foreach ($i in 0,1) { Confirm-Build $out $rows[$i] $cases[$i] }
     $echo = "$bin/process helper.exe"
     [IO.File]::Copy("$bin/helper.exe", $echo, $false)
