@@ -1970,9 +1970,26 @@ ownership, build identity, gate results, ordered fixtures and scoped
 commands against the supplied inputs. It also checks which jobs require
 each prepared tool family and compares artifact hashes. A successful
 run prints `CI_REPORT_COVERAGE_OK` with report, gate and fixture counts.
+
+The client also checks three kinds of evidence in the summaries.
+
+- [Quality cases](../tools/ci_gate/coverage_quality.ouro) must cover the
+  selected analyzer families, cores and contract cases or the required
+  lint suite. Each named case needs matching expected and observed exit
+  codes and a nonnegative duration.
+- [Kernel probes](../tools/ci_gate/coverage_evidence.ouro) must have the
+  operation and depth pairs from the native probe plan in order. A full
+  run includes a separate list of contract cases. The client also checks
+  registered lint, analyzer and kernel commands against their scopes.
+- [Policy receipts](../tools/ci_gate/coverage_policy.ouro) must identify
+  the parent inventory report in the same job. The receipt binds the
+  selected attempt, run, commit, plan and parent digest. A direct policy
+  check without that parent must use its own repository gate command.
+
 The hosted [results verifier](../scripts/ci_results.py) remains required
-to establish provenance, derive commands from the checkout and verify
-policy receipts, quality reports and individual gate evidence.
+to establish provenance and to derive the selection and commands from
+the event and checkout. Summaries alone cannot establish the contents of
+the original binaries or raw probe reports.
 
 ### Shared tools and compiler budgets
 

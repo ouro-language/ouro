@@ -248,26 +248,146 @@ function Test-SyntheticReports {
         }
         $json = $row | ConvertTo-Json -Depth 64 -Compress
         if ($case -ceq 'duplicate') { $json = '{"pass":true,' + $json.Substring(1) }
-        $outFile = Join-Path $Out "report-$case.out"
-        $errFile = Join-Path $Out "report-$case.err"
-        [IO.File]::WriteAllText($path, $json)
-        try {
-            & $Client --verify-report-coverage $file $results $root $TestedSHA 123 $current 1> $outFile 2> $errFile
-            $code = $LASTEXITCODE
-        } finally {
-            [IO.File]::WriteAllText($path, $text)
+        Invoke-ReportCase $case $file $results $root $path $text $json $current $reason 'reports=2 gates=3 fixtures=1'
+    }
+    Test-SyntheticEvidence $small $needs
+}
+function Invoke-ReportCase($case, $file, $results, $root, $path, $text, $json, $current, $reason, $counts) {
+    $outFile = Join-Path $Out "report-$case.out"
+    $errFile = Join-Path $Out "report-$case.err"
+    [IO.File]::WriteAllText($path, $json)
+    try {
+        & $Client --verify-report-coverage $file $results $root $TestedSHA 123 $current 1> $outFile 2> $errFile
+        $code = $LASTEXITCODE
+    } finally {
+        [IO.File]::WriteAllText($path, $text)
+    }
+    $stdout = [IO.File]::ReadAllText($outFile)
+    $stderr = [IO.File]::ReadAllText($errFile)
+    if (!$reason) {
+        if ($code -ne 0 -or $stdout -cne "CI_REPORT_COVERAGE_OK $counts`n" -or $stderr) {
+            throw "Synthetic reports failed ($code) $stdout $stderr"
         }
-        $stdout = [IO.File]::ReadAllText($outFile)
-        $stderr = [IO.File]::ReadAllText($errFile)
-        if (!$reason) {
-            if ($code -ne 0 -or $stdout -cne "CI_REPORT_COVERAGE_OK reports=2 gates=3 fixtures=1`n" -or $stderr) {
-                throw "Synthetic reports failed ($code) $stdout $stderr"
+    } elseif ($code -ne 1 -or $stdout -or $stderr -cnotmatch (
+        '\ACI_REPORT_COVERAGE_FAIL ' + [regex]::Escape($reason) + '\r?\n\z')) {
+        throw "Wrong report refusal for $case ($code) $stderr"
+    }
+    Write-Output "REPORT_COVERAGE_CASE_OK synthetic-$case"
+}
+function New-QualityEvidence([string] $Suite, [string] $Profile, [string[]] $Good, [string[]] $Bad) {
+    $cases = @{}
+    foreach ($name in ($Good + $Bad)) {
+        $code = if ($name -cin $Good) { 0 } else { 1 }
+        $cases.Add($name, @{
+            status = 'passed'; expected_exit_code = $code; actual_exit_code = $code; elapsed_ms = 0
+        })
+    }
+    return @{
+        kind = 'ouro.quality-shadow.v1'; suite = $Suite; profile = $Profile
+        github_sha = $TestedSHA; status = 'passed'; cases = $cases
+    }
+}
+# Derive a second synthetic plan only after the original checks. One job
+# carries all four types of evidence, so it has no shared tool consumers.
+function Test-SyntheticEvidence($Small, $Needs) {
+    $analyzer = @('sh', 'scripts/analyze_precision_suite.sh', '--profile=contracts', '--family=effects', '--core=host')
+    $ids = @('analyze-precision-affected', 'compiler-scale', 'github-workflow-gate', 'host-bound-inventory', 'lint-clippy')
+    $Small.Insert(0, 'analyzer_families', @('effects'))
+    $Small.Insert(0, 'analyzer_cores', @('host'))
+    $Small.jobs = [ordered]@{
+        checks = [ordered]@{
+            compiler_required = $true; fixture_ids = @(); gate_ids = $ids
+            planned_commands = [ordered]@{ 'analyze-precision-affected' = $analyzer }
+            workflow_job = 'quick-firewall'
+        }
+        'host-compiler' = $Small.jobs['host-compiler']
+        paths = $Small.jobs.paths
+    }
+    $Small.required_jobs = @($Small.jobs.Keys)
+    $Small.selected_fixture_ids = @()
+    $Small.selected_gate_ids = $ids
+    $Small.selection_flags.fast_required = $false
+    $file = Join-Path $Out 'evidence-plan.json'
+    $results = Join-Path $Out 'evidence-needs.json'
+    $Needs['fast-host'].result = 'skipped'
+    $fields = $Needs.paths.outputs
+    $fields.plan_digest = Write-CompactPlan $file $Small
+    $fields.fast_required = 'false'
+    $fields.fast_matrix = '{"include":[]}'
+    $matrix = $fields.direct_matrix | ConvertFrom-Json -AsHashtable
+    $matrix.include[0].group = 'checks'
+    $matrix.include[0].gates = $ids
+    $fields.direct_matrix = $matrix | ConvertTo-Json -Depth 64 -Compress
+    [IO.File]::WriteAllText($results, ($Needs | ConvertTo-Json -Depth 64 -Compress))
+
+    $python = 'C:\tools\python.exe'
+    $digest = 'c' * 64
+    $parent = '_build/ci/host-bound/inventory-validation/repo-gate.json'
+    $scale = @{
+        kind = 'ouro.kernel-scale-report.v1'; profile = 'scale'; scope = 'full'
+        report_sha256 = 'f' * 64; cases = @(); contract_cases = @()
+    }
+    foreach ($op in 'let-chain', 'lam-chain', 'app-spine', 'nested-app', 'domain-deep-pi', 'const-chain') {
+        $scale.cases += ,@($op, 20000)
+        $scale.contract_cases += ,@($op, 2)
+    }
+    $scale.contract_cases += ,@('lam-chain', 0)
+    $gates = @(
+        @{
+            name = 'github-workflow-gate'
+            command = @($python, 'scripts/ci_policy_receipt.py', '--gate', 'github-workflow-gate', '--report', $parent,
+                '--sha256', $digest, '--plan-digest', $fields.plan_digest, '--out', '_build/github_workflow_gate/native-workflow')
+            native_policy_source = @{
+                gate = 'host-bound-inventory'; profile = 'control-plane-native'; report = $parent
+                report_sha256 = $digest; tool_sha256 = 'd' * 64; plan_digest = $fields.plan_digest
+                tested_sha = $TestedSHA; run_id = '123'; run_attempt = '9'
             }
-        } elseif ($code -ne 1 -or $stdout -or $stderr -cnotmatch (
-            '\ACI_REPORT_COVERAGE_FAIL ' + [regex]::Escape($reason) + '\r?\n\z')) {
-            throw "Wrong report refusal for $case ($code) $stderr"
         }
-        Write-Output "REPORT_COVERAGE_CASE_OK synthetic-$case"
+        @{
+            name = 'host-bound-inventory'; native_policy_sha256 = $digest
+            command = @('sh', 'scripts/ouro_ci_gate.sh', '--profile', 'host-bound', '--out', '_build/ci/host-bound')
+        }
+        @{
+            name = 'compiler-scale'; kernel_scale_scope = $scale
+            command = @($python, 'scripts/kernel_scale.py', '--profile', 'scale', '--out', '_build/kernel_scale/scale')
+        }
+        @{
+            name = 'lint-clippy'; command = @('sh', 'scripts/lint_suite.sh', '--phase=shed')
+            quality_cases = New-QualityEvidence 'lint' 'clippy' @('lsp-declarations-distinct', 'pure-parse-match') @(
+                'lsp-declarations-ambiguous', 'pure-parse-nat-discard', 'unresolved-callee')
+        }
+        @{
+            name = 'analyze-precision-affected'; command = $analyzer
+            quality_cases = New-QualityEvidence 'analyze-precision' 'contracts' @(
+                'facts_dump_ok', 'precision_run_host', 'contracts_good', 'trust_good', 'effects_good', 'runtime_effects_good'
+            ) @('native_incomplete_facts', 'contracts_bad', 'trust_bad', 'effects_bad', 'runtime_effects_bad')
+        }
+    )
+    foreach ($gate in $gates) { $gate.blocking = $true; $gate.status = 'pass'; $gate.returncode = 0 }
+    $root = Join-Path $Out 'evidence'
+    $dir = New-Item -ItemType Directory -Path (Join-Path $root 'ci-result-9-checks')
+    $path = Join-Path $dir.FullName 'ci-summary.json'
+    $text = @{
+        kind = 'ouro.ci-gate-report.v1'; job_id = 'checks'; workflow_job = 'quick-firewall'; profile = 'pr'; group = 'checks'
+        tested_sha = $TestedSHA; plan_digest = $fields.plan_digest; runner_python = $python
+        build_identity = @{ run_id = '123'; run_attempt = '9'; compiler_sha256 = $Needs['host-compiler'].outputs.sha256 }
+        pass = $true; gates = $gates; preparation = @(); not_run = @(); blocking_failures = @(); informational_skips = @()
+    } | ConvertTo-Json -Depth 64 -Compress
+    foreach ($case in 'valid', 'attempt', 'parent', 'order', 'depth', 'phase', 'exit', 'missing', 'elapsed') {
+        $row = $text | ConvertFrom-Json -AsHashtable -Depth 64
+        $reason = ''
+        switch ($case) {
+            'attempt' { $row.gates[0].native_policy_source.run_attempt = '10'; $reason = 'policy receipt differs: github-workflow-gate' }
+            'parent' { $row.gates[1].native_policy_sha256 = '0' * 64; $reason = 'policy receipt differs: github-workflow-gate' }
+            'order' { [array]::Reverse($row.gates[2].kernel_scale_scope.cases); $reason = 'kernel probe evidence differs: compiler-scale' }
+            'depth' { $row.gates[2].kernel_scale_scope.contract_cases[-1][1] = $false; $reason = 'kernel probe evidence differs: compiler-scale' }
+            'phase' { $row.gates[3].command[-1] = '--phase=contracts'; $reason = 'registered command differs: lint-clippy' }
+            'exit' { $row.gates[3].quality_cases.cases.'pure-parse-match'.actual_exit_code = 1; $reason = 'quality cases differ: lint-clippy' }
+            'missing' { $row.gates[4].quality_cases.cases.Remove('runtime_effects_bad'); $reason = 'quality cases differ: analyze-precision-affected' }
+            'elapsed' { $row.gates[4].quality_cases.cases.precision_run_host.elapsed_ms = -1; $reason = 'quality cases differ: analyze-precision-affected' }
+        }
+        $json = $row | ConvertTo-Json -Depth 64 -Compress
+        Invoke-ReportCase "evidence-$case" $file $results $root $path $text $json '10' $reason 'reports=1 gates=5 fixtures=0'
     }
 }
 $oldPath = $env:PATH

@@ -1,0 +1,111 @@
+-- Worker commands in ci_results.check_commands include the full registry
+-- checks and scoped PR checks. Compare argument arrays without re-tokenizing.
+import "coverage.ouro", "coverage_plan.ouro", "coverage_attempts.ouro", "coverage_quality.ouro",
+  "coverage_policy.ouro", "native_kernel_probes.ouro", "../quality/json_report.ouro", "../quality/digest.ouro",
+  "../../std/collections.ouro", "../../std/json_types.ouro", "../../std/jsonx.ouro", "../../std/data.ouro",
+  "../../std/text.ouro", "../../std/pathx.ouro", "../../std/stringx.ouro", "../../std/listx.ouro";
+
+def ci_worker_python (runner : String) : Bool :=
+    let path := path_from_host runner in
+    str_starts runner "/" || (path_has_drive path && str_is_alpha_text (str_slice path 0 1) && str_eq (str_slice path 2 1) "/") ||
+      (str_starts path "//" && leb_nat 3 (length String (path_split path)));
+
+private def ce_changed (plan : Json) (fast : Bool) (command : List String) : Bool :=
+    match ci_coverage_ids plan "lint_sources" with
+    | Nothing => False
+    | Just sources =>
+        let prefix : List String := ["sh", "scripts/ouro1.sh", "lint", "--deny"] in
+        let same (flags : List String) := list_eq String str_eq command (flatten String [prefix, flags, ["--"], sources]) in
+        -- Only the checked plan chooses a variant. The CLI has no event
+        -- argument, so the caller still owns the event-to-policy check.
+        notb (nullb String sources) && ci_coverage_identifiers sources &&
+          (if fast then same ["--family", "language"] || same ["--family", "language", "--family", "style"]
+           else same [])
+    end;
+
+def ci_scoped_command (plan : Json) (gate : String) (command : List String) : Bool :=
+    let matches := list_eq String str_eq command in
+    if qr_bool_or (qr_get_or plan "selection_flags" JNull) "full" True then False
+    else if str_eq gate "analyze-precision-affected" then ci_analyzer_command plan command
+    else if str_eq gate "lint-changed-fast" then ce_changed plan True command
+    else if str_eq gate "lint-semantic-contracts" then matches ["sh", "scripts/lint_suite.sh", "--phase=contracts"]
+    else if str_eq gate "docs-text" then matches ["python", "-B", "scripts/docs_text_gate.py"]
+    else if str_eq gate "parity-smoke" then matches ["sh", "scripts/parity_suite.sh", "--smoke"]
+    else str_eq gate "compiler-depth-contracts" && matches
+      ["python", "scripts/kernel_scale.py", "--profile", "depth", "--scope", "contracts",
+       "--out", "_build/kernel_scale/depth-contracts"];
+
+private def ce_command (plan row : Json) (runner gate : String) : Bool :=
+    let probes := elem String str_eq gate ["compiler-scale", "compiler-depth"] in
+    let lint := str_starts gate "lint" && notb (elem String str_eq gate ["lint-changed-fast", "lint-semantic-contracts"]) in
+    if notb (probes || lint || elem String str_eq gate ["analyze-precision", "host-bound-inventory"]) then True else
+    match ci_coverage_ids row "command" with
+    | Nothing => False
+    | Just actual =>
+        let same := list_eq String str_eq actual in
+        let suite (args : List String) := same (append String ["sh", "scripts/lint_suite.sh"] args) in
+        if probes then
+          let profile := str_after gate "compiler-" in
+          notb (str_null runner) && same [runner, "scripts/kernel_scale.py", "--profile", profile,
+            "--out", str_concat "_build/kernel_scale/" profile]
+        else if str_eq gate "host-bound-inventory" then
+          same ["sh", "scripts/ouro_ci_gate.sh", "--profile", "host-bound", "--out", "_build/ci/host-bound"]
+        else if str_eq gate "analyze-precision" then same ["sh", "scripts/analyze_precision_suite.sh"]
+        else if str_eq gate "lint" then suite []
+        else if str_eq gate "lint-fixtures" then suite ["--phase=fixtures"]
+        else if str_eq gate "lint-clippy" then suite ["--phase=shed"]
+        else if str_eq gate "lint-changed" then ce_changed plan False actual
+        else str_starts gate "lint-production-" && suite
+          ["--phase=production", str_cat3 "--shard=" (str_after gate "lint-production-") "/4"]
+    end;
+
+-- JSON summaries contain operation/depth pairs. The scale inventory runs
+-- separately and has no row in either cases or contract_cases.
+private def ce_selected (scope : String) (probe : NativeKernelProbe) : Bool :=
+    let (NativeKernelProbeOf _ group op _) := probe in
+    str_eq scope group && notb (str_eq op "inventory");
+
+private def ce_pair (probe : NativeKernelProbe) (row : Json) : Bool :=
+    let (NativeKernelProbeOf _ _ op depth) := probe in
+    if let JArr pair := row then
+      let first := if let JStr value := head Json JNull pair then str_eq op value else False in
+      let second := if let JNum n := nth Json JNull 1 pair then str_eq n (str_of_nat depth) else False in
+      eq_nat (length Json pair) 2 && first && second
+    else False;
+
+private def ce_group (evidence : Json) (probes : List NativeKernelProbe) (scope field : String) : Bool :=
+    let expected := filter NativeKernelProbe (ce_selected scope) probes in
+    match jsonx_get_array evidence field with
+    | Nothing => False
+    | Just rows => eq_nat (length Json rows) (length NativeKernelProbe expected) &&
+        all Bool (fun (ok : Bool) => ok) (zip_with NativeKernelProbe Json Bool ce_pair expected rows)
+    end;
+
+private def ce_probes (row : Json) (gate : String) : Bool :=
+    if notb (elem String str_eq gate ["compiler-scale", "compiler-depth", "compiler-depth-contracts"]) then True else
+    let profile := if str_eq gate "compiler-scale" then "scale" else "depth" in
+    let full := notb (str_eq gate "compiler-depth-contracts") in
+    let scope := if full then "full" else "contracts" in
+    let kind := if full then "ouro.kernel-scale-report.v1" else "ouro.kernel-scale-contracts.v1" in
+    let evidence := qr_get_or row "kernel_scale_scope" JNull in
+    match native_kernel_plan profile scope with
+    | Left _ => False
+    | Right probes =>
+        str_eq kind (qr_str_or evidence "kind" "") && str_eq profile (qr_str_or evidence "profile" "") &&
+          str_eq scope (qr_str_or evidence "scope" "") && qt_sha256_hex (qr_str_or evidence "report_sha256" "") &&
+          ce_group evidence probes scope "cases" && (notb full || ce_group evidence probes "contracts" "contract_cases")
+    end;
+
+def ci_gate_evidence (plan report : Json) (gates : List Json) : Either CiReportError Unit :=
+    let parent := ci_policy_parent gates in
+    let python := qr_str_or report "runner_python" "" in
+    let runner := if ci_worker_python python then python else "" in
+    let check (_unit : Unit) (row : Json) :=
+      let gate := qr_str_or row "name" "" in
+      let bad := Left CiReportError Unit in
+      if notb (ce_command plan row runner gate) then bad (CiReportBadRegistry gate)
+      else if notb (ce_probes row gate) then bad (CiReportBadProbes gate)
+      else if notb (ci_quality_evidence plan row gate) then bad (CiReportBadQuality gate)
+      else if notb (ci_policy_evidence report row parent gate runner) then bad (CiReportBadPolicy gate)
+      else Right CiReportError Unit MkUnit in
+    list_try_fold_result CiReportError Json Unit check MkUnit gates;
