@@ -1680,6 +1680,14 @@ literals, input selection and edits. Its
 of directory junctions and verifies NTFS attributes and alternate data
 streams across a write, check and repeated write.
 
+For the Anvil user test and the syntax suite, the workflow
+[samples child processes](../.github/scripts/native-client-timing.ps1)
+and saves up to 1 MiB per suite in `_build/results/*-process-timing.jsonl`.
+Use the recorded wall time, CPU time, peak working set and processor
+affinity to investigate timeouts. Samples may miss short processes.
+The last observed counters give lower bounds. These logs have no effect
+on the verdict or the Windows Job limits.
+
 The native [hygiene checks](../tools/native_hygiene.ouro) cover 22 source
 and routing checks. The release checker also verifies the generated files.
 The host gate continues to execute the real packer self-test.
