@@ -669,7 +669,15 @@ streams, checks refusal of unknown tools and occupied output directories,
 and exercises accepted and rejected formatting. The full run assembles
 the compiler and thirty tools in a clean directory, compares the native
 manifest with independently computed SHA-256 digests and rejects a mutated
-manifest. The native clients run beside the verified tools. They exercise
+manifest. Twenty Windows jobs each build four [acceptance clients](../.github/scripts/native-clients.ps1)
+using `ouro-tools --only` and the checked N3. The jobs verify the compiler,
+driver and source entry and retain the snapshots, arguments and streams.
+Assembly checks all 80 assignments, image hashes, revisions and compiler
+identities before placing the clients beside the verified tools. The
+final job requires all native probes, tools and clients on the N3 route.
+The development route requires its platform probes, runtime images,
+Anvil seed cases and Clippy summary. Both require the acceptance matrix.
+The native clients exercise
 the public CLI, formatter, package manager, 25 framed LSP sessions,
 repository checks and one compiler test shard. Repository inventory checks
 receive the absolute path of Git through `OURO_REPO_GIT`. The Windows

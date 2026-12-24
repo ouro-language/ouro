@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+env:
+  P7_COMPILER_SHA256: b6469aad746f93e05ebccceb9cf030c2576b987924b144299ab3194d7789f920
+
 concurrency:
   group: native-tools-${{ github.sha }}
   cancel-in-progress: false
@@ -1277,7 +1280,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           echo 'a6348a4be8897aa65b9bd7059a9c4350fea469235b339d55f221bae72a9330e8  _build/p7/evidence.json' | sha256sum -c
-          echo 'b6469aad746f93e05ebccceb9cf030c2576b987924b144299ab3194d7789f920  _build/p7/N3/N3.exe' | sha256sum -c
+          echo "$P7_COMPILER_SHA256  _build/p7/N3/N3.exe" | sha256sum -c
           PYTHONPATH=scripts python3 -B - <<'PY'
           from native_selfhost import DIR, evidence, inputs, inspect, require, stage_image
           report = evidence.native_json(DIR / "evidence.json")
@@ -1326,7 +1329,7 @@ jobs:
           IMAGE: _build/p8/${{ matrix.name }}.exe
         run: |
           $seed = "_build/p8/ouro-native-build.exe"
-          $hash = "b6469aad746f93e05ebccceb9cf030c2576b987924b144299ab3194d7789f920"
+          $hash = $env:P7_COMPILER_SHA256
           if ((Get-FileHash $seed).Hash -ne $hash -or (Test-Path $env:IMAGE)) { throw "Invalid compiler or stale output" }
           $env:PATH = ""
           & $seed $env:ENTRY $env:IMAGE
@@ -1368,6 +1371,8 @@ jobs:
         run: |
           $env:PATH = ""
           $coil = "_build/p8/coil.exe"
+          $seed = "_build/p8/ouro-native-build.exe"
+          if ((Get-FileHash $seed).Hash -ne $env:P7_COMPILER_SHA256) { throw "Seed changed" }
           & $coil toolchain tools --source . --out _build/rejected --only ../invalid
           if ($LASTEXITCODE -ne 2 -or (Test-Path _build/rejected)) { throw "Unsafe tool selector" }
           & $coil toolchain tools --source . --out _build/native --only $env:TOOL
@@ -1376,6 +1381,7 @@ jobs:
           $digest = (Get-FileHash $file).Hash
           & $coil toolchain tools --source . --out _build/native --only $env:TOOL
           if ($LASTEXITCODE -ne 1 -or (Get-FileHash $file).Hash -ne $digest) { throw "Output reuse" }
+          if ((Get-FileHash $seed).Hash -ne $env:P7_COMPILER_SHA256) { throw "Compiler changed" }
           if ($env:TOOL -eq "fmt") {
             & $file --check tests/analyze/format_good/lf.ouro
             if ($LASTEXITCODE -ne 0) { throw "Valid formatting rejected" }
@@ -1389,6 +1395,78 @@ jobs:
         with:
           name: tool-${{ matrix.tool }}
           path: _build/native/
+          if-no-files-found: error
+          retention-days: 7
+
+  clients:
+    name: Build native acceptance clients / ${{ matrix.group }}
+    needs: bootstrap
+    if: ${{ !contains(github.event.head_commit.message, '[p8-smoke]') }}
+    runs-on: windows-2025
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    steps:
+      - name: Checkout the client sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore the compiler and native drivers
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: 'p8-*'
+          merge-multiple: true
+          path: _build/p8
+      - name: Build four fresh snapshots through the native driver
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          $clients = ./.github/scripts/native-clients.ps1 -Group $env:GROUP
+          $seed = '_build/p8/ouro-native-build.exe'
+          $driver = '_build/p8/ouro-tools.exe'
+          $digest = (Get-FileHash $driver).Hash
+          $env:PATH = ""
+          New-Item -ItemType Directory _build/images | Out-Null
+          $rows = [ordered]@{}
+          foreach ($name in $clients.Keys) {
+            $tool = $name.Substring(5)
+            $out = "_build/$name"
+            if ((Get-FileHash $seed).Hash -ne $env:P7_COMPILER_SHA256 -or
+                (Get-FileHash $driver).Hash -cne $digest -or (Test-Path $out)) {
+              throw "Unexpected producer or output before $name"
+            }
+            & $driver --source . --out $out --only $tool
+            if ($LASTEXITCODE -ne 0) { throw "Failed to build $name" }
+            $source = "$out/_work/$tool.sources"
+            $entry = $clients[$name]
+            if ((Get-Content $source -Tail 1) -cne $entry -or
+                (Get-FileHash $seed).Hash -ne $env:P7_COMPILER_SHA256 -or
+                (Get-FileHash $driver).Hash -cne $digest) { throw "Invalid snapshot for $name" }
+            $image = "$out/$name.exe"
+            $rows.Add($name, [ordered]@{
+              revision = $env:GITHUB_SHA
+              compiler = $env:P7_COMPILER_SHA256
+              entry = $entry
+              sha256 = (Get-FileHash -LiteralPath $image).Hash
+            })
+            Copy-Item -LiteralPath $image -Destination _build/images
+          }
+          $rows | ConvertTo-Json | Set-Content _build/images/clients.json -Encoding utf8NoBOM
+      - name: Transfer the assigned client images and hashes
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: client-${{ matrix.group }}
+          path: _build/images/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Retain the native source snapshots, arguments and streams
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: inputs-clients-${{ matrix.group }}
+          path: _build/ouro-*/_work/
           if-no-files-found: error
           retention-days: 7
 
@@ -1419,7 +1497,7 @@ jobs:
         run: |
           $seed = "_build/p8/ouro-native-build.exe"
           $hash = (Get-FileHash $seed).Hash
-          if ($hash -ne "b6469aad746f93e05ebccceb9cf030c2576b987924b144299ab3194d7789f920") { throw "Seed changed" }
+          if ($hash -ne $env:P7_COMPILER_SHA256) { throw "Seed changed" }
           $env:PATH = ""
           if ($env:SUITE -in "http", "sleep") {
             ./.github/scripts/native-platform.ps1 -Compiler $seed -Out _build/probes -Suite $env:SUITE
@@ -1495,11 +1573,11 @@ jobs:
 
   assembly:
     name: Assemble and verify the Windows tool directory
-    needs: [tools, dev-images, dev-producer]
+    needs: [tools, clients, dev-images, dev-producer]
     if: >-
       ${{ !cancelled() && !failure() &&
           (needs.dev-images.result == 'success' ||
-           (needs.tools.result == 'success' && !contains(github.event.head_commit.message, '[p8-smoke]'))) }}
+           (needs.tools.result == 'success' && needs.clients.result == 'success' && !contains(github.event.head_commit.message, '[p8-smoke]'))) }}
     runs-on: windows-2025
     timeout-minutes: 360
     outputs:
@@ -1535,6 +1613,7 @@ jobs:
           $digests = @()
           $expected = @()
           $seen = @{}
+          $clients = ./.github/scripts/native-clients.ps1
           $sourceHashes = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
           function Test-ProducerGraph($row, $name, $entry) {
             $units = $row.graph.units
@@ -1593,6 +1672,9 @@ jobs:
                 throw "Image differs from the development producer record for $name"
               }
               Test-ProducerGraph $row $name $entry
+              if ($clients.Contains($name) -and $clients[$name] -cne $entry) {
+                throw "Wrong development client source for $name"
+              }
               $digests += $row.producer_sha256
               $target = if ($group -in $separate) { $file } else { "_build/bin/$name.exe" }
               $expected += [ordered]@{ path = $target.Replace('/', [IO.Path]::DirectorySeparatorChar); hash = $hash }
@@ -1603,6 +1685,9 @@ jobs:
             }
           }
           if (@($digests | Sort-Object -Unique).Count -ne 1) { throw "Inconsistent producer" }
+          foreach ($client in $clients.Keys) {
+            if ($seen.Keys -cnotcontains $client) { throw "Missing development client $client" }
+          }
           $expected | Sort-Object { $_.path } | ConvertTo-Json -AsArray | Set-Content _build/expected.json -Encoding utf8NoBOM
           "digest=$((Get-FileHash _build/expected.json).Hash)" >> $env:GITHUB_OUTPUT
       - name: Compare native collection with the complete ordered compiler graph
@@ -1649,8 +1734,11 @@ jobs:
           $coil = "$dir/coil.exe"
           $env:PATH = ""
           if (Test-Path _build/tools) {
+            if ((Get-FileHash "$dir/ouro-native-build.exe").Hash -ne $env:P7_COMPILER_SHA256) {
+              throw "Unexpected compiler at assembly"
+            }
             $tools = @(Get-ChildItem _build/tools -Directory)
-            if ($tools.Count -ne 27) { throw "Missing tool snapshot" }
+            if ($tools.Count -ne 28) { throw "Missing tool snapshot" }
             foreach ($item in $tools) {
               $name = $item.Name.Substring(5)
               $path = Join-Path $item.FullName "ouro-$name.exe"
@@ -1679,91 +1767,40 @@ jobs:
           & $coil toolchain release verify --root $dir --manifest _build/results/changed
           if ($LASTEXITCODE -ne 1) { throw "Altered manifest accepted" }
           exit 0
+      - name: Restore each native client group separately
+        if: ${{ needs.clients.result == 'success' }}
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: 'client-*'
+          path: _build/clients
       - name: Prepare the native test clients beside their tools
         id: clients
         run: |
           $env:PATH = ""
-          $clients = [ordered]@{
-            "ouro-suite-acceptance" = "tests/native_tools_acceptance.ouro"
-            "ouro-suite-format" = "tests/native_format_suite.ouro"
-            "ouro-suite-replace" = "tests/native_format_replace_tests.ouro"
-            "ouro-suite-lsp" = "tests/native_lsp_suite.ouro"
-            "ouro-suite-pkg" = "tests/native_pkg_suite.ouro"
-            "ouro-suite-doc" = "tests/native_doc_suite.ouro"
-            "ouro-suite-platform" = "tests/native_platform_suite.ouro"
-            "ouro-suite-user" = "tests/native_user_suite.ouro"
-            "ouro-suite-runtime-io" = "tests/native_runtime_suite.ouro"
-            "ouro-suite-quality-inputs" = "tests/quality_input_tests.ouro"
-            "ouro-suite-quality-diagnostics" = "tests/quality_diagnostic_tests.ouro"
-            "ouro-suite-semantic-performance" = "tests/clippy_semantic/performance.ouro"
-            "ouro-suite-semantic-session" = "tests/clippy_semantic/session.ouro"
-            "ouro-suite-semantic-wire" = "tests/clippy_semantic/session_wire.ouro"
-            "ouro-suite-quality" = "tests/native_quality_suite.ouro"
-            "ouro-suite-strict" = "tests/native_strict_suite.ouro"
-            "ouro-suite-syntax" = "tests/native_syntax_suite.ouro"
-            "ouro-suite-lint" = "tests/native_lint_suite.ouro"
-            "ouro-suite-imports" = "tests/native_imports_suite.ouro"
-            "ouro-suite-ergonomics" = "tests/native_ergonomics.ouro"
-            "ouro-suite-check-manifest" = "tests/native_check_manifest.ouro"
-            "ouro-suite-repo-controls" = "tests/native_repo_controls.ouro"
-            "ouro-suite-analyze-contracts" = "tests/native_analyze_contracts.ouro"
-            "ouro-suite-analyze-inputs" = "tests/native_analyze_inputs.ouro"
-            "ouro-suite-analyze-provider" = "tests/native_analyze_provider.ouro"
-            "ouro-suite-analyze-aggregation" = "tests/native_analyze_aggregation.ouro"
-            "ouro-analyze-report" = "tools/analyze/bounded_report_main.ouro"
-            "ouro-suite-analyze-production" = "tests/native_analyze_production.ouro"
-            "ouro-suite-analyze-project" = "tests/native_analyze_project.ouro"
-            "ouro-compiler-smith" = "tests/compiler_smith_runner.ouro"
-            "ouro-suite-anvil-kernel" = "tests/native_anvil_kernel_tests.ouro"
-            "ouro-suite-anvil-surface" = "tests/native_anvil_surface_tests.ouro"
-            "ouro-suite-anvil-negative" = "tests/native_anvil_surface_negative.ouro"
-            "ouro-anvil-check" = "tests/native_anvil_surface_check.ouro"
-            "ouro-anvil-cache" = "tests/native_anvil_cache_main.ouro"
-            "ouro-anvil-module" = "tests/native_anvil_module_main.ouro"
-            "ouro-suite-anvil-status" = "tests/native_anvil_manifest_status.ouro"
-            "ouro-suite-anvil-positive" = "tests/native_anvil_positive.ouro"
-            "ouro-suite-anvil-typed" = "tests/native_anvil_typed.ouro"
-            "ouro-suite-source-laws" = "tests/native_source_laws.ouro"
-            "ouro-suite-toolchain-reader" = "tests/native_toolchain_reader_tests.ouro"
-            "ouro-suite-toolchain-io" = "tests/native_toolchain_io_tests.ouro"
-            "ouro-suite-toolchain-child" = "tests/native_managed/toolchain_protocol_child.ouro"
-            "ouro-suite-release-model" = "tests/native_release_tests.ouro"
-            "ouro-suite-release-stage" = "tests/native_managed/release_stage.ouro"
-            "ouro-suite-fs-bounded" = "tests/fs_bounded_tests.ouro"
-            "ouro-suite-fs-order" = "tests/native_fs_bounded_order_tests.ouro"
-            "ouro-suite-cli-args" = "tests/native_cli_args_tests.ouro"
-            "ouro-suite-capture-laws" = "tests/process_capture_bounded_tests.ouro"
-            "ouro-suite-fs-run" = "tests/native_fs_bounded_run.ouro"
-            "ouro-suite-fs-probe" = "tests/native_fs_bounded_probe.ouro"
-            "ouro-suite-fs-calls" = "tests/native_fs_bounded_calls.ouro"
-            "ouro-suite-fs-status" = "tests/native_managed/source_file_read_status.ouro"
-            "ouro-suite-fs-raw" = "tests/native_managed/source_file_read_raw.ouro"
-            "ouro-suite-analyze-projection" = "tests/native_analyze_projection.ouro"
-            "ouro-suite-anvil-run" = "tests/native_anvil_surface_run.ouro"
-            "ouro-suite-retained" = "tests/compiler_retained_tests.ouro"
-            "ouro-suite-shed" = "tests/native_shed_tests.ouro"
-            "ouro-suite-shed-cli" = "tests/native_shed_cli_tests.ouro"
-            "ouro-suite-clippy-grade" = "tests/native_clippy_grade.ouro"
-            "ouro-suite-clippy-precision" = "tests/native_clippy_precision.ouro"
-            "ouro-suite-clippy-closed" = "tests/native_clippy_closed_run.ouro"
-            "ouro-suite-clippy-summary" = "tests/native_clippy_summary.ouro"
-            "ouro-suite-release-package" = "tests/native_release_package_tests.ouro"
-            "ouro-suite-pack" = "tests/native_release_pack_tests.ouro"
-            "ouro-suite-package-cli" = "tests/native_release_package_cli_tests.ouro"
-            "ouro-suite-hygiene" = "tests/native_hygiene_tests.ouro"
-            "ouro-suite-release-bundle" = "tests/native_release_bundle_tests.ouro"
-            "ouro-suite-admission" = "tests/native_release_admission_tests.ouro"
-            "ouro-suite-release-check" = "tests/native_release_check_tests.ouro"
-            "ouro-suite-release-sources" = "tests/native_release_sources_tests.ouro"
-            "ouro-fix-laws" = "tests/fix_laws.ouro"
-            "ouro-suite-fix" = "tests/native_fix_suite.ouro"
-            "ouro-suite-api" = "tests/native_api_baseline_tests.ouro"
-            "ouro-suite-quickstart" = "tests/native_quickstart.ouro"
-            "ouro-suite-structural-report" = "tests/native_structural_report_tests.ouro"
-            "ouro-suite-release-platform" = "tests/native_release_platform_tests.ouro"
-            "ouro-suite-zstd" = "tests/native_zstd_tests.ouro"
-            "ouro-suite-assemble" = "tests/native_release_assemble_tests.ouro"
-            "ouro-suite-archive" = "tests/native_release_archive_tests.ouro"
+          $clients = ./.github/scripts/native-clients.ps1
+          if ($clients.Count -ne 80) { throw "Incomplete client inventory" }
+          if ('${{ needs.clients.result }}' -ceq 'success') {
+            $shards = @(Get-ChildItem _build/clients -Directory)
+            if ($shards.Count -ne 20) { throw "Incomplete client transfer" }
+            $received = @{}
+            foreach ($group in 1..20) {
+              $dir = "_build/clients/client-$group"
+              $assigned = ./.github/scripts/native-clients.ps1 -Group $group
+              $rows = Get-Content "$dir/clients.json" -Raw | ConvertFrom-Json -AsHashtable
+              $images = @(Get-ChildItem $dir -File -Recurse -Filter *.exe)
+              if ($images.Count -ne $assigned.Count -or $rows.Count -ne $assigned.Count) {
+                throw "Unexpected images in client group $group"
+              }
+              foreach ($name in $assigned.Keys) {
+                $file = "$dir/$name.exe"
+                $row = $rows[$name]
+                if ($row.revision -cne $env:GITHUB_SHA -or $row.compiler -cne $env:P7_COMPILER_SHA256 -or
+                    $row.entry -cne $assigned[$name] -or $row.sha256 -cne (Get-FileHash -LiteralPath $file).Hash) {
+                  throw "Client transfer mismatch for $name"
+                }
+                $received.Add($name, $file)
+              }
+            }
           }
           foreach ($name in $clients.Keys) {
             $test = "_build/bin/$name.exe"
@@ -1778,8 +1815,8 @@ jobs:
               }
               Copy-Item "_build/dev-pe/dev-pe-$group/$name.exe" $test
             } else {
-              & _build/bin/ouro-native-build.exe $clients[$name] $test
-              if ($LASTEXITCODE -ne 0) { throw "Could not compile $name" }
+              if (!$received.ContainsKey($name) -or (Test-Path $test)) { throw "Missing or duplicate client $name" }
+              Copy-Item -LiteralPath $received[$name] -Destination $test
             }
           }
       - name: Bind the verified tools and test clients for parallel acceptance
@@ -3681,7 +3718,7 @@ jobs:
 
   acceptance-result:
     name: Require completed Windows tool acceptance
-    needs: [assembly, acceptance, clippy-summary, runtime-images, anvil-seed-cases]
+    needs: [assembly, acceptance, clippy-summary, runtime-images, anvil-seed-cases, probes, dev-platform, clients, tools]
     if: >-
       ${{ !cancelled() && (github.event_name == 'workflow_dispatch' ||
            contains(github.event.head_commit.message, '[p8-dev]') ||
@@ -3689,7 +3726,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require assembly, the acceptance matrix and both development reports
+      - name: Require the complete matrix and the evidence for its producer
         shell: bash
         env:
           ASSEMBLY: ${{ needs.assembly.result }}
@@ -3698,6 +3735,10 @@ jobs:
           ANVIL_SEED_CASES: ${{ needs.anvil-seed-cases.result }}
           CLIPPY_SUMMARY: ${{ needs.clippy-summary.result }}
           RUNTIME_IMAGES: ${{ needs.runtime-images.result }}
+          DEV_PLATFORM: ${{ needs.dev-platform.result }}
+          PROBES: ${{ needs.probes.result }}
+          CLIENTS: ${{ needs.clients.result }}
+          TOOLS: ${{ needs.tools.result }}
         run: |
           set -euo pipefail
           echo "assembly=$ASSEMBLY acceptance=$ACCEPTANCE"
@@ -3707,4 +3748,9 @@ jobs:
             test "$ANVIL_SEED_CASES" = success
             test "$CLIPPY_SUMMARY" = success
             test "$RUNTIME_IMAGES" = success
+            test "$DEV_PLATFORM" = success
+          else
+            test "$PROBES" = success
+            test "$CLIENTS" = success
+            test "$TOOLS" = success
           fi
