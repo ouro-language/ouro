@@ -16,6 +16,8 @@ $compilerPath = (Get-Item -LiteralPath $Compiler -Force).FullName
 $outputDir = (New-Item -ItemType Directory -Path $Out).FullName
 $utf8 = [Text.UTF8Encoding]::new($false, $true)
 $observations = [Collections.Generic.List[object]]::new()
+. "$PSScriptRoot/native-client-inputs.ps1"
+$locks = [Collections.Generic.List[IO.FileStream]]::new()
 
 function Assert-Bytes([byte[]]$Actual, [byte[]]$Expected, [string]$Label) {
     if ([Convert]::ToBase64String($Actual) -cne [Convert]::ToBase64String($Expected)) {
@@ -114,12 +116,20 @@ function Invoke-Probe {
     param(
         [string]$Name, [string]$Image, [string[]]$Words = @(), [int]$ExitCode = 0,
         [string]$Stdout = '', [string]$Stderr = '', [int]$TimeoutMs = 15000,
-        [string[]]$Markers = @(), [switch]$Hold, $Listener = $null
+        [string[]]$Markers = @(), [switch]$Hold, $Listener = $null,
+        [Collections.Generic.List[object]]$Records = $observations
     )
     $before = (Get-FileHash -LiteralPath $Image -Algorithm SHA256).Hash
     $info = [Diagnostics.ProcessStartInfo]::new($Image)
     $info.UseShellExecute = $false
-    $info.WorkingDirectory = $root
+    if ($Image -ceq $compilerPath) {
+        $info.WorkingDirectory = $root
+    } else {
+        $info.WorkingDirectory = (New-Item -ItemType Directory -Path "$outputDir/run-$Name").FullName
+        $info.Environment.Clear()
+        $info.Environment['SystemRoot'] = $env:SystemRoot
+        $info.Environment['WINDIR'] = $env:WINDIR
+    }
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
     $info.Environment['PATH'] = ''
@@ -179,12 +189,15 @@ function Invoke-Probe {
         if ((Get-FileHash -LiteralPath $Image -Algorithm SHA256).Hash -cne $before) {
             throw "$Name image changed"
         }
+        if ($Image -cne $compilerPath -and [IO.Directory]::GetFileSystemEntries($info.WorkingDirectory).Length) {
+            throw "$Name wrote to its clean working directory"
+        }
         $row = [ordered]@{
-            case = $Name; image_sha256 = $before; argv = @($Image) + $Words; cwd = $root
+            case = $Name; image_sha256 = $before; argv = @($Image) + $Words; cwd = $info.WorkingDirectory
             exit = $child.ExitCode; cancelled_by_observer = $Hold.IsPresent
             seconds = $clock.Elapsed.TotalSeconds; markers = $times; posts = $requests
         }
-        $observations.Add($row)
+        $Records.Add($row)
         Write-Host "NATIVE_PLATFORM_OK $Name exit=$($child.ExitCode) seconds=$($row.seconds) posts=$requests"
     } finally {
         if (-not $child.HasExited) { $child.Kill($true); $child.WaitForExit() }
@@ -198,6 +211,30 @@ function Build-Probe([string]$Name, [string]$Entry) {
     $image = "$outputDir/$Name.exe".Replace('\', '/')
     Invoke-Probe -Name "build-$Name" -Image $compilerPath -Words @($Entry, $image) -Stdout "$image`n" -TimeoutMs 1800000
     return (Get-Item -LiteralPath $image).FullName
+}
+
+# Keep the inspector build receipt separate from the fixed service inventories.
+function New-ImportInspector {
+    $rows = [Collections.Generic.List[object]]::new()
+    $path = "$outputDir/imports.exe".Replace('\', '/')
+    Invoke-Probe -Name 'build-imports' -Image $compilerPath -Records $rows -TimeoutMs 1800000 `
+        -Words @('tests/native_platform_imports.ouro', $path) -Stdout "$path`n"
+    if ($rows.Count -ne 1 -or $rows[0].image_sha256 -cne $initialCompiler) { throw 'Wrong inspector producer' }
+    Lock-ClientFile $locks $path
+    $rows[0].output_sha256 = (Get-FileHash -LiteralPath $path).Hash
+    $rows[0] | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath "$outputDir/imports.json" -Encoding utf8NoBOM
+    return $path
+}
+
+function Confirm-ProbeImports([string] $Name, [string] $Image, [string] $Hash) {
+    Lock-ClientFile $locks $Image
+    if ((Get-FileHash -LiteralPath $Image).Hash -cne $Hash) { throw "Probe changed before inspection: $Name" }
+    $streams = "$PSScriptRoot/native-streams.ps1"
+    & $streams -Program $inspector -Words @($Name, $Image) -Log "$outputDir/imports-$Name" `
+        -ExitCode 0 -StdoutText "NATIVE_PLATFORM_IMPORTS: PASS $Name`n" -StderrText ''
+    $other = if ($Name -ceq 'sleep') { 'roundtrip' } else { 'sleep' }
+    & $streams -Program $inspector -Words @($other, $Image) -Log "$outputDir/imports-$Name-wrong" `
+        -ExitCode 1 -StderrText "NATIVE_PLATFORM_IMPORTS: FAIL $other unexpected import table`n"
 }
 
 function Assert-SleepInventory([string]$Image, [string]$Digest) {
@@ -230,7 +267,8 @@ function Assert-SleepInventory([string]$Image, [string]$Digest) {
             'usage' { $Image }
             default { $Image; $name }
         }
-        if ($row.case -cne $name -or $row.image_sha256 -cne $hash -or $row.cwd -cne $root -or
+        $cwd = if ($i -eq 0) { $root } else { [IO.Path]::Combine($outputDir, "run-$name") }
+        if ($row.case -cne $name -or $row.image_sha256 -cne $hash -or $row.cwd -cne $cwd -or
             $row.posts -ne 0 -or $row.cancelled_by_observer -ne $held -or (!$held -and $row.exit -ne $code) -or
             ![Collections.StructuralComparisons]::StructuralEqualityComparer.Equals(
                 [string[]]$row.markers.Keys, [string[]]$markers[$name]) -or
@@ -243,6 +281,7 @@ function Assert-SleepInventory([string]$Image, [string]$Digest) {
 function Invoke-SleepSuite {
     $image = Build-Probe 'sleep' 'tests/native_async_sleep_probe.ouro'
     $digest = (Get-FileHash -LiteralPath $image -Algorithm SHA256).Hash
+    Confirm-ProbeImports 'sleep' $image $digest
     $begin = @('ASYNC_BEFORE', 'ASYNC_CONSTRUCTED')
     foreach ($mode in @('zero', 'short', 'two', 'delay', 'reused', 'wide32', 'wide64')) {
         $markers = $begin
@@ -293,6 +332,7 @@ function Invoke-HttpSuite {
             (Get-FileHash -LiteralPath $image).Hash -cne $result.digest) {
             throw "Mismatched HTTP build for $scenario"
         }
+        Confirm-ProbeImports $scenario $image $result.digest
         $observations.Add($result.build)
         if ($scenario -in @('declared', 'invalid_utf8')) {
             $code = if ($scenario -eq 'declared') { 42 } else { 73 }
@@ -332,10 +372,16 @@ function Invoke-HttpSuite {
 }
 
 $initialCompiler = (Get-FileHash -LiteralPath $compilerPath -Algorithm SHA256).Hash
-if ($Suite -eq 'sleep') { Invoke-SleepSuite } else { Invoke-HttpSuite }
-if ((Get-FileHash -LiteralPath $compilerPath -Algorithm SHA256).Hash -cne $initialCompiler) {
-    throw 'Compiler changed during the platform probes'
+try {
+    Lock-ClientFile $locks $compilerPath
+    $inspector = New-ImportInspector
+    if ($Suite -eq 'sleep') { Invoke-SleepSuite } else { Invoke-HttpSuite }
+    if ((Get-FileHash -LiteralPath $compilerPath -Algorithm SHA256).Hash -cne $initialCompiler) {
+        throw 'Compiler changed during the platform probes'
+    }
+    if ($Suite -eq 'http' -and $observations.Count -ne 17) { throw 'Incomplete HTTP observations' }
+    $observations | ConvertTo-Json -Depth 6 -AsArray | Set-Content -LiteralPath "$outputDir/observations.json" -Encoding utf8NoBOM
+    Write-Host "NATIVE_PLATFORM_SUITE $Suite rows=$($observations.Count)"
+} finally {
+    foreach ($handle in $locks) { $handle.Dispose() }
 }
-if ($Suite -eq 'http' -and $observations.Count -ne 17) { throw 'Incomplete HTTP observations' }
-$observations | ConvertTo-Json -Depth 6 -AsArray | Set-Content -LiteralPath "$outputDir/observations.json" -Encoding utf8NoBOM
-Write-Host "NATIVE_PLATFORM_SUITE $Suite rows=$($observations.Count)"

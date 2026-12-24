@@ -1805,6 +1805,13 @@ empty headers and distinguishes an HTTP error from a transport failure.
 A refused connection and a rejected header must return status zero with
 an empty body and a nonempty reason. The rejected header must produce
 the same reason as the underlying primitive without sending a request.
+Both Windows producers also build the [native PE import test](../tests/native_platform_imports.ouro).
+Before running any service probe the observer locks its image. The test
+compares every imported DLL and symbol with the expected set and must
+reject the other service's set. The compiler runs in the checkout.
+Each service invocation uses a fresh empty directory, the two Windows
+directory variables and an empty PATH. The observer checks that the
+directory stays empty and retains the inspector receipt separately.
 Clearing PATH cannot establish host isolation. These runs cover individual
 contracts and leave the full PR and release checks in force.
 
