@@ -7,6 +7,7 @@ $retained = '_build/bin/ouro-suite-retained.exe'
 $seeds = 'quality/smith/seeds.json'
 $log = '_build/results/anvil-kernel'
 . ./.github/scripts/native-client-inputs.ps1
+. ./.github/scripts/native-anvil-observation.ps1
 $locks = [Collections.Generic.List[IO.FileStream]]::new()
 
 function Confirm-AnvilCapture($Row, [string] $Image) {
@@ -17,8 +18,29 @@ function Confirm-AnvilCapture($Row, [string] $Image) {
         $Row.stderr -cne '' -or !$Row.stdout) { throw "Invalid Anvil capture for $Image" }
 }
 
-function Confirm-AnvilRecipe([string] $Digest, $Reference, [string] $Image) {
-    if ($Digest -cnotmatch '\A[0-9a-f]{16}\z') { throw 'Missing generator identity from the reference producer' }
+function Get-AnvilFingerprint {
+    $root = "$log-generator"
+    if (Test-Path -LiteralPath $root) { throw 'Stale generator output' }
+    & $program --generator-hash --out $root 1> "$root.log" 2> "$root.err"
+    if ($LASTEXITCODE -ne 0) { throw 'Native generator capture failed' }
+    Confirm-Folder $root 1
+    Lock-ClientFile $locks "$root/generator.bin"
+    $full = (Get-FileHash -LiteralPath "$root/generator.bin").Hash.ToLowerInvariant()
+    $digest = $full.Substring(0, 16)
+    Confirm-Bytes "$root.log" "$digest`n"
+    Confirm-Bytes "$root.err" ''
+    if ($env:DEVELOPMENT -ceq 'success' -and ![object]::Equals($env:GENERATOR_HASH, $digest)) {
+        throw 'Generator differs from the reference producer'
+    }
+    ./.github/scripts/native-streams.ps1 -Program $program -Log "$root-invalid" -ExitCode 1 `
+        -Words @('--generator-hash', '--out', '_build/../invalid') `
+        -StderrText "NATIVE_ANVIL_KERNEL: FAIL invalid release output`n"
+    return $full
+}
+
+function Confirm-AnvilRecipe([string] $FullHash, $Reference, [string] $Image) {
+    $Digest = $FullHash.Substring(0, 16)
+    if ($Digest -cnotmatch '\A[0-9a-f]{16}\z') { throw 'Missing generator identity' }
     $recipe = [ordered]@{
         kind = 'ouro.smith-native-recipe.v1'
         profile = 'pr'
@@ -66,7 +88,7 @@ function Confirm-AnvilRecipe([string] $Digest, $Reference, [string] $Image) {
         }
         Lock-ClientFile $locks "$root/generator.bin"
         $bytesHash = (Get-FileHash -LiteralPath "$root/generator.bin").Hash.ToLowerInvariant()
-        if ($bytesHash.Substring(0, 16) -cne $Digest) { throw "Wrong generator sources for $case" }
+        if ($bytesHash -cne $FullHash) { throw "Wrong generator sources for $case" }
         if ($case -ceq 'current') { $original = $bytesHash }
         elseif ($bytesHash -cne $original -or
             (Get-FileHash -LiteralPath "$log-replay-current/generator.bin").Hash.ToLowerInvariant() -cne $original) {
@@ -151,9 +173,7 @@ try {
             if ($row.argv[$j+1] -cne $argsExpected[$j]) { throw "Anvil argument mismatch at seed $seed" }
         }
     }
-    if ($env:DEVELOPMENT -ceq 'success') {
-        Confirm-AnvilRecipe $env:GENERATOR_HASH ($lines[0] | ConvertFrom-Json) $image
-    }
+    Confirm-AnvilRecipe (Get-AnvilFingerprint) ($lines[0] | ConvertFrom-Json) $image
     $summary = $lines[-1] | ConvertFrom-Json
     $count = $summary.coverage.definitions
     if ($summary.layer -cne 'kernel' -or $summary.cases -ne $pr.seeds -or $summary.findings -ne 0 -or
