@@ -1892,8 +1892,16 @@ _build/probes/native_shard_summary.exe --verify-plan-coverage \
 The [coverage calculation](../tools/ci_gate/coverage.ouro) derives each
 selected compiler shard's ordered fixtures from the native test inventory.
 It checks job, gate and fixture IDs, including services outside the matrices.
-This test trusts the planner's selection and checkout. Kernel still verifies
-the plan digest, tool requirements, provenance and execution results.
+The [digest check](../tools/ci_gate/coverage_digest.ouro) compares the SHA-256
+of the complete plan with `plan_digest` from Paths. It sorts object keys,
+preserves array order and uses compact, ASCII-escaped JSON without a final
+newline. Plan numbers must be nonnegative integers. The client also checks
+that both copies of `selection_key` match and use lowercase hexadecimal.
+
+Use trusted Paths outputs from the same run. The client relies on the
+planner's routing decision and checkout. Workers recompute the selection
+key. Kernel still verifies the plan digest, tool requirements, provenance
+and execution results.
 
 ### Shared tools and compiler budgets
 
