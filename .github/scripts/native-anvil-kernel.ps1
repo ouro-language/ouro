@@ -17,6 +17,64 @@ function Confirm-AnvilCapture($Row, [string] $Image) {
         $Row.stderr -cne '' -or !$Row.stdout) { throw "Invalid Anvil capture for $Image" }
 }
 
+function Confirm-AnvilRecipe([string] $Digest, $Reference, [string] $Image) {
+    if ($Digest -cnotmatch '\A[0-9a-f]{16}\z') { throw 'Missing generator identity from the reference producer' }
+    $recipe = [ordered]@{
+        kind = 'ouro.smith-native-recipe.v1'
+        profile = 'pr'
+        seed = [int]$pr.seed_base
+        depth = [int]$pr.depth
+        max_defs = [int]$pr.max_defs
+        generator_hash = $Digest
+    }
+    foreach ($case in 'current','stale') {
+        $root = "$log-replay-$case"
+        $source = "$root.json"
+        if ((Test-Path -LiteralPath $source) -or (Test-Path -LiteralPath $root)) { throw "Stale Anvil output $root" }
+        if ($case -ceq 'stale') {
+            $head = if ($Digest[0] -ceq '0') { '1' } else { '0' }
+            $recipe.generator_hash = $head + $Digest.Substring(1)
+        }
+        [IO.File]::WriteAllText((Join-Path $PWD $source), ($recipe | ConvertTo-Json -Compress))
+        Lock-ClientFile $locks $source
+        $words = @('--replay-recipe', $source, '--out', $root)
+        if ($case -ceq 'current') {
+            & $program @words 1> "$root.log" 2> "$root.err"
+            if ($LASTEXITCODE -ne 0 -or (Get-Item "$root.err").Length -or
+                @(Get-Content "$root.log").Count -ne 1) { throw 'Native recipe replay failed' }
+            $row = Get-Content "$root.log" -Raw | ConvertFrom-Json -AsHashtable -NoEnumerate
+            if ($row -isnot [Collections.IDictionary] -or !$row.Contains('failure') -or
+                $null -ne $row.failure -or $row.argv -isnot [array] -or
+                $row.argv.Count -ne $Reference.argv.Count -or
+                ![object]::Equals($row.generator_hash, $Digest) -or ![object]::Equals($row.profile, 'pr')) {
+                throw 'Invalid replay observation'
+            }
+            Confirm-AnvilCapture $row $Image
+            # Preserve JSON types and compare strings ordinally, including embedded NULs.
+            foreach ($field in 'seed','stdout','stderr','capture_status','capture_message','status','exit_code',
+                'timeout_ms','memory_mib','cpu_count','stdout_limit','stderr_limit') {
+                if (![object]::Equals($row[$field], $Reference.$field)) {
+                    throw "Replay differs from the original kernel observation at $field"
+                }
+            }
+            for ($i = 0; $i -lt $Reference.argv.Count; $i++) {
+                if (![object]::Equals($row.argv[$i], $Reference.argv[$i])) { throw "Replay argument mismatch at $i" }
+            }
+        } else {
+            ./.github/scripts/native-streams.ps1 -Program $program -Log $root -Words $words -ExitCode 1 `
+                -StderrText "NATIVE_ANVIL_KERNEL: FAIL cannot replay native recipe: generator hash differs; recover its exact generator sources`n"
+        }
+        Lock-ClientFile $locks "$root/generator.bin"
+        $bytesHash = (Get-FileHash -LiteralPath "$root/generator.bin").Hash.ToLowerInvariant()
+        if ($bytesHash.Substring(0, 16) -cne $Digest) { throw "Wrong generator sources for $case" }
+        if ($case -ceq 'current') { $original = $bytesHash }
+        elseif ($bytesHash -cne $original -or
+            (Get-FileHash -LiteralPath "$log-replay-current/generator.bin").Hash.ToLowerInvariant() -cne $original) {
+            throw 'Generator changed between replays'
+        }
+    }
+}
+
 # A new saved recipe requires generator-bound replay. Require an exact
 # directory listing even when a native directory looks empty.
 function Get-AnvilCorpusLayout {
@@ -92,6 +150,9 @@ try {
         for ($j = 0; $j -lt $argsExpected.Count; $j++) {
             if ($row.argv[$j+1] -cne $argsExpected[$j]) { throw "Anvil argument mismatch at seed $seed" }
         }
+    }
+    if ($env:DEVELOPMENT -ceq 'success') {
+        Confirm-AnvilRecipe $env:GENERATOR_HASH ($lines[0] | ConvertFrom-Json) $image
     }
     $summary = $lines[-1] | ConvertFrom-Json
     $count = $summary.coverage.definitions

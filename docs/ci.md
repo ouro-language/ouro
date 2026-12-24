@@ -839,6 +839,27 @@ budget exhaustion, unrelated failures and missing captures. These
 diagnostics do not replace the generator-bound replay recipe. Hosted
 Anvil still produces the complete report.
 
+For a single [kernel recipe](../tools/ci_gate/native_anvil_recipe.ouro),
+run the client from an immutable checkout with a verified sibling
+`ouro-compiler-smith.exe` and an empty `PATH`. Use a repository-relative
+JSON file up to 64 KiB and a fresh output directory under `_build` with
+existing parents.
+
+```powershell
+.\_build\bin\ouro-suite-anvil-kernel.exe --replay-recipe _build/recipe.json --out _build/replay
+```
+
+The [generator fingerprint](../tools/ci_gate/native_anvil_generator.ouro)
+includes the two complete native source closures, the Anvil Python
+sources and the seed plan. The client reads these files as data.
+It normalizes CRLF to LF and writes the ordered, NUL-delimited paths
+and bytes to `generator.bin`. It checks the first 16 hexadecimal digits
+of SHA-256 against the recipe before starting the worker. The Windows
+development job compares the first PR seed with the original capture,
+checks the independent producer digest and requires rejection of a
+stale recipe. The automatic corpus check still rejects an unexpected
+saved recipe.
+
 The [Anvil surface client](../tests/native_anvil_surface_tests.ouro)
 prints the ordered PR cases with `--plan` and extracts eight groups of
 source items with `--inventory`. Each item must have a strategy or a
