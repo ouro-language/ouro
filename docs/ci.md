@@ -671,7 +671,11 @@ driver passes its mask to its bounded compiler child. The formatter smoke
 run builds only the formatter after the two drivers.
 
 The workflow checks the compiler, drivers, ordered arguments, source
-snapshots and entry points. It retains the inputs and child streams, checks
+snapshots and entry points. It checks the source list and NUL-separated
+arguments byte for byte. The compiler must write the output path followed
+by one LF to stdout and leave stderr empty. The formatter job checks that
+changing any one of these four records causes rejection.
+The workflow retains the inputs and child streams, checks
 refusal of unknown tools and occupied output directories and exercises
 accepted and rejected formatting. [Assembly](../.github/scripts/native-transfers.ps1)
 checks the assignments, image hashes, revisions and compiler identities

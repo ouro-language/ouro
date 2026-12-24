@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory)][string]$Group
 )
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/native-anvil-observation.ps1"
 if ($Group -ceq 'fmt' -and $Family -eq 'tool') {
     $tools = & "$PSScriptRoot/native-groups.ps1" -Family tool
     $assigned = [ordered]@{ 'ouro-fmt' = $tools['ouro-fmt'] }
@@ -32,8 +33,9 @@ function Test-Producers {
 
 function Test-Snapshot([string]$out, [string]$tool, [string]$entry, [string]$image) {
     $base = "$out/_work/$tool"
-    $units = @(Get-Content -LiteralPath "$base.sources")
-    $words = [IO.File]::ReadAllText("$base.argv").Split([char]0)
+    $receipt = Read-SnapshotReceipt $base
+    $units = $receipt.units
+    $words = $receipt.words
     if (!$units.Count -or $units[-1] -cne $entry -or $words.Count -ne (3 + $units.Count) -or
         [IO.Path]::GetFullPath($words[0]) -ine $seed -or $words[1] -cne $entry -or
         [IO.Path]::GetFullPath($words[2]) -ine (Get-Item -LiteralPath $image).FullName) {
@@ -52,8 +54,44 @@ function Test-Snapshot([string]$out, [string]$tool, [string]$entry, [string]$ima
             throw "Snapshot changed for $tool at $unit"
         }
     }
+}
+
+function Read-SnapshotReceipt([string]$base) {
+    $units = @(Get-Content -LiteralPath "$base.sources")
+    $words = [IO.File]::ReadAllText("$base.argv").Split([char]0)
+    if ($words.Count -lt 3) { throw "Truncated command for $base" }
     foreach ($stream in 'stdout','stderr') {
-        if (!(Test-Path -LiteralPath "$base.$stream" -PathType Leaf)) { throw "Missing $stream for $tool" }
+        if (!(Test-Path -LiteralPath "$base.$stream" -PathType Leaf)) { throw "Missing $stream for $base" }
+    }
+    # Get-Content and ReadAllText discard line endings and encoding markers.
+    Confirm-Bytes "$base.sources" ($units -join "`n")
+    Confirm-Bytes "$base.argv" ($words -join [char]0)
+    Confirm-Bytes "$base.stdout" ($words[2] + "`n")
+    Confirm-Bytes "$base.stderr" ''
+    return @{ units = $units; words = $words }
+}
+
+function Test-ReceiptRefusals([string]$base) {
+    # Keep the original compiler evidence intact, including on failure.
+    $probe = '_build/receipt-probe/fmt'
+    New-Item -ItemType Directory _build/receipt-probe | Out-Null
+    $fields = 'sources','argv','stdout','stderr'
+    foreach ($field in $fields) { Copy-Item -LiteralPath "$base.$field" -Destination "$probe.$field" }
+    $null = Read-SnapshotReceipt $probe
+    foreach ($field in $fields) {
+        $file = "$probe.$field"
+        $bytes = [IO.File]::ReadAllBytes($file)
+        if ($field -eq 'argv') { $bad = [byte[]](239,187,191) + $bytes }
+        else { $bad = $bytes + [byte]10 }
+        [IO.File]::WriteAllBytes($file, $bad)
+        try {
+            $null = Read-SnapshotReceipt $probe
+            throw "Accepted changed $field"
+        } catch {
+            if ($_.Exception.Message -cne "Unexpected bytes in $file") { throw }
+        } finally {
+            [IO.File]::WriteAllBytes($file, $bytes)
+        }
     }
 }
 
@@ -117,6 +155,7 @@ try {
             & $driver @prefix --source . --out $out --only $tool
             if ($LASTEXITCODE -ne 1 -or (Get-FileHash $image).Hash -cne $digest) { throw "Output reuse for $name" }
             if ($tool -ceq 'fmt') {
+                Test-ReceiptRefusals "$out/_work/$tool"
                 & $image --check tests/analyze/format_good/lf.ouro
                 if ($LASTEXITCODE -ne 0) { throw "Valid formatting rejected" }
                 & $image --check tests/analyze/format_bad/crlf.ouro
