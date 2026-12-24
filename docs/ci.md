@@ -834,6 +834,16 @@ and writes a diagnostic to stderr. Focused runs may pass with advisory
 gaps. Skips, abstentions, blocking gaps, findings and empty runs prevent
 a pass. The PR `--report` command also checks this verdict.
 
+Use `ouro-suite-anvil-surface.exe --profile-counts PROFILE FILE` for the
+[recorded counts](../tests/native_anvil_profile_counts.ouro) of a full
+`pr`, `kernel` or `nightly` report. The check requires a passing verdict
+without gaps, the profile seeds and bounds, strategy completeness and
+the expected kernel and retained law counts. It checks every surface
+seed case for PR and nightly. It rejects saved native recipes until
+their counts have a generator-bound replay. A pass covers these recorded
+counts only. The validation and migration commands still verify source
+and binary provenance, fingerprints, stage proofs and current fixtures.
+
 For a prepared worker, `--bundle GATE SHA256 FILE` accepts `ouro-smith`
 or `ouro-smith-nightly` and the selected tool archive digest. The
 [bundle check](../tests/native_anvil_bundle.ouro) requires a passing
