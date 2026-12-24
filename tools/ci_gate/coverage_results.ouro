@@ -1,0 +1,135 @@
+-- Only the outputs exported to Kernel by ouro-pr.yml are visible in
+-- toJSON(needs). Run identity, attempts and report validation stay hosted.
+import "../quality/digest.ouro", "../quality/json_report.ouro", "coverage.ouro", "workflow_jobs.ouro",
+  "../../std/jsonx.ouro", "../../std/json.ouro", "../../std/collections.ouro",
+  "../../std/char.ouro", "../../std/text.ouro";
+
+private def cr_only (doc : Json) (names : List String) : Bool :=
+    all String (fun (key : String) => elem String str_eq key names) (jsonx_object_keys doc);
+
+private def cr_string_pair (field : Pair String Json) : Maybe (Pair String String) :=
+    let (MkPair name value) := field in
+    if let JStr text := value then Just (Pair String String) (MkPair String String name text)
+    else Nothing (Pair String String);
+
+private def cr_job_outputs (needs : Json) (name : String) : Json :=
+    qr_get_or (qr_get_or needs name JNull) "outputs" JNull;
+
+-- Keep a JSON string a single field, including embedded newlines.
+def ci_results_paths (needs : Json) : Maybe (List (Pair String String)) :=
+    match jsonx_as_object (cr_job_outputs needs "paths") with
+    | Nothing => Nothing (List (Pair String String))
+    | Just fields => list_traverse_maybe (Pair String Json) (Pair String String) cr_string_pair fields
+    end;
+
+private def cr_artifact (prefix value : String) : Bool :=
+    let positive (text : String) := notb (str_null text || str_starts text "0") && str_char_all is_digit text in
+    if notb (str_starts value prefix) then False else
+    match str_split_first (str_after value prefix) "-" with
+    | Nothing => False
+    | Just parts => positive (fst String String parts) && positive (snd String String parts)
+    end;
+
+private def cr_optional (doc : Json) (key : String) (check : String -> Bool) : Bool :=
+    match json_lookup doc key with
+    | Nothing => True
+    | Just value => if let JStr text := value then check text else False
+    end;
+
+def ci_results_fields (needs flags : Json) (names : List String) : Bool :=
+    let matrices := map String String (fun (key : String) => str_concat key "_matrix") ci_matrix_routes in
+    let extra : List String := ["selection_key", "plan_digest", "compiler_input_key",
+      "changed_paths", "plan_artifact", "suite_cache_digest"] in
+    let fields := cr_job_outputs needs "paths" in
+    eq_nat (length String names) (length String (jsonx_object_keys flags)) &&
+      cr_only fields (append String extra (append String names matrices)) &&
+      cr_optional fields "plan_artifact" (cr_artifact "ci-plan-") &&
+      cr_optional fields "suite_cache_digest" qt_sha256_hex;
+
+private def cr_tools : List String := filter String (fun (key : String) => str_starts key "prepare_") ci_service_flags;
+
+private def cr_consumers (plan : Json) (flag : String) : Maybe (List String) :=
+    let family := str_replace (str_after flag "prepare_") "_" "-" in
+    match jsonx_get_array (qr_get_or plan "prepared_consumers" JNull) family with
+    | Nothing => Nothing (List String)
+    | Just ids => list_traverse_maybe Json String jsonx_as_string ids
+    end;
+
+def ci_results_row (plan row : Json) : Bool :=
+    let matches (flag : String) := match cr_consumers plan flag with
+      | Nothing => False
+      | Just ids => match jsonx_get_bool row (str_after flag "prepare_") with
+        | Nothing => False
+        | Just used => let selected := elem String str_eq (qr_str_or row "group" "") ids in
+            if used then selected else notb selected
+        end
+      end in
+    let fixed : List String := ["group", "gates", "prepared_tools_mode"] in
+    eq_nat (length String (jsonx_object_keys row)) (add (length String fixed) (length String cr_tools)) &&
+      all String matches cr_tools;
+
+private def cr_flags (plan : Json) (jobs : List CiCoverageJob) : Bool :=
+    -- cp_flag already matched every required boolean against Paths.
+    let flags := qr_get_or plan "selection_flags" JNull in
+    let enabled (key : String) := qr_bool_or flags key False in
+    let same (key : String) (value : Bool) := if enabled key then value else notb value in
+    let gates := ci_coverage_gate_ids jobs in
+    let has (gate : String) := elem String str_eq gate gates in
+    let active (route : String) := str_starts route "prepared_" && enabled (str_concat route "_required") in
+    let prepared := any String active ci_matrix_routes in
+    let demand (flag : String) := match cr_consumers plan flag with
+      | Nothing => False
+      | Just ids => ci_coverage_identifiers ids && same flag (notb (nullb String ids))
+      end in
+    same "python_lint" (has "python-lint") && same "shell_lint" (has "shell-lint") &&
+      same "docs_text" (has "docs-text") && notb (enabled "docs_text" && (enabled "full" || enabled "host_compiler")) &&
+      notb (has "ouro-smith-nightly" && notb (enabled "full")) &&
+      same "prepared_required" prepared &&
+      same "compiler_matrix_required" (prepared || enabled "direct_required" || enabled "stage_fixpoint_required") &&
+      eq_nat (length String cr_tools) (length String (jsonx_object_keys (qr_get_or plan "prepared_consumers" JNull))) &&
+      all String demand cr_tools;
+
+private def cr_outputs (name : String) (selected : Bool) (job : Json) : Bool :=
+    let outputs := qr_get_or job "outputs" (JObj []) in
+    let compiler := str_eq name "host-compiler" in
+    let stage := str_eq name "stage-fixpoint" in
+    let archive := compiler || stage || str_starts name "prepare-" in
+    let allowed : List String := if compiler then ["artifact", "sha256", "key"] else ["artifact", "sha256"] in
+    let prefix := if compiler then "host-compiler-" else str_join "" ["prepared-", str_after name "prepare-", "-"] in
+    if let JObj fields := outputs then
+      if str_eq name "paths" then True
+      else if notb (selected && archive) then nullb (Pair String Json) fields
+      else cr_only outputs allowed && qt_sha256_hex (qr_str_or outputs "sha256" "") &&
+        (if stage then cr_artifact "ci-fixpoint-" (qr_str_or outputs "artifact" "")
+         else cr_optional outputs "artifact" (cr_artifact prefix))
+    else False;
+
+private def cr_compiler (plan needs : Json) (selected : Bool) (jobs : List CiCoverageJob) : Bool :=
+    let paths := cr_job_outputs needs "paths" in
+    let host := cr_job_outputs needs "host-compiler" in
+    let requires (job : CiCoverageJob) := CiGateOwner_compiler (CiCoverageJob_owner job) in
+    match json_lookup plan "compiler_input_key" with
+    | Nothing => False
+    | Just key => if selected then
+        let expected := qr_str_or plan "compiler_input_key" "" in
+        qt_sha256_hex expected && str_eq expected (qr_str_or host "key" "") &&
+          str_eq expected (qr_str_or paths "compiler_input_key" "")
+      else if let JNull := key then cr_optional paths "compiler_input_key" str_null && notb (any CiCoverageJob requires jobs)
+      else False
+    end;
+
+-- Multiple logical matrix rows can belong to the same workflow job.
+def ci_check_workflow_results (plan needs : Json) (jobs : List CiCoverageJob) : Either CiCoverageError (List CiCoverageJob) :=
+    let owns (name : String) := any CiCoverageJob (fun (job : CiCoverageJob) =>
+      str_eq name (CiGateOwner_workflow (CiCoverageJob_owner job))) jobs in
+    let verify (accepted : List CiCoverageJob) (name : String) :=
+      let job := qr_get_or needs name JNull in
+      let selected := owns name in
+      let expected := if selected then "success" else "skipped" in
+      let bad := Left CiCoverageError (List CiCoverageJob) in
+      if notb (str_eq (qr_str_or job "result" "") expected) then bad (CiCoverageBadResult name)
+      else if notb (cr_only job ["result", "outputs"] && cr_outputs name selected job) then bad (CiCoverageBadOutputs name)
+      else Right CiCoverageError (List CiCoverageJob) accepted in
+    if notb (cr_flags plan jobs) then Left CiCoverageError (List CiCoverageJob) CiCoverageBadFlags
+    else if notb (cr_compiler plan needs (owns "host-compiler") jobs) then Left CiCoverageError (List CiCoverageJob) CiCoverageBadCompiler
+    else list_try_fold_result CiCoverageError String (List CiCoverageJob) verify jobs (jsonx_object_keys needs);

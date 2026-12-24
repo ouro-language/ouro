@@ -1920,6 +1920,22 @@ planner's routing decision and checkout. Workers recompute the selection
 key. Kernel still verifies the plan digest, tool requirements, provenance
 and execution results.
 
+To check the results that GitHub presents to Kernel, save its
+`toJSON(needs)` object as UTF-8 JSON. Use the same tested commit and plan.
+
+```sh
+_build/probes/native_shard_summary.exe --verify-workflow-results \
+  _build/ci/targeted-plan.json _build/ci/needs.json "$TESTED_SHA"
+```
+
+The [native results check](../tools/ci_gate/coverage_results.ouro)
+requires the complete job inventory, `success` for selected jobs and
+`skipped` for the rest. It checks Paths outputs, the plan digest, matrix
+assignments, selection flags and compiler key. The Windows development
+job uses synthetic job results to exercise this interface. The hosted
+[results verifier](../scripts/ci_results.py) still binds real run and
+attempt identities, artifacts and individual reports.
+
 ### Shared tools and compiler budgets
 
 For a prepared-tool rollback, set the Actions repository variable

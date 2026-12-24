@@ -1,8 +1,8 @@
 -- Read the two outputs of ci_gate.py --select-paths. Compare the plan's
 -- coverage to the independently supplied Paths matrices, including ordered
--- fixture IDs. Scheduling, artifact provenance and results stay separate.
-import "../quality/digest.ouro",
-  "coverage.ouro", "coverage_digest.ouro", "workflow_jobs.ouro", "../test/suites.ouro",
+-- fixture IDs. Kernel receives only per-route matrices from Paths.
+import "../quality/digest.ouro", "../quality/json_report.ouro",
+  "coverage.ouro", "coverage_digest.ouro", "coverage_results.ouro", "workflow_jobs.ouro", "../test/suites.ouro",
   "../../std/jsonx.ouro", "../../std/json.ouro", "../../std/collections.ouro", "../../std/char.ouro", "../../std/text.ouro";
 
 private def cp_bool_eq (a b : Bool) : Bool := if a then b else notb b;
@@ -17,12 +17,6 @@ private def cp_json (text : String) : Maybe Json :=
     | Left _ => Nothing Json
     | Right doc => Just Json doc
     end;
-
-private def cp_get (doc : Json) (name : String) : Json :=
-    fromMaybe Json JNull (json_lookup doc name);
-
-private def cp_text (doc : Json) (name : String) : String :=
-    fromMaybe String "" (jsonx_get_string doc name);
 
 private def cp_ids (doc : Json) (name : String) : Maybe (List String) :=
     match jsonx_get_array doc name with
@@ -69,23 +63,24 @@ private def cp_matrix (text : String) : Maybe (List Json) :=
         else Nothing (List Json)
     end;
 
-private def cp_row (mode workflow : String) (item : Json) : Maybe CiGateOwner :=
-    let name := cp_text item "group" in
+private def cp_row (checked_plan : Maybe Json) (mode workflow : String) (item : Json) : Maybe CiGateOwner :=
+    let name := qr_str_or item "group" "" in
     let bad := Nothing CiGateOwner in
-    if str_null name || notb (str_eq mode (cp_text item "prepared_tools_mode")) then bad else
-    match cp_ids item "gates" with
+    if str_null name || notb (str_eq mode (qr_str_or item "prepared_tools_mode" "")) then bad else
+    let valid := if let Just plan := checked_plan then ci_results_row plan item else True in
+    if notb valid then bad else match cp_ids item "gates" with
     | Nothing => bad
     | Just gates => if nullb String gates || notb (list_eq String str_eq gates (ci_coverage_order gates)) then bad
         else Just CiGateOwner (MkCiGateOwner name workflow (notb (str_eq workflow "fast-host")) gates)
     end;
 
-private def cp_route (rows : List (Pair String String)) (mode key : String) : Either CiCoverageError (List CiGateOwner) :=
+private def cp_route (checked_plan : Maybe Json) (rows : List (Pair String String)) (mode key : String) : Either CiCoverageError (List CiGateOwner) :=
     let workflow := ci_matrix_job key in
     let bad := Left CiCoverageError (List CiGateOwner) (CiCoverageBadPathsMatrix key) in
     match cp_matrix (cp_output rows (str_concat key "_matrix")) with
     | Nothing => bad
     | Just items => if cp_bool_eq (nullb Json items) (cp_true rows (str_concat key "_required")) then bad else
-        match list_traverse_maybe Json CiGateOwner (cp_row mode workflow) items with
+        match list_traverse_maybe Json CiGateOwner (cp_row checked_plan mode workflow) items with
         | Nothing => bad
         | Just owners => Right CiCoverageError (List CiGateOwner) owners
         end
@@ -96,7 +91,7 @@ private def cp_matrix_matches (rows : List (Pair String String)) (owners : List 
     | Nothing => False
     | Just items =>
         let same (owner : CiGateOwner) (item : Json) :=
-          str_eq (CiGateOwner_name owner) (cp_text item "group") &&
+          str_eq (CiGateOwner_name owner) (qr_str_or item "group" "") &&
             cp_exact item "gates" (CiGateOwner_gates owner) in
         eq_nat (length CiGateOwner owners) (length Json items) &&
           all Bool (fun (ok : Bool) => ok) (zip_with CiGateOwner Json Bool same owners items)
@@ -105,10 +100,10 @@ private def cp_matrix_matches (rows : List (Pair String String)) (owners : List 
 private def cp_job_matches (entries : Json) (job : CiCoverageJob) : Bool :=
     let (MkCiCoverageJob owner fixtures) := job in
     let (MkCiGateOwner name workflow compiler gates) := owner in
-    let item := cp_get entries name in
+    let item := qr_get_or entries name JNull in
     match jsonx_get_bool item "compiler_required" with
     | Nothing => False
-    | Just required => cp_bool_eq compiler required && str_eq workflow (cp_text item "workflow_job") &&
+    | Just required => cp_bool_eq compiler required && str_eq workflow (qr_str_or item "workflow_job" "") &&
         cp_exact item "gate_ids" gates && cp_exact item "fixture_ids" fixtures
     end;
 
@@ -122,7 +117,7 @@ private def cp_full_inventory (profile : String) (fixtures : List String) : Bool
 
 private def cp_compare (plan : Json) (owners : List CiGateOwner) : Either CiCoverageError (List CiCoverageJob) :=
     let bad := Left CiCoverageError (List CiCoverageJob) in
-    let entries := cp_get plan "jobs" in
+    let entries := qr_get_or plan "jobs" JNull in
     let names := ci_coverage_order (map CiGateOwner String CiGateOwner_name owners) in
     let workflows := fromMaybe (List String) (Nil String) (cp_ids plan "workflow_jobs") in
     if notb (ci_workflow_jobs_match workflows) then bad CiCoverageBadWorkflowJobs
@@ -134,38 +129,70 @@ private def cp_compare (plan : Json) (owners : List CiGateOwner) : Either CiCove
         let fixtures := ci_coverage_fixture_ids jobs in
         if notb (all CiCoverageJob (cp_job_matches entries) jobs) then bad CiCoverageBadAssignment
         else if notb (cp_exact plan "selected_gate_ids" (ci_coverage_gate_ids jobs)) then bad CiCoverageBadGateInventory
-        else if notb (cp_exact plan "selected_fixture_ids" fixtures && cp_full_inventory (cp_text plan "profile") fixtures)
+        else if notb (cp_exact plan "selected_fixture_ids" fixtures && cp_full_inventory (qr_str_or plan "profile" "") fixtures)
           then bad CiCoverageBadFixtureInventory
         else Right CiCoverageError (List CiCoverageJob) jobs
     end;
 
-private def cp_verify (tested : String) (plan : Json) (rows : List (Pair String String))
+private def cp_changed_paths (plan : Json) (rows : List (Pair String String)) : Bool :=
+    match lookup String String str_eq "changed_paths" rows with
+    | Nothing => True
+    | Just text => match cp_json text with
+      | Nothing => False
+      | Just paths => match cp_ids plan "changed_paths" with
+        | Nothing => False
+        | Just ids => if let JArr values := paths then
+            match list_traverse_maybe Json String jsonx_as_string values with
+            | Nothing => False
+            | Just actual => list_eq String str_eq ids actual
+            end
+          else False
+        end
+      end
+    end;
+
+private def cp_routes (hosted : Bool) (plan : Json) (rows : List (Pair String String)) (mode : String)
+    : Either CiCoverageError (List CiCoverageJob) :=
+    let checked_plan := if hosted then Just Json plan else Nothing Json in
+    match list_traverse_result CiCoverageError String (List CiGateOwner) (cp_route checked_plan rows mode) ci_matrix_routes with
+    | Left cause => Left CiCoverageError (List CiCoverageJob) cause
+    | Right groups =>
+        let owners := flatten CiGateOwner groups in
+        if notb (hosted || cp_matrix_matches rows owners) then Left CiCoverageError (List CiCoverageJob) CiCoverageBadAggregate
+        else cp_compare plan (append CiGateOwner owners (cp_extra rows))
+    end;
+
+-- Nothing denotes the original line-based Paths file. A checked needs
+-- object has no mode or aggregate matrix and cannot fall back to that file.
+private def cp_verify (needs : Maybe Json) (tested : String) (plan : Json) (rows : List (Pair String String))
     : Either CiCoverageError (List CiCoverageJob) :=
     let bad := Left CiCoverageError (List CiCoverageJob) in
     let key := cp_output rows "selection_key" in
-    let flags := cp_get plan "selection_flags" in
-    let mode := cp_text plan "prepared_tools_mode" in
+    let flags := qr_get_or plan "selection_flags" JNull in
+    let mode := qr_str_or plan "prepared_tools_mode" "" in
     let required := map String String (fun (route : String) => str_concat route "_required") ci_matrix_routes in
-    let profile := cp_text plan "profile" in
-    let names := append String ["core", "docs", "kernel", "full"] (append String ci_service_flags required) in
-    let version := if let JNum value := cp_get plan "schema_version" then str_eq value "1" else False in
+    let profile := qr_str_or plan "profile" "" in
+    let common := append String ["core", "docs", "kernel", "full"] (append String ci_service_flags required) in
+    let extra : List String := ["docs_text", "python_lint", "shell_lint", "compiler_matrix_required", "prepared_required"] in
+    let hosted := if let Just _ := needs then True else False in
+    let names := if hosted then append String extra common else common in
+    let known := if let Just doc := needs then ci_results_fields doc flags names && cp_changed_paths plan rows else True in
+    let profile_matches := hosted || str_eq profile (cp_output rows "mode") in
+    let version := if let JNum value := qr_get_or plan "schema_version" JNull then str_eq value "1" else False in
     if notb (version && eq_nat (str_len tested) 40 && str_char_all is_hex tested &&
-        str_eq tested (str_lower tested) && str_eq tested (cp_text plan "tested_sha")) then bad CiCoverageBadRevision
-    else if notb (str_eq profile (cp_output rows "mode") &&
+        str_eq tested (str_lower tested) && str_eq tested (qr_str_or plan "tested_sha" "")) then bad CiCoverageBadRevision
+    else if notb (profile_matches &&
         elem String str_eq profile ["fast", "targeted", "expanded-pr", "complete-critical"] &&
         cp_bool_eq (str_eq profile "complete-critical") (cp_true rows "full")) then bad CiCoverageBadProfile
-    else if notb (ci_coverage_identifiers (map (Pair String String) String (fst String String) rows) &&
-        qt_sha256_hex key && str_eq key (cp_text plan "selection_key") &&
+    else if notb (known && ci_coverage_identifiers (map (Pair String String) String (fst String String) rows) &&
+        qt_sha256_hex key && str_eq key (qr_str_or plan "selection_key" "") &&
         notb (str_null mode) && all String (cp_flag rows flags) names) then bad CiCoverageBadPathsOutputs
+    -- Keep the original file check in its existing order. The workflow
+    -- check hashes the plan after checking job results and exports.
+    else if hosted then cp_routes True plan rows mode
     else match ci_check_plan_digest plan (cp_output rows "plan_digest") with
       | Left cause => bad cause
-      | Right _ => match list_traverse_result CiCoverageError String (List CiGateOwner) (cp_route rows mode) ci_matrix_routes with
-        | Left cause => bad cause
-        | Right groups =>
-            let owners := flatten CiGateOwner groups in
-            if notb (cp_matrix_matches rows owners) then bad CiCoverageBadAggregate
-            else cp_compare plan (append CiGateOwner owners (cp_extra rows))
-        end
+      | Right _ => cp_routes False plan rows mode
       end;
 
 def ci_plan_coverage (tested plan outputs : String) : Either CiCoverageError (List CiCoverageJob) :=
@@ -176,6 +203,29 @@ def ci_plan_coverage (tested plan outputs : String) : Either CiCoverageError (Li
     | Nothing => bad CiCoverageBadPathsFormat
     | Just rows => match cp_json plan with
       | Nothing => bad CiCoverageBadPlanJson
-      | Just doc => cp_verify tested doc rows
+      | Just doc => cp_verify (Nothing Json) tested doc rows
+      end
+    end;
+
+def ci_workflow_results (tested plan needs : String) : Either CiCoverageError (List CiCoverageJob) :=
+    let bad := Left CiCoverageError (List CiCoverageJob) in
+    match cp_json needs with
+    | Nothing => bad CiCoverageBadNeedsJson
+    | Just doc => if notb (ci_workflow_jobs_match (jsonx_object_keys doc)) then bad CiCoverageBadNeedsJobs else
+      match ci_results_paths doc with
+      | Nothing => bad CiCoverageBadPathsOutputs
+      | Just rows => match cp_json plan with
+        | Nothing => bad CiCoverageBadPlanJson
+        | Just parsed => match cp_verify (Just Json doc) tested parsed rows with
+          | Left cause => bad cause
+          | Right jobs => match ci_check_workflow_results parsed doc jobs with
+            | Left cause => bad cause
+            | Right accepted => match ci_check_plan_digest parsed (cp_output rows "plan_digest") with
+              | Left cause => bad cause
+              | Right _ => Right CiCoverageError (List CiCoverageJob) accepted
+              end
+            end
+          end
+        end
       end
     end;
