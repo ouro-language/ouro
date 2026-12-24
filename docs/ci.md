@@ -1940,6 +1940,9 @@ of the complete plan with `plan_digest` from Paths. It sorts object keys,
 preserves array order and uses compact, ASCII-escaped JSON without a final
 newline. Plan numbers must be nonnegative integers. The client also checks
 that both copies of `selection_key` match and use lowercase hexadecimal.
+It validates the format of the policy and inventory digests, requires an
+explicit base SHA or JSON null and rejects a blank selection reason.
+The planner remains responsible for computing those digests from the checkout.
 
 Use trusted Paths outputs from the same run. The client relies on the
 planner's routing decision and checkout. Workers recompute the selection

@@ -173,9 +173,12 @@ function Test-SyntheticReports {
     $consumers = $copy.prepared_consumers
     foreach ($family in @($consumers.Keys)) { $consumers[$family] = @() }
     $small = [ordered]@{
+        base_sha = $null
         changed_paths = @()
         compiler_input_key = $reference.compiler_input_key
+        inventory_digest = $reference.inventory_digest
         jobs = $jobs
+        policy_digest = $reference.policy_digest
         prepared_consumers = $consumers
         prepared_tools_mode = 'with-smith'
         profile = 'targeted'
@@ -185,6 +188,7 @@ function Test-SyntheticReports {
         selected_gate_ids = @('ci-runner-selftest', 'compiler-checking-16', 'python-syntax')
         selection_flags = $flags
         selection_key = 'e' * 64
+        selection_reason = 'Scoped command check'
         tested_sha = $TestedSHA
         workflow_jobs = $reference.workflow_jobs
     }
@@ -394,7 +398,8 @@ $oldPath = $env:PATH
 try {
     $env:PATH = ''
     Invoke-CoverageCase 'original' $Plan $Outputs ''
-    foreach ($case in 'order', 'shard', 'gate', 'owner', 'service', 'stale', 'uppercase', 'workflow') {
+    foreach ($case in 'order', 'shard', 'gate', 'owner', 'service', 'stale', 'uppercase', 'workflow',
+                         'policy-format', 'inventory-missing', 'base-missing', 'base-format', 'reason-blank') {
         $copy = $raw | ConvertFrom-Json -AsHashtable -Depth 64
         $reason = 'gate owner or ordered fixtures differ'
         $fields = $paths
@@ -414,6 +419,11 @@ try {
                 $copy.workflow_jobs = @($copy.workflow_jobs | Where-Object { $_ -cne 'prepared-all' })
                 $reason = 'workflow job inventory differs'
             }
+            'policy-format' { $copy.policy_digest = 'A' * 64; $reason = 'plan provenance differs' }
+            'inventory-missing' { $copy.Remove('inventory_digest'); $reason = 'plan provenance differs' }
+            'base-missing' { $copy.Remove('base_sha'); $reason = 'plan provenance differs' }
+            'base-format' { $copy.base_sha = 'g' * 40; $reason = 'plan provenance differs' }
+            'reason-blank' { $copy.selection_reason = " `t`r`n"; $reason = 'plan provenance differs' }
             'stale' {
                 $copy.selection_reason += ' (changed)'
                 $reason = 'plan digest differs'
