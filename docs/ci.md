@@ -688,7 +688,12 @@ Each parent directory must already exist.
 The [documentation suite](../tests/native_doc_suite.ouro) creates both
 the annotated input and its independent expected pages before checking
 the standard library. The [rename tests](../tests/native_platform_suite.ouro)
-exercise action reuse and conversion failures in isolated processes.
+exercise action reuse, refusal to replace a directory and conversion
+failures. A separate [Windows observer](../.github/scripts/native-rename-lock.ps1)
+holds the destination open for shared reading. It checks that both files
+survive the failed rename, releases the handle and requires the same
+saved action to publish the source bytes. The observer checks exact
+streams, the final directory contents and the executable hash.
 The [user suite](../tests/native_user_suite.ouro) verifies all three
 candidate images before and after the tests, recreates the seed-one
 fixtures, exercises four CLI cases and checks every result in order.

@@ -61,12 +61,27 @@ private def platform_reuse (source target : String) : IO Unit :=
        platform_bytes target "new source";
        println "NATIVE_PLATFORM_OK rename/reused-action";
 
+-- Exercise the raw provider. fs_rename_checked rejects a directory before
+-- the operating system sees it and maps a nonzero result to a typed error.
+private def platform_rename_action (source target : String) : IO Nat :=
+    prim_fs_rename source target;
+
+-- Reject replacing a directory even when it is empty.
+private def platform_directory_refusal (source directory bytes : String) : IO Unit :=
+    do let! status := platform_rename_action source directory;
+       platform_check (ltb_nat 0 status) "rename over directory";
+       match! fs_kind_checked directory with
+       | Left error => platform_fail (fs_error_message error)
+       | Right kind => if let FsDirectory := kind then io_unit else platform_fail "lost destination directory"
+       end;
+       platform_bytes source bytes;
+
 -- ERROR_PATH_NOT_FOUND is distinct from ERROR_FILE_NOT_FOUND. Neither
 -- the raw action nor fs_rename_checked is allowed to create the parent.
 private def platform_missing_parent (dir source target : String) : IO Unit :=
     let parent := fs_child dir "absent" in
     let destination := platform_target parent in
-    let attempt := prim_fs_rename source destination in
+    let attempt := platform_rename_action source destination in
     let bytes := platform_payload in
     do fs_write source bytes;
        platform_status attempt 3;
@@ -82,6 +97,8 @@ private def platform_missing_parent (dir source target : String) : IO Unit :=
        platform_absent parent;
        platform_bytes source bytes;
        platform_claim parent;
+       platform_directory_refusal source parent bytes;
+       platform_absent destination;
        platform_status attempt 0;
        platform_absent source;
        platform_bytes destination bytes;
@@ -112,7 +129,7 @@ private def platform_child (dir side mode : String) : IO Unit :=
     let left := str_eq side "source" in
     let from := if left then platform_invalid source mode else source in
     let to := if left then target else platform_invalid target mode in
-    let deferred := prim_fs_rename from to in
+    let deferred := platform_rename_action from to in
     do platform_claim dir;
        fs_write source "keep source";
        fs_write target "keep target";
@@ -159,6 +176,34 @@ private def platform_run (directory : String) : IO Unit :=
             println "NATIVE_PLATFORM_SUITE_OK"
        end;
 
+-- The observer owns the working directory. This private mode accepts only
+-- a fixed leaf and claims it before opening either test file.
+private def platform_lock_dir : String := "rename-locked";
+
+private def platform_lock_gate (message expected : String) : IO Unit :=
+    do println message;
+       flush;
+       let! token := prim_stdin_read_bytes 1;
+       platform_check (prim_string_eq token expected) "rename lock handshake";
+
+private def platform_locked : IO Unit :=
+    let source := platform_source platform_lock_dir in
+    let target := platform_target platform_lock_dir in
+    do platform_claim platform_lock_dir;
+       fs_write source "new source";
+       fs_write target "old target";
+       let saved : IO Nat := platform_rename_action source target in
+       do platform_lock_gate "NATIVE_RENAME_LOCK_READY" "L";
+          let! status := saved;
+          platform_check (ltb_nat 0 status) "replaced locked target";
+          platform_bytes source "new source";
+          platform_bytes target "old target";
+          platform_lock_gate "NATIVE_RENAME_LOCK_REFUSED" "U";
+          platform_status saved 0;
+          platform_absent source;
+          platform_bytes target "new source";
+          println "NATIVE_RENAME_LOCK_RECOVERED";
+
 private def platform_usage : IO Unit :=
     do eprintln "usage: native-platform-suite --out NEW_DIR"; exit 2;
 
@@ -168,9 +213,12 @@ private def platform_dispatch (flag dir : String) (extra : List String) : IO Uni
     | Cons side more => match more with
       | Nil => platform_usage
       | Cons mode rest =>
-          if str_eq flag "--rename-guard" && nullb String rest &&
-              (str_eq side "source" || str_eq side "target") && elem String str_eq mode platform_invalid_modes
-          then platform_child dir side mode else platform_usage
+          if str_eq flag "--rename-guard" && nullb String rest then
+            if str_eq mode "locked" && str_eq side "target" && str_eq dir platform_lock_dir
+            then platform_locked
+            else if (str_eq side "source" || str_eq side "target") && elem String str_eq mode platform_invalid_modes
+            then platform_child dir side mode else platform_usage
+          else platform_usage
       end
     end;
 
