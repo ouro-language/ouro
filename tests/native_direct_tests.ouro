@@ -32,6 +32,20 @@ private def direct_data_source : String := prim_string_concat direct_source
 
 private def direct_fuel : Nat := 5000;
 
+private def direct_wide_source : String := prim_string_concat direct_source
+    r#"def Eight : Type := Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat;
+       def wide : Eight :=
+         fix again (a b c d e f g h : Nat) : Nat :=
+           match a with | Z => h | S prev => again prev b c d e f g h end;
+       def callback (action : Eight) (x : Nat) : Nat :=
+         match x with | Z => Z | S prev => action prev x x x x x x x end;
+       def Alias : Type := Eight;
+       def nested_alias (action : Alias) (x : Nat) : Nat :=
+         match x with | Z => Z | S prev => action prev x x x x x x x end;
+       def nine : Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat :=
+         fix again (a b c d e f g h i : Nat) : Nat :=
+           match a with | Z => i | S prev => again prev b c d e f g h i end;"#;
+
 private def direct_check (source : String) (test : ManagedCompiler -> Bool) : Bool :=
     match compile_checked_source direct_fuel (prim_string_to_char_codes source) with
     | CErr _ => False | COk program => match lower_recheck_program direct_fuel program with
@@ -213,9 +227,9 @@ private def direct_arguments (compiler : ManagedCompiler) (name : String) (erase
     if let Just natural := find "Nat" then
       let head := if erased then CApp (CConst id) (CInd natural) else CConst id in
       let term := foldl Nat CoreTerm (fun (f : CoreTerm) (i : Nat) => CApp f (CRel i)) head indices in
-      let slots : List Nat := [0,1,2,3] in
+      let slots : List Nat := [0,1,2,3,4,5,6,7] in
       let scope := map Nat (Maybe MirValue) (fun (i : Nat) => Just MirValue (MirUse i)) slots in
-      match managed_expression compiler 128 scope term (checked_word_state 4) with
+      match managed_expression compiler 128 scope term (checked_word_state 8) with
       | Left _ => False | Right lowered =>
         let (ManagedResultOf value state) := lowered in
         let params := map Nat MirLocal (fun (i : Nat) => MirLocalDef i MirManagedPtr) slots in
@@ -234,6 +248,40 @@ private def direct_arguments (compiler : ManagedCompiler) (name : String) (erase
         if saturated then eqNat (length MirInstruction code) 1 && any MirInstruction matches code
         else notb (any MirInstruction matches code) && any MirInstruction direct_indirect code
       end
+    else False else False;
+
+-- The first argument is under eight applications. With fuel 64 it has
+-- 56 levels left, including the final variable. The last operand has 63.
+private def direct_wide_budget (compiler : ManagedCompiler) : Bool :=
+    let find := compiler_test_name (managed_compiler_program compiler) in
+    if let Just id := find "wide" then
+    if let Just natural := find "Nat" then
+      let check (left right : Nat) (ok : Bool) : Bool :=
+        let term := foldl CoreTerm CoreTerm CApp (CConst id)
+          [direct_nested natural left, CRel 0, CRel 0, CRel 0, CRel 0, CRel 0, CRel 0, direct_nested natural right] in
+        let scope : List (Maybe MirValue) := [Just MirValue (MirUse 0)] in
+        match managed_expression compiler 64 scope term (checked_word_state 1) with
+        | Left error => if let LowerResourceExhausted := (error : NativeLowerError) then notb ok else False
+        | Right _ => ok end in
+      check 55 62 True && check 56 62 False && check 55 63 False
+    else False else False;
+
+private def direct_wide_worker (compiler : ManagedCompiler) : Bool :=
+    -- Only a linked traversal can assume that its recursive target exists.
+    if let Just id := compiler_test_name (managed_compiler_program compiler) "wide" then
+    if let Right state := managed_global_function (managed_compiler_for_link compiler)
+        direct_fuel id (checked_word_state 0) then
+      let (ManagedStateOf _ functions _ _ _ _ _) := state in
+      if let Just worker := mir_find_function id functions then
+        let (MirFunctionDef _ _ parameters _ _ _ _) := worker in
+        let recurs (instruction : MirInstruction) : Bool :=
+          if let MirCall gc _ target operands := instruction then
+          if let MirMayGc := (gc : MirGc) then
+          if let MirDirect symbol := (target : MirCallTarget) then
+            eqNat symbol id && eqNat (length MirValue operands) 8
+          else False else False else False in
+        eqNat (length MirLocal parameters) 8 && any MirInstruction recurs (direct_instructions worker)
+      else False
     else False else False;
 
 -- Exercise the isolated and complete traversals on exactly the same
@@ -285,6 +333,21 @@ def native_direct_tests (_ : Unit) : List (Pair String Bool) :=
        (direct_check (prim_string_concat direct_data_source
          "def call_choice : Nat := choose_unary True; def keep_input (x : Nat) : Nat := x;")
          direct_linked_layout),
+     test "a recursive alias re-enters the linked eight-argument worker"
+       (direct_check direct_wide_source direct_wide_worker),
+     test "eight arguments preserve register and stack order through a recursive alias"
+       (direct_check direct_wide_source (fun (compiler : ManagedCompiler) =>
+         direct_arguments compiler "wide" False [6,4,1,0,3,7,5,2] True)),
+     test "partial application and a ninth recursive argument retain the closure path"
+       (direct_check direct_wide_source (fun (compiler : ManagedCompiler) =>
+         direct_arguments compiler "wide" False [0,1,2,3,4,5,6] False &&
+         direct_arguments compiler "nine" False [0,1,2,3,4,5,6,7] False)),
+     test "a callback may have one transparent telescope alias"
+       (direct_check direct_wide_source (fun (compiler : ManagedCompiler) =>
+         direct_arguments compiler "callback" False [0,1] True &&
+         direct_arguments compiler "nested_alias" False [0,1] False)),
+     test "a wide direct call retains the exact application depth budget"
+       (direct_check direct_wide_source direct_wide_budget),
      test "one to four data arguments retain the source operand order"
        (direct_check direct_data_source (fun (compiler : ManagedCompiler) =>
          direct_arguments compiler "choose_unary" False [3] True &&

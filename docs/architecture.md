@@ -492,11 +492,17 @@ the complete set of requested globals, it can emit both ends of a direct
 call and compact the environments. A closed lambda then uses null. A single
 capture goes directly in the slot, including a recursive closure's self
 reference. Larger environments retain their descriptor and field order.
-The decoder counts the same live captures and preserves the positions of
-erased binders.
+The [capture scan](../compiler/native/managed_capture.ouro) visits the
+body, including annotations and case branches. It skips unused outer
+values while retaining the position of each slot. The decoder counts
+the same live captures and preserves the positions of erased binders.
+An incomplete scan keeps the entire incoming environment.
 
 The [managed call selector](../compiler/native/managed_arity.ouro) recognizes
-one to four literal data parameters with up to two leading type parameters.
+one to eight literal data parameters with up to two leading type parameters.
+For a callback it can inspect one transparent function-type alias ending
+in a data type. The Win64 ABI puts the first four values in registers and
+the remaining values on the stack.
 It preserves each erased slot in the callee and checks both type arguments
 at a saturated call. It can select a constructor with an evaluated field
 and a concrete inductive result, or a three-way selector returning one
@@ -509,8 +515,9 @@ specialized arithmetic paths retain their calling conventions. Static byte
 readers and constant record projections see the original arguments before
 a saturated call can select a worker.
 
-A closed recursive definition can use the same path for two through four
-data binders. The selector checks the fixpoint signature and arity. After
+A closed recursive definition can use the same path for two through eight
+data binders. The selector checks the fixpoint signature and arity, allowing
+one transparent function-type alias on either side of the comparison. After
 replay and erasure, substitution replaces the self binder with the original
 global at the correct depth, including under nested binders. Direct recursive
 calls can then use the existing checked MIR tail loop transformation.
@@ -585,8 +592,9 @@ primitive and role bindings once per body or contract. Global lookup and
 normalization use the full indexed environment. After MIR validation, a
 [straight-line word accessor](../compiler/native/codegen_word_access.ouro)
 can use an indexed Win64 load or store. The selector checks the complete
-body, argument types and return value. The frame, unwind record and single
-memory access are preserved.
+body, argument types and return value. A word can contain a `USize` or
+a raw pointer. A store must preserve its payload through address calculation.
+The frame, unwind record and single memory access are preserved.
 
 Multiplication has a bounded machine-word path when the checked body and its
 addition dependency match their Core templates. If both operands fit in `U32`,

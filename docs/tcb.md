@@ -792,6 +792,20 @@ result of the safepoint itself. This preserves the old value of a destination
 also read as a call argument. No assumption about cleared slots crosses
 a block boundary.
 
+The [managed call selector](../compiler/native/managed_arity.ouro) checks
+the literal binders against the checked telescope before using up to eight
+data arguments. A single transparent constant whose type is a sort and
+whose body is a product can supply a callback or recursive signature.
+Each operand retains the depth budget of its original application.
+Direct and curried calls share the worker and the ordinary GC rules.
+
+The [capture scan](../compiler/native/managed_capture.ouro) must preserve
+all free references, including those beneath local binders and inside
+annotations and branches. The body of a lambda or fixpoint starts one
+level under the incoming scope. A retained value keeps its lexical slot.
+Recursive self is supplied separately. On depth exhaustion the complete
+environment survives. Only the linked traversal can omit unused captures.
+
 The [Win64 word selector](../compiler/native/codegen_word_access.ouro)
 indexes checked, single-block, rootless accessors once per program. It
 excludes the startup function. After body emission, a direct call immediately
@@ -801,11 +815,20 @@ the checked caller. A conservative `MirMayGc` annotation keeps the call.
 
 The existing Win64 moves supply RCX, RDX and, for stores, R8. Scaling the
 index by eight and adding it to the base wrap at 64 bits. Loads write RAX.
+The payload must be a machine size or raw pointer. A shift that mutates a
+parameter or an address computation that overwrites the stored value
+precludes selection. Managed pointer results and payloads stay excluded.
 The result spill and boundary stay in place. Assembly recomputes offsets
 after selection. Indirect calls, imports, tail jumps and allocator sequences
 retain their original instructions. Both producers apply the same Ouro
 selection after the body adapter. This change extends the trusted emitter
 without changing MIR validation, pointer obligations or the collector.
+
+The [collector index](../runtime/managed_index.ouro) validates a nonzero
+power-of-two capacity before probing. Incrementing modulo that capacity
+visits each slot once. The predecessor of the start slot is the last
+legal read, including at capacity one. A collision there fails before
+revisiting any entry. Every comparison uses the full address.
 
 The host delegates both entry initialization and safepoint clearing to
 the [Ouro root emitter](../compiler/native/codegen_roots.ouro).
