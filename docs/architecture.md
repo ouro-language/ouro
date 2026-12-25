@@ -71,6 +71,12 @@ into static definitions. It composes byte ranges between passes so errors
 can refer to the original directive. Expansion reads the current source
 unit and emits ordinary source. It cannot provide an accepted Core term.
 
+[Directive expansion](../compiler/meta_model.ouro) reuses the lexer's
+keyword spellings and keeps common source fragments in named byte lists.
+This lets the checker process their list constructors once per definition.
+The [reflection tests](../tests/compiler_reflect_tests.ouro) compare the
+generated source byte for byte and check reserved names.
+
 The [incremental driver](../compiler/incremental_units.ouro) retains the
 previous batch of prepared and parsed modules in memory. Start a session
 with `empty_source_unit_cache` and pass the first result of
