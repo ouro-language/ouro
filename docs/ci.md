@@ -1084,8 +1084,12 @@ runtime job covers the four saved programs that should succeed.
 The [parity client](../tests/native_anvil_parity.ouro) checks 19 programs
 from the first seed. Sixteen must produce a checked program and three must
 fail without one. The client also runs 42 `coil eval` commands, including
-two that must overlap. The [observer](../.github/scripts/native-anvil-parity.ps1)
-verifies the programs, arguments, diagnostics and recorded intervals.
+two that must overlap. Each supervisor creates its own results directory
+and [waits for its peer](../tests/native_directory_signal.ouro) before
+starting its capture clock. The wait ends after 3000 polls, 10 ms apart.
+Both commands keep their 60-second limit. The
+[observer](../.github/scripts/native-anvil-parity.ps1) checks the arguments,
+diagnostics and overlap of the two measured intervals.
 The job retains the 61 process records under `_build/anvil_parity/`.
 The [runtime comparison](../tests/native_anvil_parity_runtime.ouro)
 also executes the 16 accepted cases as Windows programs. For the eight
