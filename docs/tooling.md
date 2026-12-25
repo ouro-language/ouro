@@ -1814,7 +1814,8 @@ receive a type check. See [the example](../samples/examples/test_demo.ouro)
 and [test helpers](../std/test.ouro).
 
 `std/test.ouro` imports [`std/output.ouro`](../std/output.ouro) for reporting
-and exit. Import [`std/io.ouro`](../std/io.ouro) explicitly in tests using
+and exit. Import [`std/string.ouro`](../std/string.ouro) for string utilities
+such as `str_eq`. Import [`std/io.ouro`](../std/io.ouro) explicitly for
 `argv`, `readLine`, `io_fold` or other general IO helpers. See the
 [selective import migrations](practical_stdlib.md#selective-import-migrations)
 for the direct owners of the output functions.

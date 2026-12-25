@@ -1012,10 +1012,11 @@ their direct owners.
 | `std/io.ouro` | [`std/output.ouro`](../std/output.ouro) | `io_unit`, `print`, `eprint`, `println`, `eprintln`, `exit`, `io_foreach` |
 | `std/runtime.ouro` | [`std/output_prims.ouro`](../std/output_prims.ouro) | `IO`, `io_pure`, `io_bind`, `prim_stdout_write`, `prim_stderr_write`, `prim_exit` |
 
-[`std/test.ouro`](../std/test.ouro) now imports the output helpers and
-string utilities. Test programs that also need the rest of `std/io.ouro`
-must import it explicitly. This keeps argument, filesystem and process
-providers out of standalone assertion programs.
+[`std/test.ouro`](../std/test.ouro) imports the output helpers for assertions
+and reporting. Import other helpers from their own modules. For example,
+use [`std/string.ouro`](../std/string.ouro) for `str_eq` and `str_concat`,
+[`std/listx.ouro`](../std/listx.ouro) for `foldl`, [`std/natx.ouro`](../std/natx.ouro)
+for `eq_nat` and [`std/io.ouro`](../std/io.ouro) for `argv` and `readLine`.
 
 The public API baseline at `d394c757` still listed the 26 entries below under
 paths that no longer exported them. A selective import needs the direct

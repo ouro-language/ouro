@@ -634,7 +634,8 @@ class HarnessTests(unittest.TestCase):
                     self.assertEqual(prepare(group, out, 1, stable=True), stable)
                 entries = [file.relative_to(ROOT).as_posix() for file in stable.glob("*.ouro")]
                 self.assertEqual(len(entries), 4)
-                closures = collect_units_many([*entries, "std/test.ouro"])
+                closures = collect_units_many([*entries, "std/output.ouro", "std/test.ouro"])
+                self.assertEqual(closures["std/test.ouro"], [*closures["std/output.ouro"], "std/test.ouro"])
                 for entry in entries:
                     units = closures[entry]
                     self.assertEqual(units[-1], entry)
