@@ -1294,10 +1294,17 @@ Each child leaves its arguments, working directory, status, elapsed
 time, peak Job memory and raw streams under `_build/results/source-laws/`.
 
 The `--machine` section asks the assembled native compiler to resolve
-imports from each entry point. Twelve programs check machine arithmetic,
-typed literals, static arrays, browser integer helpers, proof erasure,
-heap accounting and immutable views. Each must return 42 with the
-expected streams within 300 seconds. A thread test reports two pairs of
+imports from each entry point. Eighteen programs must return 42 with exact
+streams within 300 seconds each. They check machine arithmetic, typed
+literals, static arrays, browser integer helpers, proof erasure, heap
+accounting and immutable views. The [word tests](../tests/native_managed/source_machine_word_edges.ouro)
+exercise carries and masked shifts. The [conversion tests](../tests/native_managed/source_conversion_bits.ouro)
+cover the 81 ordered integer pairs for narrowing, extension and
+reinterpretation. Separate probes check `USize` to `Maybe U32` at both
+bounds and after allocation pressure. The [indirect call tests](../tests/native_managed/source_raw_fn_deferred.ouro)
+check deferred actions and [exact output with embedded NUL](../tests/native_managed/source_raw_fn_stdio.ouro).
+
+A thread test reports two pairs of
 distinct workers with the same controller. A binary64 test runs the
 [19 boundary cases](../tests/native_stage/binary64.golden) from the
 [integer reference](../scripts/native_binary64_suite.py), then rejects
@@ -1308,7 +1315,7 @@ is allowed, plus `shell32.dll` for binary64 argument handling.
 Five invalid programs cover nominal types, out-of-range literals,
 unchecked division and mixed operator widths. Each must exit 1 during
 compilation, leave no image and write the complete expected diagnostic
-to stderr with empty stdout. Each compile gets 1800 seconds. All 35
+to stderr with empty stdout. Each compile gets 1800 seconds. All 47
 processes have one CPU, 3072 MiB and 16 MiB per output stream.
 The [Windows observer](../.github/scripts/native-machine-cases.ps1)
 pins the diagnostic files and binary64 vectors by SHA-256 and checks

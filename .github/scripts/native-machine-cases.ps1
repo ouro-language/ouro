@@ -3,7 +3,9 @@
 $positive = 'source_boxed_words','source_checked_words','source_numeric_types','source_typed_literals',
             'source_operators','source_static_arrays','source_browser_u64','source_checked_erased_apply',
             'source_checked_erased_function','source_heap_observer_reused','source_immutable_views',
-            'source_immutable_index','source_parallel_u32','source_binary64'
+            'source_immutable_index','source_machine_word_edges','source_conversion_bits',
+            'source_checked_usize','source_checked_usize_gc','source_raw_fn_deferred','source_raw_fn_stdio',
+            'source_parallel_u32','source_binary64'
 $negative = [ordered]@{
     reject_literal_nominal_type = '6F3258FDF690170C4E9516020CF13A87665E4ACB8A50212B81D857CCBC1258DA'
     reject_literal_signed_underflow = 'E283F15D1669E35E4B8EF30AFFACB19EB8E454297E2A98609B73C56BA1EA2B1B'
@@ -69,6 +71,8 @@ function Confirm-MachineRun([string]$Name, [string]$Target, [string[]]$Vectors) 
         $expected = switch -CaseSensitive ($Name) {
             'source_checked_erased_function' { "ERASED_TELESCOPE$lf" }
             'source_heap_observer_reused' { "HEAP_OBSERVER_REUSED$lf" }
+            'source_checked_usize_gc' { "CHECKED_USIZE_RETAINED$lf" }
+            'source_raw_fn_stdio' { "B`nA`0Z`nC`0Z`nD`n" }
             default { '' }
         }
         Confirm-LawMeasurement $prefix $expected '' 42 300000 $repo @($Target)
