@@ -138,6 +138,12 @@ The Windows tool checks also cover three scripts that retain hosted work.
 The [native CI tests](../tests/native_check_tests.ouro) require each script
 to name its own replacement and evidence while the host duties remain.
 
+The [coverage reader](../tools/ci_gate/coverage_reader.ouro) checks a
+[CI plan and its results](ci.md#reproduce-a-pr-plan) through
+`coil toolchain check`. The inventory keeps [the hosted verifier](../scripts/ci_results.py)
+in `host-bound` with partial coverage. Kernel still obtains the original
+GitHub job results and downloads the reports for the tested commit.
+
 The inventory links the [Markdown prose gate](ci.md#validation-matrix) to
 `docs-native`. The hosted planner still needs Git change detection and
 runs the Python check before compiler tools are available.

@@ -2068,14 +2068,14 @@ explain omissions. Check each scoped gate's arguments in the owning job's
 `planned_commands`. If routing omits a required gate, restore the broader
 route and run CI for the affected SHA. `Kernel` requires verified GitHub results.
 
-The [native shard tests](../tests/native_shard_summary_tests.ouro) also compare
-the plan's job assignments against the original Paths outputs. To exercise
-this check, pass `--github-output _build/ci/paths.txt` to **one** of the
-planning commands above with a fresh output file. For the targeted plan,
-run the following command with the Windows test binary from the same commit.
+The [native CLI](tooling.md#native-repository-checks) compares the plan's
+job assignments with the original Paths outputs. Pass
+`--github-output _build/ci/paths.txt` to **one** of the planning commands
+above with a fresh output file. For the targeted plan, run the following
+command with the Windows tools from the same commit.
 
 ```sh
-_build/probes/native_shard_summary.exe --verify-plan-coverage \
+coil toolchain check --verify-plan-coverage \
   _build/ci/targeted-plan.json _build/ci/paths.txt "$TESTED_SHA"
 ```
 
@@ -2114,7 +2114,7 @@ To check the results that GitHub presents to Kernel, save its
 `toJSON(needs)` object as UTF-8 JSON. Use the same tested commit and plan.
 
 ```sh
-_build/probes/native_shard_summary.exe --verify-workflow-results \
+coil toolchain check --verify-workflow-results \
   _build/ci/targeted-plan.json _build/ci/needs.json "$TESTED_SHA"
 ```
 
@@ -2126,15 +2126,24 @@ Anvil profile with its [ordered case list](../tools/ci_gate/native_anvil_surface
 A digest of sorted case IDs alone cannot detect a change in execution
 order. Both omission maps must be present. An omitted job or gate cannot
 also appear in the selection, and each reason must contain at least one
-non-whitespace character. The Windows development job exercises this
-interface with synthetic job results.
+non-whitespace character. The [shard test client](../tests/native_shard_summary_tests.ouro)
+retains the same three verification switches. The development job passes
+it a complete plan and synthetic job results.
+
+Both Windows routes also [exercise the public CLI](../.github/scripts/native-plan-cli.ps1)
+on a synthetic plan for `compiler-16`. The test checks the selected fixture,
+the matching gate report and the complete workflow job list. A stale SHA,
+a skipped job, an omitted fixture, a future report, an invalid attempt,
+an oversized input, a path outside the checkout or extra arguments must
+fail. The test compares both streams
+byte for byte and checks that all inputs remain unchanged.
 
 To check the downloaded gate reports too, supply the directory from
 Kernel's artifact download, the run ID and the current attempt number.
 Use the tested merge commit for a PR.
 
 ```sh
-_build/probes/native_shard_summary.exe --verify-report-coverage \
+coil toolchain check --verify-report-coverage \
   _build/ci/targeted-plan.json _build/ci/needs.json _build/ci/results \
   "$TESTED_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
 ```

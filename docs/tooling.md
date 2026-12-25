@@ -1066,6 +1066,24 @@ The runner compares the selected list and all result rows with the built-in
 inventory, checks the child exit and error stream and compares the runner,
 launcher and compiler images before and after execution.
 
+Use `coil toolchain check` to verify downloaded [CI inputs and results](ci.md#reproduce-a-pr-plan)
+offline. These checks use the `ouro-ci-check.exe` beside the launcher.
+Supply repository-relative paths with forward slashes. The plan, Paths
+output and job results JSON each have a 4 MiB limit. For a PR, `TESTED_SHA`
+identifies the tested merge commit. Keep the checkout and all inputs
+immutable while verifying.
+
+| Arguments after `coil toolchain check` | Checks |
+| --- | --- |
+| `--verify-plan-coverage PLAN OUTPUTS TESTED_SHA` | Job assignments, selected gates and ordered fixtures against the original Paths output. |
+| `--verify-workflow-results PLAN NEEDS_JSON TESTED_SHA` | The full set of GitHub job results and exported values supplied to Kernel. |
+| `--verify-report-coverage PLAN NEEDS_JSON REPORTS TESTED_SHA RUN_ID ATTEMPT` | The same job results and the latest report for every selected worker, including earlier attempts retained by a partial rerun. |
+
+Success prints the verified counts and exits with 0. Unreadable inputs
+or inconsistent evidence produce a diagnostic on stderr and exit with 1.
+Invalid arguments exit with 2. Get the inputs from the same trusted run.
+The commands cannot authenticate GitHub or prove how the plan was made.
+
 Use `--run-plan-group` to take a complete shard from a
 [CI plan](ci.md#reproduce-a-pr-plan). Run from the checkout that supplied the
 plan and the original Paths output. Provide the tested commit's full
