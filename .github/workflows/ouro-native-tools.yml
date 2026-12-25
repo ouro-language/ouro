@@ -1433,6 +1433,39 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  companions:
+    name: Compile test programs directly with N3 / ${{ matrix.group }}
+    needs: seed
+    if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[p8]') }}
+    runs-on: windows-2025
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - name: Checkout the matching test sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore the checked native compiler
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: p8-compiler
+          path: _build/p8
+      - name: Compile the assigned programs without a host toolchain
+        env:
+          GROUP: ${{ matrix.group }}
+        run: ./.github/scripts/native-companions.ps1 -Group $env:GROUP
+      - name: Transfer the programs and retain their compiler output
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: companion-${{ matrix.group }}
+          path: _build/images/
+          if-no-files-found: error
+          retention-days: 7
+
   probes:
     name: Native Windows tests / ${{ matrix.suite }}
     needs: seed
@@ -1536,11 +1569,12 @@ jobs:
 
   assembly:
     name: Assemble and verify the Windows tool directory
-    needs: [tools, clients, dev-images, dev-producer]
+    needs: [tools, clients, companions, dev-images, dev-producer]
     if: >-
       ${{ !cancelled() && !failure() &&
           (needs.dev-images.result == 'success' ||
-           (needs.tools.result == 'success' && needs.clients.result == 'success' && !contains(github.event.head_commit.message, '[p8-smoke]'))) }}
+           (needs.tools.result == 'success' && needs.clients.result == 'success' &&
+            needs.companions.result == 'success' && !contains(github.event.head_commit.message, '[p8-smoke]'))) }}
     runs-on: windows-2025
     timeout-minutes: 360
     outputs:
@@ -1614,6 +1648,7 @@ jobs:
           $separate = 'probes','clippy','precision','loopback'
           foreach ($group in 'compiler','checks','cli','analysis','quality','structural','release','workers','quality-tests','strict','firewall-tests','performance-tests','session-tests','source-law-tests','clients','probes','clippy','precision','loopback') {
             $folder = "_build/dev-pe/dev-pe-$group"
+            if ($group -in $separate) { New-Item -ItemType Directory "_build/suites/$group" | Out-Null }
             $inventory = Get-Content "$folder/$group.json" -Raw | ConvertFrom-Json -AsHashtable
             $entries = (Get-Content "$folder/entries.txt" -Raw).Trim() -split '\s+'
             $images = @(Get-ChildItem -LiteralPath $folder -File -Force -Filter *.exe)
@@ -1639,7 +1674,8 @@ jobs:
                 throw "Wrong development client source for $name"
               }
               $digests += $row.producer_sha256
-              $target = if ($group -in $separate) { $file } else { "_build/bin/$name.exe" }
+              $target = if ($group -in $separate) { "_build/suites/$group/$name.exe" } else { "_build/bin/$name.exe" }
+              if ($group -in $separate) { Copy-Item -LiteralPath $file -Destination $target }
               $expected += [ordered]@{ path = $target.Replace('/', [IO.Path]::DirectorySeparatorChar); hash = $hash }
               if ($group -notin $separate -and $group -notin "clients","quality-tests","firewall-tests","performance-tests","session-tests","source-law-tests") {
                 if (Test-Path "_build/bin/$name.exe") { throw "Duplicate tool" }
@@ -1760,15 +1796,34 @@ jobs:
               Copy-Item -LiteralPath $received[$name] -Destination $test
             }
           }
+      - name: Restore the test programs compiled directly with N3
+        if: ${{ needs.companions.result == 'success' }}
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: 'companion-*'
+          path: _build/companions
+      - name: Check all 27 test programs before installing them
+        if: ${{ needs.companions.result == 'success' }}
+        run: |
+          $received = ./.github/scripts/native-transfers.ps1 -Family companion
+          if ($received.Count -ne 27) { throw 'Incomplete native test programs' }
+          foreach ($group in 'probes','clippy','precision','loopback') {
+            New-Item -ItemType Directory "_build/suites/$group" | Out-Null
+          }
+          foreach ($name in $received.Keys) {
+            Copy-Item -LiteralPath $received[$name] -Destination "_build/suites/$name.exe"
+          }
       - name: Bind the verified tools and test clients for parallel acceptance
         id: bind
         env:
           PRODUCER_IMAGES: ${{ steps.producer_images.outputs.digest }}
         run: |
           $files = @(Get-ChildItem _build/bin -File)
-          if (Test-Path _build/dev-pe) {
-            $files += @(Get-ChildItem _build/dev-pe/dev-pe-probes, _build/dev-pe/dev-pe-clippy, _build/dev-pe/dev-pe-precision, _build/dev-pe/dev-pe-loopback -File -Filter *.exe)
-          }
+          $extra = @(Get-ChildItem _build/suites -File -Force -Recurse -Filter *.exe)
+          # The seven policy tests are separate jobs when N3 is the producer.
+          $count = if ('${{ needs.dev-images.result }}' -ceq 'success') { 34 } else { 27 }
+          if ($extra.Count -ne $count) { throw "Expected $count test programs" }
+          $files += $extra
           $items = foreach ($file in $files) {
             [ordered]@{
               path = [IO.Path]::GetRelativePath($PWD.Path, $file.FullName)
@@ -1789,10 +1844,10 @@ jobs:
             _build/receipts.json
             _build/bin/*.exe
             _build/results/SHA256SUMS
-            _build/dev-pe/dev-pe-probes/*.exe
-            _build/dev-pe/dev-pe-clippy/*.exe
-            _build/dev-pe/dev-pe-precision/*.exe
-            _build/dev-pe/dev-pe-loopback/*.exe
+            _build/suites/probes/*.exe
+            _build/suites/clippy/*.exe
+            _build/suites/precision/*.exe
+            _build/suites/loopback/*.exe
           if-no-files-found: error
           retention-days: 7
 
@@ -2195,7 +2250,7 @@ jobs:
       - name: Bind Clippy observations to this source revision and tool inventory
         id: clippy_begin
         if: >-
-          ${{ !cancelled() && steps.verified.outcome == 'success' && needs.assembly.outputs.development == 'success' &&
+          ${{ !cancelled() && steps.verified.outcome == 'success' &&
               contains(fromJSON('["quality","firewall","precision","clippy"]'), matrix.suite) }}
         env:
           EXPECTED: ${{ needs.assembly.outputs.digest }}
@@ -2203,18 +2258,18 @@ jobs:
         run: ./.github/scripts/native-clippy-summary.ps1 Begin $env:GROUP
       - name: Exercise all Clippy proof groups and structural fixtures
         id: clippy_laws
-        if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'quality' && needs.assembly.outputs.development == 'success' }}
+        if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'quality' }}
         env:
           EXPECTED: ${{ needs.assembly.outputs.digest }}
           OURO_CLIPPY_TIMING: ${{ steps.clippy_begin.outcome == 'success' && matrix.suite || '' }}
         run: ./.github/scripts/native-clippy.ps1
       - name: Run all eleven precision cores and check every ordered result
-        if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'analyzer' && needs.assembly.outputs.development == 'success' }}
+        if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'analyzer' }}
         env:
           EXPECTED: ${{ needs.assembly.outputs.digest }}
         run: |
           $env:PATH = ""
-          $dir = "_build/dev-pe/dev-pe-precision"
+          $dir = "_build/suites/precision"
           $suite = "$dir/native_precision_cores.exe"
           $out = "_build/results/precision"
           $cores = [ordered]@{
@@ -3131,10 +3186,10 @@ jobs:
             throw "Native package scenarios failed"
           }
       - name: Check exact Nat products, partial applications and ordinary fallback
-        if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'clients' && needs.assembly.outputs.development == 'success' }}
+        if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'clients' }}
         run: |
           $env:PATH = ""
-          $dir = "_build/dev-pe/dev-pe-probes"
+          $dir = "_build/suites/probes"
           function Test-NatResult([string]$name, [string[]]$words, [int]$code, [string]$expected) {
             $image = "$dir/$name.exe"
             $log = "_build/results/$name-$($words -join '-')"
@@ -3155,12 +3210,12 @@ jobs:
           Test-NatResult source_small_nat @("extra","operand") 91 ""
           exit 0
       - name: Exercise native scale and depth contracts against the producer images
-        if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'clients' && needs.assembly.outputs.development == 'success' }}
+        if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'clients' }}
         env:
           EXPECTED: ${{ needs.assembly.outputs.digest }}
         run: |
           $env:PATH = ""
-          $dir = "_build/dev-pe/dev-pe-probes"
+          $dir = "_build/suites/probes"
           $suite = "$dir/native_kernel.exe"
           $out = "_build/results/kernel"
           if ((Get-FileHash _build/receipts.json).Hash -cne $env:EXPECTED) { throw "Receipt changed" }
@@ -3197,10 +3252,10 @@ jobs:
             }
           }
       - name: Compare checked builds from collected and explicitly ordered source units
-        if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'clients' && needs.assembly.outputs.development == 'success' }}
+        if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'clients' }}
         run: |
           $env:PATH = ""
-          $suite = "_build/dev-pe/dev-pe-probes/native_build_collection.exe"
+          $suite = "_build/suites/probes/native_build_collection.exe"
           $driver = (Get-Item _build/bin/ouro-native-build.exe).FullName
           $out = "_build/results/collection"
           New-Item -ItemType Directory -Path $out | Out-Null
@@ -3218,24 +3273,28 @@ jobs:
           if ((Get-FileHash $suite).Hash -cne $before[0] -or (Get-FileHash $driver).Hash -cne $before[1]) {
             throw "Compiler or test client changed"
           }
-      - name: Check the development backend on loopback only
-        if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'clients' && needs.assembly.outputs.development == 'success' }}
+      - name: Exercise the loopback service with the selected compiler
+        if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'clients' }}
         run: |
-          $bin = "_build/dev-pe/dev-pe-loopback"
-          $observer = (Get-Command python.exe).Source
+          $bin = "_build/suites/loopback"
+          $compare = '${{ needs.assembly.outputs.development }}' -ceq 'success'
+          if ($compare) { $observer = (Get-Command python.exe).Source }
           $env:PATH = ""
           & "$bin/loopback_value.exe"
           if ($LASTEXITCODE -ne 42) { throw "Loopback action reuse failed" }
           ./.github/scripts/native-loopback.ps1 -Image "$bin/loopback.exe" -Out _build/results/loopback
-          & $observer -B scripts/http_loopback_suite.py "$bin/validate_http.exe"
-          if ($LASTEXITCODE -ne 0) { throw "Public HTTP protocol failed" }
+          if ($compare) {
+            & $observer -B scripts/http_loopback_suite.py "$bin/validate_http.exe"
+            if ($LASTEXITCODE -ne 0) { throw "Public HTTP protocol failed" }
+          }
+          exit 0
       - name: Verify the native validate-http client and its sibling server
-        if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'clients' && needs.assembly.outputs.development == 'success' }}
+        if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'clients' }}
         env:
           EXPECTED: ${{ needs.assembly.outputs.digest }}
         run: |
           $env:PATH = ""
-          $bin = "_build/dev-pe/dev-pe-loopback"
+          $bin = "_build/suites/loopback"
           $client = "$bin/native_http.exe"
           $receipt = [IO.File]::ReadAllBytes((Get-Item _build/receipts.json).FullName)
           if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($receipt)) -cne $env:EXPECTED) {
@@ -3278,7 +3337,7 @@ jobs:
       - name: Compare native assignment with the complete plan and reject inconsistent shard inventories
         if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'clients' && needs.assembly.outputs.development == 'success' }}
         run: |
-          ./.github/scripts/native-plan-coverage.ps1 -Client _build/dev-pe/dev-pe-probes/native_shard_summary.exe `
+          ./.github/scripts/native-plan-coverage.ps1 -Client _build/suites/probes/native_shard_summary.exe `
             -Plan _build/plan-coverage/plan.json -Outputs _build/plan-coverage/paths.txt `
             -TestedSHA $env:GITHUB_SHA -Out _build/results/plan-coverage
       - name: Select compiler and production lint shards from the verified plan and reject conflicting arguments
@@ -3288,8 +3347,8 @@ jobs:
         if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'clients' }}
         run: |
           $env:PATH = ""
-          if (Test-Path _build/dev-pe) {
-            $probes = "_build/dev-pe/dev-pe-probes"
+          if ('${{ needs.assembly.outputs.development }}' -ceq 'success') {
+            $probes = "_build/suites/probes"
             $counts = @{native_tools=9; native_check=121; native_config=16; native_shard_summary=72; native_toolchain_model=69; native_release_cli=30; native_analyze_executor=40}
             foreach ($suite in $counts.Keys) {
               $log = "_build/results/$suite.log"
@@ -3525,9 +3584,7 @@ jobs:
           }
           $items = [Text.Encoding]::UTF8.GetString($receipt) | ConvertFrom-Json
           $files = @(Get-ChildItem _build/bin -File -Force -Filter *.exe)
-          if (Test-Path _build/dev-pe) {
-            $files += @(Get-ChildItem _build/dev-pe -Recurse -File -Force -Filter *.exe)
-          }
+          $files += @(Get-ChildItem _build/suites -Recurse -File -Force -Filter *.exe)
           if ($files.Count -ne $items.Count) { throw "Unexpected number of images after acceptance" }
           foreach ($item in $items) {
             if ((Get-FileHash -LiteralPath $item.path).Hash -cne $item.hash) {
@@ -3713,7 +3770,7 @@ jobs:
   clippy-summary:
     name: Verify the four Clippy journals and collect grade reports
     needs: [assembly, acceptance]
-    if: ${{ !cancelled() && needs.assembly.result == 'success' && needs.assembly.outputs.development == 'success' }}
+    if: ${{ !cancelled() && needs.assembly.result == 'success' }}
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
@@ -3757,7 +3814,7 @@ jobs:
 
   acceptance-result:
     name: Require completed Windows tool acceptance
-    needs: [assembly, acceptance, clippy-summary, runtime-images, anvil-seed-cases, probes, dev-platform, clients, tools]
+    needs: [assembly, acceptance, clippy-summary, runtime-images, anvil-seed-cases, probes, dev-platform, clients, tools, companions]
     if: >-
       ${{ !cancelled() && (github.event_name == 'workflow_dispatch' ||
            contains(github.event.head_commit.message, '[p8-dev]') ||
@@ -3776,6 +3833,7 @@ jobs:
           RUNTIME_IMAGES: ${{ needs.runtime-images.result }}
           DEV_PLATFORM: ${{ needs.dev-platform.result }}
           PROBES: ${{ needs.probes.result }}
+          COMPANIONS: ${{ needs.companions.result }}
           CLIENTS: ${{ needs.clients.result }}
           TOOLS: ${{ needs.tools.result }}
         run: |
@@ -3783,13 +3841,14 @@ jobs:
           echo "assembly=$ASSEMBLY acceptance=$ACCEPTANCE"
           test "$ASSEMBLY" = success
           test "$ACCEPTANCE" = success
+          test "$CLIPPY_SUMMARY" = success
           if test "$DEVELOPMENT" = success; then
             test "$ANVIL_SEED_CASES" = success
-            test "$CLIPPY_SUMMARY" = success
             test "$RUNTIME_IMAGES" = success
             test "$DEV_PLATFORM" = success
           else
             test "$PROBES" = success
             test "$CLIENTS" = success
+            test "$COMPANIONS" = success
             test "$TOOLS" = success
           fi

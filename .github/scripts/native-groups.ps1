@@ -1,7 +1,7 @@
 # Independent expectations for the Windows builders and the receiver.
 # Keep the largest source closures in separate groups of four.
 param(
-    [Parameter(Mandatory)][ValidateSet('tool','client')][string]$Family,
+    [Parameter(Mandatory)][ValidateSet('tool','client','companion')][string]$Family,
     [ValidateRange(0,20)][int]$Group = 0
 )
 $ErrorActionPreference = 'Stop'
@@ -51,7 +51,7 @@ if ($Family -eq 'tool') {
         "ouro-ci-host-bound" = "tools/ci_gate/native_host_bound_main.ouro"
     }
     )
-} else {
+} elseif ($Family -eq 'client') {
     $count = 20
     $groups = @(
     [ordered]@{
@@ -175,15 +175,67 @@ if ($Family -eq 'tool') {
         "ouro-fix-laws" = "tests/fix_laws.ouro"
     }
     )
+} else {
+    # Build these with the native compiler directly. Each key is the
+    # installed path relative to the test directory, without .exe.
+    $count = 7
+    $groups = @(
+    [ordered]@{
+        "precision/precision-host" = "tests/analyze/precision/host.ouro"
+        "clippy/ouro-clippy-grade-invariants" = "tests/clippy_grade_invariants.ouro"
+        "clippy/ouro-clippy-laws-process_status" = "tests/clippy_semantic/process_status.ouro"
+    }
+    [ordered]@{
+        "clippy/ouro-clippy-laws" = "tests/clippy_semantic/laws.ouro"
+        "precision/precision-kernel_mirror" = "tests/analyze/precision/kernel_mirror.ouro"
+        "probes/nat_wide_multiply" = "tests/native_managed/nat_wide_multiply.ouro"
+        "loopback/loopback_value" = "tests/native_managed/loopback_value.ouro"
+    }
+    [ordered]@{
+        "precision/precision-style" = "tests/analyze/precision/style.ouro"
+        "loopback/native_http" = "tests/native_http_suite.ouro"
+        "loopback/loopback" = "tests/native_loopback_tests.ouro"
+        "precision/precision-lint" = "tests/analyze/precision/lint.ouro"
+    }
+    [ordered]@{
+        "precision/precision-frontend_helpers" = "tests/analyze/precision/frontend_helpers.ouro"
+        "precision/precision-bounded_report" = "tests/analyze/precision/bounded_report.ouro"
+        "probes/native_generated_report" = "tests/native_generated_report_tests.ouro"
+        "probes/source_small_nat" = "tests/native_managed/source_small_nat.ouro"
+    }
+    [ordered]@{
+        "precision/precision-deadcode_patterns" = "tests/analyze/precision/deadcode_patterns.ouro"
+        "precision/precision-format_fix" = "tests/analyze/precision/format_fix.ouro"
+        "precision/native_precision_cores" = "tests/native_precision_cores.ouro"
+        "probes/native_kernel" = "tests/native_kernel_suite.ouro"
+    }
+    [ordered]@{
+        "probes/native_build_collection" = "tests/native_build_collection_tests.ouro"
+        "precision/precision-imports" = "tests/analyze/precision/imports.ouro"
+        "precision/precision-absint" = "tests/analyze/precision/absint.ouro"
+        "precision/precision-architecture" = "tests/analyze/precision/architecture.ouro"
+    }
+    [ordered]@{
+        "probes/compiler_depth" = "tests/compiler_depth_probe.ouro"
+        "probes/compiler_scale" = "tests/compiler_scale_probe.ouro"
+        "clippy/native_clippy_probes" = "tests/native_clippy_probes.ouro"
+        "loopback/validate_http" = "samples/examples/validate_http.ouro"
+    }
+    )
 }
 
 $all = [ordered]@{}
 if ($groups.Count -ne $count -or $Group -gt $count) { throw "Invalid $Family group count or index" }
-foreach ($items in $groups) {
-    if ($items.Count -ne 4) { throw "Incomplete $Family group" }
+$pattern = if ($Family -eq 'companion') { '^(clippy|loopback|precision|probes)/[a-z0-9_-]+$' } else { '^ouro-[a-z0-9-]+$' }
+for ($i = 0; $i -lt $groups.Count; $i++) {
+    $items = $groups[$i]
+    $size = if ($Family -eq 'companion' -and $i -eq 0) { 3 } else { 4 }
+    if ($items.Count -ne $size) { throw "Incomplete $Family group" }
     foreach ($name in $items.Keys) {
-        if ($name -cnotmatch '^ouro-[a-z0-9-]+$' -or
-            $items[$name] -cnotmatch '^(tools|tests)/([A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.ouro$') {
+        $sample = $Family -eq 'companion' -and $name -ceq 'loopback/validate_http' -and
+            $items[$name] -ceq 'samples/examples/validate_http.ouro'
+        if ($name -cnotmatch $pattern -or
+            (!$sample -and $items[$name] -cnotmatch '^(tools|tests)/([A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.ouro$')) {
             throw "Invalid native $Family $name"
         }
         $all.Add($name, $items[$name])

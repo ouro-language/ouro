@@ -20,3 +20,25 @@ function Confirm-ClientInputs([Collections.Generic.List[IO.FileStream]] $Locks, 
         }
     }
 }
+
+# ConvertFrom-Json alone silently collapses duplicate property names.
+function Assert-DistinctKeys([Text.Json.JsonElement] $Value) {
+    if ($Value.ValueKind -eq [Text.Json.JsonValueKind]::Object) {
+        $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($property in $Value.EnumerateObject()) {
+            if (!$names.Add($property.Name)) { throw 'Duplicate generated report property' }
+            Assert-DistinctKeys $property.Value
+        }
+    } elseif ($Value.ValueKind -eq [Text.Json.JsonValueKind]::Array) {
+        foreach ($item in $Value.EnumerateArray()) { Assert-DistinctKeys $item }
+    }
+}
+
+function ConvertFrom-ClientObject([string] $Text) {
+    $json = [Text.Json.JsonDocument]::Parse($Text)
+    try {
+        if ($json.RootElement.ValueKind -ne [Text.Json.JsonValueKind]::Object) { throw 'Expected a JSON object' }
+        Assert-DistinctKeys $json.RootElement
+    } finally { $json.Dispose() }
+    $Text | ConvertFrom-Json -AsHashtable -NoEnumerate
+}

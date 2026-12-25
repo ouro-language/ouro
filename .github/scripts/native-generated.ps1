@@ -7,38 +7,23 @@ function Test-ExactString($Value, [string] $Expected) {
 $root = '_build/results/generated-hashes'
 $report = "$root/cases/generated-artifact-drift.json"
 $coil = '_build/bin/coil.exe'
-if (Test-Path _build/dev-pe) {
-    $exe = '_build/dev-pe/dev-pe-probes/native_generated_report.exe'
-    $before = (Get-FileHash $exe).Hash
-    $labels = 'hashes','policy-clock','missing-manifest','unreadable-manifest','empty-manifest',
-        'missing-row','malformed-row','row-order','closed-inventory','canonical-digests',
-        'digest-drift','shape','missing-file','unreadable-file','drift-and-shape','empty-file'
-    $expected = -join ($labels | ForEach-Object { "NATIVE_GENERATED_REPORT_OK $_`n" })
-    & $exe 1> "$root.laws" 2> "$root.err"
-    if ($LASTEXITCODE -ne 0 -or (Get-Item "$root.err").Length -or
-        [Convert]::ToBase64String([IO.File]::ReadAllBytes("$root.laws")) -cne
-        [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($expected + "NATIVE_GENERATED_REPORT_TESTS_OK`n")) -or
-        (Get-FileHash $exe).Hash -cne $before) { throw 'Generated artifact report tests failed' }
-}
+$exe = '_build/suites/probes/native_generated_report.exe'
+$before = (Get-FileHash $exe).Hash
+$labels = 'hashes','policy-clock','missing-manifest','unreadable-manifest','empty-manifest',
+    'missing-row','malformed-row','row-order','closed-inventory','canonical-digests',
+    'digest-drift','shape','missing-file','unreadable-file','drift-and-shape','empty-file'
+$expected = -join ($labels | ForEach-Object { "NATIVE_GENERATED_REPORT_OK $_`n" })
+& $exe 1> "$root.laws" 2> "$root.err"
+if ($LASTEXITCODE -ne 0 -or (Get-Item "$root.err").Length -or
+    [Convert]::ToBase64String([IO.File]::ReadAllBytes("$root.laws")) -cne
+    [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($expected + "NATIVE_GENERATED_REPORT_TESTS_OK`n")) -or
+    (Get-FileHash $exe).Hash -cne $before) { throw 'Generated artifact report tests failed' }
 if (Test-Path -LiteralPath $report) { throw 'Generated drift report already exists' }
 & $coil toolchain check --profile generated-hashes-native --out $root --quiet --echo-output
 if ($LASTEXITCODE -ne 0) { throw 'Generated hashes profile failed' }
-# ConvertFrom-Json alone silently collapses duplicate property names.
-function Assert-DistinctKeys([Text.Json.JsonElement] $Value) {
-    if ($Value.ValueKind -eq [Text.Json.JsonValueKind]::Object) {
-        $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-        foreach ($property in $Value.EnumerateObject()) {
-            if (!$names.Add($property.Name)) { throw 'Duplicate generated report property' }
-            Assert-DistinctKeys $property.Value
-        }
-    } elseif ($Value.ValueKind -eq [Text.Json.JsonValueKind]::Array) {
-        foreach ($item in $Value.EnumerateArray()) { Assert-DistinctKeys $item }
-    }
-}
+. "$PSScriptRoot/native-client-inputs.ps1"
 $raw = [Text.UTF8Encoding]::new($false,$true).GetString([IO.File]::ReadAllBytes($report))
-$json = [Text.Json.JsonDocument]::Parse($raw)
-try { Assert-DistinctKeys $json.RootElement } finally { $json.Dispose() }
-$doc = $raw | ConvertFrom-Json -AsHashtable -NoEnumerate
+$doc = ConvertFrom-ClientObject $raw
 if ($doc -isnot [Collections.IDictionary] -or !(Test-ExactString $doc.kind 'ouro.generated-artifact-drift-report.v2') -or
     !(Test-ExactString $doc.mode 'hashes') -or
     $doc.pass -isnot [bool] -or !$doc.pass -or $doc.issues -isnot [array] -or $doc.issues.Count -ne 0 -or

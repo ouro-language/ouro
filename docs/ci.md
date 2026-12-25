@@ -656,7 +656,7 @@ The Windows [build collection suite](../tests/native_build_collection_tests.ouro
 compares the complete images produced with automatic import collection,
 normalized paths and explicitly ordered units. It checks that a missing
 dependency, a cycle and a type error in an imported body each preserve
-the previous output. The development job requires all 70 results.
+the previous output. Both Windows builds require all 70 results.
 
 The [Windows tool workflow](../.github/workflows/ouro-native-tools.yml)
 also accepts a push to `native-selfhost` with `[p8-smoke]` for a formatter build,
@@ -690,9 +690,20 @@ in a clean directory, compares the native manifest with independently
 computed SHA-256 digests and rejects a mutated manifest before placing
 the clients beside the verified tools.
 
-The final job requires all native probes, tools and clients on the N3 route.
-The development route requires its platform probes, runtime images,
-Anvil seed cases and Clippy summary. Both require the acceptance matrix.
+In parallel with tool provisioning, N3 [compiles 27 more test programs](../.github/scripts/native-companions.ps1)
+in seven groups. Each group uses the compiler's built-in source collector,
+clears PATH and checks the exact output path, final LF and empty stderr.
+The transfer check verifies the revision, compiler, entry point and
+image digest against the expected assignment. The reader rejects duplicate
+keys, a top-level array, extra or misspelled fields and non-string values.
+The assembled test directory keeps the precision, Clippy, loopback and compiler probes outside the release
+manifest. Both producers run the same 27 programs. The seven tool policy
+tests run as separate N3 jobs or from the development test directory.
+
+The final job requires the native probes, tools, clients and all seven
+additional groups on the N3 route. The development route requires its
+platform probes, runtime images and Anvil seed cases. Both require the
+acceptance matrix and the Clippy summary.
 The native clients exercise
 the public CLI, formatter, package manager, 25 framed LSP sessions,
 repository checks and one compiler test shard. Repository inventory checks
@@ -845,7 +856,7 @@ each of the eleven core executables with its original entry point. The
 [ordered inventory](../tests/native_precision_core_model.ouro) binds 602
 assertions to their positions and suite names. It includes both occurrences
 of the trailing-comma formatting check. Keep these lists in sync when a
-suite changes. The development job verifies all twelve images against the
+suite changes. Each Windows job verifies all twelve images against the
 assembly receipt, requires an empty error stream and checks all digests
 again after execution. Each child runs with one CPU, a 3072 MiB job limit
 and a 300-second timeout. The hosted precision gate remains required.
@@ -1358,7 +1369,7 @@ or incomplete report fails the job. The Windows step independently
 checks the ordered arguments, input hashes, exit codes and streams.
 The artifact records the symbolic link and target before and after the
 run and omits the link itself. The assembly receipt
-binds the tested images to the development run and its hosted producer.
+binds the tested images to the current run and its selected producer.
 
 The [read status runner](../tests/native_fs_status.ouro) starts 14 separate
 processes. It checks empty and missing files, invalid and Unicode paths,
@@ -1729,15 +1740,15 @@ requires the worker to reject a finding with an unregistered rule.
 Both jobs check their binaries against the assembly receipt and retain
 their reports and output streams under `_build/results`.
 
-The development workflow records 18 Clippy phases across four Windows
-jobs. The [native collector](../tests/native_clippy_summary.ouro) checks
+Both Windows builds record 18 Clippy phases across four jobs.
+The [native collector](../tests/native_clippy_summary.ouro) checks
 each journal against the revision, tool receipt and fixture manifest.
 Missing or corrupt journals fail the check. The `clippy-grade-summary`
 artifact contains the journals, `suite.json` and `timings.json`. Durations
 measure individual phases inside each job. Several phases run concurrently.
 
-The Windows development job runs the [Clippy probes](../tests/native_clippy_probes.ouro)
-against 44 structural fixtures and the grade invariants. It checks the
+Both Windows builds run the [Clippy probes](../tests/native_clippy_probes.ouro)
+against 44 structural fixtures and the grade invariants. Each job checks the
 ordered proof groups, contracts, resources, lifetime, precision and
 process status results. The runner saves both streams for all 20 commands
 under `_build/clippy-probes`. Its `semantic-laws.json` records the command,
@@ -2830,20 +2841,19 @@ it never updates the blocking budgets.
 
 ### Scale and depth
 
-The Windows development run also exercises the [Ouro probe runner](../tests/native_kernel_suite.ouro).
+Both Windows builds exercise the [Ouro probe runner](../tests/native_kernel_suite.ouro).
 The producer builds both existing probe entry points and the runner. After
 assembly checks their hashes, the runner accepts only a fixed sibling image
 whose SHA-256 matches the receipt. It holds a read lock across the suite and
 checks the [ordered cases and process responses](../tools/ci_gate/native_kernel_probes.ouro)
 with an empty search path. Each child has one CPU and a 3072 MiB job limit.
 
-The development workflow runs `--scope contracts` for `--profile scale`
+The Windows jobs run `--scope contracts` for `--profile scale`
 and `--profile depth`, with `--sha256` set to the lowercase probe digest.
 The eight scale processes include the two-item constant inventory. The
 sixteen depth processes include the expected rejection. Both profiles accept
-`--scope full` to run the large inputs before the contracts. This development
-check does not establish a fresh build receipt or replace the required
-canonical measurements below.
+`--scope full` to run the large inputs before the contracts. The required canonical
+measurements below still need independent build receipts.
 
 For ordinary production-source changes, `checker` runs `compiler-depth-contracts`
 with `scripts/kernel_scale.py --profile depth --scope contracts`. One build

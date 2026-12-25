@@ -1,10 +1,10 @@
-# Windows development job. Compare the native runner's inventory and saved
+# Windows acceptance job. Compare the native runner's inventory and saved
 # streams against the checkout while all four verified images are read-locked.
 $ErrorActionPreference = 'Stop'
 $env:PATH = ''
 $env:OURO_REPRODUCIBLE = '1'
 $env:OURO_ROOT = $PWD.Path
-$dir = '_build/dev-pe/dev-pe-clippy'
+$dir = '_build/suites/clippy'
 $suite = "$dir/native_clippy_probes.exe"
 $out = '_build/clippy-probes'
 $log = '_build/results/clippy-probes'
