@@ -2990,8 +2990,11 @@ and assertions in Ouro. Their documented shell commands are compiler/bootstrap
 compatibility launchers; `lint_suite.sh` compiler-checks
 `tools/clippy/core.ouro`, `tools/clippy/scan.ouro`,
 `tools/clippy/structural_main.ouro`, and `tools/clippy/main.ouro`, then runs the
-host-bound Python Shed fixture suite. `scripts/process_stdin.sh` is the
-stdin adapter for these launchers.
+host-bound Python Shed fixture suite. The [sample runner](../tools/test/process.ouro)
+reads fixture bytes through the checked file API. On Windows it sends
+them directly to the bounded child. The C-hosted runner pipes a quoted
+argument through a fixed shell command. Neither route calls
+[`process_stdin.sh`](../scripts/process_stdin.sh).
 
 Host-script retirement follows the evidence rules in
 [Native repository gates](native_repo_gates.md#compatibility-and-host-reference-boundaries).

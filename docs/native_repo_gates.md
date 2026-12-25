@@ -124,6 +124,20 @@ Keep `wrapper-only` paths limited to CLI compatibility and delegate policy
 logic to its owner. Record the concrete host capability or reviewed trust or
 parity blocker for every `not-removable` path before considering removal.
 
+The Windows tool checks also cover three scripts that retain hosted work.
+
+- [Source hygiene](../tools/native_hygiene.ouro) checks source files and compiler
+  wiring. The hosted bootstrap runs the packer self-test.
+- The [LSP client](../tests/native_lsp_suite.ouro) sends framed requests to
+  `coil lsp` and checks each reply in order. The hosted reference can also
+  send the next request after reading the previous reply.
+- The [package client](../tests/native_pkg_suite.ouro) checks a private registry,
+  lock files and binary digests in fresh projects. The hosted reference also
+  checks candidate receipts and selects compiler wrappers.
+
+The [native CI tests](../tests/native_check_tests.ouro) require each script
+to name its own replacement and evidence while the host duties remain.
+
 The inventory links the [Markdown prose gate](ci.md#validation-matrix) to
 `docs-native`. The hosted planner still needs Git change detection and
 runs the Python check before compiler tools are available.
