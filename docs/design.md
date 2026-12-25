@@ -9,7 +9,9 @@ proposal.
 For the implementation in this checkout, see the
 [retained features and limits](#retained-slice-and-experimental-limits),
 [syntax reference](syntax.md) and [command reference](tooling.md).
-Building the compiler still requires a [C bootstrap](build.md#c-bootstrap).
+The [Windows compiler](build.md#verify-native-self-hosting-on-windows-x64)
+rebuilds itself. The [C bootstrap](build.md#c-bootstrap) supplies the first
+producer for recovery.
 
 ## Language direction
 
@@ -88,10 +90,10 @@ The [Ouro compiler checker](kernel_design.md) owns program acceptance. It
 replaced independent OCaml and Python Core replay. Semantic laws, source
 mutants, scale tests and depth probes exercise the checker.
 
-The [direct Windows backend](architecture.md#direct-windows-backend) can emit
-an executable while the compiler itself still depends on the
-[C bootstrap](build.md#c-bootstrap). The build still relies on generated C,
-the C runtime and host scripts. See the [current host assumptions](tcb.md#current-host-assumptions).
+The [direct Windows backend](architecture.md#direct-windows-backend)
+emits PE executables for the compiler, its tools and user programs.
+Recovery and reference checks still use generated C, the C runtime and
+host scripts. See the [current host assumptions](tcb.md#current-host-assumptions).
 Retire a component only after its replacement covers the required behavior
 and its consumers have migrated. Preserve strict checks, cache validation
 and generated-artifact gates throughout the transition.
@@ -111,7 +113,7 @@ operations available on each backend.
 | IO and data tools | Retain `main : IO Unit`, sequencing, `let!`, console IO, arguments, environment, files, directories, time and child-process capture used by [practical programs](practical_programs.md). Preserve checked wrapper errors and the documented limits on process stdin and host behavior. |
 | One-shot handlers | Temporarily limit support to the existing [handler subset](effects_design.md#experimental-handlers) and cases that lower to checked Core. General effect rows, multi-shot continuations, and arbitrary composition remain unsupported. Effect declarations cannot exempt a module from checking. |
 | Holes and generation | Retain goal reporting and checked candidate generation where implemented. Unresolved holes remain rejected by the packaged checking path. Synthesis or metaprograms cannot mutate acceptance rules. |
-| Networking | Retain the HTTP message codec. The experimental native Windows backend uses WinHTTP for [outbound POST](effects_design.md#networking). The C host reports outbound transport as unavailable. Both paths support the [inbound loopback service](effects_design.md#inbound-loopback-service) on Windows. P8 still requires response and error tests and isolated native execution. |
+| Networking | Retain the HTTP message codec. The experimental native Windows backend uses WinHTTP for [outbound POST](effects_design.md#networking). The C host reports outbound transport as unavailable. Both paths support the [inbound loopback service](effects_design.md#inbound-loopback-service) on Windows. The [native probes](ci.md#native-tool-acceptance) check response bytes, transport errors, timeouts and shutdown on the loopback interface with an empty PATH. |
 | Async helpers | Retain the sequential `sleep_s` and `delay_then` helpers through Windows native `Sleep`. Finite one-second waits preserve full `Nat` inputs without an external command. This blocking helper does not provide concurrency or cancellation. |
 | Packages and editor tooling | Retain local package resolution and the existing CLI/LSP functions, with their [pre-1.0 compatibility limits](stability.md#experimental-areas). Package-format changes, incremental behavior, and wider registry support require their own tests and migration decisions. |
 

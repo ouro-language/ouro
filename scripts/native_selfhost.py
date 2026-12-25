@@ -236,6 +236,65 @@ def verify_stage(stage: str, graph: dict) -> dict:
     return row
 
 
+def accepted_seed(report: dict, graph: dict, head: str) -> dict:
+    """Check the pinned P7 verdict and its parent chain before consuming N3."""
+    def zero(value: object) -> bool:
+        return type(value) is int and value == 0
+
+    def passed(row: dict) -> bool:
+        return row["status"] == "pass" and row["process_status"] == "ok" and zero(row["exit_code"])
+
+    summary = report["summary"]
+    require(report["kind"] == evidence.NATIVE_REPORT_KIND and report["repo"]["git_head"] == head
+            and summary["status"] == "pass" and summary["provenance_accepted"] is True
+            and summary["behavior_accepted"] is True and summary["converged"] is True
+            and zero(summary["mismatch_count"]) and summary["hard_errors"] == [], "unaccepted P7 chain")
+    digest = hash_json(graph)
+    require(hash_json(report["inputs"]) == report["inputs_sha256"] == digest, "P7 graph mismatch")
+    rows = report["stages"]
+    require([row["stage"] for row in rows] == list(STAGES), "wrong P7 stages")
+    parent = report["producer"]["image"]
+    expected = []
+    for row in rows:
+        require(passed(row) and row["source_revision"] == head and row["producer"] == parent
+                and row["producer_after_sha256"] == parent["sha256"]
+                and row["inputs_sha256"] == row["inputs_after_sha256"] == digest, "stale P7 stage")
+        parent = {"path": stage_image(row["stage"]).as_posix(), "sha256": row["image"]["sha256"]}
+        require(row["image"]["path"] == parent["path"], "unexpected P7 image")
+        if row["stage"] != "N1":
+            expected.extend((row["stage"], suite, head, parent) for suite in SUITES)
+    _, second, third = rows
+    comparison, = report["comparisons"]
+    require(comparison["policy"] == "all-file-bytes" and comparison["status"] == "pass"
+            and comparison["left"] == second["image"] and comparison["right"] == third["image"]
+            and second["image"]["sha256"] == third["image"]["sha256"], "missing complete N2/N3 comparison")
+    tests = report["tests"]
+    observed = [(test["stage"], test["suite"], test["source_revision"], test["compiler"]) for test in tests]
+    require(observed == expected and all(passed(test) and zero(test["skipped"]) for test in tests),
+            "missing or failed P7 behavior")
+    return third
+
+
+def verify_downloaded_seed(run_id: str, head: str) -> None:
+    """Rebind the N3 download to a separately pinned report. P7 may predate this checkout."""
+    graph = inputs()
+    report = evidence.native_json(ROOT / DIR / "evidence.json")
+    third = accepted_seed(report, graph, head)
+    directory = DIR / "N3"
+    # Canonical JSON distinguishes false, 0 and 0.0 even in nested records.
+    for name, expected in (("stage.json", third), ("origin.json", report["stages"][1]["image"]),
+                           ("inputs.json", graph)):
+        require(hash_json(evidence.native_json(ROOT / directory / name)) == hash_json(expected), f"wrong N3 {name}")
+    for field, name in (("before", "before.json"), ("after", "after.json"), ("job", "job.json"),
+                        ("command_file", "command.bin"), ("stdout", "stdout"), ("stderr", "stderr")):
+        require(third[field] == ref(directory / name), f"stale N3 {name}")
+    before = evidence.native_json(ROOT / directory / "before.json")
+    require(before["run_id"] == run_id and before["source_revision"] == head, "wrong P7 run")
+    image = inspect(ROOT / stage_image("N3"), compiler=True)
+    require(hash_json(third["pe"]) == hash_json(image) and third["image"]["sha256"] == image["sha256"],
+            "unexpected N3 image")
+
+
 def prepare_stage(stage: str) -> None:
     graph = inputs()
     directory = DIR / stage

@@ -1,7 +1,7 @@
 # Roadmap
 
-Ouro can emit native Windows programs, but building the compiler still
-requires a C toolchain. The [milestones](#transition-stages) describe how
+On Windows x86-64, a native Ouro compiler can build its successor from
+source. The [milestones](#transition-stages) describe how
 to reach a [standalone release](design.md#native-toolchain-contract).
 Each target needs its own [acceptance evidence](#acceptance-and-compatibility).
 
@@ -11,9 +11,17 @@ The [compiler checker](kernel_design.md) has replaced independent OCaml and
 Python Core replay. The [transition baseline](build.md#native-transition-baseline)
 records the recovery revision, earlier host dependencies and measurements.
 
-[Program builds](tooling.md#native-program-compile) can emit a Windows
-x86-64 PE32+ executable directly. The [compiler bootstrap](build.md#c-bootstrap)
-and required validation still depend on [host tools](build.md#native-transition-dependency-owners).
+The [P7 build](build.md#verify-native-self-hosting-on-windows-x64)
+reproduced the entire unsigned compiler image from 370 source files.
+The [P8 workflow](ci.md#native-tool-acceptance) uses that compiler to
+build the [Windows tools](tooling.md#standalone-native-tools) and run
+the repository and offline release checks. It also checks the runtime
+and platform APIs in separate processes.
+
+The [C bootstrap](build.md#c-bootstrap) remains the recovery path.
+Keep the [hosted checks](build.md#native-transition-dependency-owners)
+during migration. Retirement and isolated distribution have their own
+acceptance criteria in P9 and P10.
 
 The [experimental Linux backend](architecture.md#experimental-linux-backend)
 can emit freestanding ELF64 images for a scalar subset. A Linux runtime,

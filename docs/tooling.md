@@ -928,20 +928,31 @@ process result fails the operation.
 Each child tree uses one CPU, 3072 MiB and 16 MiB per captured stream. The
 provisional deadlines are 30 seconds for LSP checks, 10 seconds for formatting,
 120 seconds per package source, 1800 seconds for a test check/build, 300 seconds
-per test executable and 4000 seconds for the recursive runner probe. These
-limits still need measurements with native tool workloads.
+per test executable and 4000 seconds for the recursive runner probe.
+Check the recorded child results against each limit. The elapsed time in
+the parent gate report covers the whole suite.
 The native test policy laws check the exact deadlines and all resource fields.
 Large deadlines use small Nat factors so C-host builds avoid deeply nested
 constant constructors without changing those limits.
 
-Native `coil` currently exposes `doctor`, `check`, `build`, `run`, `fmt`, `test`,
-`lsp`, `pkg`, `analyze`, and the `toolchain` subcommands `rebuild`, `tools`,
-`check` and `release`. The retained
-shell suites still prepare fixtures and check results. Native acceptance
-must provision direct-PE candidates and their siblings before running those
-assertions. A C-host candidate cannot exercise the bounded native process API.
-Use `--native-tools DIR` in the [native acceptance suites](ci.md#native-tool-acceptance)
-to test the provisioned tools.
+The [Windows launcher](../tools/coil.ouro) accepts the following commands.
+
+| Task | Commands after `coil` |
+| --- | --- |
+| Inspect the environment and sources | `doctor`, `config show`, `collect` |
+| Check and execute programs | `check`, `build`, `run`, `eval`, `test` |
+| Work on a project | `pkg`, `doc`, `fmt`, `fix`, `lsp` |
+| Analyze sources | `analyze`, `lint`, `shed` |
+| Build and verify the toolchain | `toolchain rebuild`, `toolchain tools`, `toolchain check`, `toolchain api` |
+| Check and package a release | `toolchain release-check`, `toolchain release`, `toolchain admission`, `toolchain archive` |
+
+The [toolchain commands](../tools/native_toolchain_route.ouro) select fixed
+siblings of the launcher. Keep the executables from the same verified build
+together. To run the retained shell suites against these Windows programs,
+pass `--native-tools DIR` as shown in the
+[native acceptance suites](ci.md#native-tool-acceptance). The shell prepares
+fixtures and checks results. The PE programs exercise the bounded native
+process API.
 
 ### Native repository checks
 
@@ -1528,14 +1539,17 @@ bound on total allocation.
 Each complete image is limited to 512 MiB. The default per-stage limits are
 900 seconds and 3072 MiB. The explicit `--selfhost` profile and tool
 provisioning allow six hours and 12288 MiB per compiler invocation. The
-[measured P7 run](https://github.com/ouro-language/ouro/actions/runs/50931255180)
-used up to 16122 seconds and 8.79 GiB of committed memory per stage.
+[measured P7 run](https://github.com/ouro-language/ouro/actions/runs/51720829219)
+used up to 9104.843 seconds and 5.98 GiB of committed memory per stage.
+See [Build](build.md#verify-native-self-hosting-on-windows-x64) for the input
+and image digests, exact measurements and recovery procedure.
 Both profiles use one CPU, 16 MiB per captured stream and empty stdin.
 Malformed native path encoding and raw allocation or cleanup can still exit 73.
 The four hosted overrides refused by native `coil test` are also refused here.
-Provisioning and native N1 behavior remain prerequisites. Image inspection
-and stage equality cannot establish the [native toolchain contract](design.md#native-toolchain-contract)
-or isolated-host independence.
+The [Windows workflow](ci.md#native-tool-acceptance) checks provisioning.
+A separate P7 job runs the runtime cases with N1. Release acceptance still
+requires the [native toolchain contract](design.md#native-toolchain-contract)
+and isolated-host evidence.
 
 ## Formatter
 

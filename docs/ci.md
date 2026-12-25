@@ -663,9 +663,16 @@ also accepts a push to `native-selfhost` with `[p8-smoke]` for a formatter build
 `[p8-probes]` for the platform and tool tests alone, or `[p8]` for the
 whole tool matrix. It retrieves N3 and its accepted
 report from the same P7 run. A GitHub Linux runner verifies the pinned
-report and executable hashes, checks the PE and requires the complete
-ordered compiler inputs to match the checkout. If the artifacts expire
-or the compiler changes, refresh both pins and the run ID together from
+report and executable hashes and checks the PE and the complete ordered
+compiler inputs against the checkout. It requires the accepted stage
+chain and six behavior results. The [seed check](../scripts/native_selfhost.py)
+compares the N3 stage, parent image record and input list with the pinned
+report. It rechecks the hashes of both observations, the Windows Job record,
+the command and both streams. The run ID and source revision must match.
+See the [P7 measurements](build.md#verify-native-self-hosting-on-windows-x64).
+
+If the artifacts expire or the compiler changes, update `P7_RUN_ID`,
+`P7_REVISION`, `P7_REPORT_SHA256` and `P7_COMPILER_SHA256` together from
 a new accepted P7 run. This does not promote a seed.
 
 On Windows, N3 builds `coil.exe` and `ouro-tools.exe` using its internal

@@ -368,6 +368,32 @@ Regenerate it from the repository root after reviewing any law changes.
 PYTHONPATH=scripts python -c "from test_native_selfhost import ROOT, cli_oracle; (ROOT / 'tests/native_stage/cli-check.golden').write_bytes(cli_oracle())"
 ```
 
+The [Windows x64 run](https://github.com/ouro-language/ouro/actions/runs/51720829219)
+at [`173ee08b`](https://github.com/ouro-language/ouro/commit/173ee08b479839a1d87a61e24818b2f0f0e8bde8)
+used 370 ordered source files. Each unsigned image had 42,118,144 bytes.
+N1, N2 and N3 matched byte for byte. The six separate behavior suites
+compiled 20 programs and ran 28 checks across N2 and N3.
+
+| Image | Built by | Elapsed seconds | Peak committed bytes |
+| --- | --- | ---: | ---: |
+| N1 | C-hosted P | 1809.187 | 3,604,602,880 |
+| N2 | N1 | 9104.843 | 6,420,406,272 |
+| N3 | N2 | 9096.610 | 6,420,398,080 |
+
+| Input or artifact | SHA-256 |
+| --- | --- |
+| Ordered compiler inputs | `59853cf108a3e2804bcc7dea06663369cbd30f2b1763924d4e7477575eb38561` |
+| Verified C bootstrap compiler | `6f0414bbb32a3f185e8c669b2924b08d5a3884b9ad427f9f6741d9ac01f8f6c4` |
+| Hosted producer P | `757bd324c074c1c7399116b12046341260b763b75dc7cc13cdba1042478bb1fb` |
+| N1, N2 and N3 | `717be72f44c7d0aa71a8915191aa8a68ce30bcaf1891e4e2b05e88460878ffbd` |
+| `evidence.json` | `e4079605bc59ab1ea0408985764cd4bae5d70b43079f8d6269e9ab7f5216f392` |
+
+The [Windows tool workflow](ci.md#native-tool-acceptance) uses N3 from
+this run. To recover after the artifacts expire, check out the recorded
+revision and repeat the verified [C bootstrap](#c-bootstrap) and all three
+native builds. Keep the new report with its own run and artifacts. A new
+observation includes fresh process and timing data, so its digest changes.
+
 To recheck downloaded evidence, use a clean checkout of the exact source
 revision on Windows x64 at the recorded absolute working directory. Restore
 the `producer` artifact under `_build/` and `observer` under `_build/p7/`.
@@ -387,7 +413,7 @@ tools.
 
 ## Host-bound build boundary
 
-The build and bootstrap path is still host-bound. `scripts/bootstrap.sh`,
+The recovery bootstrap still uses host tools. `scripts/bootstrap.sh`,
 `scripts/build_tool.sh`, `scripts/ouro1.sh`, and `scripts/stage_loop.sh` are not
 removable until an Ouro-native replacement can build the required binaries,
 preserve the trust boundary, and pass the same focused parity checks.
@@ -428,8 +454,8 @@ checking may still be required by release validation.
 | `scripts/ouro_build.py`, frontend regeneration and packing, [stage loop driver](../scripts/stage_loop.py), [stage loop launcher](../scripts/stage_loop.sh) and build and CLI launchers | Daily build orchestration, cache handling, regeneration, bootstrap comparison | Native module/build driver and rebuild-and-compare command, with matching errors, determinism, and cache-independent behavior in P7–P9. C sharding need not survive when C output disappears. |
 | Python/shell CI, quality, memory, and release scripts; native gate launchers still use host build machinery | Required repository and release validation | Implement the useful checks in Ouro, migrate every active caller, and preserve strict failures before P8–P9 removal. Existing native policy subsets do not establish full parity. |
 | `ccache`; C build/cache driver | Optional compilation accelerator | Remove C-specific discovery, flags, and configuration after the native cache owns retained cache behavior and there are no C consumers. |
-| WinHTTP from `std/http.ouro` | Experimental native Windows HTTP POST; the C host has no HTTP transport | Retained response/error behavior and isolated native execution evidence before P8 acceptance; `curl` and shell-body staging are no longer request owners. |
-| Windows `Sleep` from `std/async.ouro` | Sequential native delays | Full `Nat` seconds are consumed as finite one-second OS waits; no host command is used. Native timing, sequencing and failure evidence remain required. |
+| WinHTTP from `std/http.ouro` | The native Windows backend supports experimental HTTP POST. The C host has no HTTP transport. | The [Windows probes](ci.md#native-tool-acceptance) exercise status codes, binary bodies, rejected requests and timeouts with an empty PATH. The release host needs separate isolation checks. |
+| Windows `Sleep` from `std/async.ouro` | Sequential native delays | Full `Nat` seconds are consumed as finite one-second OS waits. The [observer](../.github/scripts/native-platform.ps1) checks timing, sequencing and failures without a shell command for the delay. |
 | Git, CI runner, signing tools; Node for `site/` and editor extensions | Source/release environment and separate integrations | Remain external environment; they must not provide hidden compiler, runtime, or required native CLI/build semantics. |
 
 ## Configuration

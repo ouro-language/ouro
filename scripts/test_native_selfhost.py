@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import native_selfhost as stage
 
@@ -32,6 +33,114 @@ def cli_oracle():
     lines = [f"PRECISION_OK {name}" for name in names]
     lines.append(f"PRECISION_SUITE native-cli-check rows={len(names)}")
     return ("\n".join(lines) + "\n").encode()
+
+
+def seed_receipt(root, graph, head):
+    """Test the consumer's file bindings with an isolated, synthetic report."""
+    directory = stage.DIR / "N3"
+    (root / directory).mkdir(parents=True)
+    digest = stage.hash_json(graph)
+    parent = {"path": stage.P.as_posix(), "sha256": "a" * 64}
+    rows, tests = [], []
+    summary = dict(status="pass", provenance_accepted=True, behavior_accepted=True,
+                   converged=True, mismatch_count=0, hard_errors=[])
+    report = dict(kind=stage.evidence.NATIVE_REPORT_KIND, summary=summary, repo=dict(git_head=head),
+                  inputs=graph, inputs_sha256=digest, producer=dict(image=parent), stages=rows, tests=tests)
+    for name in stage.STAGES:
+        image = {"path": stage.stage_image(name).as_posix(), "sha256": ("b" if name == "N1" else "c") * 64}
+        rows.append(dict(stage=name, image=image, status="pass", process_status="ok", exit_code=0,
+                         source_revision=head, producer=parent,
+                         producer_after_sha256=parent["sha256"], inputs_sha256=digest, inputs_after_sha256=digest))
+        parent = image
+        if name != "N1":
+            tests.extend(dict(stage=name, suite=suite, compiler=image, status="pass", process_status="ok",
+                              exit_code=0, skipped=0, source_revision=head)
+                         for suite in stage.SUITES)
+    report["comparisons"] = [dict(policy="all-file-bytes", status="pass", left=rows[1]["image"], right=rows[2]["image"])]
+    last = rows[2]
+    last["pe"] = {"sha256": last["image"]["sha256"], "timestamp": 0}
+    for field, name in (("job", "job.json"), ("after", "after.json"), ("before", "before.json"),
+                        ("command_file", "command.bin"), ("stdout", "stdout"), ("stderr", "stderr")):
+        path = directory / name
+        data = {"source_revision": head, "run_id": "42"} if field == "before" else {}
+        (root / path).write_bytes(json.dumps(data).encode())
+        last[field] = stage.ref(path)
+    for name, row in (("origin", rows[1]["image"]), ("inputs", graph), ("stage", last)):
+        (root / directory / (name + ".json")).write_bytes(json.dumps(row).encode())
+    (root / stage.DIR / "evidence.json").write_bytes(json.dumps(report).encode())
+    return report
+
+
+class SeedTests(unittest.TestCase):
+    def test_seed_preserves_json_number_types(self):
+        head = "1" * 40
+        graph = {"units": ["a.ouro"], "config": {"fuel": 200000}}
+        with tempfile.TemporaryDirectory() as work, patch.object(stage, "ROOT", Path(work)), \
+                patch.object(stage, "inputs", return_value=graph), patch.object(stage, "inspect") as inspect:
+            report = seed_receipt(Path(work), graph, head)
+            last = report["stages"][2]
+            inspect.return_value = last["pe"]
+            directory = Path(work) / stage.DIR / "N3"
+            for name, row, changed in (("stage", last, dict(last, exit_code=False)),
+                                       ("stage", last, dict(last, pe=dict(last["pe"], timestamp=0.0))),
+                                       ("inputs", graph, dict(graph, config={"fuel": 200000.0}))):
+                path = directory / (name + ".json")
+                path.write_bytes(json.dumps(changed).encode())
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    stage.verify_downloaded_seed("42", head)
+                path.write_bytes(json.dumps(row, sort_keys=True, indent=2).encode())
+            stage.verify_downloaded_seed("42", head)
+            inspect.return_value = dict(last["pe"], timestamp=False)
+            with self.assertRaises(ValueError):
+                stage.verify_downloaded_seed("42", head)
+
+    def test_seed_requires_the_whole_download(self):
+        head = "1" * 40
+        graph = {"units": ["a.ouro", "b.ouro"]}
+        with tempfile.TemporaryDirectory() as work, patch.object(stage, "ROOT", Path(work)), \
+                patch.object(stage, "inputs", return_value=graph), patch.object(stage, "inspect") as inspect:
+            report = seed_receipt(Path(work), graph, head)
+            inspect.return_value = report["stages"][2]["pe"]
+            stage.verify_downloaded_seed("42", head)
+            with self.assertRaises(ValueError):
+                stage.verify_downloaded_seed("43", head)
+            for path in (Path(work) / stage.DIR / "N3").iterdir():
+                original = path.read_bytes()
+                path.write_bytes(b"{}" if original != b"{}" else b"changed")
+                with self.subTest(path=path.name), self.assertRaises(ValueError):
+                    stage.verify_downloaded_seed("42", head)
+                path.write_bytes(original)
+            stage.verify_downloaded_seed("42", head)
+
+    def test_seed_requires_the_accepted_chain(self):
+        head = "1" * 40
+        graph = {"units": ["a.ouro", "b.ouro"]}
+        with tempfile.TemporaryDirectory() as work, patch.object(stage, "ROOT", Path(work)):
+            report = seed_receipt(Path(work), graph, head)
+        with self.assertRaises(ValueError):
+            stage.accepted_seed(report, {"units": graph["units"][::-1]}, head)
+        for obj, key, value in ((report["summary"], "behavior_accepted", False),
+                                (report["summary"], "provenance_accepted", False),
+                                (report["summary"], "mismatch_count", False),
+                                (report["summary"], "mismatch_count", 0.0),
+                                (report["stages"][2], "exit_code", False),
+                                (report["stages"][1], "process_status", "failed"),
+                                (report["stages"][1], "producer", report["producer"]["image"]),
+                                (report["stages"][0], "inputs_after_sha256", "0" * 64),
+                                (report["comparisons"][0], "policy", "prefix"),
+                                (report["tests"][0], "skipped", 1),
+                                (report["tests"][0], "skipped", 0.0),
+                                (report["tests"][0], "skipped", False),
+                                (report["tests"][1], "exit_code", 0.0),
+                                (report["tests"][2], "process_status", "timeout"),
+                                (report["tests"][1], "compiler", report["producer"]["image"]),
+                                (report, "tests", report["tests"][:-1])):
+            original = obj[key]
+            obj[key] = value
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                stage.accepted_seed(report, graph, head)
+            obj[key] = original
+        self.assertEqual(stage.accepted_seed(report, graph, head), report["stages"][2])
 
 
 class PlanTests(unittest.TestCase):
