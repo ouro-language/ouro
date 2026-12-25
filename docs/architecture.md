@@ -510,9 +510,12 @@ For a callback it can inspect one transparent function-type alias ending
 in a data type. The Win64 ABI puts the first four values in registers and
 the remaining values on the stack.
 It preserves each erased slot in the callee and checks both type arguments
-at a saturated call. It can select a constructor with an evaluated field
-and a concrete inductive result, or a three-way selector returning one
-of its two operands. The worker lowers the full field or case expression.
+at a saturated call. For a concrete inductive result it can select a
+constructor or a global call with an application as an argument. An
+immediately applied local fixpoint must have exactly its declared number
+of arguments. The selector inspects at most eight arguments in these
+bodies. It can also select a three-way case returning one of its two
+operands. The worker lowers the entire original expression.
 Saturated applications evaluate operands in source order and call a worker.
 Escaping and partial applications retain their unary closures and enter the
 same worker after receiving the last argument. The global still undergoes

@@ -803,8 +803,15 @@ The [managed call selector](../compiler/native/managed_arity.ouro) checks
 the literal binders against the checked telescope before using up to eight
 data arguments. A single transparent constant whose type is a sort and
 whose body is a product can supply a callback or recursive signature.
-Each operand retains the depth budget of its original application.
-Direct and curried calls share the worker and the ordinary GC rules.
+The selector can recognize a nested application in a constructor or
+global call, or a local fixpoint applied at its exact arity. These shapes
+only select how the enclosing function receives its arguments. The worker
+must still lower the original head and every operand, with the original
+depth budgets. Direct and curried calls share the worker and the ordinary
+GC rules. [Selection tests](../tests/native_managed_workers_tests.ouro)
+cover the arity and result-type boundaries.
+[Capture tests](../tests/native_managed/source_capture_environment.ouro)
+compare direct, partial and escaping calls across collection.
 
 The [capture scan](../compiler/native/managed_capture.ouro) must preserve
 all free references, including those beneath local binders and inside
