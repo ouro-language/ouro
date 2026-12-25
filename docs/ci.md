@@ -1678,7 +1678,7 @@ byte for byte with the hosted report from the same commit. The hosted
 repository gate stays in place.
 
 The [structural report suite](../tests/native_structural_report_tests.ouro)
-checks 670 ordered results. These include 25 groups covering 146 distinct
+checks 672 ordered results. These include 25 groups covering 146 distinct
 scanner inputs and 15 additional token and ownership checks.
 The [Python projection](../tools/structural/python_projection.ouro) preserves
 isolated surrogate escapes in string literals and distinguishes them from
