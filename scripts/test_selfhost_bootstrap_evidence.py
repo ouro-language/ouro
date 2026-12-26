@@ -271,13 +271,14 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(path.name.encode())
             doc = {"kind": "ouro.native-seed.v1", "target": "x86_64-windows", "repository": "ouro-language/ouro",
-                   "run": 1, "revision": "a" * 40, "artifact": "N3", "file": "N3.exe",
-                   "sha256": stages.sha256_file(seed), "evidence_sha256": stages.sha256_file(report)}
+                   "run": 1, "revision": "a" * 40, "evidence_sha256": stages.sha256_file(report),
+                   "artifact": "N3", "file": "N3.exe", "sha256": stages.sha256_file(seed)}
             pins = {"P7_RUN_ID": "1", "P7_REVISION": doc["revision"], "P7_COMPILER_SHA256": doc["sha256"],
                     "P7_REPORT_SHA256": doc["evidence_sha256"]}
             entry = stages.evidence.NATIVE_ENTRY
+            description = "docs/native_seed.json"
             files = {entry: b"fixture", stages.SOURCE_MANIFEST: b"manifest",
-                     "docs/native_seed.json": json.dumps(doc).encode()}
+                     description: (json.dumps(doc, indent=2) + "\n").encode()}
             for name, body in files.items():
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
                 (root / name).write_bytes(body)
@@ -285,11 +286,29 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
             out = root / "transfer"
             with (patch.object(stages, "ROOT", root), patch.object(stages, "source_inventory", return_value=digests),
                   patch("sys.stdout", new_callable=io.StringIO) as stdout):
+                for bad in ({}, {**pins, "P7_RUN_ID": "01"}, {**pins, "P7_REVISION": "f" * 39},
+                            {**pins, "P7_COMPILER_SHA256": "F" * 64}, {**pins, "P7_REPORT_SHA256": "f" * 63}):
+                    with self.assertRaisesRegex(ValueError, "invalid P7 seed pins"):
+                        stages.transfer_native_sources(out, bad)
+                    self.assertFalse(out.exists())
                 for key, value in pins.items():
                     replacement = "2" if key == "P7_RUN_ID" else "0" * len(value)
                     with self.assertRaisesRegex(ValueError, "native seed pin drift"):
                         stages.transfer_native_sources(out, {**pins, key: replacement})
                     self.assertFalse(out.exists())
+                # Matching parsed JSON and a regenerated inventory are insufficient.
+                # The native release checker compares the original document bytes.
+                for body in (json.dumps(doc).encode(), (json.dumps(doc, sort_keys=True, indent=2) + "\n").encode(),
+                             files[description].rstrip(b"\n"),
+                             files[description].replace(b"\n", b"\r\n")):
+                    self.assertEqual(json.loads(body), doc)
+                    (root / description).write_bytes(body)
+                    digests[description] = stages.sha256_bytes(body)
+                    with self.assertRaisesRegex(ValueError, "native seed pin drift"):
+                        stages.transfer_native_sources(out, pins)
+                    self.assertFalse(out.exists())
+                (root / description).write_bytes(files[description])
+                digests[description] = stages.sha256_bytes(files[description])
                 stages.transfer_native_sources(out, pins)
                 self.assertEqual((out / "compiler.units").read_bytes(), (entry + "\n").encode())
                 self.assertEqual((out / "N1.exe").read_bytes(), seed.read_bytes())

@@ -676,7 +676,10 @@ If the artifacts expire or the compiler changes, update `P7_RUN_ID`,
 a new accepted P7 run. Match the [seed description](native_seed.json) and
 [compiled pins](../tools/native_source_policy.ouro) to the same evidence,
 then [regenerate the native inventory](build.md#regenerate-the-native-inventory).
-This does not promote a seed.
+Keep the field order, two-space indentation and final LF. The PR workflow
+checks the description against all four pins. The transfer and native
+release check both require the exact document bytes. Updating the
+description does not promote a seed.
 
 The Linux transfer job first exercises the receiver with temporary
 [fixtures](../scripts/test_native_selfhost.py). It then independently
