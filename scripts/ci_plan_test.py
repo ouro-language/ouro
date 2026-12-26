@@ -633,9 +633,42 @@ def native_image_group_failures(ci) -> list[str]:
             if assigned.get(name, "clients") != sources[name][0]]
 
 
+def native_runtime_plan_failures(ci) -> list[str]:
+    """Catch drift in the independent Windows build, runtime and replay observations."""
+    from ourosmith.surface import io
+    from ourosmith.surface.library import FAMILIES as library
+    from selfhost_bootstrap_evidence import native_units
+
+    github = ci.ROOT / ".github"
+    workflow = (github / "workflows/ouro-native-tools.yml").read_text(encoding="utf-8")
+    runtime = ci.workflow_job(workflow, "runtime-images")
+    failures = []
+    counts = {}
+    for name, (_, modules) in library.items():
+        imports = ("std/io.ouro", "std/format.ouro", *modules)
+        # All imports share one closure plus the generated entry point.
+        counts[name] = 1 + len({unit for path in imports for unit in native_units(ci.ROOT, path)})
+    planned = runtime.partition("def library_programs():")[2].partition("counts = dict(")[2].partition(")")[0]
+    if re.findall(r"(\w+)=(\d+)", planned) != [(name, str(size)) for name, size in counts.items()]:
+        failures.append(f"Anvil library build requires these ordered unit counts: {counts}")
+    names = ",".join(repr(name) for name in counts)
+    sizes = ",".join(map(str, counts.values()))
+    for script in ("native-anvil-runtime.ps1", "native-anvil-seed-cases.ps1"):
+        text = (github / "scripts" / script).read_text(encoding="utf-8")
+        if f"@({names})[" not in text or f"@({sizes})[" not in text:
+            failures.append(f"{script} must check the same Anvil library names and unit counts: {counts}")
+    source, _, _ = io.native_program(1)
+    digest = sha256(source).hexdigest()
+    observer = (github / "scripts/native-anvil-io.ps1").read_text(encoding="utf-8")
+    if f'Confirm-Source "$out/src/main.ouro" \'{digest}\'' not in observer:
+        failures.append(f"Anvil runtime_io source SHA-256 differs from the Windows check: {digest}")
+    return failures
+
+
 def hosted_plan_contract_failures(ci) -> list[str]:
     failures = hosted_policy_scheduler_failures(ci) + prepared_group_contract_failures(ci)
     failures.extend(native_image_group_failures(ci))
+    failures.extend(native_runtime_plan_failures(ci))
     failures.extend(hosted_pr_cache_contract_failures(ci))
     failures.extend(suite_cache_workflow_failures(ci))
     failures.extend(suite_cache_digest_failures(ci))
