@@ -6,7 +6,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if ($Family -eq 'tool') {
-    $count = 7
+    $count = 8
     $groups = @(
     [ordered]@{
         "ouro-eval" = "tools/native_eval_main.ouro"
@@ -49,6 +49,9 @@ if ($Family -eq 'tool') {
         "ouro-analyze" = "tools/analyze/native_main.ouro"
         "ouro-release-check" = "tools/native_release_check_main.ouro"
         "ouro-ci-host-bound" = "tools/ci_gate/native_host_bound_main.ouro"
+    }
+    [ordered]@{
+        "ouro-synthesize" = "tools/lsp_synthesis_worker.ouro"
     }
     )
 } elseif ($Family -eq 'client') {
@@ -229,7 +232,7 @@ if ($groups.Count -ne $count -or $Group -gt $count) { throw "Invalid $Family gro
 $pattern = if ($Family -eq 'companion') { '^(clippy|loopback|precision|probes)/[a-z0-9_-]+$' } else { '^ouro-[a-z0-9-]+$' }
 for ($i = 0; $i -lt $groups.Count; $i++) {
     $items = $groups[$i]
-    $size = if ($Family -eq 'companion' -and $i -eq 0) { 3 } else { 4 }
+    $size = if ($Family -eq 'companion' -and $i -eq 0) { 3 } elseif ($Family -eq 'tool' -and $i -eq 7) { 1 } else { 4 }
     if ($items.Count -ne $size) { throw "Incomplete $Family group" }
     foreach ($name in $items.Keys) {
         $sample = $Family -eq 'companion' -and $name -ceq 'loopback/validate_http' -and

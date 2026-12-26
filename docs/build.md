@@ -412,6 +412,102 @@ Acceptance of this chain does not promote a seed or certify an isolated
 release host. The bootstrap and external validation jobs still use host
 tools.
 
+## Native source tree
+
+On Windows x86-64, keep an accepted unsigned compiler and its evidence
+together. The [seed description](native_seed.json) names the GitHub run,
+source revision, evidence hash and N3 image hash. Retrieve the `N3` and
+`evidence` artifacts from that run and verify the [P7 observations](#verify-native-self-hosting-on-windows-x64)
+before using the compiler. Place the verified N3 executable at
+`seed/ouro-native-build.exe` in the checkout. The seed directory must
+contain only that image. No command below downloads or promotes a seed.
+
+With the [installed tools](tooling.md#standalone-native-tools) on hand,
+use PowerShell from the checkout root. Create `_build` first if needed.
+Choose fresh destinations and keep the sources and parent directories
+immutable for the duration of the checks.
+
+```powershell
+$coil = (Resolve-Path .\_build\native\coil.exe).Path
+& $coil toolchain sources --source . --out _build/standalone
+if ($LASTEXITCODE -ne 0) { throw "Source export failed" }
+& $coil toolchain release check --root _build/standalone
+if ($LASTEXITCODE -ne 0) { throw "Native input check failed" }
+Push-Location _build/standalone
+try {
+    & $coil toolchain check --profile source-native --out _build/check --quiet --echo-output
+    if ($LASTEXITCODE -ne 0) { throw "Source checks failed" }
+    & $coil toolchain rebuild --selfhost --source . --out _build/successors --stages 3 --no-cache
+    if ($LASTEXITCODE -ne 0) { throw "Native successor images differ or the build failed" }
+} finally { Pop-Location }
+```
+
+The [exporter](../tools/native_sources.ouro) reads the ordered source
+catalog, verifies the input digests, copies the files into a new directory
+and checks both trees again. It includes the compiler, installed tools,
+every standard library module and their transitive imports. It also copies
+the lint rule registries, the standard library API baseline,
+`Ouro.seal`, the license, the trust description, the
+[manifest](native_source.tsv), the seed description and the seed itself.
+The separate seed copy is useful when moving the sources to a fresh host.
+The rebuild command always uses the compiler beside the loaded driver.
+To start from the exported tree alone, create `_build` there and run
+
+```powershell
+New-Item -ItemType Directory -Path _build/start
+Copy-Item seed/ouro-native-build.exe _build/start/
+.\_build\start\ouro-native-build.exe tools/native_tools.ouro _build/start/ouro-tools.exe
+if ($LASTEXITCODE -ne 0) { throw "Tool driver build failed" }
+.\_build\start\ouro-tools.exe --source . --out _build/native
+```
+
+The separate start directory preserves the single-file seed inventory.
+The [successor protocol](tooling.md#native-successor-rebuild) records the
+exact compiler inputs and compares the complete unsigned images. The
+[Windows checks](ci.md#native-tool-acceptance) also require the seed to
+match the same ordered compiler graph as the checkout.
+
+### Regenerate the native inventory
+
+After changing an installed entry point, import, source or required document,
+run the [generator](../tools/native_source_inventory.ouro) with a freshly
+built toolchain. It walks the import graph from the compiler, every
+catalog entry including the workers, and all `.ouro` files under `std/`.
+This includes modules used only by applications. Start with a clean
+standard library directory and review any new paths. It writes two files into a new
+directory. The path list uses ordinal sorting. Digest rows use lowercase
+SHA-256, two spaces, a relative path and LF. The digest list covers the
+newly generated path catalog and excludes the digest list itself.
+
+```powershell
+.\_build\native\coil.exe toolchain sources --inventory --source . --out _build/inventory
+if ($LASTEXITCODE -ne 0) { throw "Inventory generation failed" }
+Copy-Item _build/inventory/tools/native_source_catalog.ouro tools/native_source_catalog.ouro
+Copy-Item _build/inventory/docs/native_source.tsv docs/native_source.tsv
+```
+
+Rebuild the tools after a catalog change. Run the generator again into a
+different directory and compare both outputs byte for byte. Commit source
+changes together with their regenerated files. Full-checkout tests and
+the explicit Anvil C comparison remain outside the exported roots.
+
+### Recover the historical host
+
+The repository retains the [C bootstrap](#c-bootstrap), generated stage0
+and hosted regression suites for independent comparisons. They are absent
+from the exported tree. For a known pre-retirement source snapshot, use
+a separate directory in a Git clone containing the P8 merge.
+
+```sh
+git worktree add --detach ../ouro-p8 759e2f8a04b81bba8bf3a5470ddc5adf78e958ac
+cd ../ouro-p8
+python3 -B scripts/ouro_build.py build --no-cache
+```
+
+Use the [pinned recovery inputs](#pinned-recovery-inputs) and the build
+instructions from that revision. Keep its caches and build outputs outside
+the standalone tree.
+
 ## Host-bound build boundary
 
 The recovery bootstrap still uses host tools. `scripts/bootstrap.sh`,

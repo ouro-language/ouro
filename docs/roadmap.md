@@ -18,10 +18,14 @@ build the [Windows tools](tooling.md#standalone-native-tools) and run
 the repository and offline release checks. It also checks the runtime
 and platform APIs in separate processes.
 
-The [C bootstrap](build.md#c-bootstrap) remains the recovery path.
-Keep the [hosted checks](build.md#native-transition-dependency-owners)
-during migration. Retirement and isolated distribution have their own
-acceptance criteria in P9 and P10.
+P9 separates the [Windows source tree](build.md#native-source-tree) from
+the [C bootstrap](build.md#c-bootstrap). The native exporter and verifier
+include the compiler, installed tools, the complete standard library and
+their imports. The [Windows jobs](ci.md#native-tool-acceptance)
+require two further whole-image comparisons from those sources. The
+[hosted checks](build.md#native-transition-dependency-owners) remain
+available for reference and Git recovery. P10 separately requires isolated
+distribution evidence.
 
 The [experimental Linux backend](architecture.md#experimental-linux-backend)
 can emit freestanding ELF64 images for a scalar subset. A Linux runtime,

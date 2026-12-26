@@ -1,0 +1,318 @@
+-- The compiler seed and source set have different owners. The seed must
+-- match its compiled-in digest and PE contract. Check source bytes against
+-- the manifest only after the inventory agrees with the compiled policy.
+import "native_source_policy.ouro", "native_release_sources.ouro", "native_release_sum_error.ouro",
+  "native_release_model.ouro", "native_release_io.ouro", "native_release_hash_windows.ouro",
+  "native_toolchain_model.ouro", "native_build_args.ouro", "pkg/seal.ouro",
+  "test/native_pe_inspect.ouro", "quality/order.ouro", "../std/collections.ouro",
+  "../std/fs_bounded.ouro", "../std/fs.ouro", "../std/process.ouro", "../std/stringx.ouro";
+
+def native_release_sum_row (path digest : String) : String := str_cat4 digest "  " path "\n";
+
+-- Parse exactly one LF-terminated SHA256SUMS row per required name.
+-- Matching the complete row also rejects CR, NUL, aliases and extra columns.
+-- Keep a byte offset so parsing a source manifest never copies its suffix
+-- once per row.
+def native_release_sums_checked (required : List String) (text : String)
+    : Either NativeReleaseSumError (List String) :=
+    let bad := Left NativeReleaseSumError (List String) in
+    let size := str_len text in
+    if nullb String required then bad ReleaseSumsEmpty
+    else (fix parse (names : List String) (offset : Nat) : Either NativeReleaseSumError (List String) :=
+      match names with
+      | Nil => if eq_nat offset size then Right NativeReleaseSumError (List String) [] else bad ReleaseTrailingSums
+      | Cons name tail =>
+        -- 64 digest bytes, two spaces, the exact file name and one LF.
+        let width := add 67 (str_len name) in
+        let next := add offset width in
+        if ltb_nat size next then bad (ReleaseInvalidSumRow name) else
+        let digest : String := str_slice text offset 64 in
+        let row : String := native_release_sum_row name digest in
+        if andb (native_release_digest_valid digest) (prim_string_eq (str_slice text offset width) row) then
+          match parse tail next with
+          | Left error => bad error
+          | Right digests => Right NativeReleaseSumError (List String) (Cons String digest digests)
+          end
+        else bad (ReleaseInvalidSumRow name)
+      end) required 0;
+
+private def release_directory_zero (image : String) (offset : Nat) : Bool :=
+    andb (eq_nat (native_pe_inspect_u32 image offset) 0)
+      (eq_nat (native_pe_inspect_u32 image (add offset 4)) 0);
+
+-- Headers and non-overlapping sections were already checked by the PE reader.
+-- An entry point in padding, unbacked virtual space or data is not executable.
+private def release_entry_valid (image : String) (pe optional : Nat) : Bool :=
+    let count := native_pe_inspect_u16 image (add pe 6) in
+    let table := add optional (native_pe_inspect_u16 image (add pe 20)) in
+    let entry := native_pe_inspect_u32 image (add optional 16) in
+    let flags := native_pe_inspect_u16 image (add pe 22) in
+    let executable := eq_nat (mod_nat (div_nat flags 2) 2) 1 in
+    let dll := eq_nat (mod_nat (div_nat flags (pow_nat 2 13)) 2) 1 in
+    let scan : Nat -> Nat -> Bool :=
+      fix scan (left : Nat) (row : Nat) : Bool := match left with
+        | Z => False
+        | S rest =>
+          let address := native_pe_inspect_u32 image (add row 12) in
+          let span := minNat (native_pe_inspect_u32 image (add row 8))
+            (native_pe_inspect_u32 image (add row 16)) in
+          if andb (leb_nat address entry) (ltb_nat (sub entry address) span) then
+            eq_nat (mod_nat (div_nat (native_pe_inspect_u32 image (add row 36)) (pow_nat 2 29)) 2) 1
+          else scan rest (add row 40)
+        end in
+    andb (andb executable (notb dll)) (andb (ltb_nat 0 entry) (scan count table));
+
+private def release_imports_present (image : String) : Bool :=
+    match native_pe_inspect_imports image with
+    | Left _ => False
+    | Right imports => any NativePeImportLibrary (fun (item : NativePeImportLibrary) =>
+        andb (str_eq (native_pe_import_library_name item) "kernel32.dll")
+          (elem String str_eq "ExitProcess" (native_pe_import_library_symbols item))) imports
+    end;
+
+-- Require the unsigned AMD64 PE32+ toolchain contract and reject directory
+-- indirection through bound imports, delayed loading or CLR initialization.
+def native_release_image_ok (image : String) : Bool :=
+    if native_toolchain_supported_image image then
+      let pe := native_pe_inspect_u32 image 60 in
+      let optional := add pe 24 in
+      if eq_nat (native_pe_inspect_u32 image (add optional 108)) 16 then
+        andb (andb (release_entry_valid image pe optional) (release_imports_present image))
+          (andb (release_directory_zero image (add optional 200))
+            (andb (release_directory_zero image (add optional 216))
+              (release_directory_zero image (add optional 224))))
+      else False
+    else False;
+
+def native_release_seal_valid (seal : String) : Bool :=
+    match seal_parse_checked seal with
+    | Left _ => False
+    | Right doc => notb (str_null native_build_compiled_version) &&
+        str_eq (seal_field_text (seal_block_named doc "project") "version" "") native_build_compiled_version
+    end;
+
+def native_release_source_manifest : String := "docs/native_source.tsv";
+def native_release_seed_path : String := fs_child "seed" native_toolchain_seed;
+
+-- A Git checkout may have unrelated files. A standalone tree may have only
+-- its fixed inputs and an ordinary _build directory for local output. In
+-- particular, do not descend into a junction, including one named _build.
+private def release_tree_names (root : String) : IO (Either String (List String)) :=
+    let bad := release_fail (List String) in
+    let selected := native_source_selected in
+    let required := native_source_names in
+    let directory (name : String) :=
+      let prefix := str_concat name "/" in
+      str_null name || any String (fun (item : String) => str_starts item prefix) required in
+    (fix walk (fuel : Nat) (pending files : List String) : IO (Either String (List String)) :=
+      match pending with
+      | Nil =>
+          let names := quality_sort String prim_string_le files in
+          if native_source_inventory_ok names then release_ok (List String) names
+          else bad (native_release_source_error_message ReleaseNativeInventory)
+      | Cons name rest => match fuel with
+        | Z => bad "native source directory limit"
+        | S left =>
+          let path := if str_null name then root else fs_child root name in
+          match! fs_kind_checked path with
+          | Left cause => bad (fs_error_message cause)
+          | Right kind => match kind with
+            | FsRegularFile => if selected name then walk left rest (Cons String name files)
+                else bad (str_concat "unexpected native source file: " name)
+            | FsDirectory =>
+                if str_eq name "_build" || str_eq name "seed" then walk left rest files
+                else if notb (directory name) then bad (str_concat "unexpected native source directory: " name)
+                else match! prim_fs_listable path with
+                  | False => bad (str_concat "unreadable native source directory: " path)
+                  | True => match! fs_list_checked path with
+                    | Left cause => bad (fs_error_message cause)
+                    | Right entries =>
+                        let child (part : String) := if str_null name then part else fs_child name part in
+                        if nullb String entries then bad (str_concat "empty native source directory: " path)
+                        else if all String native_release_segment_valid entries then
+                          walk left (append String (map String String child entries) rest) files
+                        else bad (str_concat "invalid native source path under: " path)
+                    end
+                  end
+            | FsUnsafeEntry | FsPathUnavailable => bad (str_concat "missing or unsafe native source path: " path)
+            end
+          end
+        end
+      end) fs_walk_fuel [""] [];
+
+-- The seed is a fixed input alongside the sources, never a path supplied
+-- by the checksum file. Reject an unexpected directory member even in Git
+-- mode, including a sidecar hidden by Git's ignore rules.
+private def release_seed_inventory (root : String) : IO (Either String Unit) :=
+    let directory := fs_child root "seed" in
+    let bad := release_fail Unit in
+    match! fs_kind_checked directory with
+    | Left cause => bad (fs_error_message cause)
+    | Right kind => if let FsDirectory := kind then match! fs_list_checked directory with
+      | Left cause => bad (fs_error_message cause)
+      | Right names => if list_eq String str_eq names [native_toolchain_seed] then
+          match! fs_kind_checked (fs_child root native_release_seed_path) with
+          | Left cause => bad (fs_error_message cause)
+          | Right entry => if let FsRegularFile := entry then release_ok Unit MkUnit
+              else bad "missing or unsafe native seed"
+          end
+        else bad "unexpected native seed inventory"
+      end
+      else bad "missing or unsafe native seed directory"
+    end;
+
+-- Inspect the complete PE while the hash handle prevents replacement.
+private def release_seed_checked (root : String) : IO (Either String Unit) :=
+    let path := fs_child root native_release_seed_path in
+    let bad := release_fail Unit in
+    let inspect (size : Nat) := match! fs_read_checked path with
+      | Left cause => bad (fs_error_message cause)
+      | Right image => if eq_nat size (str_len image) && native_release_image_ok image then release_ok Unit MkUnit
+          else bad "invalid unsigned native seed"
+      end in
+    match! release_seed_inventory root with
+    | Left cause => bad cause
+    | Right _ => match! native_release_hash_file_windows path (sub native_release_sha256_limit 1) inspect with
+      | Left cause => bad (str_cat3 native_release_seed_path ": " cause)
+      | Right digest => if str_eq digest native_source_seed_sha256 then release_ok Unit MkUnit
+          else bad "native seed SHA-256 mismatch"
+      end
+    end;
+
+def native_release_metadata_read (path : String) (cap : Nat) : IO (Either String String) :=
+    match! fs_read_bounded_checked cap path with
+    | Left cause => release_fail String (str_cat3 path ": " (fs_bounded_read_error_message cause))
+    | Right text => release_ok String text
+    end;
+
+-- Require exact expected paths, order, spelling, lowercase digests and LF.
+-- No name parsed from the manifest is ever used to open a file.
+def native_release_source_rows (names : List String) (text : String)
+    : Either String (List (Pair String String)) :=
+    let required := filter String (fun (name : String) => notb (str_eq name native_release_source_manifest)) names in
+    match native_release_sums_checked required text with
+    | Left cause => Left String (List (Pair String String)) (native_release_sum_error_message cause)
+    | Right digests => Right String (List (Pair String String))
+        (zip_with String String (Pair String String) (MkPair String String) required digests)
+    end;
+
+private def release_native_file (root name digest : String) : IO (Either String Unit) :=
+    let path := fs_child root name in
+    let bad (reason : String) := release_fail Unit (str_cat3 name ": " reason) in
+    let inspect (bytes : Nat) :=
+      if eq_nat bytes 0 then release_fail Unit "empty native input"
+      else if str_eq name "Ouro.seal" || str_eq name "docs/native_seed.json" then
+        match! native_release_metadata_read path bytes with
+        | Left cause => release_fail Unit cause
+        | Right body =>
+            if str_eq name "Ouro.seal" then
+              if native_release_seal_valid body then release_ok Unit MkUnit
+              else release_fail Unit "invalid or stale Ouro.seal project.version"
+            else if prim_string_eq body native_source_seed_document then release_ok Unit MkUnit
+            else release_fail Unit "native seed metadata differs"
+        end
+      else release_ok Unit MkUnit in
+    match! native_release_hash_file_windows path (pow_nat 2 20) inspect with
+    | Left cause => bad cause
+    | Right actual => if str_eq actual digest then release_ok Unit MkUnit else bad "SHA-256 mismatch"
+    end;
+
+private def release_native_files (root : String) : List (Pair String String) -> IO (Either String Unit) :=
+  fix check (rows : List (Pair String String)) : IO (Either String Unit) := match rows with
+    | Nil => release_seed_checked root
+    | Cons row rest => let (MkPair name digest) := row in
+      match! release_native_file root name digest with
+      | Left cause => release_fail Unit cause
+      | Right _ => check rest
+      end
+    end;
+
+-- Bracket the file walk with the bounded manifest read and a locked reread.
+-- The returned digest covers the exact bytes that supplied the source hashes.
+private def release_native_manifest (root : String) (names : List String) : IO (Either String String) :=
+    let path := fs_child root native_release_source_manifest in
+    match! native_release_metadata_read path (pow_nat 2 20) with
+    | Left cause => release_fail String cause
+    | Right text => match native_release_source_rows names text with
+      | Left cause => release_fail String (str_cat3 native_release_source_manifest ": " cause)
+      | Right rows =>
+          let unchanged (bytes : Nat) := match! native_release_metadata_read path bytes with
+            | Left cause => release_fail Unit cause
+            | Right observed => if prim_string_eq observed text then release_ok Unit MkUnit
+                else release_fail Unit "native source manifest changed"
+            end in
+          match! release_native_files root rows with
+          | Left cause => release_fail String cause
+          | Right _ => native_release_hash_file_windows path (str_len text) unchanged
+          end
+      end
+    end;
+
+-- One pass over the exporter's fixed inputs. Unrelated files in its input
+-- checkout are never copied. The exported directory still needs the full
+-- inventory check and the caller must compare the manifest digest.
+def native_release_inputs_checked (root : String) : IO (Either String String) :=
+    match! native_release_inputs_present root with
+    | Left cause => release_fail String cause
+    | Right _ => release_native_manifest root native_source_names
+    end;
+
+-- Recompute every source and seed digest twice. Re-enumerate after each
+-- pass, requiring the same independently validated inventory throughout.
+-- Run any additional source checks between the two passes on that list.
+private def release_source_evidence_with (root : String) (git : Maybe String)
+    (check : List String -> IO (Either String Unit))
+    : IO (Either String (Pair (List String) String)) :=
+    let bad := release_fail (Pair (List String) String) in
+    let inventory := match git with
+      | Nothing => release_tree_names root
+      | Just program => native_release_git_native_names root program
+      end in
+    let list := match! inventory with
+      | Left cause => release_fail (List String) cause
+      | Right names => match! release_seed_inventory root with
+        | Left cause => release_fail (List String) cause
+        | Right _ => release_ok (List String) names
+        end
+      end in
+    match! list with
+    | Left cause => bad cause
+    | Right names =>
+        let scan := match! release_native_manifest root names with
+          | Left cause => release_fail String cause
+          | Right digest => match! list with
+            | Left cause => release_fail String cause
+            | Right current => if list_eq String prim_string_eq names current then release_ok String digest
+                else release_fail String "native source inventory changed"
+            end
+          end in
+        match! scan with
+        | Left cause => bad cause
+        | Right before => match! check names with
+          | Left cause => bad cause
+          | Right _ => match! scan with
+            | Left cause => bad cause
+            | Right after => if str_eq before after then
+                release_ok (Pair (List String) String) (MkPair (List String) String names after)
+              else bad "native source manifest changed"
+            end
+          end
+        end
+    end;
+
+def native_release_source_evidence (root : String) (git : Maybe String)
+    : IO (Either String (Pair (List String) String)) :=
+    release_source_evidence_with root git (fun (_ : List String) => release_ok Unit MkUnit);
+
+def native_release_source_checked_with (root : String)
+    (check : List String -> IO (Either String Unit)) : IO (Either String (List String)) :=
+    match! release_source_evidence_with root (Nothing String) check with
+    | Left cause => release_fail (List String) cause
+    | Right result => release_ok (List String) (fst (List String) String result)
+    end;
+
+def native_release_source_verdict (root : String) (git : Maybe String) : IO (Either String String) :=
+    match! native_release_source_evidence root git with
+    | Left cause => release_fail String cause
+    | Right _ => release_ok String "NATIVE_RELEASE_CHECK_OK\n"
+    end;

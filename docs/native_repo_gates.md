@@ -148,9 +148,12 @@ The inventory links the [Markdown prose gate](ci.md#validation-matrix) to
 `docs-native`. The hosted planner still needs Git change detection and
 runs the Python check before compiler tools are available.
 
-The [native release checks](tooling.md#native-release-checks) verify the
-source inventory against a clean revision and replay candidate, platform
-and assembly evidence offline. The release workflow still obtains GitHub
+The [native release checks](tooling.md#native-release-checks) bind the
+Windows source inventory and seed to a clean revision. On the [exported
+tree](build.md#native-source-tree), `source-native` runs the import and
+checker boundary checks with no Git checkout. The full repository retains
+its separate source hygiene and stage0 checks. The hosted preflight and
+offline admission checks replay candidate, platform and assembly evidence. The release workflow still obtains GitHub
 records, packages the hosted compilers and tests each on its own platform.
 The inventory keeps all three scripts host-bound.
 

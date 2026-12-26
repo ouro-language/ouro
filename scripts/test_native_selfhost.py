@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -234,6 +235,78 @@ class PlanTests(unittest.TestCase):
                            ("environment", dict(row["environment"], PATH="tools"))):
             with self.subTest(field=key), self.assertRaises(ValueError):
                 stage.check_job(dict(row, **{key: value}), argv, ROOT)
+
+
+@unittest.skipUnless(sys.platform == "linux", "run by the Linux source transfer job")
+class RebuildTransferTests(unittest.TestCase):
+    """Run the actual receiver on a tiny Linux fixture, outside the real stage directories."""
+
+    def observe(self, case):
+        with tempfile.TemporaryDirectory(prefix="native transfer ") as folder:
+            root = Path(folder)
+            source = root / "source"
+            for name in ("tools", "docs", "quality"):
+                (source / name).mkdir(parents=True)
+            observer = root / "observe.ps1"
+            observer.write_bytes((ROOT / ".github/scripts/native-rebuild.ps1").read_bytes())
+            entry = "tools/native_build.ouro"
+            order = root / "compiler.units"
+            order.write_bytes((entry + "\n").encode())
+            manifest = source / stage.SOURCE_MANIFEST
+            names = sorted((stage.SOURCE_METADATA - {stage.SOURCE_MANIFEST}) | {entry})
+            for name in names:
+                (source / name).write_bytes(b"fixture\n")
+            manifest.write_bytes("".join(f"{stage.sha256_file(source / name)}  {name}\n" for name in names).encode())
+            seed = root / "N1.exe"
+            copy = "/bin/ln" if case == "linked image" else "/bin/cp"
+            action = {"changed source": 'echo changed >> "$1"', "changed image": 'echo changed >> "$2"',
+                      "added sidecar": "echo extra > ../N1.exe.local", "stderr": "echo error >&2",
+                      "stdout": "echo extra"}.get(case, "")
+            seed.write_bytes(('#!/bin/sh\nset -eu\n[ -z "$PATH" ]\n[ "$#" = 3 ]\n'
+                              f'[ "$1" = "{entry}" ]\n[ "$3" = "$1" ]\n{copy} "$0" "$2"\n'
+                              f'printf "%s\\n" "$2"\n{action}\n').encode())
+            seed.chmod(0o700)
+            env = dict(os.environ, OBSERVER_SHA256=stage.sha256_file(observer), UNITS_SHA256=stage.sha256_file(order),
+                       MANIFEST_SHA256=stage.sha256_file(manifest), P7_COMPILER_SHA256=stage.sha256_file(seed),
+                       SystemRoot="/", GITHUB_SHA="1" * 40)
+            if case == "extra directory":
+                (source / "tools/hosted").mkdir()
+            elif case == "alias":
+                (source / "alias").symlink_to(source / "tools")
+            elif case == "untrusted order":
+                order.write_bytes(b"tools/other.ouro\n")
+            elif case == "stale image":
+                (root / "N2.exe").write_bytes(seed.read_bytes())
+            for name in ("N2", "N3"):
+                result = subprocess.run(["pwsh", "-NoProfile", "-File", str(observer), "-Stage", name],
+                                        env=env, capture_output=True, timeout=60, text=True)
+                receipt = root / (name + ".json")
+                if case != "valid" and (case != "replaced receipt" or name == "N3"):
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(receipt.exists())
+                    return
+                self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+                self.assertEqual(result.stdout, f"NATIVE_REBUILD_OK {name} units=1\n")
+                self.assertEqual((root / (name + ".exe")).read_bytes(), seed.read_bytes())
+                row = json.loads(receipt.read_bytes())
+                self.assertEqual(row["stage"], name)
+                self.assertEqual(row["source_count"], len(names) + 1)
+                self.assertEqual(row["compiler_units"], 1)
+                self.assertEqual(row["image_sha256"], env["P7_COMPILER_SHA256"])
+                self.assertEqual(row["source_manifest_sha256"], env["MANIFEST_SHA256"])
+                self.assertEqual(row["ordered_inputs_sha256"], env["UNITS_SHA256"])
+                env["PREDECESSOR_RECEIPT_SHA256"] = stage.sha256_file(receipt)
+                if case == "replaced receipt":
+                    receipt.write_bytes(b"{}")
+
+    def test_two_images_and_receipts(self):
+        self.observe("valid")
+
+    def test_reject_incomplete_or_changed_transfers(self):
+        for case in ("changed source", "changed image", "extra directory", "added sidecar", "alias",
+                     "linked image", "untrusted order", "stale image", "replaced receipt", "stdout", "stderr"):
+            with self.subTest(case=case):
+                self.observe(case)
 
 
 @unittest.skipUnless(sys.platform == "win32", "requires a Windows x64 Job Object")

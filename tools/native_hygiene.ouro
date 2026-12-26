@@ -1,6 +1,8 @@
--- Read-only source-presence and compiler-wiring checks. Every path is
--- repository-relative, fixed by the model and observed once per run.
-import "native_hygiene_model.ouro", "../std/fs.ouro", "../std/collections.ouro";
+-- Distinct, explicit source and checkout checks. Never infer the profile
+-- from a missing file or retry a refusal against a different inventory.
+import "native_hygiene_model.ouro", "native_source_gate.ouro", "native_release_native.ouro",
+  "repo_gate/compiler_boundary.ouro", "repo_gate/report.ouro",
+  "../std/fs_bounded.ouro", "../std/pathx.ouro", "../std/fs.ouro", "../std/collections.ouro";
 
 private def HygieneSnapshot : Type := List (Pair String HygieneObservation);
 
@@ -64,7 +66,7 @@ private def hygiene_report (snapshot : HygieneSnapshot) (failures : Nat) (check 
         do eprintln (str_cat4 "NATIVE_HYGIENE_FAIL " label " " message); io_pure Nat (S failures)
     end;
 
-private def hygiene_run : IO Unit :=
+private def hygiene_reference : IO Unit :=
     let checks := hygiene_checks in
     do let! snapshot := hygiene_snapshot checks;
        let! failures := io_fold HygieneCheck Nat (hygiene_report snapshot) 0 checks;
@@ -72,8 +74,67 @@ private def hygiene_run : IO Unit :=
          println (str_concat "NATIVE_HYGIENE_SOURCES_OK checks=" (str_of_nat (length HygieneCheck checks)))
        else do eprintln (str_concat "NATIVE_HYGIENE_SOURCES_FAIL checks=" (str_of_nat failures)); exit 1;
 
+private def hygiene_source_fail (reason : String) : IO Unit :=
+    do eprintln (str_concat "NATIVE_SOURCE_FAIL " reason); exit 1;
+
+private def hygiene_source_ok (name : String) : IO Unit :=
+    println (str_concat "NATIVE_SOURCE_OK " name);
+
+-- Only invoked by the collector for a verified manifest member. Inspect
+-- the same bytes used for discovery. A missing owner cannot omit a probe.
+private def hygiene_source_read (cap : Nat) (path : String) : IO (Either String String) :=
+    let done := io_pure (Either String String) in
+    match! fs_read_bounded_checked cap path with
+    | Left cause => done (Left String String (str_cat3 path ": " (fs_bounded_read_error_message cause)))
+    | Right text =>
+      let route (item : SourceGateRoute) := prim_string_eq path (SourceGateRoute_owner item) in
+      let issues := filter_map SourceGateRoute String (fun item => source_gate_wiring_issue item text)
+        (filter SourceGateRoute route source_gate_routes) in
+      done (match issues with
+        | Nil => Right String String text
+        | Cons problem _ => Left String String problem
+        end)
+    end;
+
+private def hygiene_boundary : IO (Either String Unit) :=
+    let done := io_pure (Either String Unit) in
+    do let! checks := run_compiler_boundary_profile ".";
+       let names := map GateCheck String check_name checks;
+       if nullb GateCheck checks ||
+          notb (list_eq String str_eq compiler_boundary_check_names names && all GateCheck check_blocking checks)
+       then done (Left String Unit "incomplete compiler boundary inventory")
+       else if checks_pass checks then done (Right String Unit MkUnit)
+       else do io_foreach GateIssue (fun issue => eprintln (issue_line issue)) (collect_issues checks);
+               done (Left String Unit "compiler boundary");
+
+private def hygiene_native_sources (names : List String) : IO (Either String Unit) :=
+    let bad (reason : String) := io_pure (Either String Unit) (Left String Unit reason) in
+    let units := filter String path_ends_ouro names in
+    let missing (rule : SourceGateRoute) := notb (elem String prim_string_eq (SourceGateRoute_owner rule) units) in
+    if let Just rule := find SourceGateRoute missing source_gate_routes then
+      bad (str_concat "missing native owner " (SourceGateRoute_owner rule))
+    else match! source_gate_closure hygiene_source_read (source_gate_entries units) units with
+      | Left cause => bad cause
+      | Right _ => hygiene_boundary
+      end;
+
+-- A successful verdict requires matching tree, manifest and seed checks
+-- before and after the source and ownership checks.
+private def hygiene_native : IO Unit :=
+    match! native_release_source_checked_with "." hygiene_native_sources with
+    | Left reason => hygiene_source_fail reason
+    | Right _ =>
+      do hygiene_source_ok "manifest";
+         hygiene_source_ok "import-closure";
+         io_foreach SourceGateRoute (fun rule => hygiene_source_ok (SourceGateRoute_label rule)) source_gate_routes;
+         io_foreach String hygiene_source_ok compiler_boundary_check_names;
+         println "NATIVE_SOURCE_CHECK_OK"
+    end;
+
 -- @entry main
 def main : IO Unit :=
     do let! args := argv;
-       if list_eq String str_eq (tail String args) ["--check"] then hygiene_run
-       else do eprintln "usage: native-hygiene --check"; exit 2;
+       let words := tail String args in
+       if list_eq String str_eq words ["--native"] then hygiene_native
+       else if list_eq String str_eq words ["--check"] then hygiene_reference
+       else do eprintln "usage: native-hygiene --native | --check"; exit 2;
