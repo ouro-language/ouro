@@ -1160,6 +1160,22 @@ and Python replay owners are retired;
 their historical schema and corpus are documented in
 [Core artifacts](kernel_core_artifact.md).
 
+The [native source inventory](build.md#native-source-tree) checks file
+identity before a build. Its roots are the compiler, the installed tool
+catalog and every standard library module. Admission requires the expected
+paths, their SHA-256 digests, the
+seed description and a separately pinned compiler image. The source manifest
+omits its own digest. The observer binds it separately, as does a saved
+native release report. Use a trusted revision and independent seed evidence.
+A modified checkout can supply matching changes to code and metadata.
+
+Source inventory and the compiler's declaration checks have different
+roles. The [shared pipeline](../compiler/pipeline_source.ouro) still checks
+all reached declarations. Native lowering still replays the checked
+program and verifies erasure. The [C emission plan](../compiler/checked_program_c.ouro)
+and [host adapter](../tools/hosted/native_build.ouro) serve the reference
+producer. Neither belongs to the standalone compiler closure.
+
 The [native release checker](tooling.md#native-release-checks) trusts the
 Windows CNG SHA-256 provider in `bcrypt.dll`. The release adapter opens
 a regular file without following its final reparse point, denies write

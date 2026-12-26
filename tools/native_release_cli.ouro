@@ -1,20 +1,21 @@
 -- Native Windows release checks. The repository and binary inventories are
 -- supplied by the program, never by the manifest being checked.
 import "native_release_sum_error.ouro", "native_release_model.ouro", "native_release_io.ouro", "native_release_hash_windows.ouro",
-  "native_release_sources.ouro", "native_release_policy.ouro",
-  "native_toolchain_model.ouro", "native_build_args.ouro", "pkg/seal.ouro",
-  "test/native_pe_inspect.ouro", "../std/args.ouro", "../std/listx.ouro", "../std/collections.ouro",
-  "../std/fs_bounded.ouro", "../std/fs.ouro", "../std/json.ouro", "../std/process.ouro", "../std/text.ouro";
+  "native_release_sources.ouro", "native_release_policy.ouro", "native_release_native.ouro",
+  "native_toolchain_model.ouro", "native_build_args.ouro", "../std/args.ouro", "../std/listx.ouro", "../std/collections.ouro",
+  "../std/fs.ouro", "../std/json.ouro", "../std/process.ouro", "../std/text.ouro";
 
 inductive NativeReleaseCommand : Type :=
   | NativeReleaseCheck : String -> Maybe String -> NativeReleaseCommand
   | NativeReleaseCheckSources : String -> String -> NativeReleaseCommand
+  | NativeReleaseCheckHosted : String -> Maybe String -> NativeReleaseCommand
+  | NativeReleaseCheckHostedSources : String -> String -> NativeReleaseCommand
   | NativeReleaseArchives : String -> String -> NativeReleaseCommand
   | NativeReleaseSums : String -> NativeReleaseCommand
   | NativeReleaseVerify : String -> String -> NativeReleaseCommand;
 
 def native_release_usage : String :=
-    str_concat "usage: ouro-release check --root DIR [--tag TAG | --git ABSOLUTE_GIT_EXE] | sums --root BIN | "
+    str_concat "usage: ouro-release (check | check-hosted) --root DIR [--tag TAG | --git ABSOLUTE_GIT_EXE] | sums --root BIN | "
       "verify --root BIN --manifest SHA256SUMS | archives --root DIR --sha256 DIGEST | generated --mode hashes [--report _build/FILE.json]";
 
 private def release_argument_path (word : String) : Bool :=
@@ -23,13 +24,16 @@ private def release_argument_path (word : String) : Bool :=
 def native_release_parse (words : List String) : Maybe NativeReleaseCommand :=
     let word : Nat -> List String -> String := nth String "" in
     let cmd : String := word 0 words in
+    let hosted := str_eq cmd "check-hosted" in
+    let checking := hosted || str_eq cmd "check" in
     let root : String := word 2 words in
+    let metadata (tag : Maybe String) := if hosted then NativeReleaseCheckHosted root tag else NativeReleaseCheck root tag in
     let manifest : String := word 4 words in
     let absent : Maybe NativeReleaseCommand := Nothing NativeReleaseCommand in
     if andb (str_eq (word 1 words) "--root") (release_argument_path root) then
       let count := length String words in
       if eq_nat count 3 then
-        if str_eq cmd "check" then Just NativeReleaseCommand (NativeReleaseCheck root (Nothing String))
+        if checking then Just NativeReleaseCommand (metadata (Nothing String))
         else if str_eq cmd "sums" then Just NativeReleaseCommand (NativeReleaseSums root)
         else absent
       else if eq_nat count 5 then
@@ -40,13 +44,14 @@ def native_release_parse (words : List String) : Maybe NativeReleaseCommand :=
         else if andb (str_eq cmd "archives") (str_eq option "--sha256") then
           if native_release_digest_valid manifest then Just NativeReleaseCommand (NativeReleaseArchives root manifest)
           else absent
-        else if andb (str_eq cmd "check") (str_eq option "--git") then
+        else if andb checking (str_eq option "--git") then
           if native_release_git_valid manifest then
-            Just NativeReleaseCommand (NativeReleaseCheckSources root manifest)
+            Just NativeReleaseCommand (if hosted then NativeReleaseCheckHostedSources root manifest
+              else NativeReleaseCheckSources root manifest)
           else absent
-        else if andb (str_eq cmd "check") (str_eq option "--tag") then
+        else if andb checking (str_eq option "--tag") then
           if release_argument_path manifest then
-            Just NativeReleaseCommand (NativeReleaseCheck root (Just String manifest))
+            Just NativeReleaseCommand (metadata (Just String manifest))
           else absent
         else absent
       else absent
@@ -87,11 +92,7 @@ def native_release_version_error_message (cause : NativeReleaseVersionError) : S
 -- Both lockfile owners describe the same package as the extension.
 def native_release_versions (seal package lock : String) : Either NativeReleaseVersionError Unit :=
     let bad := Left NativeReleaseVersionError Unit in
-    let seal_version : String := match seal_parse_checked seal with
-      | Left _ => ""
-      | Right doc => seal_field_text (seal_block_named doc "project") "version" ""
-      end in
-    if andb (notb (str_null native_build_compiled_version)) (str_eq seal_version native_build_compiled_version) then
+    if native_release_seal_valid seal then
       match release_object package with
       | Nothing => bad ReleaseInvalidExtension
       | Just metadata => if release_same_version metadata native_build_compiled_version then
@@ -111,82 +112,6 @@ def native_release_versions (seal package lock : String) : Either NativeReleaseV
         else bad ReleaseExtensionVersion
       end
     else bad ReleaseSealVersion;
-
-def native_release_sum_row (path digest : String) : String := str_cat4 digest "  " path "\n";
-
--- Parse exactly one LF-terminated SHA256SUMS row per required name.
--- Matching the complete row also rejects CR, NUL, aliases and extra columns.
-def native_release_sums_checked (required : List String) (text : String)
-    : Either NativeReleaseSumError (List String) :=
-    let bad := Left NativeReleaseSumError (List String) in
-    if nullb String required then bad ReleaseSumsEmpty
-    else (fix parse (names : List String) (rest : String) : Either NativeReleaseSumError (List String) :=
-      match names with
-      | Nil => if str_null rest then Right NativeReleaseSumError (List String) [] else bad ReleaseTrailingSums
-      | Cons name tail =>
-        let digest : String := str_take rest 64 in
-        let row : String := native_release_sum_row name digest in
-        if andb (native_release_digest_valid digest) (str_starts rest row) then
-          match parse tail (str_drop rest (str_len row)) with
-          | Left error => bad error
-          | Right digests => Right NativeReleaseSumError (List String) (Cons String digest digests)
-          end
-        else bad (ReleaseInvalidSumRow name)
-      end) required text;
-
-private def release_directory_zero (image : String) (offset : Nat) : Bool :=
-    andb (eq_nat (native_pe_inspect_u32 image offset) 0)
-      (eq_nat (native_pe_inspect_u32 image (add offset 4)) 0);
-
--- Headers and non-overlapping sections were already checked by the PE reader.
--- An entry point in padding, unbacked virtual space or data is not executable.
-private def release_entry_valid (image : String) (pe optional : Nat) : Bool :=
-    let count := native_pe_inspect_u16 image (add pe 6) in
-    let table := add optional (native_pe_inspect_u16 image (add pe 20)) in
-    let entry := native_pe_inspect_u32 image (add optional 16) in
-    let flags := native_pe_inspect_u16 image (add pe 22) in
-    let executable := eq_nat (mod_nat (div_nat flags 2) 2) 1 in
-    let dll := eq_nat (mod_nat (div_nat flags (pow_nat 2 13)) 2) 1 in
-    let scan : Nat -> Nat -> Bool :=
-      fix scan (left : Nat) (row : Nat) : Bool := match left with
-        | Z => False
-        | S rest =>
-          let address := native_pe_inspect_u32 image (add row 12) in
-          let span := minNat (native_pe_inspect_u32 image (add row 8))
-            (native_pe_inspect_u32 image (add row 16)) in
-          if andb (leb_nat address entry) (ltb_nat (sub entry address) span) then
-            eq_nat (mod_nat (div_nat (native_pe_inspect_u32 image (add row 36)) (pow_nat 2 29)) 2) 1
-          else scan rest (add row 40)
-        end in
-    andb (andb executable (notb dll)) (andb (ltb_nat 0 entry) (scan count table));
-
-private def release_imports_present (image : String) : Bool :=
-    match native_pe_inspect_imports image with
-    | Left _ => False
-    | Right imports => any NativePeImportLibrary (fun (item : NativePeImportLibrary) =>
-        andb (str_eq (native_pe_import_library_name item) "kernel32.dll")
-          (elem String str_eq "ExitProcess" (native_pe_import_library_symbols item))) imports
-    end;
-
--- Require the unsigned AMD64 PE32+ toolchain contract and reject directory
--- indirection through bound imports, delayed loading or CLR initialization.
-def native_release_image_ok (image : String) : Bool :=
-    if native_toolchain_supported_image image then
-      let pe := native_pe_inspect_u32 image 60 in
-      let optional := add pe 24 in
-      if eq_nat (native_pe_inspect_u32 image (add optional 108)) 16 then
-        andb (andb (release_entry_valid image pe optional) (release_imports_present image))
-          (andb (release_directory_zero image (add optional 200))
-            (andb (release_directory_zero image (add optional 216))
-              (release_directory_zero image (add optional 224))))
-      else False
-    else False;
-
-private def release_read (limit : Nat) (path : String) : IO (Either String String) :=
-    match! fs_read_bounded_checked limit path with
-    | Left error => release_fail String (str_cat3 path ": " (fs_bounded_read_error_message error))
-    | Right bytes => release_ok String bytes
-    end;
 
 def native_release_directories (root : String) : List String -> IO (Either String Unit) :=
   fix check (paths : List String) : IO (Either String Unit) := match paths with
@@ -246,7 +171,7 @@ def native_release_compare_sums (required : List String) (expected actual : Stri
 
 private def release_check_metadata (root : String) : IO (Either String Unit) :=
     let load : String -> IO (Either String String) := fun (name : String) =>
-      release_read release_metadata_cap (fs_child root name) in
+      native_release_metadata_read (fs_child root name) release_metadata_cap in
     match! load "Ouro.seal" with
     | Left error => release_fail Unit error
     | Right seal => match! load "editors/vscode/package.json" with
@@ -285,7 +210,7 @@ private def release_load_manifest (path : Maybe String) (names : List String)
     : IO (Either String (Maybe String)) :=
     match path with
     | Nothing => release_ok (Maybe String) (Nothing String)
-    | Just file => match! release_read (pow_nat 2 14) file with
+    | Just file => match! native_release_metadata_read file (pow_nat 2 14) with
       | Left error => release_fail (Maybe String) error
       | Right text => match native_release_sums_checked names text with
         | Left error => release_fail (Maybe String) (str_cat3 file ": " (native_release_sum_error_message error))
@@ -467,7 +392,7 @@ private def release_check_bundle (root digest : String) : IO (Either String Stri
     let path := fs_child root "SHA256SUMS" in
     match! release_inventory root inventory with
     | Left error => release_fail String error
-    | Right _ => match! release_read (pow_nat 2 14) path with
+    | Right _ => match! native_release_metadata_read path (pow_nat 2 14) with
       | Left error => release_fail String error
       | Right sums => match native_release_sums_checked native_release_archive_sums sums with
         | Left error => release_fail String (native_release_sum_error_message error)
@@ -507,6 +432,8 @@ def native_release_run (images : List String) (request : NativeReleaseCommand) :
     let root : String := match request with
       | NativeReleaseCheck path _ => path
       | NativeReleaseCheckSources path _ => path
+      | NativeReleaseCheckHosted path _ => path
+      | NativeReleaseCheckHostedSources path _ => path
       | NativeReleaseArchives path _ => path
       | NativeReleaseVerify path _ => path
       | NativeReleaseSums path => path
@@ -519,9 +446,14 @@ def native_release_run (images : List String) (request : NativeReleaseCommand) :
              match request with
              | NativeReleaseCheck _ expected =>
                let valid := match expected with | Nothing => True | Just tag => native_release_tag_valid tag end in
+               if valid then native_release_source_verdict canonical (Nothing String)
+               else release_fail String "release tag mismatch"
+             | NativeReleaseCheckSources _ git => native_release_source_verdict canonical (Just String git)
+             | NativeReleaseCheckHosted _ expected =>
+               let valid := match expected with | Nothing => True | Just tag => native_release_tag_valid tag end in
                if valid then release_source_metadata canonical
                else release_fail String "release tag mismatch"
-             | NativeReleaseCheckSources _ git =>
+             | NativeReleaseCheckHostedSources _ git =>
                match! native_release_sources_checked canonical git with
                | Left error => release_fail String error
                | Right _ => release_source_metadata canonical

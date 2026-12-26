@@ -9,9 +9,9 @@ private def config_example : String :=
 private def config_test_report (text : String) (env : List (Pair String String)) (flags : List String) : String :=
     match config_parse_show (Cons String "show" flags) with
     | Nothing => "usage"
-    | Just cli => match config_document text with
+    | Just request => match config_document text with
       | Left cause => native_config_error_message cause
-      | Right doc => match config_report doc "Ouro.seal" env cli with
+      | Right doc => match config_report doc "Ouro.seal" env request with
         | Left cause => native_config_error_message cause
         | Right body => body
         end
@@ -66,4 +66,66 @@ private def config_tests : List (Pair String Bool) :=
          ["show", "--dune", "disabled"], ["show", "--verbosity", "loud"], ["show", "--no-cache=1"]])
     ];
 
-def main : IO Unit := precision_run "native-config" config_tests;
+-- Independent wire fixtures keep key order, JSON types, whitespace and LF exact.
+private def config_test_defaults (native : Bool) : String :=
+    let row (key value : String) : String := str_join ""
+        ["  \"", key, "\": {\n    \"source\": \"defaults\",\n    \"value\": ", value, "\n  }"] in
+    let hosted (rows : List String) : List String := if native then [] else rows in
+    let rows : List String := flatten String
+        [ [row "build_dir" "\"_build\""]
+        , hosted [row "c_build_dir" "\"_build/c\""]
+        , [row "cache_cleanup_policy" "\"lru\"", row "cache_dir" "\"_cache/ouro\"",
+           row "cache_enabled" "true", row "cache_size_mb" "2048"]
+        , hosted [row "cc" "\"cc\"", row "ccache" "\"auto\""]
+        , [row "jobs" "\"auto\""]
+        , hosted [row "opt_level" "\"O1\""]
+        , [row "profile" "\"dev\"", row "reproducible" "false", row "verbosity" "\"normal\""]
+        ] in
+    str_cat3 "{\n" (str_join ",\n" rows) "\n}\n";
+
+private def config_native_tests : List (Pair String Bool) :=
+    let law : String -> Bool -> Pair String Bool := MkPair String Bool in
+    let pair : String -> String -> Pair String String := MkPair String String in
+    let flags : List String := ["--native"] in
+    let defaults : String := config_test_defaults True in
+    let hosted : List (Pair String String) := [pair "CC" "missing", pair "OURO_C_BUILD_DIR" "legacy",
+        pair "OURO_CCACHE" "invalid", pair "OURO_OPT_LEVEL" "sentinel"] in
+    let seal : String := str_join "" ["seal 1\nbuild {\n backend = c\n cc = \"unused\"\n c_out = \"old\"\n",
+        " c_build_dir = \"second\"\n opt = \"O0\"\n opt_level = \"O2\"\n}\ncache {\n ccache = enabled\n}\n"] in
+    let text : String := config_test_report config_example [pair "OURO_JOBS" "12", pair "OURO_CACHE" "off"]
+        ["--profile=dev", "--native", "--cache", "--build-dir", "雪", "--config", "Ouro.seal"] in
+    [ law "config/inspection-wire" (str_eq (config_test_report "seal 1\n" [] []) (config_test_defaults False))
+    , law "config/native-wire" (str_eq (config_test_report "seal 1\n" [] flags) defaults)
+    , law "config/native-no-host-env"
+        (str_eq (config_test_report "seal 1\n" hosted flags) defaults &&
+         precision_strings (map ConfigSetting String config_env_name (config_view_settings ConfigNative))
+           ["OURO_BUILD_DIR", "OURO_CACHE_CLEANUP_POLICY", "OURO_CACHE_DIR", "OURO_CACHE",
+            "OURO_CACHE_SIZE_MB", "OURO_JOBS", "OURO_PROFILE", "OURO_REPRODUCIBLE", "OURO_VERBOSITY"])
+    , law "config/native-compatibility-seal"
+        (str_eq (config_test_report seal hosted flags) defaults &&
+         str_contains (config_test_report seal [] []) "\"value\": \"unused\"")
+    , law "config/native-precedence"
+        (str_contains text "\"source\": \"environment:OURO_JOBS\",\n    \"value\": 12" &&
+         str_contains text "\"source\": \"project config:Ouro.seal\",\n    \"value\": 123" &&
+         str_contains text "\"source\": \"CLI\",\n    \"value\": \"dev\"" &&
+         str_contains text "\"source\": \"CLI\",\n    \"value\": true" &&
+         str_contains text "\"source\": \"CLI\",\n    \"value\": \"\\u96ea\"" &&
+         notb (str_contains text "config-cc"))
+    , law "config/native-host-flags" (all String (fun (word : String) =>
+        config_test_usage ["show", "--native", word, "enabled"] &&
+        config_test_usage ["show", str_concat word "=enabled", "--native"] &&
+        notb (config_test_usage ["show", word, "enabled"]))
+        ["--cc", "--c-build-dir", "--ccache", "--opt-level"])
+    , law "config/native-validation"
+        (str_eq (config_test_report config_example [] ["--native", "--jobs=0"]) "jobs must be positive" &&
+         str_eq (config_test_report "seal 1\nbuild {\n backend = cpp\n}" [] flags) "invalid block or field in build" &&
+         str_eq (config_test_report "seal 1\ncache {\n dune = true\n}" [] flags) "invalid block or field in cache" &&
+         str_eq (config_test_report "seal 1\ncache {\n ccache = unknown\n}" [] flags)
+           "ccache must be one of auto, enabled, disabled")
+    , law "config/native-selector" (all (List String) config_test_usage
+        [["--native", "show"], ["show", "--native", "--native"], ["show", "--native=true"],
+         ["show", "--jobs", "--native", "2"], ["show", "--config", "--native"]] &&
+         notb (config_test_usage ["show", "--cc=--native"]))
+    ];
+
+def main : IO Unit := precision_run "native-config" (append (Pair String Bool) config_tests config_native_tests);

@@ -2,7 +2,7 @@
 -- explicitly selected Git executable. Never create archives or publish files.
 import "native_release_check_model.ouro", "native_release_pack_io.ouro",
   "native_release_package_cli.ouro", "native_release_hash_windows.ouro",
-  "native_release_cli.ouro", "native_release_sources.ouro", "native_release_io.ouro",
+  "native_release_cli.ouro", "native_release_native.ouro", "native_release_sources.ouro", "native_release_io.ouro",
   "../std/fs.ouro", "../std/process.ouro", "../std/string.ouro";
 
 private def check_git_query (root git : String) (status : Bool) : IO (Either String String) :=
@@ -43,7 +43,7 @@ def native_release_check_stage0 (tag : Maybe String) : IO (Either String String)
     let read := native_release_archive_read "docs/generated_artifact_hashes.sha256" (pow_nat 2 16) in
     match! read with
     | Left reason => release_fail String reason
-    | Right before => match! native_release_run (Nil String) (NativeReleaseCheck "." tag) with
+    | Right before => match! native_release_run (Nil String) (NativeReleaseCheckHosted "." tag) with
       | Left cause => release_fail String cause
       | Right marker => if str_eq marker "NATIVE_RELEASE_CHECK_OK\n" then match! read with
         | Left reason => release_fail String reason
@@ -129,13 +129,17 @@ private def check_replay (out revision : String) (count : Nat) (manifest report 
       end
     end;
 
-private def check_documents (out revision : String) (dirty : Bool) (names : List String) (seed : String)
+private def check_documents (scope : NativeReleaseScope) (out revision : String) (dirty : Bool) (names : List String) (seed : String)
     (expected : Maybe String)
     : IO (Either String String) :=
     let count := length String names in
-    match native_release_check_manifest revision dirty names seed with
+    let document := match scope with
+      | ReleaseHostedSources => native_release_check_manifest revision dirty names seed
+      | ReleaseNativeSources => native_release_source_document revision dirty names seed
+      end in
+    match document with
     | Left reason => release_fail String (native_release_check_error_message reason)
-    | Right manifest => match native_release_check_report out dirty count with
+    | Right manifest => match native_release_scoped_report scope out dirty count with
       | Left reason => release_fail String (native_release_check_error_message reason)
       | Right report => match expected with
         | Nothing => check_write out count manifest report
@@ -144,7 +148,24 @@ private def check_documents (out revision : String) (dirty : Bool) (names : List
       end
     end;
 
-private def check_sources (root git out : String) (tag expected : Maybe String) (checkout : CheckCheckout)
+private def check_inputs (scope : NativeReleaseScope) (root git : String) (tag : Maybe String)
+    : IO (Either String (Pair (List String) String)) :=
+    let bad := release_fail (Pair (List String) String) in
+    match scope with
+    | ReleaseNativeSources =>
+        let valid := match tag with | Nothing => True | Just value => native_release_tag_valid value end in
+        if valid then native_release_source_evidence root (Just String git)
+        else bad "release tag mismatch"
+    | ReleaseHostedSources => match! native_release_source_names_checked root git with
+      | Left cause => bad cause
+      | Right names => match! native_release_check_stage0 tag with
+        | Left cause => bad cause
+        | Right seed => release_ok (Pair (List String) String) (MkPair (List String) String names seed)
+        end
+      end
+    end;
+
+private def check_sources (scope : NativeReleaseScope) (root git out : String) (tag expected : Maybe String) (checkout : CheckCheckout)
     : IO (Either String String) :=
     let (CheckCheckoutOf revision dirty status) := checkout in
     let tagged := match tag with | Nothing => False | Just _ => True end in
@@ -154,39 +175,37 @@ private def check_sources (root git out : String) (tag expected : Maybe String) 
       end in
     if notb matches then release_fail String "expected a clean checkout at the supplied revision"
     else if andb tagged dirty then release_fail String "refusing tagged release from dirty checkout"
-    else match! native_release_source_names_checked root git with
+    else match! check_inputs scope root git tag with
       | Left reason => release_fail String reason
-      | Right names => match! native_release_check_stage0 tag with
+      | Right inputs => let (MkPair names seed) := inputs in
+        match! check_checkout root git with
         | Left cause => release_fail String cause
-        | Right seed => match! check_checkout root git with
-          | Left cause => release_fail String cause
-          | Right final =>
-            let (CheckCheckoutOf head_id _ changes) := final in
-            if andb (str_eq revision head_id) (str_eq status changes) then
-              check_documents out revision dirty names seed expected
-            else release_fail String "release checkout changed"
-          end
+        | Right final =>
+          let (CheckCheckoutOf head_id _ changes) := final in
+          if andb (str_eq revision head_id) (str_eq status changes) then
+            check_documents scope out revision dirty names seed expected
+          else release_fail String "release checkout changed"
         end
       end;
 
-private def check_execute (expected : Maybe String) (options : NativePackageCheckOptions) : IO (Either String String) :=
+def native_release_preflight_run (request : NativeReleasePreflight) : IO (Either String String) :=
+    let (NativeReleasePreflightOf scope expected options) := request in
     let (NativePackageCheckOf git out tag) := options in
     if andb (native_release_git_valid git) (native_release_pack_output_valid out) then
       match! fs_kind_checked git with
       | Left reason => release_fail String (fs_error_message reason)
       | Right kind => if let FsRegularFile := kind then
-          do let! root := prim_fs_realpath ".";
-             if process_directory_valid root then match! check_checkout root git with
-               | Left reason => release_fail String reason
-               | Right checkout => check_sources root git out tag expected checkout
-               end
-             else release_fail String "could not resolve release checkout"
+          match! fs_kind_checked "." with
+          | Left reason => release_fail String (fs_error_message reason)
+          | Right current => if let FsDirectory := current then
+              do let! root := prim_fs_realpath ".";
+                 if process_directory_valid root then match! check_checkout root git with
+                   | Left reason => release_fail String reason
+                   | Right checkout => check_sources scope root git out tag expected checkout
+                   end
+                 else release_fail String "could not resolve release checkout"
+            else release_fail String "missing or unsafe release checkout"
+          end
         else release_fail String "missing or unsafe git.exe"
       end
     else release_fail String "invalid release tool or output";
-
-def native_release_check_run : NativePackageCheckOptions -> IO (Either String String) :=
-    check_execute (Nothing String);
-
-def native_release_verify_run (revision : String) : NativePackageCheckOptions -> IO (Either String String) :=
-    check_execute (Just String revision);

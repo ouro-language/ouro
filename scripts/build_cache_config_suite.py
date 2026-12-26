@@ -3371,7 +3371,7 @@ def test_frontend_native_toolchain_protocol(tmp: Path) -> None:
         raise AssertionError("incomplete native toolchain fixture receipt accepted")
 
     names = direct.toolchain_law_names()
-    assert [len(names[entry]) for entry, _label, _count in direct.TOOLCHAIN_LAWS] == [69, 18, 19]
+    assert [len(names[entry]) for entry, _label, _count in direct.TOOLCHAIN_LAWS] == [74, 18, 19]
     source_outputs = {}
     for entry, family, count in direct.TOOLCHAIN_LAWS:
         text = (ROOT / entry).read_text(encoding="utf-8")
@@ -3502,12 +3502,12 @@ def test_frontend_native_toolchain_protocol(tmp: Path) -> None:
                         return replace(result, status="timeout")
                     if failure == "wrong-footer":
                         stdout = result.stdout.replace(
-                            b"PRECISION_SUITE native-toolchain rows=69\n",
-                            b"PRECISION_SUITE native-toolchain-model rows=69\n")
+                            b"PRECISION_SUITE native-toolchain rows=74\n",
+                            b"PRECISION_SUITE native-toolchain-model rows=74\n")
                     elif failure == "wrong-count":
                         stdout = result.stdout.replace(
-                            b"PRECISION_SUITE native-toolchain rows=69\n",
-                            b"PRECISION_SUITE native-toolchain rows=68\n")
+                            b"PRECISION_SUITE native-toolchain rows=74\n",
+                            b"PRECISION_SUITE native-toolchain rows=73\n")
                     elif failure == "reordered-laws":
                         lines = result.stdout.splitlines(keepends=True)
                         stdout = b"".join([lines[1], lines[0], *lines[2:]])
