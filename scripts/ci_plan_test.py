@@ -599,8 +599,17 @@ def suite_cache_files_failures(ci) -> list[str]:
 
 
 def native_image_group_failures(ci) -> list[str]:
+    from native_selfhost import verify_seed_description
+
     github = ci.ROOT / ".github"
     workflow = (github / "workflows/ouro-native-tools.yml").read_text(encoding="utf-8")
+    environment = ci.workflow_field(workflow, "env", 0)
+    pins = {key: ci.workflow_field(environment, key, 0).strip("'\"")
+            for key in ("P7_RUN_ID", "P7_REVISION", "P7_REPORT_SHA256", "P7_COMPILER_SHA256")}
+    try:
+        verify_seed_description(ci.ROOT, pins)
+    except (OSError, ValueError) as error:
+        return [f"Windows native seed description: {error}"]
     for name in ("rebuild-2", "rebuild-3", "bootstrap", "tools"):
         job = ci.workflow_job(workflow, name)
         if ("actions/checkout@" in job or "name: native-source-inputs" not in job or

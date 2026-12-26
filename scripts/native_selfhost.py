@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import json
 import os
 import platform
 import re
@@ -598,17 +599,31 @@ def source_inventory(root: Path) -> dict[str, str]:
     return {name: digests[name] for name in names}
 
 
+def verify_seed_description(root: Path, pins: dict) -> dict:
+    """Match the exact LF-terminated document read by the native release checker."""
+    path = root / "docs/native_seed.json"
+    require(all(re.fullmatch(pattern, pins.get(key, "")) for key, pattern in (
+        ("P7_RUN_ID", r"[1-9][0-9]*"), ("P7_REVISION", r"[0-9a-f]{40}"),
+        ("P7_REPORT_SHA256", r"[0-9a-f]{64}"), ("P7_COMPILER_SHA256", r"[0-9a-f]{64}"))),
+        "invalid P7 seed pins")
+    expected = {"kind": "ouro.native-seed.v1", "target": "x86_64-windows", "repository": "ouro-language/ouro",
+                "run": int(pins["P7_RUN_ID"]), "revision": pins["P7_REVISION"],
+                "evidence_sha256": pins["P7_REPORT_SHA256"], "artifact": "N3", "file": "N3.exe",
+                "sha256": pins["P7_COMPILER_SHA256"]}
+    require(hash_json(evidence.native_json(path)) == hash_json(expected)
+            and path.read_bytes() == (json.dumps(expected, indent=2) + "\n").encode(),
+            "native seed pin drift in docs/native_seed.json")
+    return expected
+
+
 def transfer_native_sources(output: Path, pins: dict) -> None:
     digests = source_inventory(ROOT)
     graph = inputs()
     require(all(digests.get(name) == digest for name, digest in graph["sources"].items()),
             "compiler and tool sources differ")
     seed = ROOT / DIR / "N3/N3.exe"
-    document = evidence.native_json(ROOT / "docs/native_seed.json")
-    expected = {"kind": "ouro.native-seed.v1", "target": "x86_64-windows", "repository": "ouro-language/ouro",
-                "run": int(pins["P7_RUN_ID"]), "revision": pins["P7_REVISION"], "artifact": "N3", "file": "N3.exe",
-                "evidence_sha256": pins["P7_REPORT_SHA256"], "sha256": pins["P7_COMPILER_SHA256"]}
-    require(hash_json(document) == hash_json(expected) and sha256_file(seed) == expected["sha256"]
+    expected = verify_seed_description(ROOT, pins)
+    require(sha256_file(seed) == expected["sha256"]
             and sha256_file(ROOT / DIR / "evidence.json") == expected["evidence_sha256"], "native seed pin drift")
     output.mkdir(parents=True, exist_ok=False)
     for name, digest in digests.items():
