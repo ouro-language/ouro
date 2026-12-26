@@ -202,7 +202,17 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
             refresh()
             (root / "unrelated.c").write_bytes(b"not shipped")
             self.assertEqual(list(stages.source_inventory(root)), names)
-            for policy in ("quality/diagnostics.json", "quality/clippy_grade_rules.json", "quality/api_surface.tsv"):
+            extra = root / "quality/api_surface/unlisted.tsv"
+            extra.write_bytes(b"fixture\n")
+            with self.assertRaisesRegex(ValueError, "unexpected API fragment inventory"):
+                stages.source_inventory(root)
+            extra.unlink()
+            moved = extra.parent.rename(root / "quality/moved")
+            with self.assertRaisesRegex(ValueError, "missing or unsafe API fragment directory"):
+                stages.source_inventory(root)
+            moved.rename(extra.parent)
+            for policy in ("quality/diagnostics.json", "quality/clippy_grade_rules.json", "quality/api_surface.tsv",
+                           *sorted(stages.SOURCE_API_FRAGMENTS)):
                 with self.subTest(policy=policy):
                     path = root / policy
                     saved = path.read_bytes()

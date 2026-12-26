@@ -245,7 +245,7 @@ class RebuildTransferTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="native transfer ") as folder:
             root = Path(folder)
             source = root / "source"
-            for name in ("tools", "docs", "quality"):
+            for name in ("tools", "docs", "quality/api_surface"):
                 (source / name).mkdir(parents=True)
             observer = root / "observe.ps1"
             observer.write_bytes((ROOT / ".github/scripts/native-rebuild.ps1").read_bytes())
@@ -254,6 +254,9 @@ class RebuildTransferTests(unittest.TestCase):
             order.write_bytes((entry + "\n").encode())
             manifest = source / stage.SOURCE_MANIFEST
             names = sorted((stage.SOURCE_METADATA - {stage.SOURCE_MANIFEST}) | {entry})
+            if case == "unknown fragment":
+                names.append("quality/api_surface/practical-workflow-extra.tsv")
+                names.sort()
             for name in names:
                 (source / name).write_bytes(b"fixture\n")
             manifest.write_bytes("".join(f"{stage.sha256_file(source / name)}  {name}\n" for name in names).encode())
@@ -283,6 +286,8 @@ class RebuildTransferTests(unittest.TestCase):
                 receipt = root / (name + ".json")
                 if case != "valid" and (case != "replaced receipt" or name == "N3"):
                     self.assertNotEqual(result.returncode, 0)
+                    if case == "unknown fragment":
+                        self.assertIn("Malformed source manifest row", result.stderr)
                     self.assertFalse(receipt.exists())
                     return
                 self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
@@ -304,7 +309,8 @@ class RebuildTransferTests(unittest.TestCase):
 
     def test_reject_incomplete_or_changed_transfers(self):
         for case in ("changed source", "changed image", "extra directory", "added sidecar", "alias",
-                     "linked image", "untrusted order", "stale image", "replaced receipt", "stdout", "stderr"):
+                     "linked image", "untrusted order", "stale image", "replaced receipt", "stdout", "stderr",
+                     "unknown fragment"):
             with self.subTest(case=case):
                 self.observe(case)
 

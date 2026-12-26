@@ -446,7 +446,8 @@ The [exporter](../tools/native_sources.ouro) reads the ordered source
 catalog, verifies the input digests, copies the files into a new directory
 and checks both trees again. It includes the compiler, installed tools,
 every standard library module and their transitive imports. It also copies
-the lint rule registries, the standard library API baseline,
+the lint rule registries, the standard library API baseline and its
+[fingerprint fragments](../quality/api_surface/),
 `Ouro.seal`, the license, the trust description, the
 [manifest](native_source.tsv), the seed description and the seed itself.
 The separate seed copy is useful when moving the sources to a fresh host.
@@ -474,8 +475,13 @@ run the [generator](../tools/native_source_inventory.ouro) with a freshly
 built toolchain. It walks the import graph from the compiler, every
 catalog entry including the workers, and all `.ouro` files under `std/`.
 This includes modules used only by applications. Start with a clean
-standard library directory and review any new paths. It writes two files into a new
-directory. The path list uses ordinal sorting. Digest rows use lowercase
+standard library directory and review any new paths. The exporter checks
+the standard library inventory and the list of API fragments even in a
+larger checkout. When adding a fragment, update the [source policy](../tools/native_source_policy.ouro)
+and the [transfer](../scripts/native_selfhost.py) and [receiver](../.github/scripts/native-rebuild.ps1)
+checks before regenerating.
+
+The generator writes two files into a new directory. The path list uses ordinal sorting. Digest rows use lowercase
 SHA-256, two spaces, a relative path and LF. The digest list covers the
 newly generated path catalog and excludes the digest list itself.
 

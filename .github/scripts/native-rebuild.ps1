@@ -51,8 +51,12 @@ function Assert-Inputs([switch]$Built) {
     $wanted = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
     $wanted.Add('docs/native_source.tsv', $env:MANIFEST_SHA256)
     $dirs = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $fragment = 'api_surface/practical-(?:capability|workflow-(?:config-data|lines|process-report|tables-validation|workspace))\.tsv'
+    $quality = "quality/(?:api_surface\.tsv|$fragment|clippy_grade_rules\.json|diagnostics\.json)"
+    $unit = '(?:compiler|runtime|std|tools)/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.ouro'
+    $rowPattern = "^([a-f0-9]{64})  ($unit|LICENSE|Ouro\.seal|docs/(?:native_seed\.json|tcb\.md)|$quality)$"
     foreach ($row in [IO.File]::ReadAllLines($manifest, $utf8)) {
-        if ($row -cnotmatch '^([a-f0-9]{64})  ((?:compiler|runtime|std|tools)/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.ouro|LICENSE|Ouro\.seal|docs/(?:native_seed\.json|tcb\.md)|quality/(?:api_surface\.tsv|clippy_grade_rules\.json|diagnostics\.json))$') {
+        if ($row -cnotmatch $rowPattern) {
             throw "Malformed source manifest row"
         }
         $name = $Matches[2]
