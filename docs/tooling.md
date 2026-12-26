@@ -1585,8 +1585,10 @@ Omit that flag for small fixtures.
 Both profiles require `--stages 3 --no-cache`. The command copies the complete ordered
 import closure of `tools/native_build.ouro`, including that root and
 `Ouro.seal`, into an owned snapshot. It refuses imports outside the declared
-source root. Native handle-based resolution checks each source parent against
-that root, and the bounded file reader refuses final reparse points. The
+source root. Native handle-based resolution checks that each source parent
+matches its requested path beneath the resolved root. A directory junction
+to a different location inside the tree also fails this check. The bounded
+file reader refuses final reparse points. The
 inventory retains logical relative paths and their order. The parent working
 directory does not change. The command is subject to
 time-of-check to time-of-use races if another process modifies these paths.

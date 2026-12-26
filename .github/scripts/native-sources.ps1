@@ -198,6 +198,19 @@ def main : IO Unit :=
         } finally { [IO.File]::Delete($path) }
     }
 
+    # Even a junction whose destination is inside the tree changes the
+    # physical parent of an otherwise permitted tool entry point.
+    $target = "$clean/_build/moved-tools"
+    [IO.Directory]::Move("$clean/tools", $target)
+    try {
+        $link = New-Item -ItemType Junction -Path "$clean/tools" -Target (Resolve-Path $target).Path
+        try {
+            $words = 'toolchain','sources','--inventory','--source',$clean,'--out',$out
+            $null = Invoke-Source -Words $words -Status 1 -Failure 'indirect source parent'
+            if (Test-Path $out) { throw 'Generated an inventory through a directory junction' }
+        } finally { [IO.Directory]::Delete($link.FullName) }
+    } finally { [IO.Directory]::Move($target, "$clean/tools") }
+
     $null = New-Item -ItemType Directory -Path "$clean/compiler/stage0"
     [IO.File]::WriteAllText("$clean/compiler/stage0/driver.c", 'extra')
     $null = Invoke-Source $check 1 'unexpected native source directory: compiler/stage0'
