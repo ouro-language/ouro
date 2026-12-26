@@ -41,6 +41,19 @@ ROOT = Path(__file__).resolve().parents[1]
 KIND = "ouro.native-tool-build.v1"
 BATCH_REPORT_KIND = "ouro.native-tool-prepare.v1"
 LINT_ENTRY = "tools/lint.ouro"
+# Only this C builder emits reference adapters. The requested source remains
+# the owner for strict checks, companion selection, manifests and receipts.
+HOSTED_ADAPTERS = MappingProxyType({
+    "tools/native_build.ouro": "tools/hosted/native_build.ouro",
+    LINT_ENTRY: "tools/hosted/lint.ouro",
+    "tools/clippy/main.ouro": "tools/hosted/clippy.ouro",
+    "tools/fix/main.ouro": "tools/hosted/fix.ouro",
+    "tools/fmt.ouro": "tools/hosted/fmt.ouro",
+    "tools/lsp.ouro": "tools/hosted/lsp.ouro",
+    "tools/pkg/main.ouro": "tools/hosted/pkg.ouro",
+    "tools/test/main.ouro": "tools/hosted/test.ouro",
+    "tests/compiler_property_tests.ouro": "tools/hosted/property.ouro",
+})
 LINT_COMPANIONS = {
     "none": (),
     "style": (("tools/lint_style.ouro", "ouro-lint-style"),),
@@ -208,7 +221,7 @@ def tool_roots(entry: str, *, lint_companions: str | None = None) -> list[str]:
         for companion, _name in _selected_companions(root, lint_companions):
             if companion not in roots:
                 roots.append(companion)
-    return roots
+    return roots + [HOSTED_ADAPTERS[root] for root in roots if root in HOSTED_ADAPTERS]
 
 
 def tool_inputs(entry: str, compiler: Path, fuel: int, cfg: build.ResolvedConfig, *,
@@ -232,16 +245,25 @@ def tool_inputs(entry: str, compiler: Path, fuel: int, cfg: build.ResolvedConfig
     # The shared reader must capture source bytes after the C version query.
     compiler_inputs = read_compiler_inputs() if read_source is not None else None
     groups, captured = frontend.capture_unit_inputs(roots, parse_bytes=parse_bytes, read_source=read_source)
-    units = groups[source.as_posix()]
-    if not units:
+    requested = groups[source.as_posix()]
+    if not requested:
         raise ValueError("empty source collection")
-    companion_units = [unit for root in roots[1:] for unit in groups[root]]
-    sources = dict.fromkeys([*units, *companion_units, *BUILD_INPUTS, *RUNTIME,
+    for root in roots:
+        adapter = HOSTED_ADAPTERS.get(root)
+        if adapter is not None:
+            if any(unit.startswith("tools/hosted/") for unit in groups[root]):
+                raise ValueError(f"native entry imports a hosted adapter: {root}")
+            if (groups[root][-1:] != [root] or groups[adapter][-1:] != [adapter]
+                    or not set(groups[root]).issubset(groups[adapter])):
+                raise ValueError(f"hosted adapter {adapter} must import the complete entry {root}")
+    units = groups[HOSTED_ADAPTERS.get(roots[0], roots[0])]
+    closure = [unit for root in roots for unit in groups[root]]
+    sources = dict.fromkeys([*closure, *BUILD_INPUTS, *RUNTIME,
                             *(path.relative_to(ROOT).as_posix() for path in sorted((ROOT / "runtime").glob("*.h")))])
     if compiler_inputs is None:
         compiler_inputs = read_compiler_inputs()
     inputs = {
-        "kind": KIND, "entry": units[-1], "fuel": fuel,
+        "kind": KIND, "entry": requested[-1], "fuel": fuel,
         **compiler_inputs,
         # platform.machine() is empty on Windows when the harness scrubs
         # PROCESSOR_ARCHITECTURE; Python's build platform remains stable.
@@ -901,7 +923,7 @@ def _verify_generated_tool_source_snapshot(source_snapshot: _GeneratedToolSource
     if text is None:
         return
     source_hashes = inputs["sources"]
-    entry = inputs["entry"]
+    entry = HOSTED_ADAPTERS.get(inputs["entry"], inputs["entry"])
     units = (frontend.collect_units(entry) if parse_bytes is None
              else frontend.collect_units_many([entry], parse_bytes=parse_bytes)[entry])
     if packer.LOWER_LOCAL_LOOKUP_OWNER not in units:
@@ -1130,7 +1152,7 @@ def _build_tool(args: argparse.Namespace, cfg: build.ResolvedConfig, *,
                            lint_companions=lint_companions)
 
     units, inputs = read_inputs()
-    process_manifest = WINDOWS_UTF8_MANIFEST if os.name == "nt" and units[-1] in WINDOWS_UTF8_ENTRIES else None
+    process_manifest = WINDOWS_UTF8_MANIFEST if os.name == "nt" and inputs["entry"] in WINDOWS_UTF8_ENTRIES else None
     if process_manifest and sys.getwindowsversion().build < 18362:
         raise ValueError("Windows quality tools require Windows 10 version 1903 or later for UTF-8 argv")
     key = hash_json(inputs)
@@ -1165,7 +1187,7 @@ def _build_tool(args: argparse.Namespace, cfg: build.ResolvedConfig, *,
 
     with ExitStack() as locks:
         if locked_outputs is None and not args.check:
-            destinations = _tool_outputs(units[-1], logical_output, lint_companions=lint_companions)
+            destinations = _tool_outputs(inputs["entry"], logical_output, lint_companions=lint_companions)
             owners: dict[Path, tuple[str, Path]] = {}
             locked_outputs = set()
             for entry, logical, executable in destinations:
@@ -1194,7 +1216,7 @@ def _build_tool(args: argparse.Namespace, cfg: build.ResolvedConfig, *,
         installed = installed_tool() if args.check else None
         current = installed is not None
         cache_changed = False
-        for companion in _selected_companions(units[-1], lint_companions):
+        for companion in _selected_companions(inputs["entry"], lint_companions):
             # Validate companion source, compiler, configuration, and binary identity
             # even when OURO_REUSE_EXISTING_COMPANION is set.
             companion_args = argparse.Namespace(**{**vars(args), "entry": companion[0],

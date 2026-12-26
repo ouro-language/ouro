@@ -1,9 +1,8 @@
 -- Distinguish compiler rejection from worker failure before deciding whether
 -- a formatter may publish. The fixer requires compiler acceptance.
--- POSIX C-host bounded capture returns OS 120; file mode keeps the original
--- root identity and uses checked process execution without changing C runtime.
 import "../../std/processx.ouro", "../../std/process.ouro", "../../std/text.ouro",
-  "../../std/fs.ouro", "../quality/source_write.ouro", "../native_build_output.ouro";
+  "../../std/fs.ouro", "../quality/source_write.ouro", "../native_sibling_model.ouro",
+  "../../std/executable.ouro";
 
 def fx_ms_per_second : Nat := 1000;
 def fx_check_timeout_seconds : Nat := 120;
@@ -28,9 +27,6 @@ def fx_check_reply (source : String) (output : String) : Bool :=
            | Just count => andb (str_eq(prim_string_of_nat count, nth String "" 2 fields))
                (andb(ltb_nat 0 count, leb_nat count fx_check_reply_max_count))
            end))));
-
-def fx_check_posix_unsupported (error : ProcessCaptureError) : Bool :=
-    if let ProcessCaptureOsError code := error then eq_nat code 120 else False
 
 private inductive FxCheckResult : Type :=
   | FxCheckAccepted : FxCheckResult
@@ -68,73 +64,65 @@ private def fx_check_edit_result (path : String) (original : String) (candidate 
       else FxCheckFailed (fx_process_error path result)
     else FxCheckFailed (fx_process_error path result);
 
-private def fx_check_worker_error (path : String) (operation : String) : IO FxCheckResult :=
-    io_pure FxCheckResult (FxCheckFailed (FsOperationFailed (str_concat "fix refused: " operation) path));
+record FxCheckWorker : Type where
+    locate : IO (Either FsError String);
+    capture : String -> String -> String -> String -> IO (Either FsError ProcResult);
+end;
 
-private def fx_check_worker_file (binary : String) (path : String) (source : String)
-    (arguments : String -> List String) (reply : ProcResult -> FxCheckResult) : IO FxCheckResult :=
-    do let! scratch := prim_fs_temp_file_in (native_build_dirname path);
-       (if prim_string_eq scratch "" then fx_check_worker_error path "compiler check scratch unavailable"
-       else match! fs_write_checked scratch source with
-         | Left error =>
-             do fs_remove scratch; fx_check_worker_error path (fs_error_message error)
-         | Right _ =>
-             do let! ran := process_run_expected_codes (command_spec binary (arguments scratch)) [0, 1];
-                fs_remove scratch;
-                match ran with
-                | Left error => fx_check_worker_error path (process_error_message error)
-                | Right result => io_pure FxCheckResult (reply result)
-                end
-         end)
+def fx_check_worker_error (path operation : String) : IO (Either FsError ProcResult) :=
+    fs_err ProcResult (FsOperationFailed (str_concat "fix refused: " operation) path);
 
-private def fx_check_worker (binary : String) (path : String) (source : String) (count : String)
-    (arguments : String -> List String) (reply : ProcResult -> FxCheckResult) : IO FxCheckResult :=
-    match! process_run_spec_captured_bounded_with_input fx_check_limits
-      (command_spec binary [path, count]) source with
-    | Left error => if fx_check_posix_unsupported error then fx_check_worker_file binary path source arguments reply
-      else fx_check_worker_error path (process_capture_error_message error)
-    | Right captured_result => io_pure FxCheckResult
-        (reply (process_capture_proc_result captured_result))
-    end
+def fx_check_bounded (binary path source count : String) : IO (Either ProcessCaptureError ProcessCaptureResult) :=
+    process_run_spec_captured_bounded_with_input fx_check_limits (command_spec binary [path, count]) source;
 
-def fx_check_executable : IO (Either FsError String) :=
-    do let! argv := prim_argv;
-       let base : String := fs_child(native_build_dirname (nth String "" 0 argv), "ouro-fix-check") in
-       let windows : String := str_concat base ".exe" in
-       do let! exists := fs_exists windows;
-          let binary : String := match exists with | True => windows | False => base end in
-          do let! checked := fs_check_file binary;
-             io_pure (Either FsError String) (match checked with
-               | Left error => Left FsError String error | Right _ => Right FsError String binary end)
+private def fx_native_capture (binary path source count : String) : IO (Either FsError ProcResult) :=
+    match! fx_check_bounded binary path source count with
+    | Left error => fx_check_worker_error path (process_capture_error_message error)
+    | Right result => fs_ok ProcResult (process_capture_proc_result result)
+    end;
 
-private def fx_check_sources (binary : String) (path : String) (original : String) (candidate : String)
+private def fx_check_executable : IO (Either FsError String) :=
+    do let! image := executable_path_checked;
+       match native_worker_path image NativeFixCheckWorker with
+       | Left error => fs_err String (FsOperationFailed (native_sibling_error_message error)
+           (native_worker_name NativeFixCheckWorker))
+       | Right binary => match! fs_check_file binary with
+         | Left error => fs_err String error
+         | Right _ => fs_ok String binary
+         end
+       end
+
+def fx_native_worker : FxCheckWorker := MkFxCheckWorker fx_check_executable fx_native_capture;
+
+private def fx_check_sources (worker : FxCheckWorker) (binary path original candidate : String)
     : IO FxCheckResult :=
-    let before : String := prim_string_of_nat (str_len original) in
-    if str_eq original candidate then
-      let arguments (scratch : String) : List String := [path, "file", scratch] in
-      fx_check_worker binary path original before arguments (fx_check_result path original)
-    else let count : String := str_cat3 before "+" (prim_string_of_nat (str_len candidate)) in
-      let arguments (scratch : String) : List String := [path, "pair-file", scratch, count] in
-      fx_check_worker binary path (str_concat original candidate) count arguments
-        (fx_check_edit_result path original candidate);
+    let before := prim_string_of_nat (str_len original) in
+    let check (source count : String) (reply : ProcResult -> FxCheckResult) : IO FxCheckResult :=
+      match! FxCheckWorker_capture worker binary path source count with
+      | Left error => io_pure FxCheckResult (FxCheckFailed error)
+      | Right result => io_pure FxCheckResult (reply result)
+      end in
+    if str_eq original candidate then check original before (fx_check_result path original)
+    else let count := str_cat3 before "+" (prim_string_of_nat (str_len candidate)) in
+      check (str_concat original candidate) count (fx_check_edit_result path original candidate);
 
-private def fx_check_candidate_with (allow_original_rejection : Bool)
+private def fx_check_candidate_with (worker : FxCheckWorker) (allow_original_rejection : Bool)
     (path : String) (original : String) (candidate : String) : IO (Either FsError Unit) :=
-    match! fx_check_executable with
+    match! FxCheckWorker_locate worker with
     | Left error => fs_err Unit (FsOperationFailed
         (str_concat("fix refused: compiler worker unavailable: ", fs_error_message error)) path)
-    | Right binary => match! fx_check_sources binary path original candidate with
+    | Right binary => match! fx_check_sources worker binary path original candidate with
       | FxCheckRejected error => if allow_original_rejection then fs_ok Unit MkUnit else fs_err Unit error
       | FxCheckFailed error => fs_err Unit error
       | FxCheckAccepted => fs_ok Unit MkUnit
       end
     end
 
-def fx_check_candidate (path : String) (original : String) (candidate : String) : IO (Either FsError Unit) :=
-    fx_check_candidate_with False path original candidate
+def fx_check_candidate (worker : FxCheckWorker) (path : String) (original : String) (candidate : String) : IO (Either FsError Unit) :=
+    fx_check_candidate_with worker False path original candidate
 
 -- Formatter writes may target editor snippets that are not closed units.
 -- If the original already typechecks, the candidate must typecheck too.
 -- Worker, protocol, and IO failures still refuse the write.
-def fmt_check_candidate (path : String) (original : String) (candidate : String) : IO (Either FsError Unit) :=
-    fx_check_candidate_with True path original candidate
+def fmt_check_candidate (worker : FxCheckWorker) (path : String) (original : String) (candidate : String) : IO (Either FsError Unit) :=
+    fx_check_candidate_with worker True path original candidate

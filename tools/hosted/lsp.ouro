@@ -1,0 +1,152 @@
+-- Hosted clients check a scratch copy and reject unsaved workspace imports.
+-- Only this reference root accepts the C launcher and formatter settings.
+import "commands.ouro", "../lsp_process_model.ouro", "../lsp_goal_process.ouro",
+  "../quality/json_surface.ouro", "../../std/fs.ouro", "../../std/pathx.ouro";
+import "../collect_core.ouro" as LspCollect;
+import "../lsp.ouro" as Server;
+
+private def lsp_run_checker (path : String) : IO (Either NativeSiblingError ProcResult) :=
+    hosted_check lsp_check_process_limits (native_sibling_check_args path);
+
+private def lsp_snapshot_dirty_peers (root : String) (origin : String)
+    : List (Pair String (Maybe String)) -> List String -> IO (List String) :=
+    fix dirty (pending : List (Pair String (Maybe String))) (changed : List String) : IO (List String) :=
+      match pending with
+      | Nil => io_pure (List String) changed
+      | Cons entry rest => let (MkPair path text) := entry in
+          if str_eq path origin then dirty rest changed
+          else match text with
+            | Nothing => dirty rest (Cons String path changed)
+            | Just open_text => match! Server.lsp_existing_file root path with
+              | Nothing => dirty rest (Cons String path changed)
+              | Just resolved => match! fs_read_checked resolved with
+                  | Left _ => dirty rest (Cons String path changed)
+                  | Right disk => if str_eq disk open_text then dirty rest changed
+                    else dirty rest (Cons String path changed)
+                  end
+                end
+            end
+      end;
+
+private def lsp_excluded_import (root : String) (excluded : List String) (message : String) : IO Bool :=
+    match str_strip_prefix message "collect_units: missing " with
+    | Nothing => io_pure Bool False
+    | Just path => if str_set_mem (path_from_host path) excluded then io_pure Bool True
+      else match! Server.lsp_existing_file root path with
+        | Nothing => io_pure Bool False
+        | Just resolved => io_pure Bool (str_set_mem (path_from_host resolved) excluded)
+        end
+    end;
+
+private def lsp_hosted_snapshot_errors (root : String) (origin : String)
+    (documents : Map (Maybe String)) : IO (List Json) :=
+    do let! dirty := lsp_snapshot_dirty_peers root origin (map_pairs (Maybe String) documents) [];
+       match dirty with
+       | Nil => io_pure (List Json) []
+       | Cons _ _ =>
+           match! Server.lsp_collect_without root origin documents dirty with
+           | LspCollect.ColOk _ => io_pure (List Json) []
+           | LspCollect.ColErr message =>
+               do let! excluded := lsp_excluded_import root dirty message;
+                  io_pure (List Json)
+                    (if excluded then lsp_process_diagnostic "TOOL_ERROR" "hosted checker cannot read unsaved workspace imports"
+                     else lsp_process_diagnostic "CHECK_FAIL" message)
+           end
+       end
+
+def lsp_rewrite_import_path (root : String) (origin : String) (token : FxTok) : IO String :=
+    match lsp_import_spelling token with
+    | Nothing => io_pure(String, fx_tok_text token)
+    | Just spelling => match! Server.lsp_import_path root origin spelling with
+      | Nothing => io_pure String "\"__ouro_lsp_rejected_import__.ouro\""
+      | Just path => io_pure String (gate_json_print (JStr (str_concat("../", path_relative root path))))
+      end
+    end
+
+private def lsp_rewrite_import_tokens (root : String) (origin : String) (text : String)
+    (tokens : List FxTok) : IO (Pair String (List LspImportRewrite)) :=
+  (fix rewrite (pending : List FxTok) (start : Nat) (scratch : Nat) (pieces : List String)
+      (edits : List LspImportRewrite) : IO (Pair String (List LspImportRewrite)) := match pending with
+    | Nil => let suffix : String := str_slice text start (sub(str_len text, start)) in
+        let rewritten : String := match pieces with
+          | Nil => suffix
+          | Cons _ _ => str_concat (lsp_concat_runs (reverse_lin String pieces)) suffix
+          end in
+        io_pure (Pair String (List LspImportRewrite))
+          (MkPair String (List LspImportRewrite) rewritten (reverse_lin LspImportRewrite edits))
+    | Cons token rest =>
+        do let! rewritten := lsp_rewrite_import_path root origin token;
+           let width : Nat := sub(fx_tok_start token, start) in
+           let rewritten_start : Nat := scratch + width in
+           let rewritten_end : Nat := rewritten_start + str_len rewritten in
+           let next_edits : List LspImportRewrite := if str_eq rewritten (fx_tok_text token) then edits
+             else Cons LspImportRewrite
+               (LspImportRewriteOf (fx_tok_start token) (fx_tok_end token) rewritten_start rewritten_end)
+               edits in
+           let gap : String := str_slice text start width in
+           rewrite rest (fx_tok_end token) rewritten_end
+             (Cons String rewritten (Cons String gap pieces)) next_edits
+    end) tokens Z Z [] [];
+
+private def lsp_publish_buf_run (publish : List Json -> IO Unit) (text : String) (scratch : String)
+    (rewritten : String) (edits : List LspImportRewrite) (current : IO (List Json)) : IO Unit :=
+    do let! wrote := Server.lsp_write scratch rewritten;
+       (if wrote then
+         do let! result := lsp_run_checker scratch;
+            fs_remove scratch;
+            match! current with
+            | Nil => publish
+                (lsp_rewritten_diagnostics text rewritten edits (lsp_source_diagnostics scratch rewritten result))
+            | Cons first rest => publish (Cons Json first rest)
+            end
+       else
+         do fs_remove scratch; Server.lsp_checker_error publish "could not write checker scratch file")
+
+private def lsp_publish_hosted_snapshot (root : String) (publish : List Json -> IO Unit)
+    (origin : String) (text : String) (documents : Map (Maybe String)) : IO Unit :=
+    -- Check peer bytes again after the hosted checker has read the imports.
+    let current : IO (List Json) := lsp_hosted_snapshot_errors root origin documents in
+    match! current with
+    | Nil =>
+        do let! scratch := Server.lsp_scratch root;
+           if str_null scratch then Server.lsp_checker_error publish "could not create checker scratch file"
+           else
+             do let! rewrite := lsp_rewrite_import_tokens root origin text (lsp_import_tokens text);
+                let (MkPair rewritten edits) := rewrite in
+                lsp_publish_buf_run publish text scratch rewritten edits current
+    | Cons first rest => publish (Cons Json first rest)
+    end;
+
+private def lsp_goal_run (arguments : List String) (packet : String) : IO (Either NativeSiblingError ProcResult) :=
+    let name := "ouro-synthesize.exe" in
+    match! hosted_checker with
+    | Nothing => native_sibling_capture lsp_goal_limits name arguments packet
+    | Just _ =>
+        do let! args := prim_argv;
+           let! image := prim_fs_realpath (nth String "" Z args);
+           match native_sibling_command image name arguments with
+           | Left error => io_pure (Either NativeSiblingError ProcResult) (Left NativeSiblingError ProcResult error)
+           | Right command => match! process_run_spec_captured_bounded_with_input lsp_goal_limits command packet with
+             | Left error => io_pure (Either NativeSiblingError ProcResult)
+                 (Left NativeSiblingError ProcResult (NativeSiblingProcessError (command_program command) error))
+             | Right result => io_pure (Either NativeSiblingError ProcResult)
+                 (Right NativeSiblingError ProcResult (process_capture_proc_result result))
+             end
+           end
+    end
+
+
+private def hosted_formatter (arguments : List String) : IO (Either NativeSiblingError ProcResult) :=
+    match! prim_env_get "OURO_HOSTED_FMT" with
+    | Nothing => native_sibling_run lsp_format_process_limits "ouro-fmt.exe" arguments
+    | Just path =>
+      do let! result := process_run_spec (command_spec path arguments);
+         io_pure (Either NativeSiblingError ProcResult) (Right NativeSiblingError ProcResult result)
+    end
+
+-- @entry main
+def main : IO Unit :=
+    match! hosted_checker with
+    | Nothing => Server.lsp_main (Server.MkLspProcesses Server.lsp_publish_native_snapshot lsp_goal_run hosted_formatter)
+    | Just _ => Server.lsp_main (Server.MkLspProcesses lsp_publish_hosted_snapshot lsp_goal_run hosted_formatter)
+    end

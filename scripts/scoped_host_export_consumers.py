@@ -166,7 +166,10 @@ PACKED_ROOTS = {
     "_pr": "compiler/preprocess_record.ouro", "_pl": "compiler/pipeline.ouro",
 }
 NATIVE_HOST_REQUIRED = {
+    # Both names must refuse an incomplete C table. The shipping entry
+    # intentionally lacks the C-only bindings and cannot act as the adapter.
     "tools/native_build.ouro": FLAT_FRONTEND_REQUIRED | N1_HOST_REQUIRED,
+    "tools/hosted/native_build.ouro": FLAT_FRONTEND_REQUIRED | N1_HOST_REQUIRED,
     "tests/frontend_host_codegen.ouro": FLAT_FRONTEND_REQUIRED | FHS_REQUIRED,
     PROCESS_API_ENTRY: FLAT_FRONTEND_REQUIRED | N1_HOST_REQUIRED,
 }

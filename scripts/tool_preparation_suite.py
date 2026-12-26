@@ -642,6 +642,24 @@ class RepositorySourceContracts(unittest.TestCase):
                 self.assertIn(backend, closures[build_driver])
                 self.assertIn(backend, closures[host_probe])
 
+    def test_hosted_adapters_include_their_native_entry_without_reversing_the_dependency(self):
+        adapters = native.HOSTED_ADAPTERS
+        self.assertEqual(set(adapters), {
+            "tools/native_build.ouro",
+            "tools/test/main.ouro", "tools/pkg/main.ouro", "tools/lsp.ouro", "tools/lint.ouro",
+            "tools/clippy/main.ouro", "tools/fix/main.ouro", "tools/fmt.ouro", "tests/compiler_property_tests.ouro",
+        })
+        closures = frontend.collect_units_many([*adapters, *adapters.values()])
+        for entry, adapter in adapters.items():
+            with self.subTest(entry=entry):
+                self.assertTrue(adapter.startswith("tools/hosted/"))
+                self.assertEqual(closures[adapter][-1], adapter)
+                self.assertIn(entry, closures[adapter])
+                self.assertLessEqual(set(closures[entry]), set(closures[adapter]))
+                self.assertFalse(any(path.startswith("tools/hosted/") for path in closures[entry]))
+                self.assertNotIn("compiler/checked_program_c.ouro", closures[entry])
+        self.assertIn("compiler/checked_program_c.ouro", closures[adapters["tools/native_build.ouro"]])
+
     def test_analyzer_closures_have_unique_declaration_names(self):
         from selfhost_module_cache import declaration_names
 
@@ -716,7 +734,7 @@ class BuildContracts(unittest.TestCase):
 
     def emit(self, _compiler, units, _fuel, generated, **_kwargs):
         self.emissions.append(list(units))
-        exports = ("cg_load_inventory", "cg_scan_chunk_request") if units[-1] == "tools/clippy/main.ouro" else ()
+        exports = ("cg_load_inventory", "cg_scan_chunk_request") if "tools/clippy/main.ouro" in units else ()
         getters = [
             f"static ouro_v *ouro_c{index};\n"
             f"static ouro_v *ouro_f{index}_(ouro_env *env,ouro_v *arg){{return arg;}}\n"
@@ -1419,10 +1437,14 @@ class BuildContracts(unittest.TestCase):
                                  self.args.output.with_name(filename).read_bytes())
 
     def write_lint_sources(self):
-        self.stack.enter_context(patch.object(native, "embed_windows_manifest"))
+        self.embed_manifest = self.stack.enter_context(patch.object(native, "embed_windows_manifest"))
         for entry in native.tool_roots("tools/lint.ouro"):
             if entry == "tools/lint.ouro":
                 self.write(entry, b'import "../lib/base.ouro";\n')
+            elif entry == "tools/hosted/lint.ouro":
+                self.write(entry, b'import "../lint.ouro";\n')
+            elif entry == "tools/hosted/clippy.ouro":
+                self.write(entry, b'import "../clippy/main.ouro";\n')
             elif entry == "tools/clippy/main.ouro":
                 self.write(entry, b"def cg_load_inventory : Nat := 1;\ndef cg_scan_chunk_request : Nat := 1;\n")
             else:
@@ -1434,7 +1456,11 @@ class BuildContracts(unittest.TestCase):
         built = self.run_build()
         self.assertEqual([units[-1] for units in self.emissions],
                          ["tools/lint_style.ouro", "tools/clippy/structural_main.ouro",
-                          "tools/clippy/main.ouro", "tools/lint.ouro"])
+                          "tools/hosted/clippy.ouro", "tools/hosted/lint.ouro"])
+        self.assertIn("tools/clippy/main.ouro", self.emissions[-2])
+        self.assertIn("tools/lint.ouro", self.emissions[-1])
+        self.assertEqual(built["inputs"]["entry"], "tools/lint.ouro")
+        self.assertEqual(self.embed_manifest.call_count, 4 if os.name == "nt" else 0)
         for entry in native.tool_roots("tools/lint.ouro"):
             self.assertIn(entry, built["inputs"]["sources"])
         for name in ("ouro-lint-style", "ouro-clippy-grade-firewall", "ouro-clippy-structural"):
@@ -1451,6 +1477,53 @@ class BuildContracts(unittest.TestCase):
             self.assertFalse(self.run_build()["current"])
             self.assertEqual([call.args[4].stem for call in verify.call_args_list],
                              ["ouro-lint-style", "ouro-clippy-grade-firewall", "ouro-clippy-structural"])
+
+    def test_hosted_receipt_binds_adapter_and_imported_entry(self):
+        self.write_lint_sources()
+        self.args.lint_companions = "none"
+        built = self.run_build()
+        self.args.check = True
+        self.assertTrue(self.run_build()["current"])
+        for name in ("tools/hosted/lint.ouro", "tools/lint.ouro", "lib/base.ouro"):
+            with self.subTest(name=name):
+                path = self.root / name
+                original = path.read_bytes()
+                before = path.stat()
+                changed_bytes = original.replace(b"import ", b"import\t").replace(b"1;", b"2;")
+                self.assertNotEqual(changed_bytes, original)
+                path.write_bytes(changed_bytes)
+                os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+                self.assertEqual(path.stat().st_size, before.st_size)
+                changed = self.run_build()
+                self.assertFalse(changed["current"])
+                self.assertNotEqual(built["key"], changed["key"])
+                path.write_bytes(original)
+                self.assertTrue(self.run_build()["current"])
+
+    def test_hosted_sources_bind_the_same_entry_for_each_caller_spelling(self):
+        self.write_lint_sources()
+        expected = ["lib/base.ouro", "tools/lint.ouro", "tools/hosted/lint.ouro"]
+        for spelling in ("tools/lint.ouro", "./tools/lint.ouro", "tools\\lint.ouro", str(self.root / "tools/lint.ouro")):
+            with self.subTest(entry=spelling):
+                units, inputs = native.tool_inputs(spelling, self.compiler, self.args.fuel, self.cfg,
+                                                   lint_companions="none")
+                self.assertEqual(units, expected)
+                self.assertEqual(inputs["entry"], "tools/lint.ouro")
+                self.assertEqual(list(inputs["sources"])[:3], expected)
+
+    def test_hosted_builder_rejects_missing_or_misbound_adapter(self):
+        self.write_lint_sources()
+        adapter = self.root / "tools/hosted/lint.ouro"
+        adapter.unlink()
+        with self.assertRaisesRegex(SystemExit, "missing tools/hosted/lint.ouro"):
+            self.run_build()
+        self.write("tools/hosted/lint.ouro", b'import "../../lib/base.ouro";\n')
+        with self.assertRaisesRegex(ValueError, "must import the complete entry tools/lint.ouro"):
+            self.run_build()
+        self.write("tools/lint.ouro", b'import "hosted/lint.ouro";\n')
+        with self.assertRaisesRegex(ValueError, "native entry imports a hosted adapter"):
+            self.run_build()
+        self.assertEqual(self.emissions, [])
 
     def test_lint_selection_prepares_only_requested_tools(self):
         self.write_lint_sources()
@@ -1481,11 +1554,16 @@ class BuildContracts(unittest.TestCase):
                 roots_read = {item.args[0] for item in reads.call_args_list if item.args[0].startswith("tools/")}
                 locks = {item.args[0].stem for item in access.call_args_list
                          if item.kwargs.get("lock_suffix") == native.OUTPUT_LOCK_SUFFIX}
-                self.assertEqual(roots_read, set(entries))
+                adapters = {"tools/lint.ouro": "tools/hosted/lint.ouro",
+                            "tools/clippy/main.ouro": "tools/hosted/clippy.ouro"}
+                expected_emissions = [adapters.get(entry, entry) for entry in entries]
+                expected_sources = set(entries) | set(expected_emissions)
+                self.assertEqual(roots_read, expected_sources)
                 self.assertEqual({item.args[0].stem for item in paths.call_args_list}, outputs)
                 self.assertEqual(locks, outputs)
-                self.assertEqual([units[-1] for units in self.emissions], entries)
-                self.assertEqual({path for path in built["inputs"]["sources"] if path.startswith("tools/")}, set(entries))
+                self.assertEqual([units[-1] for units in self.emissions], expected_emissions)
+                self.assertEqual({path for path in built["inputs"]["sources"] if path.startswith("tools/")},
+                                 expected_sources)
                 keys.add(built["key"])
         self.assertEqual(len(keys), len(cases))
 

@@ -518,6 +518,23 @@ class ScopedHostExports(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             current_packed_scoped_aliases(original, UNITS, UNITS, UNITS[-1], SOURCES, "_pl")
 
+    def test_native_build_is_independent_of_host_exports(self):
+        import frontend_regen as frontend
+        from native_tool_build import tool_roots
+
+        native = "tools/native_build.ouro"
+        hosted = "tools/hosted/native_build.ouro"
+        self.assertEqual(tool_roots(native), [native, hosted])
+        closures = frontend.collect_units_many([native, hosted])
+        self.assertEqual(set(closures[hosted]) - set(closures[native]),
+                         {"compiler/checked_program_c.ouro", hosted})
+        self.assertIn("compiler/pipeline_source.ouro", closures[native])
+        self.assertTrue(set(closures[native]).isdisjoint({
+            "compiler/pipeline.ouro", "compiler/checked_program_c.ouro", "compiler/backend.ouro",
+            "compiler/extract.ouro", "compiler/jsir.ouro", "compiler/print_c.ouro", hosted}))
+        with self.assertRaises(RuntimeError):
+            _require_consumers(FLAT_HOST_EXPORT_ROUTES, FLAT_FRONTEND_REQUIRED | N1_HOST_REQUIRED, closures[native])
+
     def test_file_status_source_uses_required_host_exports(self):
         runtime = (ROOT / "runtime/frontend_codegen_selftest.c").read_text(encoding="utf-8")
         body = runtime.split("static int test_file_read_status_image(", 1)[1].split("\n}", 1)[0]
@@ -530,7 +547,7 @@ class ScopedHostExports(unittest.TestCase):
 
         packed = [(suffix, root) for _tag, suffix, root, _file in frontend.FRONTEND_TUS]
         flat = {
-            "tools/native_build.ouro": FLAT_FRONTEND_REQUIRED | N1_HOST_REQUIRED,
+            "tools/hosted/native_build.ouro": FLAT_FRONTEND_REQUIRED | N1_HOST_REQUIRED,
             "tests/frontend_host_codegen.ouro": FLAT_FRONTEND_REQUIRED | FHS_REQUIRED,
         }
         closures = frontend.collect_units_many([*(root for _suffix, root in packed), *flat])
@@ -1146,7 +1163,7 @@ class ScopedHostExports(unittest.TestCase):
                          [("_lo", "env_defInfos", "env_defInfos", ("compiler/lower_env.ouro",))])
         plan = "checked_program_c_emission_plan_indexed"
         self.assertEqual([(module, name, owners) for module, alias, name, owners in PACKED_FRONTEND_EXPORT_ROUTES
-                          if alias == plan], [("_pl", plan, ("compiler/checked_program_output.ouro",))])
+                          if alias == plan], [("_pl", plan, ("compiler/checked_program_c.ouro",))])
         self.assertNotIn(plan, aliases)
         self.assertFalse({"expect_tag", "expect_keyword"}.intersection(aliases))
         self.assertTrue({"codegen_block_selector", "codegen_optimize", "managed_parallel_u32_worker", "managed_parallel_u32_validate_worker",

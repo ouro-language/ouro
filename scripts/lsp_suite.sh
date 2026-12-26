@@ -1351,8 +1351,14 @@ if find "$ROOT/_build" "$ATTACK_BUILD" -maxdepth 1 -type f -name 'ouro_tmp_*' -p
 else
 	ok "unique LSP scratch cleaned after success and failure"
 fi
-if grep -q 'ouro-lsp-format\.ouro\|ouro-lsp-buf\.ouro' tools/lsp.ouro; then
+set -- tools/lsp.ouro
+if [ -z "$NATIVE_TOOLS" ]; then
+	set -- "$@" tools/hosted/lsp.ouro
+fi
+if grep -q 'ouro-lsp-format\.ouro\|ouro-lsp-buf\.ouro' "$@"; then
 	bad fixed-scratch "fixed scratch name remains in LSP source"
+elif [ "$?" -ne 1 ]; then
+	bad fixed-scratch "cannot read LSP sources"
 else
 	ok "fixed scratch names removed"
 fi
