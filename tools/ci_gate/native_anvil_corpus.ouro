@@ -1,0 +1,98 @@
+-- The default saved recipe location is absent in this checkout. Only a
+-- confirmed absence or a readable, empty directory permits the typed-only
+-- corpus run. A new saved recipe requires its own generator-bound replay.
+import "../../std/json.ouro",
+  "native_anvil_client.ouro", "native_anvil_retained.ouro", "../../std/fs.ouro";
+
+private def ncor_base : String := "quality/smith/corpus";
+
+private def ncor_native : String := "quality/smith/corpus/native";
+
+private def ncor_require : List String -> IO (Either String Unit) :=
+    fix check (paths : List String) : IO (Either String Unit) :=
+    match paths with
+    | Nil => io_pure (Either String Unit) (Right String Unit MkUnit)
+    | Cons path rest =>
+        let fail (message : String) := io_pure (Either String Unit) (Left String Unit message) in
+        match! fs_kind_checked path with
+        | Left cause => fail (fs_error_message cause)
+        | Right kind => match kind with
+          | FsDirectory =>
+              do let! readable := prim_fs_listable path;
+                 if readable then check rest else fail (str_concat "unreadable corpus directory " path)
+          | FsPathUnavailable | FsRegularFile | FsUnsafeEntry => fail (str_concat "unsafe corpus directory " path)
+          end
+        end
+    end;
+
+-- FsPathUnavailable alone cannot establish that a directory is absent.
+-- Require agreement with an exact, case-sensitive parent listing.
+def native_anvil_corpus_layout (parent : List String) (kind : FsPathKind) (contents : Maybe (List String)) : Bool :=
+    let same (items : List String) := list_eq String str_eq parent items in
+    match kind with
+    | FsPathUnavailable => same ["kernel"] && (if let Nothing := contents then True else False)
+    | FsDirectory => (same ["kernel", "native"] || same ["native", "kernel"]) &&
+        (if let Just names := contents then nullb String names else False)
+    | FsRegularFile | FsUnsafeEntry => False
+    end;
+
+private def ncor_error (reason : String) : IO (Either String Bool) :=
+    io_pure (Either String Bool) (Left String Bool reason);
+
+private def ncor_layout (parent : List String) (kind : FsPathKind) (contents : Maybe (List String))
+    : IO (Either String Bool) :=
+    if native_anvil_corpus_layout parent kind contents then
+      io_pure (Either String Bool) (Right String Bool (if let FsDirectory := kind then True else False))
+    else ncor_error "unexpected corpus inventory or saved native recipes";
+
+private def ncor_empty (parent : List String) : IO (Either String Bool) :=
+    match! ncor_require [ncor_native] with
+    | Left reason => ncor_error reason
+    | Right _ => match! fs_list_checked ncor_native with
+      | Left cause => ncor_error (fs_error_message cause)
+      | Right names => match! ncor_require [ncor_native] with
+        | Left reason => ncor_error reason
+        | Right _ => ncor_layout parent FsDirectory (Just (List String) names)
+        end
+      end
+    end;
+
+def native_anvil_corpus_check : IO (Either String Bool) :=
+    match! ncor_require ["quality", "quality/smith", ncor_base, "quality/smith/corpus/kernel"] with
+    | Left reason => ncor_error reason
+    | Right _ => match! fs_list_checked ncor_base with
+      | Left cause => ncor_error (fs_error_message cause)
+      | Right parent => match! fs_kind_checked ncor_native with
+        | Left cause => ncor_error (fs_error_message cause)
+        | Right kind => if let FsDirectory := kind then ncor_empty parent
+            else ncor_layout parent kind (Nothing (List String))
+        end
+      end
+    end;
+
+private def ncor_report (before : Bool) (measured : NativeAnvilInvocation) : IO Unit :=
+    let (NativeAnvilMeasured program elapsed observed) := measured in
+    let failures := native_anvil_retained (native_anvil_process observed) in
+    let fields := native_anvil_capture_fields [program] elapsed observed in
+    let problems := map NativeAnvilFailure Json native_anvil_failure_json failures in
+    let row := JObj (flatten (Pair String Json)
+      [[qr_jstr "layer" "kernel-corpus"], fields, [qr_jarr "failures" problems]]) in
+    do println (json_print row);
+       match! native_anvil_corpus_check with
+       | Left reason => native_anvil_abort reason
+       | Right after =>
+           if (if before then notb after else after) then native_anvil_abort "corpus inventory changed"
+           else do println (json_print (native_anvil_corpus_summary failures));
+                   if nullb NativeAnvilFailure failures then io_unit else native_anvil_abort "retained law failures"
+       end;
+
+private def ncor_run (image : String) : IO Unit :=
+    match! native_anvil_corpus_check with
+    | Left reason => native_anvil_abort reason
+    | Right before => match! native_anvil_invoke image NativeAnvilRetained with
+      | Left reason => native_anvil_abort reason
+      | Right measured => ncor_report before measured
+      end
+    end;
+
+def native_anvil_corpus_run : IO Unit := native_anvil_with_image ncor_run;

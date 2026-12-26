@@ -4,13 +4,25 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-from structural_quality import IDENT
+from structural_quality import IDENT, Token, lex
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 DECLARATIONS = {"def", "axiom", "inductive", "record", "effect", "intrinsic", "extern", "representation", "import"}
 NAT_LITERAL = re.compile(r"(?:[0-9](?:_?[0-9])*|0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[bB][01](?:_?[01])*)\Z")
 # "static" can end an expression even when the next token is "def".
 _DEFINITION_BOUNDARIES = DECLARATIONS | {";", "private"}
+
+
+def read_source(path: Path, description: str = "source") -> tuple[list[Token], list[str]]:
+    try:
+        tokens, _ = lex(path.read_bytes().decode("utf-8"), "ouro", collect_comments=False)
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{path}: cannot read {description}: {error}") from error
+    return tokens, [token.value for token in tokens]
 
 
 def declaration_start(words: list[str], position: int) -> int:

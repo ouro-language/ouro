@@ -1,0 +1,81 @@
+-- Kernel inventory laws and the fixed-input adapter for the Anvil client.
+import "native_anvil_kernel_inventory.ouro", "../tools/selftest_fs.ouro";
+
+private def nakit_labels : Bool :=
+    let calls := str_join "\n" [
+      "smith_negative_body \"legacy\" typ body fault",
+      "smith_negative_body(\"grouped\", typ, body, fault)",
+      "smith_negative_one (\"spaced\", item, phase, fault)",
+      "smith_negative_nested -- helper comment", " ( -- argument comment", " \"multiline\", body)",
+      "SmithNegativeOf(\"constructor\", items, name, phase, fault)",
+      "-- smith_negative_body(\"comment\", typ, body, fault)",
+      "other_smith_negative_body \"prefixed\" typ body fault",
+      "smith_negative_body' \"primed\" typ body fault",
+      "Other.smith_negative_body \"qualified\" typ body fault",
+      "def example : String := \"smith_negative_body(\\\"quoted\\\", typ, body, fault)\";",
+      "smith_negative_body ((\"double\"))", "smith_negative_one \"\"",
+      "smith_negative_nested \"UPPER\"", "SmithNegativeOf \"two_words\"",
+      "smith_negative_one \"legacy\"", "smith_negative_one \"valid-1\""] in
+    list_eq String str_eq (naki_labels calls) ["constructor", "grouped", "legacy", "multiline", "spaced", "valid-1"];
+
+private def nakit_source : Bool :=
+    let core := "-- inductive CoreTerm := | Missing : T;\ninductive CoreTerm := | A : T;" in
+    let model := str_join "\n" ["inductive CheckTypeFault := | B : T;", "inductive CheckCoreFault := | C : T;",
+       "inductive CheckFailure := | D : T;", "inductive FileItem := | E : T;"] in
+    let primitives := "inductive PrimitiveId := | F : T; inductive PrimitiveStringOp := | G : T;" in
+    match naki_source core model primitives with
+    | Left _ => False
+    | Right rows =>
+        let check (name value : String) := str_eq (json_print (JArr (qr_arr rows name))) (str_cat3 "[\"" value "\"]") in
+        check "term_constructors" "A" && check "type_faults" "B" && check "core_faults" "C" &&
+          check "failure_kinds" "D" && check "declaration_kinds" "E" &&
+          check "primitives" "F" && check "string_operations" "G" &&
+          (match naki_source core model "inductive PrimitiveId := | F : T;" with
+           | Right _ => False
+           | Left failure => let (AnvilMissingInductive name path) := failure in
+               str_eq name "PrimitiveStringOp" && str_eq path "compiler/primitive_model.ouro"
+           end)
+    end;
+
+private def nakit_policy (registry : Json) : Bool :=
+    let owners := qr_obj registry "external_owners" in
+    let earlier := qr_obj (qr_obj registry "negative_strategies") "rel-out-of-scope" in
+    let managed := "PrimitiveManagedAllocatedRequestedBytes" in
+    let all_missing := naki_coverage registry (JObj []) in
+    eq_nat (length String naki_features) 28 && eq_nat (length String naki_negatives) 32 &&
+      eq_nat (length String naki_properties) 45 && eq_nat (length String (jsonx_object_keys owners)) 85 &&
+      str_eq (qr_str_or owners managed "") "scripts/frontend_host_suite.py" &&
+      str_eq (json_print (JArr (qr_arr earlier "faults"))) "[\"CheckUnboundVariable\"]" &&
+      eq_nat (length String all_missing) 105 &&
+      elem String str_eq "declared negative strategy rel-out-of-scope was not exercised" all_missing &&
+      elem String str_eq "declared generator feature form:nat-case was not exercised" all_missing &&
+      elem String str_eq "declared native property cold-independent was not exercised" all_missing;
+
+def naki_laws : Bool := nakit_labels && nakit_source && nakit_policy naki_registry;
+
+private def nakit_file (files : List String) (path : String) : IO (List String) :=
+    match! fs_kind_checked path with
+    | Left _ => io_pure (List String) files
+    | Right kind => io_pure (List String) (if let FsRegularFile := kind then Cons String path files else files)
+    end;
+
+-- Normalize line endings like Path.read_text. No file name is read from JSON.
+private def nakit_read (path : String) : IO String :=
+    do let! raw := selftest_fs_read "ANVIL_KERNEL_INVENTORY: " path;
+       io_pure String (str_replace (str_replace raw "\r\n" "\n") "\r" "\n")
+
+def naki_check (coverage : Maybe Json) : IO (List String) :=
+    do let! core := nakit_read "compiler/core.ouro";
+       let! model := nakit_read "compiler/file_check_model.ouro";
+       let! primitives := nakit_read "compiler/primitive_model.ouro";
+       let! negative := nakit_read "tests/compiler_smith_negative.ouro";
+       let! registered := nakit_read "quality/smith/strategies.json";
+       let! files := io_fold String (List String) nakit_file [] naki_paths;
+       match naki_source core model primitives with
+       | Left failure => let (AnvilMissingInductive name path) := failure in
+           io_pure (List String) [str_cat4 "cannot extract " name " from " path]
+       | Right observed => match qr_parse_object registered with
+         | Nothing => io_pure (List String) ["invalid quality/smith/strategies.json"]
+         | Just registry => io_pure (List String) (naki_problems observed registry (naki_labels negative) files coverage)
+         end
+       end

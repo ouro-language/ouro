@@ -60,6 +60,21 @@ examples print four and six as `Nat` constructors. The default result type
 is `Nat`. Use `--type TYPE` for another type and `--fuel N` to override the
 evaluation command's default compiler budget of `2000`.
 The printer uses the checked result type to select the `Nat` format.
+
+The native [evaluation command](../tools/native_eval.ouro) accepts the same
+two examples from the checkout root.
+
+```powershell
+coil eval samples/examples/nat.ouro --print four
+coil eval samples/examples/nat.ouro --eval "add four two" --type Nat --fuel 2000
+```
+
+The evaluator adds one declaration to the root in memory, checks the
+entire import closure and normalizes the expression with the kernel. It
+prints the result on stdout and describes the backend on stderr. Use it
+for closed pure expressions. It does not execute effects. A malformed
+request exits with status 2. A rejected module, a stuck expression or
+exhausted fuel exits with status 1.
 Other constructors use the runtime tag and field list, without a type label.
 
 For transformation tests, write a
@@ -274,6 +289,12 @@ sh scripts/ouro1.sh build samples/demo/01_hello.ouro --backend native --out _bui
 The first build writes `_build/native/01_hello.exe`. The second selects a
 different output path. Each option requires a value and may appear once.
 
+For an ordinary Windows build, the driver keeps the normalized entry path
+and the exact source bytes from import collection. It uses the same
+buffered PE writer as a build with explicit ordered source units. The
+writer packs each function as it goes. The driver validates the complete
+program before publishing the image.
+
 Win64 builds can check execution contracts on named scalar functions. The
 same options work with a source path or `--program NAME`.
 
@@ -306,7 +327,11 @@ See [output publication and host limits](build.md#host-bound-build-boundary)
 and the [native target contract](design.md#native-toolchain-contract).
 
 The [native CLI](../tools/coil.ouro) checks library modules without requiring
-an executable entry point. Native `coil check` defaults to 16000 fuel.
+an executable entry point. Native `coil collect FILE.ouro` uses the same
+bounded import traversal as the native builder. It prints one normalized
+path per line in dependency order, ending with the requested file. An
+unreadable dependency or a cycle produces no partial list.
+Native `coil check` defaults to 16000 fuel.
 Program builds and runs use 200000. Unknown, repeated, or incomplete
 check/build options return nonzero before compilation.
 
@@ -434,6 +459,8 @@ on stderr and exit 1.
 
 | Command | Executable | Additional requirements |
 | --- | --- | --- |
+| [`coil eval`](#check-and-evaluate) | `ouro-eval.exe` | Read access to the full import closure |
+| [`coil collect`](#check-and-evaluate) | `ouro-tools.exe` | Read access to the full import closure |
 | [`coil fmt`](#formatter) | `ouro-fmt.exe` | [Compiler worker for writes](#standalone-native-tools) |
 | [`coil analyze`](../tools/analyze/README.md#native-bounded-entry) | `ouro-analyze.exe` | Separate base and drive workers |
 | [`coil lsp`](#language-server) | `ouro-lsp.exe` | Native checker, formatter and an authorized workspace root |
@@ -809,18 +836,80 @@ Use `--executable` to select an installed Chromium binary.
 
 ## Standalone native tools
 
-On Windows x86-64, place `coil.exe` and its `ouro-native-build.exe` worker
-in `_build/native`. Run these PowerShell commands from the repository root
-to build the native tools and the compiler worker required for formatter writes.
+From the repository root on Windows x86-64, start with an accepted native
+compiler at `_build/seed/ouro-native-build.exe`. Build the provisioning
+driver once. It uses that same compiler to produce the tools in a fresh
+directory. The parent of the output must already exist.
 
 ```powershell
-.\_build\native\coil.exe build tools/fmt.ouro --out _build/native/ouro-fmt.exe
-.\_build\native\coil.exe build tools/fix/check_main.ouro --out _build/native/ouro-fix-check.exe
-.\_build\native\coil.exe build tools/lsp.ouro --out _build/native/ouro-lsp.exe
-.\_build\native\coil.exe build tools/pkg/main.ouro --out _build/native/ouro-pkg.exe
-.\_build\native\coil.exe build tools/test/main.ouro --out _build/native/ouro-test.exe
-.\_build\native\coil.exe build tools/native_toolchain.ouro --out _build/native/ouro-toolchain.exe
+.\_build\seed\ouro-native-build.exe tools/native_tools.ouro _build/seed/ouro-tools.exe
+.\_build\seed\ouro-tools.exe --source . --out _build/native
 ```
+
+The [catalog](../tools/native_tools_model.ouro) fixes the entry and output
+name of each tool. The driver snapshots each ordered import closure with
+`Ouro.seal`, invokes the compiler beside its loaded image and rechecks the
+original and copied sources, producer, raw streams and output PE. The
+`_work` subdirectory keeps the snapshot, source order, NUL-separated
+arguments and logs for each build. A failure returns nonzero and leaves the
+directory for diagnosis. A complete run also copies and checks the compiler
+and prints `NATIVE_TOOLS_OK`. Keep the original seed evidence separately.
+
+To build a single tool in another fresh directory, use
+`coil toolchain tools --source . --out _build/one --only fmt`.
+A single-tool build omits the compiler and other siblings. The same
+`--source`, `--out` and optional `--only` arguments work with `ouro-tools.exe`
+in that order. The tool name must match the catalog exactly.
+
+For a checkout with the native test clients, append `--with-tests`
+instead of `--only NAME`. The clients use the same snapshot and image
+checks as the tools. Keep these extra executables outside the release
+directory. To build just one client, use its catalog name, for example
+`--only suite-doc`. Place it beside its verified tools before running it.
+
+```powershell
+coil toolchain tools --source . --out _build/checked --with-tests
+.\_build\checked\ouro-suite-doc.exe --out _build/doc-checks
+.\_build\checked\ouro-suite-pkg.exe --out _build/package-checks
+.\_build\checked\ouro-suite-user.exe --out _build/user-checks
+.\_build\checked\ouro-suite-runtime-io.exe --out-partitioned _build/runtime-checks
+```
+
+Run `coil toolchain api --check` from the repository root to verify
+the public baseline and its fragments. The check compares the exported
+signatures and record projections in `std` and reports changed, added or
+removed entries. It leaves the baseline and maintainer metadata unchanged.
+Add `--report _build/api_baseline/api-baseline.json` for the
+`ouro.api-baseline.v1` report. The output must be a relative JSON path
+below `_build/` in a trusted checkout. The command stages and verifies the
+report beside the destination, then renames it and rechecks the bytes.
+It also records drift before returning status 1. The `api-native` profile
+writes this file as `cases/api-baseline.json` under its output directory.
+Use a new directory below `_build/` for this profile.
+
+Use `coil doc --check --files-from LIST` to compare API pages with a list
+of source files. The documentation tool also accepts explicit file names.
+Use `coil lint --deny --family language --family style -- PATH` for language
+and style checks. With no family filter, lint includes semantic analysis.
+The native launcher rejects `OURO_LINT_STYLE_EXE`, `OURO_LINT_SEMANTIC_EXE`,
+`OURO_CI_LINT_STAGE` and `OURO_CI_LINT_SUBSHARD` to keep companion selection
+and the requested scope under the toolchain's control. Keep the lint, style,
+Clippy grade and Clippy structural images together. The native style
+worker loads the diagnostic registry once per group of up to 16 files.
+A malformed file produces an error and later paths are still checked.
+The launcher preserves input order and repeated diagnostics.
+
+From the checkout root, use `coil lint --changed --list -- PATH ...` to
+select production sources from a list of changed Git paths. Supply repository
+paths with forward slashes. The command sorts and deduplicates the live files,
+omits deleted files and fixtures, skips `samples/pkg/` and includes the explicit
+`samples/bench/core_suite.ouro` exception. Give it a stable checkout. It
+rejects malformed paths and unsafe entries in selected paths. The listing
+can be empty. Use `coil lint --changed -- PATH ...` to run all three families
+on that selection. Execution rejects an empty selection with status 2.
+
+Use `coil fix --check PATH` to detect pending edits or `coil fix --write PATH`
+to apply them. Keep `ouro-fix-check.exe` beside `ouro-fix.exe`.
 
 Invoke the formatter through `coil fmt` or `ouro-fmt.exe`. Formatter writes that
 change source require the `ouro-fix-check.exe` compiler worker beside the
@@ -839,20 +928,569 @@ process result fails the operation.
 Each child tree uses one CPU, 3072 MiB and 16 MiB per captured stream. The
 provisional deadlines are 30 seconds for LSP checks, 10 seconds for formatting,
 120 seconds per package source, 1800 seconds for a test check/build, 300 seconds
-per test executable and 4000 seconds for the recursive runner probe. These
-limits still need measurements with native tool workloads.
+per test executable and 4000 seconds for the recursive runner probe.
+Check the recorded child results against each limit. The elapsed time in
+the parent gate report covers the whole suite.
 The native test policy laws check the exact deadlines and all resource fields.
 Large deadlines use small Nat factors so C-host builds avoid deeply nested
 constant constructors without changing those limits.
 
-Native `coil` currently exposes `doctor`, `check`, `build`, `run`, `fmt`, `test`,
-`lsp`, `pkg`, `analyze`, and `toolchain rebuild`.
-Other tool dispatch and automatic tool builds are separate work. The retained
-shell suites still prepare fixtures and check results. Native acceptance
-must provision direct-PE candidates and their siblings before running those
-assertions. A C-host candidate cannot exercise the bounded native process API.
-Use `--native-tools DIR` in the [native acceptance suites](ci.md#native-tool-acceptance)
-to test the provisioned tools.
+The [Windows launcher](../tools/coil.ouro) accepts the following commands.
+
+| Task | Commands after `coil` |
+| --- | --- |
+| Inspect the environment and sources | `doctor`, `config show`, `collect` |
+| Check and execute programs | `check`, `build`, `run`, `eval`, `test` |
+| Work on a project | `pkg`, `doc`, `fmt`, `fix`, `lsp` |
+| Analyze sources | `analyze`, `lint`, `shed` |
+| Build and verify the toolchain | `toolchain rebuild`, `toolchain tools`, `toolchain check`, `toolchain api` |
+| Check and package a release | `toolchain release-check`, `toolchain release`, `toolchain admission`, `toolchain archive` |
+
+The [toolchain commands](../tools/native_toolchain_route.ouro) select fixed
+siblings of the launcher. Keep the executables from the same verified build
+together. To run the retained shell suites against these Windows programs,
+pass `--native-tools DIR` as shown in the
+[native acceptance suites](ci.md#native-tool-acceptance). The shell prepares
+fixtures and checks results. The PE programs exercise the bounded native
+process API.
+
+### Native repository checks
+
+From the checkout root, use `coil toolchain check --profile pr-native`
+to run the project, documentation, workflow and compiler boundary checks.
+The runner uses `ouro-repo-gate.exe` beside its own image. It rejects
+stale, malformed, incomplete and failing reports. The separate
+`pr-native-full` profile runs the combined repository check. These
+profiles cover only part of the full pull request workflow.
+
+In a Git checkout, set `OURO_REPO_GIT` to an absolute path to a trusted
+`git.exe` before starting the repository checks. The native worker uses
+that executable for the tracked and untracked file lists and the Markdown
+baseline. It refuses a relative path, a missing file or a directory.
+Hosted runs retain their usual `git` command when this variable is unset.
+The `host-bound` inventory requires Git.
+
+```powershell
+$env:OURO_REPO_GIT = (Get-Command git.exe -CommandType Application -TotalCount 1 -ErrorAction Stop).Source
+coil toolchain check --profile pr-native --root . --out _build/repo
+coil toolchain check --profile host-bound --root . --out _build/inventory
+coil toolchain check --profile samples --list --shard=2/2
+coil toolchain check --profile compiler-checking --shard=16/16 --out _build/shard
+```
+
+Run `coil config show` from the project root to inspect build settings
+as JSON. For example, `coil config show --profile release --jobs 2` shows
+the selected values and their sources. The native launcher reads a regular
+`Ouro.seal` up to 1 MiB, or the file named by `--config FILE`. A missing
+file leaves the defaults in place. It accepts the build and cache options
+in the configuration guide. It does not emit shell commands. Reporting a
+C compiler or cache setting neither runs a compiler nor changes how the
+native backend emits programs.
+
+Use `coil shed` from the repository root for semantic lint and report
+generation. The launcher resolves `ouro-shed.exe` and its analyzers beside
+the running image. For example, to list the inputs and scan one file, run
+
+```powershell
+coil shed --validate-rules
+coil shed --print-files --scope std/args.ouro
+coil shed --scope std/args.ouro --report _build/shed.json --sarif _build/shed.sarif
+```
+
+The report and SARIF paths must differ. The coordinator partitions the
+selected files according to `OURO_CLIPPY_JOBS` (one to four) and scheduler
+limits. It runs each partition in turn, checks the worker's file inventory,
+findings and exit status, then writes both reports in stable order.
+If a worker times out or exceeds its memory budget, the coordinator
+forwards its captured output and diagnostics before reporting failure.
+A failed inventory query keeps its incomplete JSON private and forwards
+the diagnostics.
+
+The [Shed CLI test](../tests/native_shed_cli_tests.ouro) runs the same four
+sources with one, two and four partitions. It checks that an out-of-scope
+file prevents publication, a redundant binding produces the expected
+diagnostic, and the complete JSON and SARIF reports stay byte-identical.
+It also runs semantic lint on two clean sources.
+
+Run `ouro-suite-clippy-grade.exe --self-test` to check the grade report
+decoder. For a live scan, use `--out _build/NEW_DIR --manifest-sha256 SHA256`
+from the repository root with an empty `PATH` and the verified tool set.
+Supply the lowercase SHA-256 of [the fixture manifest](../quality/fixtures/clippy_grade/manifest.json)
+from the checked revision. The suite creates a private directory, copies
+the standard library and runtime and writes the fixtures with Windows line
+endings. Keep the checkout and working directory stable until it finishes.
+Each scan retains its JSON, SARIF, stdout and stderr alongside the fixtures.
+Run the same client with `--policy --out _build/NEW_DIR --structural-sha256 SHA256`
+and the digest of [the structural fixtures](../quality/fixtures/clippy_grade/structural.json)
+to exercise frontend and source policy. Use a new directory for each run.
+
+Run `ouro-suite-clippy-precision.exe --out _build/NEW_DIR` with
+`ouro-clippy-structural.exe` beside it for all 281 cases. To isolate one
+group, put `--precision-only` or `--runtime-imports-only` before `--out`.
+The [argument and registry checks](../.github/scripts/native-clippy-closed.ps1)
+run `ouro-suite-clippy-closed.exe` twice, first with `--arguments` and then
+with `--registry`. The latter uses a private `OURO_ROOT` to keep malformed
+registries outside the checkout's rule directory. Both invocations require
+the same output path and the SHA-256 digests of the fixture manifest and
+[rule registry](../quality/clippy_grade_rules.json). Each client also accepts
+`--self-test` to check its fixture model without launching a worker.
+
+Use `ouro-suite-clippy-summary.exe --self-test` to check the phase order
+and report decoder. The [Windows runner](../.github/scripts/native-clippy-summary.ps1)
+binds each group to its checkout, receipt and fixture manifest, then
+collects the four sealed journals in a fresh workspace. Find the combined
+report and per-phase timings in `_build/quality/clippy-grade-suite`.
+
+Run `ouro-suite-anvil-kernel.exe --self-test` to check the Anvil kernel
+protocol and its failure cases. For a live run, place the verified
+`ouro-compiler-smith.exe` beside the client, clear `PATH` and start the
+client from the repository root with `--profile pr`, `--profile kernel`
+or `--profile nightly`. Keep both images and the checkout stable.
+The client writes one JSON line per seed with the command, limits,
+captured streams and verdict. The last line summarizes kernel coverage.
+A finding or an incomplete run fails the command.
+
+For the retained Anvil corpus, place `ouro-suite-retained.exe` beside
+the client and run `ouro-suite-anvil-kernel.exe --corpus` with the same
+empty `PATH`. This checks the 55 retained laws and reports their coverage.
+The saved recipe directory `quality/smith/corpus/native` must be absent
+or empty. Use the hosted Anvil runner for saved recipe replay.
+
+Run `ouro-suite-analyze-production.exe --self-test` to check the report
+decoder and rejection policy. For a live sweep, use the repository root,
+an empty `PATH` and the verified client and `ouro-analyze-drive.exe` in
+`_build/bin`. Pass `--out _build/NEW_DIR --policy-sha256 SHA256` with
+the lowercase digest of the [production policy](../quality/analyze_production.json).
+Keep the checkout, policy and programs stable throughout the run.
+The client records the ordered input paths, worker output and error streams,
+and `report.json`. Strict findings fail the run. Both sweeps check rejection
+paths and reasons. The all-family sweep reuses the strict output only for
+identical selections after the client rechecks the input files.
+Use `--strict-only` for a single sweep during development.
+
+The sample and compiler suites use the repository root as the working
+directory and require a fresh `cases` subdirectory under the chosen output.
+For samples, the runner first compares the default listing and both
+shards with the expected partition. It requires the worker to reject
+six invalid selectors with the exact usage diagnostic and exit code 2.
+The runner compares the selected list and all result rows with the built-in
+inventory, checks the child exit and error stream and compares the runner,
+launcher and compiler images before and after execution.
+
+Use `coil toolchain check` to verify downloaded [CI inputs and results](ci.md#reproduce-a-pr-plan)
+offline. These checks use the `ouro-ci-check.exe` beside the launcher.
+Supply repository-relative paths with forward slashes. The plan, Paths
+output and job results JSON each have a 4 MiB limit. For a PR, `TESTED_SHA`
+identifies the tested merge commit. Keep the checkout and all inputs
+immutable while verifying.
+
+| Arguments after `coil toolchain check` | Checks |
+| --- | --- |
+| `--verify-plan-coverage PLAN OUTPUTS TESTED_SHA` | Job assignments, selected gates and ordered fixtures against the original Paths output. |
+| `--verify-workflow-results PLAN NEEDS_JSON TESTED_SHA` | The full set of GitHub job results and exported values supplied to Kernel. |
+| `--verify-report-coverage PLAN NEEDS_JSON REPORTS TESTED_SHA RUN_ID ATTEMPT` | The same job results and the latest report for every selected worker, including earlier attempts retained by a partial rerun. |
+
+Success prints the verified counts and exits with 0. Unreadable inputs
+or inconsistent evidence produce a diagnostic on stderr and exit with 1.
+Invalid arguments exit with 2. Get the inputs from the same trusted run.
+The commands cannot authenticate GitHub or prove how the plan was made.
+
+Use `--run-plan-group` to take a complete shard from a
+[CI plan](ci.md#reproduce-a-pr-plan). Run from the checkout that supplied the
+plan and the original Paths output. Provide the tested commit's full
+lowercase SHA. Use repository-relative input paths with forward slashes.
+Each input file can contain up to 4 MiB. This example uses the full plan
+with its matching Paths file and an existing `_build/compiler` directory.
+
+```powershell
+$tested = git rev-parse HEAD
+$group = "compiler-16", "_build/ci/broad-plan.json", "_build/ci/paths.txt", $tested
+coil toolchain check --run-plan-group @group --list
+coil toolchain check --run-plan-group @group --out _build/compiler/16
+```
+
+The [selector](../tools/ci_gate/native_check_group.ouro) accepts
+`compiler-1` through `compiler-16`, `samples-1` and `samples-2`, and
+`lint-production-1` through `lint-production-4` when the plan selects
+that group. Use the current planner to export all selection
+flags. The command checks those flags
+against the original Paths output and the selected jobs. It verifies
+the plan digest, matrix, compiler input key, prepared tool assignments
+and fixture order. The selected
+group must use the built-in command. Extra gate and shard options are
+rejected. Listing compiler and sample groups runs the sibling test tool
+without writing a report.
+
+For production lint, `--list` prints the blocking suite command with an
+example output path. It creates no package snapshot and runs no workers.
+Use `--out` to install the sample packages, collect the full inventory
+and run the selected quarter through `coil lint --deny`. The runner checks
+the suite's result, installer logs and the selected paths in
+`cases/selection.txt` against `cases/inventory.txt`. It derives every
+child selection from that quarter and verifies each path list, exit
+status and pair of output streams. Missing and extra files fail the check.
+
+For execution, choose a fresh directory under `_build` with existing
+parents. The runner saves `plan.json`, `paths.txt` and `selection.txt`
+before launching the suite. The four lines of `selection.txt` give the
+tested SHA, logical job, profile and shard. These files record the
+request even if execution fails. Check the suite result and use the
+same trusted inputs for all groups. This local command does not
+authenticate the checkout or publish a GitHub result.
+
+For a split run, give each shard a separate numbered subdirectory of a
+trusted output root. Use the same checkout, runner and path spelling for
+all shards. The read-only verifier requires both shards of `samples`,
+all four shards of `samples-parallel` or all 16 compiler shards. It
+checks the tool hashes against each receipt directory
+and compares each command, log and result with the full selection. It
+prints the verified rows in inventory order. The reports alone cannot
+authenticate the checkout or establish when a suite ran.
+
+```powershell
+coil toolchain check --profile samples --shard=1/2 --out _build/samples/1
+coil toolchain check --profile samples --shard=2/2 --out _build/samples/2
+coil toolchain check --profile samples --out _build/samples --verify-shards
+```
+
+For a four-way run, start one process for each selector from `1/4` through
+`4/4` with `--profile samples-parallel` and a separate numbered output
+directory. After all four succeed, use `--profile samples-parallel` with
+`--verify-shards` on their parent. Receipts for the two layouts cannot be
+mixed.
+
+Three Windows examples launch standalone POSIX commands. With the test
+clients installed in `_build/bin`, run
+[`./.github/scripts/native-sample-commands.ps1`](../.github/scripts/native-sample-commands.ps1)
+once from PowerShell in a fresh checkout. It copies `echo` and `sh` from
+Git for Windows or MSYS2 into `sample-commands/usr/bin` beside `ouro-test.exe`.
+The script creates a private MSYS2 tree with a `tmp` directory and checks
+that the shell can read the relative fixture with an empty PATH. Only the
+three example executables use this working directory. The explicit
+Windows application names have no extension. The compiler and checks
+still run from the checkout root.
+
+For the following profiles, build the test clients with `--with-tests`
+and run from the checkout root. Give each run its own output directory.
+Use `--list` to print the fixed command and `--echo-output` to see the
+client streams. Only the sample and compiler suites accept `--shard`.
+
+| Profile | Required checks |
+| --- | --- |
+| `tools-native` | Public commands, expected rejections and a compiled program |
+| `doc-native`, `api-native` | Generated API pages and exported signatures, respectively |
+| `fmt-native`, `replace-native` | Formatting and file replacement, including recovery |
+| `fix-native` | Checked edits, rejection cases, repeated edits and quality checks |
+| `pkg-native`, `lsp-native` | Offline packages and editor protocol sessions |
+| `runtime-io-native` | Check 4,840 byte-search pairs and run all four runtime IO programs with 159 interoperability checks split across 54 processes |
+| `user-native`, `imports-native` | User tests and positive and negative import examples |
+| `analyze-contracts-native` | All 63 analyzer contracts with exact exit codes and a case report |
+| `analyze-inputs-native` | Seven file read checks, 50 analyzer input and command-line checks and 18 style review checks |
+| `retained-native` | 55 retained compiler laws and the process wall-time budget |
+| `repo-controls-native` | Seven repository fixture checks and seven manifest runner checks |
+| `ergonomics-native` | 482 Anvil language and record cases in 35 selections and 44 child processes |
+| `check-manifest-native` | 59 negative Anvil checker examples, with diagnostic codes and metadata |
+| `platform-native` | Windows rename and invalid path conversion |
+| `shed-laws-native` | Semantic report coverage, diagnostics and SARIF interchange |
+| `structural-report-native` | Structural report acceptance and mutation tests |
+| `eval-native` | Expression checking, imported declarations and result printing |
+| `quickstart-native` | Two checks, evaluation of `add four two` and the demo tests |
+| `release-platform-native` | Platform observation decisions, archive membership and smoke results |
+| `assemble-native` | Local assembly arguments, input separation and metadata binding |
+| `admission-native` | Full and snapshot candidate decisions, workflow identity and Kernel attempt |
+| `release-check-laws-native` | Source manifests, Git status, generated files and release reports |
+| `pack-native` | Build and verify control ZIP and TAR packages, including raw Zstandard frames |
+| `zstd-native` | Zstandard frame boundaries, compressed blocks, tables and sequences |
+| `package-cli-native` | Archive CLI argument parsing and output markers |
+| `package-laws-native` | Release archive contents, platform wrappers and report digests |
+| `lint-native`, `syntax-native` | Lint diagnostics, semantic sessions, syntax, file selection and edits |
+| `generated-hashes-native` | Check both stage0 files and write `cases/generated-artifact-drift.json` |
+| `hygiene-sources-native`, `generated-native` | Compiler wiring, then generated file hashes, shape and versions |
+| `quality-laws-native`, `strict-native` | Input, diagnostic and semantic laws, then the release firewall |
+
+The runner resolves programs beside its own executable. It checks each
+required image and compares SHA-256 digests before and after the command.
+The output directory holds `images.sha256`, the command log, the result
+and `ci-summary.json`. The client must exit successfully with empty stderr
+and the complete expected stdout. The LSP client requires `OURO_ROOT` to
+resolve to the new `cases/workspace` inside the chosen output directory.
+
+```powershell
+coil toolchain check --profile imports-native --out _build/import-check --echo-output
+coil toolchain check --profile check-manifest-native --out _build/checker-regressions --echo-output
+$env:OURO_ROOT = Join-Path $PWD "_build/editor-check/cases/workspace"
+try {
+  coil toolchain check --profile lsp-native --out _build/editor-check
+} finally {
+  Remove-Item Env:OURO_ROOT
+}
+```
+
+These profiles keep the legacy packer self-test, structural analysis and
+host-specific integration checks separate. Run the required CI jobs as well.
+
+To select or run one production lint shard, use the Windows
+[lint suite](../tests/native_lint_suite.ouro) from the checkout root.
+Keep the checkout and output parent immutable to other writers. The
+suite needs the package installer beside it. Execution also needs
+`coil.exe`, the lint driver and its style and semantic companions.
+
+```powershell
+_build/bin/ouro-suite-lint.exe --production 1/4 --out _build/inspect-lint --list
+_build/bin/ouro-suite-lint.exe --production 1/4 --out _build/check-lint
+```
+
+Choose `1/4` through `4/4` and a fresh output directory for each call.
+Both commands install the sample package in a private copy and write
+`inventory.txt` and `selection.txt`. The first prints the selected paths.
+The second runs `coil lint --deny --shard 1/4` on the original roots and
+the prepared package, splitting the quarter with `--subshard` across
+up to 128 consecutive invocations. It checks the inventory again after
+the last invocation. Each child records its paths in `production-lint-I.txt`
+and its result in the corresponding `.status`, `.out` and `.err` files.
+Only a successful execution prints `NATIVE_LINT_PRODUCTION_OK 1/4`.
+
+To run a smaller part within the same process limits, use
+`_build/bin/ouro-suite-lint.exe --production-slice 1/128 --out _build/lint-part`.
+This form always runs lint and accepts indices from `1/128` to `128/128`.
+For quarter `q`, run the indices `q`, `q + 4`, …, `q + 124` with separate
+output directories. The runner invokes all three families for each part of
+a slice with `--subshard`, recording the selected paths, exit status, stdout
+and stderr for each invocation. The [Windows jobs](ci.md#native-tool-acceptance)
+check both levels against the complete ordered inventory.
+
+### Native release checks
+
+`coil toolchain release check --root .` checks the pinned generated C
+files and the project, compiler and editor versions. To check the required
+release documents, index entries and working tree paths, pass the absolute
+path to a trusted Git installation. Git remains an external dependency of
+this source inventory.
+
+```powershell
+$git = (Get-Command git.exe -CommandType Application -TotalCount 1 -ErrorAction Stop).Source
+coil toolchain release check --root . --git $git
+```
+
+Run the [stage0 drift check](../tools/native_generated_run.ouro) from an
+immutable checkout root. The command also accepts `--report _build/FILE.json`.
+
+```powershell
+coil toolchain release generated --mode hashes
+coil toolchain check --profile generated-hashes-native --out _build/hash-check
+```
+
+The first command writes the [default drift report](build.md#check-for-generated-artifact-drift).
+The second places the report under its output directory. Both read the
+manifest and the two stage0 files twice. Each observation binds the digest,
+length and generated C markers to the same locked file. The report lists
+the observed and expected hashes and any drift. Only the exact ordered
+manifest is accepted. Extra paths never become input files. Drift exits
+with status 1 and an invalid command exits with status 2.
+
+`coil toolchain release --snapshot-due` prints `true` every third UTC day
+starting with 1970-01-01 and `false` on other days. Supply
+`--date YYYY-MM-DD` after the switch to check a specific date. An invalid
+date exits with status 1. This query does not publish a release.
+
+Run the [native structural scan](../tools/structural/scan.ouro) at the root
+of an immutable Windows checkout. Supply Git by absolute path. The scan
+reads every Git input, including untracked files outside ignore rules,
+and checks the original files again before publication. It accepts a
+JSON destination under `_build/`. A failed scan or a blocking finding
+returns 1. Invalid arguments return 2. A passing scan also verifies its
+report. Use the second command to recheck a completed report separately.
+
+```powershell
+$git = (Get-Command git.exe -CommandType Application -TotalCount 1 -ErrorAction Stop).Source
+coil toolchain check --structural --report _build/quality/structural-quality.json --git $git
+coil toolchain check --verify-structural --report _build/quality/structural-quality.json --git $git
+```
+
+The [verifier](../tools/structural/report_check.ouro) binds the report to
+the sorted tracked and untracked inventory, checks every source row and
+recounts findings. Each excluded source must match the
+[fixture selectors](../tools/structural/boundaries.ouro) or a pinned
+generated input. Only the lexical corpus can declare an expected lexer
+error. The verifier checks the generated files against the stage0 hashes
+and rereads the manifests before accepting a complete, passing report.
+It checks each [lexical corpus source](../tools/structural/corpus.ouro)
+twice, including the declaration count or expected lexical error, and
+requires identical source bytes. It also recomputes Python findings for
+literal boolean conditions and three exception fallback rules from
+[all production Python sources](../tools/structural/python_control_replay.ouro).
+A missing, extra or changed finding fails verification. All checked
+Python sources must match on reread. Each file has a 1 MiB cap. The inventory
+digest covers path names. Keep `_build` writable and its parent stable.
+The verifier hashes a private temporary inventory file with Windows CNG,
+compares the locked bytes with the names from Git and removes the file.
+The caller must ensure that the files and report
+belong to the same revision. Full repository analysis runs separately.
+
+To prepare a source-only report, run the following command at the checkout
+root with an absolute path to Git and a new directory below `_build`.
+
+```powershell
+$git = (Get-Command git.exe -CommandType Application -TotalCount 1 -ErrorAction Stop).Source
+coil toolchain release-check --git $git --out _build/source-check
+```
+
+The [release check](../tools/native_release_check.ouro) checks the source
+list and bootstrap hashes. It records the revision, working tree status and
+version in a release manifest, writes the report and `SHA256SUMS`, then
+rechecks the files. Add `--expect-tag TAG` to require a matching tag and a
+clean checkout. This command neither creates a tag nor publishes anything.
+
+Use `--verify-source REVISION` to check a saved preflight against a clean
+checkout of the expected revision. Supply the complete lowercase Git ID
+independently of the manifest. The verifier obtains the ordered file list
+from Git, reruns the version and stage0 checks and reconstructs the
+manifest and report. It checks all three files byte for byte, including
+`SHA256SUMS`, without writing to the output directory. The manifest
+records source names. Git supplies the revision and clean working tree
+check. Keep both the checkout and the report directory immutable.
+
+For an independent check on Windows, use the test clients with a clean
+checkout and PowerShell 7.4 or newer. Capture the streams on the first
+run in a fresh directory. Pass the expected commit from the checkout.
+
+```powershell
+$revision = & $git rev-parse HEAD
+$dir = "_build/preflight"
+coil toolchain release-check --git $git --out $dir 1> "$dir.log" 2> "$dir.err"
+if ($LASTEXITCODE -ne 0) { throw "Release check failed" }
+coil toolchain release-check --verify-source $revision --git $git --out $dir
+if ($LASTEXITCODE -ne 0) { throw "Release inputs differ from the checkout" }
+ouro-suite-assemble.exe --verify-check-laws
+if ($LASTEXITCODE -ne 0) { throw "Preflight tests failed" }
+ouro-suite-assemble.exe --verify-check $dir --source-sha $revision
+```
+
+To replay a captured candidate decision, obtain the source revision and
+SHA-256 of the observation from a trusted observer. Pass both independently
+of the file in the immutable input directory.
+
+```powershell
+coil toolchain admission verify-candidate --source-sha $revision --observation _build/candidate.json --sha256 $digest
+```
+
+The [admission checker](../tools/native_release_admission.ouro) reads
+`ouro.release-candidate-observation.v1` with `source_sha`, `env` and `full`.
+Snapshot decisions also use `workflow_listing` and `jobs_pages`. The
+[examples](../.github/scripts/native-admission.ps1) show both forms.
+The check retains the existing snapshot owner restriction to
+`ouro-language/ouro`. It validates the supplied records offline and cannot certify
+their origin or freshness. It neither contacts GitHub nor publishes a release.
+
+For a retained platform observation, supply the platform name, the checked
+revision and an independent file digest. For example, on a Windows checkout
+run the following command.
+
+```powershell
+coil toolchain admission verify-platform --platform windows --source-sha $revision --observation _build/platform.json --sha256 $digest
+```
+
+The [platform checker](../tools/native_release_platform.ouro) accepts
+`ouro.release-platform-observation.v1` and prints the platform admission
+record. The [fixtures](../tests/native_release_platform_fixtures.ouro)
+illustrate the runner, checkout, compact compiler receipt, archive
+members and seven process results. The observer remains responsible for
+measuring these inputs, checking backend exports, decoding the archives
+and running the relocated commands. The checker cannot establish where
+a record came from or run the probes on other hosts.
+
+To [assemble](../tools/native_release_assemble.ouro) a local candidate, keep
+all inputs in separate immutable paths below `_build/`. Supply the digest
+of the source check’s `SHA256SUMS` separately. Each of the five
+`toolchain-PLATFORM` directories contains two archives and its
+`platform-admission.json`.
+
+```powershell
+coil toolchain admission assemble --source-sha $revision --observation _build/candidate.json --sha256 $digest --metadata _build/source-check --metadata-sha256 $sumsDigest --packages _build/platforms --out _build/new-bundle
+```
+
+The command stages and checks the ten archives, manifest and checksums
+before renaming the directory. Use a fresh output directory and keep
+its parent stable. A failed operation can leave a staging directory for
+inspection. This command makes no upload or tag.
+
+For an unsigned tool directory, place only the compiler and thirty catalog executables
+in `BIN`. Keep source, tool and parent directories immutable during checks.
+Write the checksum file outside `BIN`. Use a byte-preserving shell such as
+PowerShell 7.4 or newer for redirection.
+
+```powershell
+coil toolchain release sums --root BIN > SHA256SUMS
+coil toolchain release verify --root BIN --manifest SHA256SUMS
+```
+
+Verification requires the exact file set, order, lowercase digests,
+two spaces before each file name, and LF line endings. Use an independently
+authenticated manifest to verify provenance. A locally generated checksum
+file establishes consistency only.
+
+For a proposed release, append `--tag vVERSION` to `check` to compare
+the tag with the compiled version. For an assembled release directory,
+use `coil toolchain release archives --root DIR --sha256 DIGEST` with
+the trusted lowercase SHA-256 digest of its `SHA256SUMS`. This checks
+the artifact set, archive headers, package and platform metadata and
+every checksum twice. It does not extract archives, inspect their
+members or attest the build. Follow the [release procedure](releasing.md)
+for those checks and publication.
+
+Compare the members of an individual ZIP with an independent, immutable
+directory and an ordered file list. Use the package directory name for
+`--prefix`. The UTF-8 list contains one member per line, in packing order.
+Each line starts with `0644` or `0755`, followed by two spaces, a relative
+path with forward slashes and LF. Omit the prefix from these paths.
+
+```powershell
+coil toolchain archive verify-zip --root TREE --manifest MEMBERS --prefix NAME --archive FILE.zip
+```
+
+The reader verifies the directory and local records, names, modes,
+DEFLATE output and CRCs without extracting files. It supports the ZIP
+layout produced by the release packer, with at most 8192 files, 128 MiB
+per member, 512 MiB total uncompressed and 512 MiB for the archive. Keep
+the directory, manifest, archive and their ancestors immutable for the
+duration of the check. The manifest determines which local files belong
+in the archive.
+
+The same manifest can check a TAR or a gzip-compressed TAR. For Zstandard,
+`verify-tar-zst-raw` accepts the release packer's raw-block fallback. It
+rejects compressed blocks. The corresponding pair command is `verify-pair`.
+Use `verify-tar-zst` or `verify-pair-zst` for the release packer's
+compressed Zstandard frames. The [comparator](../tools/native_zstd.ouro)
+checks one frame against the independently reconstructed TAR bytes.
+It rejects dictionaries, frame checksums, concatenation and trailing bytes.
+Use the `.tar.zst` and `.zip` suffixes on the new commands.
+
+Use [`pack-pair`](../tools/native_release_pack_cli.ouro) with a trusted source
+tree, manifest and compiler to create a local ZIP and a TAR with raw
+Zstandard blocks. Choose a new relative directory below `_build/`. Keep
+the inputs and the parent directories immutable. The tool rechecks the
+input bytes and digests, verifies the staged pair and renames the directory.
+It rejects reuse and can leave a sibling `.staging` directory after a
+failure. Treat output as complete only on success.
+
+A pair check compares both release archives to
+one trusted source tree and compiler. Its source manifest excludes the
+compiler and the platform wrappers. The checker adds these in packaging
+order and uses the tool's compiled version for the package prefix.
+
+```powershell
+coil toolchain archive verify-tar-gz --root TREE --manifest MEMBERS --prefix NAME --archive FILE.tar.gz
+coil toolchain archive verify-tar-zst --root TREE --manifest MEMBERS --prefix NAME --archive FILE.tar.zst
+coil toolchain archive pack-pair --root TREE --manifest SOURCES --platform windows --compiler COMPILER --out _build/local-pair
+coil toolchain archive verify-pair-zst --root TREE --manifest SOURCES --platform windows --compiler COMPILER --tar-zst BUNDLE.tar.zst --zip BUNDLE.zip
+coil toolchain archive verify-pair --root TREE --manifest SOURCES --platform windows --compiler COMPILER --tar-zst BUNDLE.tar.zst --zip BUNDLE.zip
+coil toolchain archive verify-report --root DIR --sha256 DIGEST
+```
+
+For `verify-report`, supply a trusted SHA-256 digest of `SHA256SUMS`
+independently of the directory being checked. The verifier checks the file
+inventory, report and digests. These commands do not execute the compiler,
+extract the archives or establish the provenance of the trusted inputs.
 
 ### Hosted package and test wrappers
 
@@ -876,7 +1514,8 @@ command's snapshot, output, or parent paths while it runs.
 .\_build\native\coil.exe toolchain rebuild --source . --out _build/native-rebuild-next --stages 3 --no-cache
 ```
 
-The command accepts exactly these options. It copies the complete ordered
+Add `--selfhost` immediately after `rebuild` for the full compiler workload.
+Both profiles require `--stages 3 --no-cache`. The command copies the complete ordered
 import closure of `tools/native_build.ouro`, including that root and
 `Ouro.seal`, into an owned snapshot. It refuses imports outside the declared
 source root. Native handle-based resolution checks each source parent against
@@ -897,14 +1536,20 @@ that owned directory for inspection and return nonzero.
 The accepted snapshot is limited to 256 MiB in total. Discovery separately
 limits each source file to 256 MiB. The file limits do not guarantee a
 bound on total allocation.
-Each complete image is limited to 512 MiB. Each child tree has its own
-900-second deadline, 3072 MiB, one CPU and 16 MiB per captured stream, with empty
-stdin. The pair therefore does not have a single 900-second deadline.
+Each complete image is limited to 512 MiB. The default per-stage limits are
+900 seconds and 3072 MiB. The explicit `--selfhost` profile and tool
+provisioning allow six hours and 12288 MiB per compiler invocation. The
+[measured P7 run](https://github.com/ouro-language/ouro/actions/runs/51720829219)
+used up to 9104.843 seconds and 5.98 GiB of committed memory per stage.
+See [Build](build.md#verify-native-self-hosting-on-windows-x64) for the input
+and image digests, exact measurements and recovery procedure.
+Both profiles use one CPU, 16 MiB per captured stream and empty stdin.
 Malformed native path encoding and raw allocation or cleanup can still exit 73.
 The four hosted overrides refused by native `coil test` are also refused here.
-Provisioning and native N1 behavior remain prerequisites. Image inspection
-and stage equality cannot establish the [native toolchain contract](design.md#native-toolchain-contract)
-or isolated-host independence.
+The [Windows workflow](ci.md#native-tool-acceptance) checks provisioning.
+A separate P7 job runs the runtime cases with N1. Release acceptance still
+requires the [native toolchain contract](design.md#native-toolchain-contract)
+and isolated-host evidence.
 
 ## Formatter
 
@@ -1141,6 +1786,12 @@ in its stable order. Shard 1 receives the first file, shard 2 the second, and
 so on cyclically. Run all shards over the same roots and source revision to
 cover the complete inventory. Each selected file retains all requested families.
 Indices satisfy `1 <= N <= M <= 128`. Invalid or empty shard selections fail.
+To subdivide one shard, add `--subshard I/J` with the same index bounds.
+For example, `coil lint --shard 1/4 --subshard 2/2 std` checks positions
+5, 13, 21 and so on in the one-based inventory. Each invocation still
+discovers all roots. A subshard requires a parent shard and cannot be
+combined with the hosted worker split.
+
 Both tools prune build and dependency directories during discovery. The analyzer
 defaults to `std`, `compiler`, `tools/analyze`, and `samples`. Give an explicit
 scope and `--include-fixtures` to include analyzer diagnostic fixtures. The
@@ -1175,6 +1826,13 @@ A golden file supplies the expected stdout. The runner
 strips carriage returns from both texts before comparing them. Other files
 receive a type check. See [the example](../samples/examples/test_demo.ouro)
 and [test helpers](../std/test.ouro).
+
+`std/test.ouro` imports [`std/output.ouro`](../std/output.ouro) for reporting
+and exit. Import [`std/string.ouro`](../std/string.ouro) for string utilities
+such as `str_eq`. Import [`std/io.ouro`](../std/io.ouro) explicitly for
+`argv`, `readLine`, `io_fold` or other general IO helpers. See the
+[selective import migrations](practical_stdlib.md#selective-import-migrations)
+for the direct owners of the output functions.
 
 On Windows x86-64, provision `coil.exe`, its checked build backend, and the
 standalone test runner before running these PowerShell examples.

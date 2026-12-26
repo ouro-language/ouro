@@ -1,0 +1,115 @@
+-- Anvil's unseeded two-module cache recipe. No key authorizes compilation.
+-- Keys use sorted compact ASCII JSON. Artifact hashes use pretty JSON with LF.
+import "../tools/quality/import_scan.ouro", "../tools/quality/json_report.ouro",
+  "../std/crypto.ouro", "../std/text.ouro", "../std/pathx.ouro";
+
+record AnvilCachePlan : Type where
+    path : String;
+    source : Json;
+    imports : List String;
+    declarations : List String;
+    direct : String;
+    closure : String;
+    direct_payload : Json;
+    closure_payload : Json;
+end;
+
+private def namk_hash (fields : List (Pair String Json)) : String :=
+    sha256 (json_print (JObj (qr_sort_pairs fields)));
+
+private def namk_file (path digest : String) (bytes : Nat) : Json :=
+    JObj [qr_jnum "bytes" bytes,qr_jstr "path" path,qr_jstr "sha256" digest];
+
+def namk_script : String := "scripts/selfhost_module_cache.py";
+
+def namk_tool (digest : String) (bytes : Nat) : String :=
+    namk_hash [qr_jstr "kind" "ouro.selfhost-module-cache-tool.v1",qr_jstr "schema" "v1",
+      qr_jobj "tools" [MkPair String Json namk_script (namk_file namk_script digest bytes)]];
+
+private def namk_declaration (line : String) : Maybe String :=
+    let fields := str_tokens line in
+    let tag := head String "" fields in
+    let name := str_codes (nth String "" 1 fields) in
+    if elem String str_eq tag ["def","inductive","record","axiom","theorem","lemma","effect","handler"] &&
+       is_ident_start (head Nat 0 name) then
+      Just String (str_cat3 tag ":" (str_of_codes (take_while Nat is_ident_cont name)))
+    else Nothing String;
+
+private def namk_phases (path direct closure : String) : Json :=
+    let phase (key digest name : String) :=
+      qr_jstr name (namk_hash [qr_jstr "phase" name,qr_jstr "path" path,qr_jstr key digest]) in
+    let front := phase "direct_key" direct in
+    let back := phase "closure_key" closure in
+    JObj [front "parse",front "import",back "elab",back "lower",back "extract"];
+
+private def namk_edge (path direct : String) : Json :=
+    JObj [qr_jstr "direct_key" direct,qr_jstr "path" path];
+
+private def namk_entry (path direct : String) (source : Json) : Json :=
+    JObj [qr_jstr "path" path,qr_jstr "direct_key" direct,MkPair String Json "source" source];
+
+private def namk_unit (tool fuel path text : String) (deps : List AnvilCachePlan) : Maybe AnvilCachePlan :=
+    let none := Nothing AnvilCachePlan in
+    match scan_source_imports text with
+    | Left _ => none
+    | Right items =>
+      let resolve (item : ScannedImport) :=
+        let (MkScannedImport name _ _ _ _ _) := item in path_resolve_from_file path name in
+      let targets := map ScannedImport String resolve items in
+      if notb (list_eq String str_eq targets (map AnvilCachePlan String AnvilCachePlan_path deps)) then none else
+      let source := namk_file path (sha256 text) (str_len text) in
+      let decls := filter_map String String namk_declaration (str_lines (str_replace text "\r" "\n")) in
+      let base : List (Pair String Json) := [qr_jstr "path" path,MkPair String Json "source" source,
+        qr_jarr "imports" (qr_str_items targets),qr_jarr "decls" (qr_str_items decls),qr_jstr "tool_hash" tool] in
+      let direct := namk_hash (Cons (Pair String Json) (qr_jstr "kind" "ouro.selfhost-module.direct.v1") base) in
+      let edge (plan : AnvilCachePlan) := namk_edge (AnvilCachePlan_path plan) (AnvilCachePlan_direct plan) in
+      let entry (plan : AnvilCachePlan) :=
+        namk_entry (AnvilCachePlan_path plan) (AnvilCachePlan_direct plan) (AnvilCachePlan_source plan) in
+      let extend (select : AnvilCachePlan -> Json) (last_item : Json) :=
+        append Json (map AnvilCachePlan Json select deps) [last_item] in
+      let spec : List (Pair String Json) :=
+        [qr_jstr "path" path,qr_jstr "tool_hash" tool,qr_jnull "seed",qr_jstr "fuel" fuel] in
+      let closure := namk_hash (append (Pair String Json) spec
+        [qr_jstr "kind" "ouro.selfhost-module.closure.v1",qr_jarr "closure" (extend edge (namk_edge path direct))]) in
+      let direct_blob := JObj (append (Pair String Json) base
+        [qr_jstr "kind" "ouro.selfhost-module-direct-artifact.v1",qr_jstr "direct_key" direct]) in
+      let closure_blob := JObj (append (Pair String Json) spec
+        [qr_jstr "kind" "ouro.selfhost-module-closure-artifact.v1",qr_jstr "root" path,
+         qr_jarr "closure" (extend entry (namk_entry path direct source)),qr_jstr "closure_key" closure,
+         MkPair String Json "phase_keys" (namk_phases path direct closure)]) in
+      Just AnvilCachePlan (MkAnvilCachePlan path source targets decls direct closure direct_blob closure_blob)
+    end;
+
+-- Only the recipe's relative ASCII names and decimal fuel enter compact keys.
+def namk_plans (tool fuel dir leaf root : String) : Maybe (List AnvilCachePlan) :=
+    let none := Nothing (List AnvilCachePlan) in
+    let allowed (c : Nat) := is_alnum c || elem Nat eq_nat c [ch_under,ch_minus,ch_slash] in
+    if str_null dir || notb (str_char_all allowed dir && str_is_digits fuel) then none else
+    let unit := namk_unit tool fuel in
+    match unit (path_join [dir,"leaf.ouro"]) leaf [] with
+    | Nothing => none
+    | Just first => match unit (path_join [dir,"root.ouro"]) root [first] with
+      | Nothing => none
+      | Just second => Just (List AnvilCachePlan) [first,second]
+      end
+    end;
+
+def namk_filename (path key : String) : String :=
+    let clean (c : Nat) := if is_alnum c || eq_nat c ch_minus then c else ch_under in
+    let raw := map Nat Nat clean (str_codes path) in
+    let strip := drop_while Nat (eq_nat ch_under) in
+    let slug := str_of_codes (take Nat 24 (reverse_lin Nat (strip (reverse_lin Nat (strip raw))))) in
+    str_cat4 (if str_null slug then "module" else slug) "__" key ".json";
+
+def namk_artifact (payload : Json) : String :=
+    let digest := sha256 (qr_dumps payload) in
+    qr_dumps (JObj (Cons (Pair String Json) (qr_jstr "artifact_sha256" digest) (qr_pairs payload)));
+
+def namk_laws : Bool :=
+    let line (source : String) := fromMaybe String "" (namk_declaration source) in
+    let file (path : String) := namk_filename path "123" in
+    str_eq (line "  def f'1(): Nat := 4;") "def:f'1" && str_null (line "def 7x") &&
+      str_null (line "axiom_x") && str_eq (line "inductive Nat : Type") "inductive:Nat" &&
+      str_eq (file "__a--_b.ouro") "a--_b_ouro__123.json" && str_eq (file "__") "module__123.json" &&
+      str_eq (file "_build/module_cache/cases/root.ouro") "build_module_cache_cases__123.json" &&
+      (if let Nothing := namk_plans "id" "1" "dir" "import \"root.ouro\";" "" then True else False);

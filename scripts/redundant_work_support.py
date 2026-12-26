@@ -171,9 +171,9 @@ def run_bounded(argv: Sequence[str], cwd: Path, timeout_seconds: float = 20,
             result[name] = bytes(stream_bytes)
             continue
         try:
-            text = bytes(stream_bytes).decode("utf-8")
+            text = stream_bytes.decode("utf-8")
         except UnicodeDecodeError:
-            text = bytes(stream_bytes).decode("utf-8", errors="replace")
+            text = stream_bytes.decode("utf-8", errors="replace")
             result["status"] = "invalid-encoding"
         result[name] = text.replace("\r\n", "\n")
     return result

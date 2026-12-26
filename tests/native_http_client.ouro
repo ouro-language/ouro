@@ -1,0 +1,216 @@
+-- Test peer for the public validate-http example, Windows x64 only.
+-- The destination is always the IPv4 loopback address. Only the server
+-- announcement supplies a port. No resolver, URL or proxy is involved.
+import "../runtime/platform/windows_x64.ouro", "../runtime/platform/windows_ticks.ouro",
+  "../runtime/platform/windows_file_bounded.ouro", "../std/io.ouro", "../std/string.ouro";
+
+private extern nh_install : U32 -> RawPtr U8 -> Runtime U32 :=
+    "windows-x86_64" "win64" "ws2_32.dll" "WSAStartup" "nogc";
+private extern nh_uninstall : Runtime U32 :=
+    "windows-x86_64" "win64" "ws2_32.dll" "WSACleanup" "nogc";
+private extern nh_error : Runtime U32 :=
+    "windows-x86_64" "win64" "ws2_32.dll" "WSAGetLastError" "nogc";
+private extern nh_socket : U32 -> U32 -> U32 -> RawPtr U8 -> U32 -> U32 -> Runtime USize :=
+    "windows-x86_64" "win64" "ws2_32.dll" "WSASocketW" "nogc";
+private extern nh_close : USize -> Runtime U32 :=
+    "windows-x86_64" "win64" "ws2_32.dll" "closesocket" "nogc";
+private extern nh_ioctl : USize -> U32 -> RawPtr U32 -> Runtime U32 :=
+    "windows-x86_64" "win64" "ws2_32.dll" "ioctlsocket" "nogc";
+private extern nh_connect : USize -> RawPtr U8 -> U32 -> Runtime U32 :=
+    "windows-x86_64" "win64" "ws2_32.dll" "connect" "nogc";
+private extern nh_option : USize -> U32 -> U32 -> RawPtr U8 -> RawPtr U32 -> Runtime U32 :=
+    "windows-x86_64" "win64" "ws2_32.dll" "getsockopt" "nogc";
+private extern nh_poll : RawPtr U8 -> U32 -> U32 -> Runtime U32 :=
+    "windows-x86_64" "win64" "ws2_32.dll" "WSAPoll" "nogc";
+private extern nh_send : USize -> RawPtr U8 -> U32 -> U32 -> Runtime U32 :=
+    "windows-x86_64" "win64" "ws2_32.dll" "send" "nogc";
+private extern nh_recv : USize -> RawPtr U8 -> U32 -> U32 -> Runtime U32 :=
+    "windows-x86_64" "win64" "ws2_32.dll" "recv" "nogc";
+
+inductive NativeHttpExchange : Type :=
+  | NativeHttpReply : String -> Nat -> NativeHttpExchange
+  | NativeHttpRefused : NativeHttpExchange
+  | NativeHttpFailure : NativeHttpExchange;
+
+private def nh_done : NativeHttpExchange -> IO NativeHttpExchange := io_pure NativeHttpExchange;
+
+private def nh_elapsed (start : USize) : IO Nat :=
+    do let! stop := windows_capture_ticks;
+       io_pure Nat (bounded_file_usize_to_nat (usize_sub (u64_to_usize stop) start));
+
+-- Keep literal operands in the backend's checked byte range.
+private def nh_word (high low : USize) : USize :=
+    usize_add (usize_shift_left high (u32_literal 8)) low;
+
+private def nh_mask : USize := nh_word (usize_literal 255) (usize_literal 255);
+private def nh_version : USize := nh_word (usize_literal 2) (usize_literal 2);
+
+private def nh_retry : IO Bool :=
+    do let! error := nh_error;
+       let code := bounded_file_u32_to_nat error in
+       io_pure Bool (orb (eq_nat code 10004) (eq_nat code 10035));
+
+-- A single deadline covers connect, every partial transfer and EOF.
+-- Winsock writes the returned event mask at byte offset ten.
+private def nh_ready (scratch : RawPtr U8) (socket start : USize) (limit : Nat) (writing : Bool) : IO Bool :=
+    let events := if writing then u32_literal 16 else u32_shift_left (u32_literal 1) (u32_literal 8) in
+    do raw_store_size_at scratch (usize_literal 0) socket;
+       raw_store_word_at scratch (usize_literal 8) events;
+       let! elapsed := nh_elapsed start;
+       if leb_nat limit elapsed then io_pure Bool False
+       else match u32_from_nat (sub limit elapsed) with
+       | Nothing => io_pure Bool False
+       | Just wait =>
+         do let! ready := nh_poll scratch (u32_literal 1) wait;
+            let! flags := raw_load_word_at scratch (usize_literal 8);
+            let invalid := usize_and (raw_u32_to_size flags) (usize_shift_left (usize_literal 4) (u32_literal 16)) in
+            io_pure Bool (andb (u32_equal ready (u32_literal 1)) (usize_equal invalid (usize_literal 0)))
+       end;
+
+-- For a nonblocking connection, writable alone is not success. Read
+-- SOL_SOCKET/SO_ERROR and distinguish WSAECONNREFUSED from any other error.
+private def nh_connected (scratch : RawPtr U8) (socket start : USize) (limit : Nat) : IO Nat :=
+    do let! ready := nh_ready scratch socket start limit True;
+       if notb ready then io_pure Nat 1 else
+         do let! cell := raw_add U8 scratch (usize_literal 8);
+            let! length := raw_cast U8 U32 cell;
+            raw_store_u32 length (u32_literal 4);
+            let! code := nh_option socket (raw_size_to_u32 nh_mask)
+              (raw_size_to_u32 (nh_word (usize_literal 16) (usize_literal 7))) scratch length;
+            let! size := raw_load_u32 length;
+            if andb (u32_equal code (u32_literal 0)) (u32_equal size (u32_literal 4)) then
+              do let! error := raw_load_word_at scratch (usize_literal 0);
+                 io_pure Nat (bounded_file_u32_to_nat error)
+            else io_pure Nat 1;
+
+private def nh_open (scratch : RawPtr U8) (socket start : USize) (limit port : Nat) : IO Nat :=
+    -- FIONBIO followed by sockaddr_in with bytes 02 00, port in network
+    -- order, 7f 00 00 01, then eight zero bytes.
+    let swapped := add (div_nat port 256) (mul 256 (mod_nat port 256)) in
+    let command := raw_size_to_u32 (usize_add (usize_shift_left (usize_literal 1) (u32_literal 31))
+      (usize_add (usize_shift_left (usize_literal 4) (u32_literal 16)) (nh_word (usize_literal 102) (usize_literal 126)))) in
+    match usize_from_nat swapped with
+    | Nothing => io_pure Nat 1
+    | Just network =>
+      let family_port := raw_size_to_u32 (usize_add (usize_literal 2) (usize_shift_left network (u32_literal 16))) in
+      do let! flag := raw_cast U8 U32 scratch;
+         raw_store_u32 flag (u32_literal 1);
+         let! configured := nh_ioctl socket command flag;
+         if notb (u32_equal configured (u32_literal 0)) then io_pure Nat 1 else
+           do raw_store_word_at scratch (usize_literal 0) family_port;
+              raw_store_word_at scratch (usize_literal 4) (raw_size_to_u32 (usize_add (usize_literal 127) (usize_shift_left (usize_literal 1) (u32_literal 24))));
+              raw_store_size_at scratch (usize_literal 8) (usize_literal 0);
+              let! status := nh_connect socket scratch (u32_literal 16);
+              if u32_equal status (u32_literal 0) then io_pure Nat 0 else
+                do let! error := nh_error;
+                   let code := bounded_file_u32_to_nat error in
+                   if eq_nat code 10035 then nh_connected scratch socket start limit
+                   else io_pure Nat code
+    end;
+
+private def nh_copy (data : RawPtr U8) (text : String) : Nat -> IO Bool :=
+  fix write (size : Nat) : IO Bool :=
+    match size with
+    | Z => io_pure Bool True
+    | S index => match usize_from_nat index with
+      | Nothing => io_pure Bool False
+      | Just offset => match u8_from_nat (prim_string_byte_at text index) with
+        | Nothing => io_pure Bool False
+        | Just byte =>
+          do let! cell := raw_add U8 data offset;
+             raw_store_u8 cell byte;
+             write index
+        end
+      end
+    end;
+
+-- A readiness notification may race a nonblocking transfer. Retry only
+-- WSAEINTR and WSAEWOULDBLOCK, always retaining the original deadline.
+private def nh_send_all (scratch : RawPtr U8) (socket start : USize)
+    : Nat -> RawPtr U8 -> Nat -> IO Bool :=
+  fix send (fuel : Nat) (data : RawPtr U8) (left : Nat) : IO Bool :=
+    if eq_nat left 0 then io_pure Bool True else
+      match fuel with
+      | Z => io_pure Bool False
+      | S rest => match u32_from_nat left with
+        | Nothing => io_pure Bool False
+        | Just total =>
+          do let! ready := nh_ready scratch socket start 5000 True;
+             if notb ready then io_pure Bool False else
+               do let! sent := nh_send socket data total (u32_literal 0);
+                  if u32_equal sent (u32_sub (u32_literal 0) (u32_literal 1)) then
+                    do let! retry := nh_retry;
+                       if retry then send rest data left else io_pure Bool False
+                  else if orb (u32_equal sent (u32_literal 0)) (u32_less total sent) then io_pure Bool False else
+                    do let! next := raw_add U8 data (raw_u32_to_size sent);
+                       send rest next (sub left (bounded_file_u32_to_nat sent))
+        end
+      end;
+
+-- The extra byte detects a response that only exceeds the limit at EOF.
+private def nh_reply (scratch data : RawPtr U8) (socket start : USize) : Nat -> Nat -> IO NativeHttpExchange :=
+  fix read (fuel : Nat) (used : Nat) : IO NativeHttpExchange :=
+    if ltb_nat 16384 used then nh_done NativeHttpFailure else
+      match fuel with
+      | Z => nh_done NativeHttpFailure
+      | S rest => match usize_from_nat used with
+        | Nothing => nh_done NativeHttpFailure
+        | Just offset => match u32_from_nat (minNat 4096 (sub 16385 used)) with
+          | Nothing => nh_done NativeHttpFailure
+          | Just cap =>
+            do let! ready := nh_ready scratch socket start 5000 False;
+               if notb ready then nh_done NativeHttpFailure else
+                 do let! next := raw_add U8 data offset;
+                    let! n := nh_recv socket next cap (u32_literal 0);
+                    if u32_equal n (u32_sub (u32_literal 0) (u32_literal 1)) then
+                      do let! retry := nh_retry;
+                         if retry then read rest used else nh_done NativeHttpFailure
+                    else if u32_less cap n then nh_done NativeHttpFailure else
+                    if notb (u32_equal n (u32_literal 0)) then read rest (add used (bounded_file_u32_to_nat n))
+                    else do let! elapsed := nh_elapsed start;
+                            let! body := windows_bounded_read_bytes data (usize_literal 1) used (usize_literal 0) [];
+                            nh_done (NativeHttpReply body elapsed)
+          end
+        end
+      end;
+
+private def nh_exchange (scratch : RawPtr U8) (socket start : USize) (port : Nat) (request : String)
+    : IO NativeHttpExchange :=
+    let length := str_len request in
+    let shutdown := eq_nat length 0 in
+    let limit := if shutdown then 4000 else 5000 in
+    do let! status := nh_open scratch socket start limit port;
+       let! elapsed := nh_elapsed start;
+       if ltb_nat limit elapsed then nh_done NativeHttpFailure else
+       if eq_nat status 10061 then nh_done NativeHttpRefused else
+       if orb shutdown (notb (eq_nat status 0)) then nh_done NativeHttpFailure else
+         do let! data := raw_add U8 scratch (usize_literal 16);
+            let! copied := nh_copy data request length;
+            if notb copied then nh_done NativeHttpFailure else
+              do let! sent := nh_send_all scratch socket start 2048 data length;
+                 if sent then nh_reply scratch data socket start 32768 0 else nh_done NativeHttpFailure;
+
+private def nh_owned (scratch : RawPtr U8) (port : Nat) (request : String) : IO NativeHttpExchange :=
+    do let! socket := nh_socket (u32_literal 2) (u32_literal 1) (u32_literal 6)
+         (raw_null U8) (u32_literal 0) (u32_literal 128);
+       if usize_equal socket (usize_sub (usize_literal 0) (usize_literal 1)) then nh_done NativeHttpFailure else
+         do let! tick := windows_capture_ticks;
+            let! reply := nh_exchange scratch socket (u64_to_usize tick) port request;
+            let! closed := nh_close socket;
+            nh_done (if u32_equal closed (u32_literal 0) then reply else NativeHttpFailure);
+
+-- WSADATA and the poll/address buffers are needed at disjoint times.
+-- The payload begins at offset 16 and is bounded by 16385 bytes.
+def native_http_exchange (port : Nat) (request : String) : IO NativeHttpExchange :=
+    if orb (eq_nat port 0) (orb (ltb_nat 65535 port) (ltb_nat 1024 (str_len request))) then nh_done NativeHttpFailure
+    else do let! memory := raw_pages_allocate (nh_word (usize_literal 64) (usize_literal 17)) (usize_literal 8);
+            let! bits := raw_to_bits U8 memory;
+            if usize_equal bits (usize_literal 0) then nh_done NativeHttpFailure else
+              do let! started := nh_install (raw_size_to_u32 nh_version) memory;
+                 let! outcome := if notb (u32_equal started (u32_literal 0)) then nh_done NativeHttpFailure else
+                   (do let! version := raw_load_word_at memory (usize_literal 0);
+                       let! result := if usize_equal (usize_and (raw_u32_to_size version) nh_mask) nh_version then nh_owned memory port request else nh_done NativeHttpFailure;
+                       let! cleaned := nh_uninstall;
+                       nh_done (if u32_equal cleaned (u32_literal 0) then result else NativeHttpFailure));
+                 let! released := raw_pages_release memory;
+                 if released then nh_done outcome else do exit 73; nh_done NativeHttpFailure;

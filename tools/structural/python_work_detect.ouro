@@ -1,0 +1,212 @@
+-- Evidence is not a rewrite. A source location must also be established
+-- before a candidate can appear in the report.
+import "python_ast.ouro", "../../std/json.ouro", "python_work_scope.ouro", "../../std/assoc.ouro",
+  "../../std/collections.ouro", "../../std/listx.ouro", "../../std/stringx.ouro";
+
+record STWorkSite : Type where
+    rule : String;
+    node : STPythonValue;
+    symbol : String;
+    line : Nat;
+    receiver : String;
+    method : String;
+end;
+
+record STWorkLoop : Type where
+    line : Nat;
+    changed : List String;
+    mutated : List String;
+end;
+
+record STWorkScope : Type where
+    name : String;
+    facts : STWorkFacts;
+    links : STWorkAliases;
+    loops : List STWorkLoop;
+end;
+
+private def stwv_loops (scope : STWorkScope) (loops : List STWorkLoop) : STWorkScope :=
+    MkSTWorkScope (STWorkScope_name scope) (STWorkScope_facts scope) (STWorkScope_links scope) loops;
+
+private def stwv_context (name : String) (node : STPythonValue) : STWorkScope :=
+    if stpa_is node "ClassDef" then MkSTWorkScope name (Nil (Pair String (Pair String Nat))) (Nil (Pair String String)) (Nil STWorkLoop) else
+    let (MkPair facts links) := stwf_scope node in MkSTWorkScope name facts links (Nil STWorkLoop);
+
+private def stwv_enter (scope : STWorkScope) (node target : STPythonValue) : STWorkScope :=
+    let nodes := stwf_nodes [node] False in
+    let changed := append String (stwf_names target) (stwf_bound nodes) in
+    let current := MkSTWorkLoop (stwf_line node) changed (stwf_mutated nodes) in
+    stwv_loops scope (Cons STWorkLoop current (STWorkScope_loops scope));
+
+private def stwv_alias (scope : STWorkScope) (loop : STWorkLoop) (name : String) : Bool :=
+    let root := stwf_root (STWorkScope_links scope) in
+    let key := root name in
+    any String (fun other => str_eq (root other) key) (STWorkLoop_mutated loop);
+
+private def stwv_changed (names : List String) (loop : STWorkLoop) : Bool :=
+    any String (fun name => str_set_mem name (STWorkLoop_changed loop)) names;
+
+private def stwv_closest (accept : STWorkLoop -> Bool) : List STWorkLoop -> Maybe STWorkLoop :=
+  fix search (levels : List STWorkLoop) : Maybe STWorkLoop :=
+    match levels with
+    | Nil => Nothing STWorkLoop
+    | Cons level more => if accept level then Just STWorkLoop level else search more
+    end;
+
+private def stwv_pure (facts : STWorkFacts) (node : STPythonValue) : Bool :=
+    if stpa_is node "Constant" then True else
+    if stpa_is node "Name" then
+      elem String str_eq (fst String Nat (stwf_fact facts (stwf_id node))) ["str","bytes","int","float","bool","tuple"]
+    else stpa_is node "UnaryOp" && elem String str_eq (stpa_tag (stpa_field node "op")) ["USub","UAdd"] &&
+      stpa_is (stpa_field node "operand") "Constant";
+
+private def stwv_call (scope : STWorkScope) (node : STPythonValue) : List STWorkSite :=
+    let fn := stpa_field node "func" in
+    let name := stwf_id (stpa_field fn "value") in
+    let method := stpa_string fn "attr" in
+    let scans : List String := ["count","find","rfind","index","rindex","split","rsplit","splitlines",
+      "encode","decode","lower","upper","casefold","strip","lstrip","rstrip","replace"] in
+    let (MkPair kind start) := stwf_fact (STWorkScope_facts scope) name in
+    let pure := stwv_pure (STWorkScope_facts scope) in
+    let keyword (item : STPythonValue) :=
+      notb (str_null (stpa_string item "arg")) && pure (stpa_field item "value") in
+    if stpa_is fn "Attribute" && str_set_mem method scans && str_set_mem kind ["str","bytes"] &&
+        start < stwf_line node && all STPythonValue pure (stpa_list node "args") &&
+        all STPythonValue keyword (stpa_list node "keywords") then
+      let names := stwf_names node in
+      if let Just level := stwv_closest (fun loop => notb (stwv_changed names loop)) (STWorkScope_loops scope) then
+        [MkSTWorkSite "STRUCT_PY_LOOP_INVARIANT_SCAN" node (STWorkScope_name scope) (STWorkLoop_line level) name method]
+      else []
+    else [];
+
+private def stwv_zero (node : STPythonValue) : Bool :=
+    if let STPyNone := node then True else
+    if notb (stpa_is node "Constant") then False else
+    match stpa_field node "value" with
+    | STPyBoolean b => notb b
+    | STPyNumber n => str_eq n "0" || str_eq n "0.0"
+    | STPyComplex n => str_eq n "0j"
+    | STPyNone | STPyEllipsis | STPyString _ | STPyCodepoints _ | STPyBytes _ | STPyMissing |
+      STPyNode _ _ | STPyLocated _ _ _ _ | STPyList _ => False
+    end;
+
+private def stwv_prefix (scope : STWorkScope) (node : STPythonValue) : List STWorkSite :=
+    let part := stpa_field node "slice" in
+    let name := stwf_id (stpa_field node "value") in
+    let upper := stpa_field part "upper" in
+    let (MkPair kind start) := stwf_fact (STWorkScope_facts scope) name in
+    if stpa_is part "Slice" && stwv_zero (stpa_field part "lower") &&
+        (if let STPyNone := stpa_field part "step" then True else False) &&
+        notb (str_null (stpa_tag upper)) && start < stwf_line node &&
+        str_set_mem kind ["str","bytes","list","tuple"] then
+      let changing := stwf_names upper in
+      let valid (loop : STWorkLoop) :=
+        stwv_changed changing loop && notb (str_set_mem name (STWorkLoop_changed loop)) &&
+        (str_set_mem kind ["str","bytes"] || notb (stwv_alias scope loop name)) in
+      if let Just level := stwv_closest valid (STWorkScope_loops scope) then
+        [MkSTWorkSite "STRUCT_PY_PREFIX_RESCAN" node (STWorkScope_name scope) (STWorkLoop_line level) name ""]
+      else []
+    else [];
+
+private def stwv_container (scope : STWorkScope) (available : List String)
+    (op container : STPythonValue) : List STWorkSite :=
+    let method := stwf_id (stpa_field container "func") in
+    if str_set_mem (stpa_tag op) ["In","NotIn"] && stpa_is container "Call" && str_set_mem method available &&
+        nullb STPythonValue (stpa_list container "keywords") then
+      if let Cons arg more := stpa_list container "args" then
+        let name := stwf_id arg in
+        let kind := fst String Nat (stwf_fact (STWorkScope_facts scope) name) in
+        if nullb STPythonValue more && str_set_mem kind ["str","bytes","list","tuple","set","dict"] then
+          let stable (loop : STWorkLoop) := notb (str_set_mem name (STWorkLoop_changed loop)) in
+          if let Just level := stwv_closest stable (STWorkScope_loops scope) then
+            if stwv_alias scope level name then [] else
+            [MkSTWorkSite "STRUCT_PY_LOOP_CONTAINER_BUILD" container (STWorkScope_name scope)
+                (STWorkLoop_line level) name method]
+          else []
+        else []
+      else []
+    else [];
+
+private def stwv_loop_sites (scope : STWorkScope) (available : List String) (node : STPythonValue) : List STWorkSite :=
+    if nullb STWorkLoop (STWorkScope_loops scope) then [] else
+    if stpa_is node "Call" then stwv_call scope node else
+    if stpa_is node "Subscript" then stwv_prefix scope node else
+    if stpa_is node "Compare" && notb (nullb String available) then
+      let compare (pair : Pair STPythonValue STPythonValue) :=
+        let (MkPair op target) := pair in stwv_container scope available op target in
+      concat_map (Pair STPythonValue STPythonValue) STWorkSite compare
+        (zip STPythonValue STPythonValue (stpa_list node "ops") (stpa_list node "comparators"))
+    else [];
+
+private def stwv_add (node : STPythonValue) : Bool :=
+    stpa_is node "BinOp" && stpa_is (stpa_field node "op") "Add";
+
+private def stwv_closed : STPythonValue -> Bool :=
+  (fix check (depth : Nat) (node : STPythonValue) : Bool :=
+    match depth with | Z => False
+    | S remaining => if stwv_add node then
+        check remaining (stpa_field node "left") && check remaining (stpa_field node "right")
+      else stpa_is node "List" && all STPythonValue (fun item => stpa_is item "Constant") (stpa_list node "elts")
+    end) json_max_depth;
+
+private def stwv_comp (visit : STWorkScope -> STPythonValue -> List STWorkSite) (initial : STWorkScope)
+    (node : STPythonValue) : List STWorkSite :=
+    (fix scan (pending : List STPythonValue) (scope : STWorkScope) : List STWorkSite :=
+      match pending with
+      | Nil => if stpa_is node "DictComp" then
+          append STWorkSite (visit scope (stpa_field node "key")) (visit scope (stpa_field node "value"))
+        else visit scope (stpa_field node "elt")
+      | Cons generator more =>
+        let next := stwv_enter scope node (stpa_field generator "target") in
+        append STWorkSite (visit scope (stpa_field generator "iter"))
+          (append STWorkSite (concat_map STPythonValue STWorkSite (visit next) (stpa_list generator "ifs"))
+            (scan more next))
+      end) (stpa_list node "generators") initial;
+
+private def stwv_loop (visit : STWorkScope -> STPythonValue -> List STWorkSite) (scope : STWorkScope)
+    (node : STPythonValue) : List STWorkSite :=
+    let inside := stwv_enter scope node (stpa_field node "target") in
+    let initial := if stpa_is node "While" then visit inside (stpa_field node "test")
+      else visit scope (stpa_field node "iter") in
+    append STWorkSite initial (append STWorkSite
+      (concat_map STPythonValue STWorkSite (visit inside) (stpa_list node "body"))
+      (concat_map STPythonValue STWorkSite (visit scope) (stpa_list node "orelse")));
+
+private def stwv_step (available : List String) (visit : STWorkScope -> STPythonValue -> List STWorkSite)
+    (scope : STWorkScope) (node : STPythonValue) : List STWorkSite :=
+    let tag := stpa_tag node in
+    if stwf_defined node then
+      let fresh := stwv_context (stpa_string node "name") node in
+      concat_map STPythonValue STWorkSite (visit fresh) (stpa_list node "body")
+    else if stpa_is node "Lambda" then
+      visit (MkSTWorkScope (STWorkScope_name scope) (Nil (Pair String (Pair String Nat))) (STWorkScope_links scope) (Nil STWorkLoop)) (stpa_field node "body")
+    else if str_set_mem tag ["For","AsyncFor","While"] then stwv_loop visit scope node
+    else if str_set_mem tag ["ListComp","SetComp","DictComp","GeneratorExp"] then stwv_comp visit scope node
+    else if stwv_add node && stwv_closed node then
+      [MkSTWorkSite "STRUCT_PY_LITERAL_CONCAT" node (STWorkScope_name scope) 0 "" ""]
+    else
+      -- A return breaks repetition for enclosing loops. Comprehensions
+      -- in the return expression establish their own loops as usual.
+      let inside := if stpa_is node "Return" then stwv_loops scope (Nil STWorkLoop) else scope in
+      append STWorkSite (stwv_loop_sites scope available node)
+        (concat_map STPythonValue STWorkSite (visit inside) (stpa_children node));
+
+-- Every recursive call descends at least one child. stpa_walk checks this
+-- depth for the entire tree first, including unvisited signatures.
+private def stwv_visit (available : List String) : STWorkScope -> STPythonValue -> List STWorkSite :=
+    (fix walk (depth : Nat) (scope : STWorkScope) (node : STPythonValue) : List STWorkSite :=
+      match depth with
+      | Z => Nil STWorkSite
+      | S rest => stwv_step available (fun scope_next item => walk rest scope_next item) scope node
+      end) json_max_depth;
+
+def st_python_work_sites (tree : STPythonValue) : Maybe (List STWorkSite) :=
+    let fail := Nothing (List STWorkSite) in
+    if notb (stpa_is tree "Module") then fail else
+    if let Just nodes := stpa_walk [tree] then
+      if notb (all STPythonValue stpa_valid_node nodes) then fail else
+      let bound := stwf_bound nodes in
+      let available : List String := if any STPythonValue stwf_dynamic nodes then []
+        else filter String (fun name => notb (str_set_mem name bound)) ["list","tuple","set","dict"] in
+      Just (List STWorkSite) (stwv_visit available (stwv_context "<module>" tree) tree)
+    else fail;

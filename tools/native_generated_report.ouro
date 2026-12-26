@@ -1,0 +1,167 @@
+-- The hashes mode of scripts/generated_artifact_drift_check.py. Only the two
+-- compiled-in stage0 names can identify observations, even on a bad manifest.
+import "native_release_cli.ouro", "../std/json.ouro", "../std/listx.ouro", "../std/stringx.ouro";
+
+def native_generated_manifest_path : String := "docs/generated_artifact_hashes.sha256";
+
+inductive GeneratedManifest : Type :=
+  | GeneratedManifestMissing : GeneratedManifest
+  | GeneratedManifestUnreadable : String -> GeneratedManifest
+  | GeneratedManifestText : String -> GeneratedManifest;
+
+inductive GeneratedArtifact : Type :=
+  | GeneratedMissing : GeneratedArtifact
+  | GeneratedUnreadable : String -> GeneratedArtifact
+  | GeneratedObserved : String -> Nat -> Bool -> GeneratedArtifact;
+
+inductive GeneratedReport : Type :=
+  | GeneratedReportOf : Bool -> String -> String -> String -> GeneratedReport;
+
+private inductive DriftIssue : Type :=
+  | DriftProblem : String -> String -> List (Pair String Json) -> DriftIssue;
+
+private def drift_issue_json (issue : DriftIssue) : Json :=
+    let (DriftProblem reason path extra) := issue in
+    let field := MkPair String Json in
+    JObj (append (Pair String Json) [field "reason" (JStr reason), field "path" (JStr path)] extra);
+
+private def drift_issue_line (issue : DriftIssue) : String :=
+    let (DriftProblem reason _ _) := issue in
+    str_cat3 "GENERATED_ARTIFACT_DRIFT_ISSUE " reason "\n";
+
+private def drift_policy : Json :=
+    let field := MkPair String Json in
+    JObj
+      [ field "hash_manifest" (JStr "committed stage0 blobs must match docs/generated_artifact_hashes.sha256")
+      , field "frontend" (JStr (str_concat "fresh frontend regeneration must reproduce verified current P2 driver_u.c "
+          "after promotion newline normalization"))
+      , field "stage_loop" (JStr (str_concat "full mode must reach a frontend/backend fixpoint and reproduce both "
+          "verified current P2 C artifacts after promotion newline normalization")) ];
+
+inductive GeneratedReportError : Type :=
+  | GeneratedReportEncoding : JsonCodecError -> GeneratedReportError
+  | GeneratedReportInconsistent : GeneratedReportError;
+
+def native_generated_report_message (cause : GeneratedReportError) : String :=
+    match cause with
+    | GeneratedReportEncoding _ => "generated artifact report validation or size limit"
+    | GeneratedReportInconsistent => "inconsistent checksum manifest diagnostics"
+    end;
+
+private def drift_render (issues : List DriftIssue) (rows : List Json) (elapsed_ms : Nat) (path : String)
+    : Either GeneratedReportError GeneratedReport :=
+    let field := MkPair String Json in
+    let passed := nullb DriftIssue issues in
+    let digits := str_pad_left (str_of_nat elapsed_ms) 4 48 in
+    let point := sub (str_len digits) 3 in
+    let seconds := str_cat3 (str_take digits point) "." (str_drop digits point) in
+    let doc := JObj
+      [ field "kind" (JStr "ouro.generated-artifact-drift-report.v2"), field "mode" (JStr "hashes")
+      , field "pass" (JBool passed), field "issues" (JArr (map DriftIssue Json drift_issue_json issues))
+      , field "details" (JObj [field "manifest_artifacts" (JArr rows)])
+      , field "policy" drift_policy, field "elapsed_s" (JNum seconds) ] in
+    let limits := MkJsonCodecLimits (pred (pow_nat 2 14)) 8 128 (pow_nat 2 12) 64 16 (pow_nat 2 20) in
+    match json_print_checked limits doc with
+    | Left cause => Left GeneratedReportError GeneratedReport (GeneratedReportEncoding cause)
+    | Right bytes =>
+      let output := str_join "" ["GENERATED_ARTIFACT_DRIFT: ", if passed then "PASS" else "FAIL",
+          " mode=hashes issues=", str_of_nat (length DriftIssue issues), " report=", path, "\n"] in
+      let errors := str_join "" (map DriftIssue String drift_issue_line issues) in
+      Right GeneratedReportError GeneratedReport (GeneratedReportOf passed (str_snoc (str_of_codes bytes) 10) output errors)
+    end;
+
+private def drift_unreadable (reason path error : String) : DriftIssue :=
+    DriftProblem reason path [MkPair String Json "error" (JStr error)];
+
+-- Shape is checked independently of digest equality. Preserve a matching
+-- row in the report even when its generated-C prefix is invalid.
+private def drift_shape (path : String) (observed : GeneratedArtifact) : List DriftIssue :=
+    match observed with
+    | GeneratedMissing => [DriftProblem "stage0 artifact missing" path []]
+    | GeneratedUnreadable cause => [drift_unreadable "unreadable generated artifact" path cause]
+    | GeneratedObserved _ bytes valid =>
+        if andb valid (ltb_nat 0 bytes) then [] else [DriftProblem "unexpected generated artifact shape" path []]
+    end;
+
+private def drift_compare (path expected : String) (observed : GeneratedArtifact)
+    : Pair (List DriftIssue) (List Json) :=
+    let result := MkPair (List DriftIssue) (List Json) in
+    if str_null expected then result [] []
+    else match observed with
+    | GeneratedMissing => result [DriftProblem "manifest artifact missing" path []] []
+    | GeneratedUnreadable _ => result [] []
+    | GeneratedObserved actual bytes _ =>
+      let same := str_eq expected actual in
+      let field := MkPair String Json in
+      let hashes : List (Pair String Json) := [field "expected_sha256" (JStr expected),field "actual_sha256" (JStr actual)] in
+      let row := JObj (append (Pair String Json)
+        [field "path" (JStr path),field "bytes" (JNum (str_of_nat bytes)),field "pass" (JBool same)] hashes) in
+      result (if same then [] else [DriftProblem "manifest hash drift" path hashes]) [row]
+    end;
+
+private def drift_required (path expected : String) : List DriftIssue :=
+    if str_null expected then [DriftProblem "stage0 artifact missing from manifest" path []] else [];
+
+private def drift_check (backend driver : GeneratedArtifact) (elapsed_ms : Nat) (path : String)
+    (problems : List DriftIssue) (first second : String) : Either GeneratedReportError GeneratedReport :=
+    let a := nth String "" 0 native_release_generated_paths in
+    let b := nth String "" 1 native_release_generated_paths in
+    let (MkPair left rows_a) := drift_compare a first backend in
+    let (MkPair right rows_b) := drift_compare b second driver in
+    let issues := flatten DriftIssue [problems, left, right, drift_required a first,
+      drift_required b second, drift_shape a backend, drift_shape b driver] in
+    drift_render issues (append Json rows_a rows_b) elapsed_ms path;
+
+private def drift_bad_line (number : Nat) : DriftIssue :=
+    DriftProblem "malformed hash manifest line" native_generated_manifest_path
+      [MkPair String Json "line" (JNum (str_of_nat number))];
+
+private def drift_single (name text : String) : String :=
+    match native_release_sums_checked [name] text with
+    | Right digests => nth String "" 0 digests
+    | Left _ => ""
+    end;
+
+private def drift_line (text : String) : Pair String String :=
+    match str_split_first text "\n" with
+    | Nothing => MkPair String String text ""
+    | Just pair => let (MkPair row rest) := pair in MkPair String String (str_snoc row 10) rest
+    end;
+
+private def drift_invalid (number : Nat) (line digest : String) : List DriftIssue :=
+    if orb (str_null line) (notb (str_null digest)) then [] else [drift_bad_line number];
+
+-- Recovery only supplies diagnostics. Inspect at most two rows and report
+-- any trailing data. Keep the digests of misplaced but complete entries.
+private def drift_rejected (text : String) : Pair (List DriftIssue) (Pair String String) :=
+    let a := nth String "" 0 native_release_generated_paths in
+    let b := nth String "" 1 native_release_generated_paths in
+    let (MkPair first rest) := drift_line text in
+    let (MkPair second extra) := drift_line rest in
+    let left := drift_single a first in
+    let right := drift_single b second in
+    let backend := if str_null left then drift_single a second else left in
+    let driver := if str_null right then drift_single b first else right in
+    let prefix : List DriftIssue := if andb (str_null rest) (notb (str_null driver)) then Nil DriftIssue
+      else drift_invalid 1 first left in
+    let problems := flatten DriftIssue [prefix, drift_invalid 2 second right, drift_invalid 3 extra ""] in
+    MkPair (List DriftIssue) (Pair String String) problems (MkPair String String backend driver);
+
+def native_generated_report (manifest : GeneratedManifest) (backend driver : GeneratedArtifact)
+    (elapsed_ms : Nat) (path : String) : Either GeneratedReportError GeneratedReport :=
+    match manifest with
+    | GeneratedManifestMissing => drift_render [DriftProblem "missing manifest" native_generated_manifest_path []] [] elapsed_ms path
+    | GeneratedManifestUnreadable error =>
+      drift_render [drift_unreadable "unreadable manifest" native_generated_manifest_path error] [] elapsed_ms path
+    | GeneratedManifestText text =>
+      let check := drift_check backend driver elapsed_ms path in
+      match native_release_sums_checked native_release_generated_paths text with
+      | Right digests => check [] (nth String "" 0 digests) (nth String "" 1 digests)
+      | Left _ =>
+        let (MkPair problems recovered) := drift_rejected text in
+        let (MkPair left right) := recovered in
+        if andb (nullb DriftIssue problems) (notb (orb (str_null left) (str_null right))) then
+          Left GeneratedReportError GeneratedReport GeneratedReportInconsistent
+        else check problems left right
+      end
+    end;

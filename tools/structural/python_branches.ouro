@@ -1,0 +1,106 @@
+-- Each ast.If contributes a test in ast.walk order, including elif.
+-- The AST producer preserves scalar tags. Python's equality between
+-- True and 1 (or False and 0) must never be used for this decision.
+import "wrappers.ouro", "symbols.ouro", "metrics_finding.ouro",
+  "../quality/json_report.ouro", "../quality/order.ouro",
+  "../../std/collections.ouro", "../../std/json.ouro";
+
+inductive STIfTest : Type :=
+  | STIfExpression : STIfTest
+  | STIfOpaqueConstant : STIfTest
+  | STIfConstant : Json -> STIfTest;
+
+record STPythonIf : Type where
+    line : Nat;
+    test : STIfTest;
+end;
+
+record STPythonBranches : Type where
+    key : String;
+    line : Nat;
+    branches : List STPythonIf;
+end;
+
+inductive STBranchProblem : Type :=
+  | STBranchMissing : String -> STBranchProblem
+  | STBranchExtra : String -> STBranchProblem
+  | STBranchCount : String -> STBranchProblem
+  | STBranchInvalid : String -> STBranchProblem;
+
+def st_branch_problem (cause : STBranchProblem) : String :=
+    match cause with
+    | STBranchMissing key => st_error_message (STMissingPythonFacts key)
+    | STBranchExtra key => str_concat "unexpected Python branch evidence for " key
+    | STBranchCount key => str_concat "incomplete Python branch inventory for " key
+    | STBranchInvalid key => str_concat "invalid Python branch evidence for " key
+    end;
+
+-- Bytes, complex numbers, ellipsis and non-finite floats have no exact JSON
+-- scalar representation. Their tag is separate from the scalar payload.
+private def stpb_test_valid (test : STIfTest) : Bool :=
+    match test with
+    | STIfExpression => True
+    | STIfOpaqueConstant => True
+    | STIfConstant value => match value with
+      | JBool _ => True
+      | JNull => True
+      | JStr _ => True
+      | JNum number => json_number_valid number
+      | JArr _ => False
+      | JObj _ => False
+      end
+    end;
+
+private def stpb_row (symbol : STSymbol) (item : STPythonIf) : Maybe Json :=
+    let (MkSTPythonIf line test) := item in
+    if let STIfConstant value := test then
+      if let JBool condition := value then
+        Just Json (st_make_finding "STRUCT_UNREACHABLE_BRANCH" "dead-code" symbol []
+          (JObj [qr_jnum "line" line, qr_jbool "condition" condition])
+          "A literal condition makes a branch unreachable."
+          "Remove the unreachable branch after checking supported feature/platform modes." "high" True)
+      else Nothing Json
+    else Nothing Json;
+
+private def stpb_branches (symbol : STSymbol) (facts : STPythonBranches) : Either STBranchProblem (List Json) :=
+    let fail := Left STBranchProblem (List Json) in
+    let (MkSTPythonBranches key line items) := facts in
+    let owner := st_symbol_key symbol in
+    if notb (prim_string_eq owner key && eq_nat line (STSymbol_line symbol)) then fail (STBranchMissing owner) else
+    -- The synthetic module symbol has an empty token list.
+    let count := length STPythonIf items in
+    if notb (prim_string_eq (STSymbol_kind symbol) "module" ||
+        eq_nat count (list_count String prim_string_eq "If" (STSymbol_tokens symbol))) then
+      fail (STBranchCount owner) else
+    let valid (item : STPythonIf) :=
+      let pos := STPythonIf_line item in
+      leb_nat line pos && leb_nat pos (STSymbol_last_line symbol) && stpb_test_valid (STPythonIf_test item) in
+    let positions := quality_sort Nat leb_nat (map STPythonIf Nat STPythonIf_line items) in
+    let distinct := dedup_adjacent Nat eq_nat positions in
+    if eq_nat line 0 || notb (eq_nat count (length Nat distinct) && all STPythonIf valid items) then
+      fail (STBranchInvalid owner)
+    else Right STBranchProblem (List Json) (filter_map STPythonIf Json (stpb_row symbol) items);
+
+def st_unreachable_with_python (symbols : List STSymbol) (facts : List STPythonBranches)
+    : Either STBranchProblem (List Json) :=
+    let fail := Left STBranchProblem (List Json) in
+    let needs_tree (symbol : STSymbol) := prim_string_eq (STSymbol_language symbol) "py" &&
+      notb (elem String prim_string_eq (STSymbol_kind symbol) ["config", "mode"]) in
+    (fix scan (items : List STSymbol) (pending : List STPythonBranches) (rev : List Json)
+        : Either STBranchProblem (List Json) :=
+      match items with
+      | Nil => match pending with
+        | Nil => Right STBranchProblem (List Json) (reverse_lin Json rev)
+        | Cons item _ => fail (STBranchExtra (STPythonBranches_key item))
+        end
+      | Cons symbol more =>
+        if notb (needs_tree symbol) then
+          scan more pending (rev_append Json (st_ouro_unreachable_findings [symbol]) rev)
+        else match pending with
+        | Nil => fail (STBranchMissing (st_symbol_key symbol))
+        | Cons fact rest => match stpb_branches symbol fact with
+          | Left cause => fail cause
+          | Right rows => scan more rest (rev_append Json rows rev)
+          end
+        end
+      end) symbols facts [];

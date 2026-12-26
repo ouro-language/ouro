@@ -1,0 +1,253 @@
+-- Test the precedence rules on full scanner input, including field order,
+-- grouping and the distinction between an operand and a starred element.
+import "native_structural_python_fixtures.ouro", "../tools/quality/text.ouro", "../tools/structural/python_expression.ouro", "../tools/structural/python_tokens.ouro",
+  "../tools/structural/python_ast.ouro", "../tools/structural/python_scan.ouro",
+  "../tools/structural/lex.ouro", "../std/collections.ouro", "../std/json.ouro", "../std/stringx.ouro";
+
+private def spex_parse (source : String) : STPythonValue :=
+    if let Right found := st_python_token_inventory source then
+      if let Cons row more := STPythonTokenInventory_rows found then
+        if notb (nullb (List STTok) more) then STPyMissing else
+        if let Right tokens := st_python_lexemes row then
+          if let Right node := st_python_expression tokens then node else STPyMissing
+        else STPyMissing
+      else STPyMissing
+    else STPyMissing;
+
+private def spex_reject (items : List String) : Bool :=
+    all String (fun raw => if let STPyMissing := spex_parse raw then True else False) items;
+
+private def spex_op (node : STPythonValue) (operation : String) : Bool :=
+    stpa_is (stpa_field node "op") operation;
+
+private def spex_arithmetic : Bool :=
+    let tree := spex_parse "a - b - c * d // e" in
+    let product := stpa_field tree "right" in
+    spex_op tree "Sub" && spex_op (stpa_field tree "left") "Sub" && spex_op product "FloorDiv" &&
+      spex_op (stpa_field product "left") "Mult";
+
+private def spex_power : Bool :=
+    let tree := spex_parse "-x**y**-z" in
+    let base := stpa_field tree "operand" in
+    let power := stpa_field base "right" in
+    spex_op tree "USub" && spex_op base "Pow" && spex_op power "Pow" && spex_op (stpa_field power "right") "USub";
+
+private def spex_await : Bool :=
+    let tree := spex_parse "-await client.fetch(x).result[0] ** 2" in
+    let power := stpa_field tree "operand" in
+    let wait := stpa_field power "left" in
+    let target := stpa_field wait "value" in
+    let attribute := stpa_field target "value" in
+    let call := stpa_field attribute "value" in
+    let nested := spex_parse "await (await f())" in
+    let inner := stpa_field nested "value" in
+    spex_op tree "USub" && spex_op power "Pow" && st_fixture_shape wait 1 1 "Await" ["value"] &&
+      stpa_is target "Subscript" && stpa_is attribute "Attribute" && str_eq (stpa_string attribute "attr") "result" &&
+      stpa_is call "Call" && str_eq (stpa_name (stpa_field call "func")) "client.fetch" &&
+      stpa_is nested "Await" && stpa_is inner "Await" && stpa_is (stpa_field inner "value") "Call" &&
+      spex_reject ["await","await -x","await +x","await ~x","await not x","await await x","await lambda: x"];
+
+private def spex_boolean : Bool :=
+    let tree := spex_parse "a or b and c or (d or e)" in
+    let neg := spex_parse "not x is not y" in
+    spex_op tree "Or" && st_fixture_tags tree "values" ["Name","BoolOp","BoolOp"] &&
+      spex_op (nth STPythonValue STPyMissing 1 (stpa_list tree "values")) "And" &&
+      spex_op neg "Not" && st_fixture_tags (stpa_field neg "operand") "ops" ["IsNot"];
+
+private def spex_condition : Bool :=
+    let tree := spex_parse "a if b else c if d else e" in
+    let name (key : String) := stpa_string (stpa_field tree key) "id" in
+    stpa_is tree "IfExp" && str_eq (name "body") "a" && str_eq (name "test") "b" &&
+      stpa_is (stpa_field tree "orelse") "IfExp";
+
+private def spex_spans : Bool :=
+    let tree := spex_parse "(\n - (\n x\n )\n + y)" in
+    if let STPyLocated start last_line _ _ := tree then
+      if let STPyLocated first stop _ _ := stpa_field tree "left" then
+        eq_nat start 2 && eq_nat last_line 5 && eq_nat first 2 && eq_nat stop 4
+      else False
+    else False;
+
+private def spex_format_item (tree : STPythonValue) (index : Nat) : STPythonValue :=
+    nth STPythonValue STPyMissing index (stpa_list tree "values");
+
+private def spex_conversion (node : STPythonValue) (code : String) : Bool :=
+    stpa_is node "FormattedValue" &&
+      (if let STPyNumber actual := stpa_field node "conversion" then str_eq actual code else False) &&
+      (if let STPyNone := stpa_field node "format_spec" then True else False);
+
+private def spex_format_default : Bool :=
+    let tree := spex_parse "f\"bootstrap-{variant}.ouro\"" in
+    let field := spex_format_item tree 1 in
+    stpa_is tree "JoinedStr" && st_fixture_tags tree "values" ["Constant","FormattedValue","Constant"] &&
+      str_eq (stpa_string (spex_format_item tree 0) "value") "bootstrap-" &&
+      spex_conversion field "-1" && str_eq (stpa_name (stpa_field field "value")) "variant" &&
+      str_eq (stpa_string (spex_format_item tree 2) "value") ".ouro";
+
+private def spex_extent (node : STPythonValue) (start stop : Nat) : Bool :=
+    if let STPyLocated first last_line _ _ := node then
+      eq_nat first start && eq_nat last_line stop
+    else False;
+
+private def spex_format_lines : Bool :=
+    let tree := spex_parse "f'''a\n{\n left + right # note\n!r # suffix\n}\nb'''" in
+    let field := spex_format_item tree 1 in
+    spex_extent tree 1 6 && spex_extent (spex_format_item tree 0) 1 2 && spex_extent field 2 5 &&
+      spex_extent (stpa_field field "value") 3 3 && spex_extent (spex_format_item tree 2) 5 6 &&
+      spex_conversion field "114" && spex_op (stpa_field field "value") "Add";
+
+private def spex_format_escapes : Bool :=
+    let tree := spex_parse "rf'{{\\n}}{x!a}{y!s}'" in
+    str_eq (stpa_string (spex_format_item tree 0) "value") "{\\n}" &&
+      spex_conversion (spex_format_item tree 1) "97" && spex_conversion (spex_format_item tree 2) "115";
+
+private def spex_format_nested : Bool :=
+    let tree := spex_parse "f\"{f'{lookup(\"key\")}'}\"" in
+    let inner (value : STPythonValue) := stpa_field (spex_format_item value 0) "value" in
+    stpa_is (inner tree) "JoinedStr" && stpa_is (inner (inner tree)) "Call" &&
+      str_eq (stpa_name (stpa_field (inner (inner tree)) "func")) "lookup";
+
+private def spex_format_boundaries : Bool :=
+    if let Just ranges := st_python_format_ranges "f'{x:{width}}{y!r }'" then
+      let offsets (field : STPyFormatField) :=
+        let (STPFField left cut close) := field in ([left,cut,close] : List Nat) in
+      list_eq Nat eq_nat (concat_map STPyFormatField Nat offsets (STPythonFormatRanges_fields ranges))
+        [2,4,4,13,15,18]
+    else False;
+
+private def spex_format_depth : Bool :=
+    let chain (count : Nat) := str_cat3 "f'{x" (str_repeat ".a" count) "}'" in
+    stpa_is (spex_parse (chain (json_max_depth - 4))) "JoinedStr" &&
+      spex_reject [chain (json_max_depth - 3)];
+
+private def spex_join_both (source : String) : Bool :=
+    let tree := spex_parse source in
+    stpa_is tree "JoinedStr" && st_fixture_tags tree "values" ["Constant"] &&
+      str_eq (stpa_string (spex_format_item tree 0) "value") "ab";
+
+private def spex_join_lines : Bool :=
+    let tree := spex_parse "(u'a'\n f'b{x}c'\n 'd'\n f'e{y}f')" in
+    let item := spex_format_item tree in
+    st_fixture_tags tree "values" ["Constant","FormattedValue","Constant","FormattedValue","Constant"] &&
+      spex_extent tree 1 4 && spex_extent (item 0) 1 2 && spex_extent (item 1) 2 2 &&
+      spex_extent (item 2) 2 4 && spex_extent (item 3) 4 4 && spex_extent (item 4) 4 4 &&
+      str_eq (stpa_string (item 0) "kind") "u" && str_eq (stpa_string (item 0) "value") "ab" &&
+      str_eq (stpa_string (item 2) "value") "cde" && str_eq (stpa_string (item 4) "value") "f" &&
+      str_eq (stpa_name (stpa_field (item 1) "value")) "x" &&
+      str_eq (stpa_name (stpa_field (item 3) "value")) "y";
+
+private def spex_join_empty : Bool :=
+    let empty := spex_parse "f'' ''" in
+    let tree := spex_parse "(u''\n f'a{x}'\n ''\n f'{y}b'\n f'')" in
+    let first := spex_format_item tree 0 in
+    stpa_is empty "JoinedStr" && st_fixture_tags empty "values" [] &&
+      st_fixture_tags tree "values" ["Constant","FormattedValue","FormattedValue","Constant"] &&
+      spex_extent tree 1 5 && spex_extent first 1 2 && str_eq (stpa_string first "kind") "u" &&
+      spex_extent (spex_format_item tree 3) 4 4;
+
+private def spex_join_points : Bool :=
+    let tree := spex_parse "'é' f'\\ud800{n}'" in
+    let first := spex_format_item tree 0 in
+    if let STPyCodepoints codes := stpa_field first "value" then
+      list_eq Nat eq_nat codes [233,qt_hi_surrogate] && stpa_valid_codepoints codes
+    else False;
+
+private def spex_plain_spec (field : STPythonValue) (code text : String) : Bool :=
+    let spec := stpa_field field "format_spec" in
+    let conversion := stpa_field field "conversion" in
+    stpa_is field "FormattedValue" && stpa_is spec "JoinedStr" &&
+      (if let STPyNumber actual := conversion then str_eq actual code else False) &&
+      (if str_null text then st_fixture_tags spec "values" [] else
+        st_fixture_tags spec "values" ["Constant"] && str_eq (stpa_string (spex_format_item spec 0) "value") text);
+
+private def spex_spec_lines : Bool :=
+    let node := spex_parse "f'{x!s # comment\n:03d}tail'" in
+    let item := spex_format_item node 0 in
+    let spec := stpa_field item "format_spec" in
+    spex_extent node 1 2 && spex_extent item 1 2 && spex_extent spec 2 2 &&
+      spex_extent (spex_format_item spec 0) 2 2 && spex_extent (spex_format_item node 1) 2 2 &&
+      spex_plain_spec item "115" "03d";
+
+private def spex_spec_values : Bool :=
+    let tree := spex_parse "f'{n:#x}{elapsed:.3f}{n:=03}{s:}'" in
+    let item := spex_format_item tree in
+    spex_plain_spec (item 0) "-1" "#x" && spex_plain_spec (item 1) "-1" ".3f" &&
+      spex_plain_spec (item 2) "-1" "=03" && spex_plain_spec (item 3) "-1" "";
+
+private def spex_debug_values : Bool :=
+    let tree := spex_parse "f'{x=}'" in
+    let field := spex_format_item tree 1 in
+    let joined := spex_parse "f'{x}' f'{y=}'" in
+    let inner := stpa_field (spex_format_item (spex_parse "f'{f\"{x=}\"}'") 0) "value" in
+    st_fixture_tags tree "values" ["Constant","FormattedValue"] &&
+      str_eq (stpa_string (spex_format_item tree 0) "value") "x=" &&
+      str_eq (stpa_name (stpa_field field "value")) "x" && spex_conversion field "114" &&
+      st_fixture_tags joined "values" ["FormattedValue","Constant","FormattedValue"] &&
+      str_eq (stpa_string (spex_format_item joined 1) "value") "y=" &&
+      stpa_is inner "JoinedStr" && spex_conversion (spex_format_item inner 1) "114";
+
+private def spex_debug_lines : Bool :=
+    let tree := spex_parse "f'''a\n{ left != right =\n !a\n}'''" in
+    let label := spex_format_item tree 0 in
+    let field := spex_format_item tree 1 in
+    spex_extent label 1 3 && str_eq (stpa_string label "value") "a\n left != right =\n " &&
+      spex_extent field 2 4 && spex_conversion field "97" &&
+      stpa_is (stpa_field field "value") "Compare" && spex_extent (stpa_field field "value") 2 2;
+
+private def spex_debug_spec : Bool :=
+    let tree := spex_parse "f'{x=:.3f}{y = !s:>3}'" in
+    spex_plain_spec (spex_format_item tree 1) "-1" ".3f" &&
+      str_eq (stpa_string (spex_format_item tree 2) "value") "y = " &&
+      spex_plain_spec (spex_format_item tree 3) "115" ">3";
+
+def st_python_expression_laws : List (Pair String Bool) :=
+    let law (label : String) := MkPair String Bool (str_concat "structural/python-expression-" label) in
+    let comparison := spex_parse "a not in b is c <= d == e" in
+    let call := spex_parse "f(a or b, t[1:-n], x=not z)" in
+    [ law "arithmetic" spex_arithmetic
+    , law "power" (spex_power && spex_await)
+    , law "boolean" spex_boolean
+    , law "comparison" (st_fixture_tags comparison "ops" ["NotIn","Is","LtE","Eq"] &&
+        st_fixture_tags comparison "comparators" ["Name","Name","Name","Name"])
+    , law "conditional" spex_condition
+    , law "arguments" (st_fixture_tags call "args" ["BoolOp","Subscript"] && st_fixture_tags call "keywords" ["keyword"])
+    , law "spans" spex_spans
+    , law "unpack" (stpa_is (spex_parse "[*(x and y)]") "List" && stpa_is (spex_parse "f(*x and y)") "Call" &&
+        spex_reject ["[*a and b]","(*not a,)","[*x < y]","(*x or y,)","[*a if b else c]"])
+    , law "display-operators" (st_fixture_tags (spex_parse "{a if b else c: not d, **xs | ys, None:a < b}")
+        "values" ["UnaryOp","BinOp","Compare"] &&
+        st_fixture_tags (spex_parse "{*xs | ys, f(x), a if b else c}") "elts" ["Starred","Call","IfExp"])
+    , law "grouped-display" (stpa_is (spex_parse "{**(a or b)}") "Dict" &&
+        stpa_is (spex_parse "{*(a if x else b)}") "Set" && stpa_is (spex_parse "f(**a or b)") "Call")
+    , law "unpack-operators" (spex_reject ["{*not a}","{*a and b}","{*x == y}","{*a if x else b}",
+        "{**not a}","{**a or b}","{**a is b}","{**a if x else b}","{a: x + *y}"])
+    , law "formatted-default" spex_format_default
+    , law "formatted-lines" spex_format_lines
+    , law "formatted-escapes" spex_format_escapes
+    , law "formatted-nested" spex_format_nested
+    , law "formatted-boundaries" spex_format_boundaries
+    , law "formatted-depth" spex_format_depth
+    , law "formatted-invalid" (spex_reject ["f'{}'","f'{x!q}'","f'{x+}'","f'{x y}'","f'{x! r}'",
+        "f'{x + *y}'","f'{f\"{a!q}\"}'","f'{x]}'","f'{a=3}'"])
+    , law "formatted-unsupported" (spex_reject ["f'{x:{width}}'",
+        "f'{x,y}'","f'{(x:=1)}'"])
+    , law "joined-order" (spex_join_both "f'a' 'b'" && spex_join_both "'a' f'b'" && spex_join_both "f'a' f'b'")
+    , law "joined-lines" spex_join_lines
+    , law "joined-empty" spex_join_empty
+    , law "joined-codepoints" spex_join_points
+    , law "joined-invalid" (spex_reject ["f'{x}' b's'","b'' f''","'ok' f'{x+}'","f'{x}' f'{y!q}'",
+        "f'{x}' f'{y=3}'"])
+    , law "spec-values" spex_spec_values
+    , law "spec-lines" spex_spec_lines
+    , law "spec-conversion" (spex_plain_spec (spex_format_item (spex_parse "f'{x!r:>3}'") 0) "114" ">3" &&
+        spex_plain_spec (spex_format_item (spex_parse "'plain' f'{x:>3}'") 1) "-1" ">3")
+    , law "spec-unsupported" (spex_reject ["f'{x!r:{width}}'","f'{x:{{}}}'","f'{x:\\n}'",
+        "f'''{x:03d\n }'''","f'{x:{w:{s}}}'"])
+    , law "debug-values" spex_debug_values
+    , law "debug-lines" spex_debug_lines
+    , law "debug-spec" spex_debug_spec
+    , law "debug-invalid" (spex_reject ["f'{x=3}'","f'{x= !z}'","f'{x= ! r}'","f'{x = =}'","f'{=}'"])
+    , law "debug-unsupported" (spex_reject ["f'{x= # comment\n}'","f'{fn(\"#\")=}'","f'{x=:{w}}'","f'{x!=y=:}'"])
+    , law "refusal" (spex_reject ["~","x +","x not y","x is not","x == not y","x if y","x else y",
+        "a if b if c else d else e","f(not x=y)","f(x + *ys)","f(x + kw=z)","f(a+,b)","[x or]","z[1+:]"])
+    ];

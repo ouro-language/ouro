@@ -1,0 +1,92 @@
+-- Anvil surface text_tools. Use a fresh directory for each case. Each fix
+-- fragment is its own --selftest invocation, including the safety checks.
+import "native_anvil_text_model.ouro", "native_fix_suite_inputs.ouro", "native_anvil_process.ouro",
+  "native_check_manifest_support.ouro", "../std/fs.ouro", "../std/processx.ouro";
+
+private def natx_files (tag dir : String) (item : NativeFixCase) (create : Bool) : IO Unit :=
+    let (NativeFixPair name source expected) := item in
+    let write := if create then nman_write tag else nman_expect tag in
+    do if create then write (fs_child dir "input.ouro") source else io_unit;
+       io_foreach (Pair String String) (nman_materialize tag dir create) (natx_dependencies name);
+       if str_starts name "fix-" then
+         do write (fs_child dir "input.in") source;
+            write (fs_child dir "input.golden") expected
+       else io_unit
+
+private def natx_issue (dir : String) (item : NativeFixCase) (step : AnvilTextStep)
+    (result : NativeAnvilProcess) : IO String :=
+    let (NativeFixPair name source expected) := item in
+    let prop := natx_prop name step in
+    match result with
+    | NativeAnvilStopped category _ _ => io_pure String (str_concat "capture " category)
+    | NativeAnvilExit code text _ =>
+        if notb (natx_accepts item step code text) then io_pure String prop else
+        let wanted := match step with
+          | NatxRepeat | NatxClean => expected
+          | NatxPreview | NatxCheck | NatxFix => source
+          end in
+        let changed := str_concat prop "-preserved" in
+        match! fs_read_checked (fs_child dir "input.ouro") with
+        | Left _ => io_pure String changed
+        | Right raw => io_pure String (if str_eq raw wanted then "" else changed)
+        end
+    end;
+
+private def natx_invoke (tag image logs dir : String) (item : NativeFixCase)
+    (step : AnvilTextStep) : IO (Maybe String) :=
+    let (NativeFixPair name _ _) := item in
+    let prop := natx_prop name step in
+    let record_dir := fs_child logs prop in
+    let failed := io_pure (Maybe String) (Nothing String) in
+    match native_sibling_command image (natx_tool step) (natx_words dir step) with
+    | Left cause => do nman_fail tag (native_sibling_error_message cause); failed
+    | Right command =>
+        do nman_mkdir tag record_dir;
+           let! start := nasr_time tag;
+           let! observed := nasr_capture dir command;
+           let! stop := nasr_time tag;
+           let actual := native_anvil_process observed in
+           do let! issue := if ltb_nat stop start then io_pure String "process clock reversed"
+               else natx_issue dir item step actual;
+              nasr_save tag dir record_dir prop command (sub stop start) observed issue;
+              if str_null issue then
+                match actual with
+                | NativeAnvilExit _ text _ => io_pure (Maybe String) (Just String text)
+                | NativeAnvilStopped _ _ _ => failed
+                end
+              else do eprintln (str_join "" [tag, ": FAIL ", prop, " ", issue]); failed
+    end;
+
+-- Stop only the failed case, preserving its completed prefix. A formatter
+-- must check the original file before its own preview bytes are published.
+private def natx_case (tag image work logs : String) (prior : Bool) (item : NativeFixCase) : IO Bool :=
+    let (NativeFixPair name _ _) := item in
+    let dir := fs_child work name in
+    let invoke := natx_invoke tag image logs dir item in
+    let run := fix run (steps : List AnvilTextStep) (preview : String) : IO Bool :=
+      match steps with
+      | Nil => do natx_files tag dir item False; io_pure Bool prior
+      | Cons step rest => match! invoke step with
+        | Nothing => io_pure Bool False
+        | Just output =>
+            do if let NatxCheck := step then nman_write tag (fs_child dir "input.ouro") preview else io_unit;
+               run rest output
+        end
+      end in
+    do nman_mkdir tag dir;
+       natx_files tag dir item True;
+       run (natx_steps name) ""
+
+def natx_batch (tag image root : String) : IO Unit :=
+    let work := fs_child root "_build/anvil_text" in
+    let logs := fs_child work "observations" in
+    let manifest := fs_child work "inputs.json" in
+    let inputs := natx_manifest in
+    do nman_require tag natx_laws "text_tools plan";
+       nman_mkdir tag work;
+       nman_mkdir tag logs;
+       nman_write tag manifest inputs;
+       let! ok := io_fold NativeFixCase Bool (natx_case tag image work logs) True natx_cases;
+       nman_expect tag manifest inputs;
+       nman_require tag ok "text_tools findings";
+       println "ANVIL_TEXT_TOOLS: PASS cases=51 processes=63"

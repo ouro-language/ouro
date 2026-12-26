@@ -222,7 +222,7 @@ static char *codes_to_heap(ouro_v *xs, unsigned long *len_out)
 		const char *bytes;
 		size_t length;
 		unsigned char byte;
-		if (list_done(xs)) {
+		if (xs == 0 || list_done(xs)) {
 			if (depth == 0)
 				break;
 			xs = stack[--depth];

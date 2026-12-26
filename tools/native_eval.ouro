@@ -1,0 +1,102 @@
+-- In-memory counterpart of the eval wrapper. The checked compiler sees
+-- the original module path and source, followed by one additional evaluation
+-- request. No temporary sibling source or host executable is created.
+import "native_eval_args.ouro", "native_eval_values.ouro", "native_build_core.ouro",
+  "collect_core.ouro", "../compiler/lexer.ouro", "../std/fs.ouro";
+
+def native_eval_backend : String :=
+    "EVAL_BACKEND: lexer=ouro parser=ouro elab=ouro normalize=kernel runtime=native";
+
+inductive NativeEvalOutcome : Type :=
+  | NativeEvalRejected : String -> NativeEvalOutcome
+  | NativeEvalStuck : NativeEvalValueError -> NativeEvalOutcome
+  | NativeEvalValue : String -> NativeEvalOutcome;
+
+-- Newlines keep trailing comments inside their own argument. Each pair of
+-- wrapper parentheses is reserved for the module parser, so a fragment
+-- cannot close its expression and start a different declaration.
+private def native_eval_balanced (tokens : List Token) : Bool :=
+    (fix scan (pending : List Token) (depth : Nat) : Bool := match pending with
+      | Nil => eq_nat depth Z
+      | Cons token rest => if let TLparen := token then scan rest (S depth)
+        else if let TRparen := token then match depth with
+          | Z => False
+          | S previous => scan rest previous
+          end
+        else scan rest depth
+      end) tokens Z;
+
+-- A single dot needs the module alias or record registry before lexing.
+-- For the delimiter check alone, separate names at dots. Only the original
+-- expression and type are submitted for resolution, checking and evaluation.
+private def native_eval_fragment (fuel : Nat) (text : String) : Bool :=
+    let boundary := str_replace text "." " " in
+    match lex_all_import fuel (str_codes boundary) with
+    | LexMalformed _ | LexExhausted _ => False
+    | LexOk tokens _ => native_eval_balanced tokens
+    end;
+
+private def native_eval_declaration (typ body : String) : String :=
+    str_join "" ["\n\ndef __ouro_eval : (\n", typ, "\n) := (\n", body, "\n);\n"];
+
+private def native_eval_diagnostic (failure : NativeBuildFailure) : String :=
+    let detail := native_build_error_message failure in
+    if let NativeBuildCheck reason _ _ := failure then
+      let (SourceFailureOf error _) := reason in
+      let (ErrCode code position) := error in
+      str_join "" ["CErr code=", str_of_nat code, " detail=", str_of_nat position, "\n", detail]
+    else detail;
+
+private def native_eval_program (fuel : Nat) (snapshot : CollectSnapshot) : NativeEvalOutcome :=
+    match native_build_check_snapshot fuel snapshot with
+    | Left issue => NativeEvalRejected (native_eval_diagnostic issue)
+    | Right program => match native_eval_checked fuel program with
+      | Left issue => NativeEvalStuck issue
+      | Right text => NativeEvalValue text
+      end
+    end;
+
+-- As in a normal native build, collect once and check exactly those bytes in
+-- dependency order. Only the canonical root receives the extra declaration.
+def native_eval_with_reader (reader : String -> IO (Either CollectReadError String))
+    (root body typ : String) (fuel : Nat) : IO NativeEvalOutcome :=
+    let declaration := native_eval_declaration typ body in
+    let read (path : String) : IO (Either CollectReadError String) :=
+      if str_eq path root then match! reader path with
+        | Left issue => io_pure (Either CollectReadError String) (Left CollectReadError String issue)
+        | Right source => io_pure (Either CollectReadError String)
+            (Right CollectReadError String (str_concat source declaration))
+        end
+      else reader path in
+    if notb (native_eval_fragment fuel typ && native_eval_fragment fuel body) then
+      io_pure NativeEvalOutcome (NativeEvalRejected "expected one evaluation declaration")
+    else match! collect_snapshot_with_reader read collect_fuel root with
+      | Left issue => io_pure NativeEvalOutcome (NativeEvalRejected issue)
+      | Right snapshot => io_pure NativeEvalOutcome
+          (if str_eq (collect_snapshot_root snapshot) root then native_eval_program fuel snapshot
+           else NativeEvalRejected "source path changed during collection")
+      end;
+
+private def native_eval_fail (message : String) : IO Unit := do eprintln message; exit 2
+
+private def native_eval_report (file : String) (result : NativeEvalOutcome) : IO Unit :=
+    let failed (reason : String) : IO Unit :=
+      do eprintln (str_cat3 "EVAL_FAIL " file reason); eprintln native_eval_backend; exit 1 in
+    match result with
+    | NativeEvalRejected issue => failed (str_concat ": front end rejected the input\n" issue)
+    | NativeEvalStuck issue => failed (str_concat ": " (native_eval_value_message issue))
+    | NativeEvalValue text => do println text; eprintln native_eval_backend
+    end
+
+def native_eval_main (words : List String) : IO Unit :=
+    match native_eval_parse words with
+    | Left issue => native_eval_fail (native_eval_argument_message issue)
+    | Right request => let (NativeEvalOf file body typ fuel) := request in
+        do let! present := fs_is_file file;
+           if notb present then native_eval_fail (str_concat "EVAL_FAIL: missing " file)
+           else match! collect_host_entry file with
+             | Left issue => native_eval_report file (NativeEvalRejected issue)
+             | Right root => do let! result := native_eval_with_reader collect_read_checked root body typ fuel;
+                                native_eval_report file result
+             end
+    end

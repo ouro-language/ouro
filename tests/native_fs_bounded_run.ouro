@@ -1,0 +1,142 @@
+-- @entry main
+-- The invoker holds the assembly receipt and verified PE files read-only.
+-- It checks the link target and owns the exclusive sharing handle.
+import "native_fs_bounded_small.ouro", "native_fs_bounded_large.ouro", "native_fs_status.ouro", "native_fs_live.ouro";
+
+private def nfbr_probe : String := "ouro-suite-fs-probe.exe";
+private def nfbr_calls : String := "ouro-suite-fs-calls.exe";
+
+private def nfbr_images : List (Pair String String) :=
+    [ MkPair String String "pure" "ouro-suite-fs-bounded.exe"
+    , MkPair String String "order" "ouro-suite-fs-order.exe"
+    , MkPair String String "probe" nfbr_probe
+    , MkPair String String "calls" nfbr_calls ];
+
+private def nfbr_image (image name : String) : IO String :=
+    match native_sibling_path image name with
+    | Nothing => do nman_fail nfb_tag name; io_pure String ""
+    | Just path => io_pure String (nfb_host path)
+    end;
+
+private def nfbr_hash (path expected : String) (cap : Nat) : IO Unit :=
+    match! native_release_hash_file_windows path cap
+      (fun (_ : Nat) => io_pure (Either String Unit) (Right String Unit MkUnit)) with
+    | Left cause => nman_fail nfb_tag (str_cat3 path " " cause)
+    | Right actual => nfb_require (str_eq actual expected) (str_concat "changed input " path)
+    end;
+
+private def nfbr_check_image (image : String) (images : Json) (item : Pair String String) : IO Unit :=
+    let (MkPair key name) := item in
+    let row := qr_obj images key in
+    do let! path := nfbr_image image name;
+       nfb_require (str_eq path (qr_str_or row "path" "")) name;
+       nfbr_hash path (qr_str_or row "sha256" "") (native_toolchain_image_cap native_toolchain_policy)
+
+private def nfbr_recheck (image receipt text digest : String) (inputs : Json) (_ : Unit) : IO Unit :=
+    let owners := qr_obj (qr_obj inputs "large_contract") "owners" in
+    let check (file : String) := nfbr_hash file (qr_str_or owners file "") native_sibling_capture_bytes in
+    do let! _checked := nfb_verify receipt text digest;
+       io_foreach String check ["scripts/fs_read_suite.py", "scripts/fs_read_suite_test.py"];
+       io_foreach (Pair String String) (nfbr_check_image image (qr_obj inputs "images")) nfbr_images
+
+private def nfbr_contract (inputs : Json) : Bool :=
+    let large := qr_obj inputs "large_contract" in
+    let cases := qr_arr large "cases" in
+    str_eq (qr_str_or inputs "kind" "") "ouro.fs-bounded-assembly-inputs.v1" &&
+    eq_nat (length (Pair String Json) (qr_pairs (qr_obj inputs "images"))) 4 &&
+    str_eq (qr_str_or large "kind" "") "ouro.fs-bounded-large-contract.v1" &&
+    eq_nat (length (Pair String Json) (qr_pairs (qr_obj large "owners"))) 2 &&
+    eq_nat (jsonx_get_nat large "bytes" ?? 0) (S nfbl_cap) &&
+    str_eq (json_print (JArr cases)) "[\"large-short-cap\",\"large-exact\"]";
+
+private def nfbr_run (image root out receipt text : String) (inputs : Json) : IO Unit :=
+    let report := nfb_child out "report.json" in
+    do nfb_require (nfbr_contract inputs) "invalid assembly receipt";
+       let! digest := nfb_digest receipt text;
+       let! probe := nfbr_image image nfbr_probe;
+       let! calls := nfbr_image image nfbr_calls;
+       let recheck := nfbr_recheck image receipt text digest inputs in
+       do recheck MkUnit;
+          nfb_absent report;
+          let! initial := nfb_begin report inputs;
+          let! short := native_fs_bounded_small root out probe calls recheck initial;
+          let! result := native_fs_bounded_large root out probe recheck short;
+          native_fs_bounded_verify_small out probe calls;
+          recheck MkUnit;
+          nfb_finish result inputs;
+          println "FS_BOUNDED_SUITE: PASS checks=22"
+
+private def nfbr_start (image root : String) : IO Unit :=
+    let cwd := nfb_host root in
+    let results := nfb_child cwd "_build\\results" in
+    let parent := nfb_child results "source-laws" in
+    let out := nfb_child parent "bounded" in
+    let receipt := nfb_child out "inputs.json" in
+    do io_foreach String nfb_directory [results, parent, out];
+       match! native_release_read_image_windows receipt native_sibling_capture_bytes with
+       | Left cause => nman_fail nfb_tag cause
+       | Right text => match parse_json_checked nfb_codec text with
+         | Left _ => nman_fail nfb_tag "invalid input receipt"
+         | Right inputs => nfbr_run image cwd out receipt text inputs
+         end
+       end
+
+private def nfbr_status_driver : String := "ouro-suite-fs-status.exe";
+
+private def nfbr_read (section name : String) (run : String -> String -> String -> IO Unit)
+    (image root : String) : IO Unit :=
+    let cwd := nfb_host root in
+    let results := nfb_child cwd "_build\\results" in
+    let parent := nfb_child results "source-laws" in
+    let out := nfb_child parent section in
+    do io_foreach String nfb_directory [results, parent, out];
+       let! driver := nfbr_image image name;
+       run cwd out driver
+
+private def nfbr_suite_timeout : Nat := 300000;
+
+-- Keep the workers and their observer in one Job with the suite budget.
+-- The inner process can only run the fixed case list. It never recurses.
+private def nfbr_supervise (section expected error : String) (image root : String) : IO Unit :=
+    let cwd := nfb_host root in
+    let results := nfb_child cwd "_build\\results" in
+    let parent := nfb_child results "source-laws" in
+    let out := nfb_child parent section in
+    let folder := nfb_child out "supervisor" in
+    let limits := ProcessCaptureLimitsOf nfbr_suite_timeout nfb_mib 1 native_sibling_capture_bytes native_sibling_capture_bytes in
+    do io_foreach String nfb_directory [results, parent, out];
+       nfb_absent folder;
+       nfb_absent (nfb_child out "supervisor.job.json");
+       let! observed := nfb_capture limits cwd out folder "supervisor" (nfb_host image) [str_cat3 "--" section "-worker"];
+       let (MkNativeAnvilObservation _ _ _ _ stdout stderr) := observed in
+       do print stdout;
+          eprint stderr;
+          nfb_require (nfb_accepted observed 0 (if str_eq section "bounded" then stdout else expected) "") error
+
+private def nfbr_live (mode : NativeFsLive) (worker : Bool) : IO Unit :=
+    let section := nfl_name mode in
+    let driver := nfl_driver mode in
+    nasr_launch nfb_tag [driver] (if worker then nfbr_read section driver (native_fs_live mode)
+      else nfbr_supervise section (nfl_output mode) (str_concat section " read worker"));
+
+def main : IO Unit :=
+    do let! raw := argv;
+       let! path := env_or "PATH" "";
+       nfb_require (str_null path) "expected empty PATH";
+       let! override := prim_env_get "OURO_HOSTED_FMT";
+       nfb_require (if let Nothing := override then True else False) "refused OURO_HOSTED_FMT";
+       let launch := nasr_launch nfb_tag (map (Pair String String) String (snd String String) nfbr_images) in
+       let mode := list_eq String str_eq (tail String raw) in
+       if mode ["--bounded"] then launch (nfbr_supervise "bounded" "" "bounded read worker")
+       else if mode ["--bounded-worker"] then launch nfbr_start
+       else if mode ["--status"] then nasr_launch nfb_tag [nfbr_status_driver]
+         (nfbr_supervise "status" native_fs_status_output "read status worker")
+       else if mode ["--status-worker"] then nasr_launch nfb_tag [nfbr_status_driver]
+         (nfbr_read "status" nfbr_status_driver native_fs_status)
+       else if mode ["--raw"] then nfbr_live NflRaw False
+       else if mode ["--raw-worker"] then nfbr_live NflRaw True
+       else if mode ["--native-raw"] then nfbr_live NflNativeRaw False
+       else if mode ["--native-raw-worker"] then nfbr_live NflNativeRaw True
+       else if mode ["--drive"] then nfbr_live NflDrive False
+       else if mode ["--drive-worker"] then nfbr_live NflDrive True
+       else do eprintln "usage: ouro-suite-fs-run --bounded"; exit 2

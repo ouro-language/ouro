@@ -1,0 +1,74 @@
+-- Operation postings are indexed by responsibility, parser subject and
+-- evidence. Cross-language candidates carry an advisory confidence only.
+import "metrics_clones.ouro", "metrics_finding.ouro", "metrics_index.ouro",
+  "metrics_purposes.ouro", "metrics_rows.ouro", "symbols.ouro",
+  "../quality/json_report.ouro", "../../std/collections.ouro", "../../std/json.ouro", "../../std/stringx.ouro";
+
+private inductive STMPosting : Type :=
+  | STMPostingOf : List String -> String -> STSymbol -> STMPosting;
+
+private def stm_metric_postings (row : STMetric) : List STMPosting :=
+    let symbol := STMetric_symbol row in
+    let size := length String (STSymbol_tokens symbol) in
+    let minimum := if str_eq (STSymbol_language symbol) "py" then 16 else 24 in
+    if notb (str_eq (STSymbol_kind symbol) "def" && str_null (STSymbol_wrapper symbol) &&
+        leb_nat minimum size) then [] else
+    let post (role : STPurpose) : List STMPosting :=
+      let (STPurposeOf name rule evidence) := role in
+      if ltb_nat (length String evidence) 2 then [] else
+      [STMPostingOf (append String [name, stm_subject name symbol] evidence) rule symbol] in
+    concat_map STPurpose STMPosting post (STMetric_purposes row);
+
+private def stm_overlap (exact : List (List String)) (group : List STMPosting) : List Json :=
+    match group with
+    | Nil => []
+    | Cons entry rest =>
+      let (STMPostingOf key special first) := entry in
+      let get (row : STMPosting) := let (STMPostingOf _ _ symbol) := row in symbol in
+      let others := map STMPosting STSymbol get rest in
+      let symbols := Cons STSymbol first others in
+      let owners := st_sorted_unique (map STSymbol String STSymbol_path symbols) in
+      if ltb_nat (length String owners) 2 || elem (List String) (list_eq String prim_string_eq)
+          (st_sorted_unique (map STSymbol String st_symbol_key symbols)) exact then []
+      else
+        let responsibility := head String "" key in
+        let mixed := any STSymbol (fun (item : STSymbol) =>
+          notb (str_eq (STSymbol_language item) (STSymbol_language first))) others in
+        let rule := if mixed then "STRUCT_CROSS_LANGUAGE_DUPLICATION" else special in
+        let category := if mixed then "semantics" else responsibility in
+        let shape (symbol : STSymbol) := JArr (qr_str_items (STSymbol_controls symbol)) in
+        let evidence := JObj [qr_jstr "responsibility" responsibility, qr_jstr "subject" (head String "" (tail String key)),
+          st_finding_strings "shared_operations" (drop String 2 key), st_finding_strings "owners" owners,
+          qr_jarr "control_shapes" (map STSymbol Json shape symbols)] in
+        [st_make_finding rule category first others evidence
+          "Responsibility vocabulary and multiple operation landmarks overlap; equivalence is not established."
+          "Compare error, ordering, trust and platform contracts before selecting a canonical owner." "candidate" False]
+    end;
+
+record STDuplicateFindings : Type where
+    clones : List Json;
+    semantic : List Json;
+    near : List Json;
+end;
+
+def st_metric_findings (rows : List STMetric) : STDuplicateFindings :=
+    let clones := stm_comparisons True rows in
+    let json (item : STComparison) := let (STComparisonOf _ _ finding) := item in finding in
+    let members (item : STComparison) := let (STComparisonOf _ names _) := item in names in
+    let exact := map STComparison (List String) members clones in
+    let postings := concat_map STMetric STMPosting stm_metric_postings rows in
+    let key (item : STMPosting) := let (STMPostingOf label _ _) := item in label in
+    let groups := stm_groups STMPosting key postings in
+    MkSTDuplicateFindings (map STComparison Json json clones)
+      (concat_map (List STMPosting) Json (stm_overlap exact) groups)
+      (map STComparison Json json (stm_comparisons False rows));
+
+-- The caller supplies canonical quoted import targets for every Ouro source,
+-- including import-only modules. Python entries require st_metric_rows with
+-- the corresponding prepared AST facts in input order.
+def st_duplicate_findings (symbols : List STSymbol) (imports : List (Pair String (List String)))
+    : Either STError STDuplicateFindings :=
+    match st_metric_rows symbols imports [] with
+    | Left reason => Left STError STDuplicateFindings reason
+    | Right rows => Right STError STDuplicateFindings (st_metric_findings rows)
+    end;

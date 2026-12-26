@@ -1966,6 +1966,12 @@ static ouro_v *case_stream(ouro_v *s, int n, ouro_v **branches)
 	return ouro_app(ouro_app(branches[1], head), tail);
 }
 
+/* A selected branch can immediately recur on the rest of a long list.
+   Leave the last application in tail position so each row need not keep
+   the dispatch frame. GCC omits sibling calls at the bootstrap's -O1. */
+#if defined(__GNUC__) && !defined(__clang__) && defined(__OPTIMIZE__)
+__attribute__((optimize("optimize-sibling-calls")))
+#endif
 ouro_v *ouro_case(ouro_v *s, int n, ouro_v **branches)
 {
 	ouro_v *f;
@@ -1985,19 +1991,22 @@ ouro_v *ouro_case(ouro_v *s, int n, ouro_v **branches)
 		return fn(env, 0);
 	}
 	fields = ouro_fields(s);
+	i = 0;
 	if (f != 0 && f->tag == OURO_TAG_CLOS && s->n > 0) {
 		ouro_v *(*fn)(ouro_env *, ouro_v *) = f->u.c.fn;
 		ouro_env *env = f->u.c.env;
 		if (case_region_top(n, branches))
 			case_release(n);
+		if (s->n == 1)
+			return fn(env, fields[0]);
 		f = fn(env, fields[0]);
-		for (i = 1; i < s->n; i++)
-			f = ouro_app(f, fields[i]);
-		return f;
+		i = 1;
 	}
-	for (i = 0; i < s->n; i++)
+	if (i >= s->n)
+		return f;
+	for (; i + 1 < s->n; i++)
 		f = ouro_app(f, fields[i]);
-	return f;
+	return ouro_app(f, fields[i]);
 }
 
 ouro_v *ouro_err(int code)

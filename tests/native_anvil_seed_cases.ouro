@@ -1,0 +1,290 @@
+-- Join only the PR seed cases. The caller stages immutable files under
+-- _build, verifies image receipts and supplies the original checkout path.
+-- A recorded path is a comparison value and is never opened for reading.
+import "native_anvil_seed_coverage.ouro", "native_anvil_runtime.ouro", "native_anvil_surface_run_model.ouro",
+  "native_anvil_positive_model.ouro", "native_anvil_runtime_cases.ouro",
+  "native_check_manifest_support.ouro", "../tools/ci_gate/native_anvil_client.ouro",
+  "../tools/quality/order.ouro", "../std/process.ouro", "../std/jsonx.ouro";
+
+private def nasc_kib : Nat := 1024;
+
+private def nasc_tag : String := "NATIVE_ANVIL_SEED_CASES";
+
+private def nasc_require : Bool -> String -> IO Unit := nman_require nasc_tag;
+
+def nasc_directory (path : String) : IO Unit :=
+    match! fs_kind_checked path with
+    | Left cause => nman_fail nasc_tag (fs_error_message cause)
+    | Right kind => if let FsDirectory := kind then io_unit else nman_fail nasc_tag path
+    end;
+
+def nasc_dir (path : String) (expected : List String) : IO Unit :=
+    do nasc_directory path;
+       match! fs_list_checked path with
+       | Left cause => nman_fail nasc_tag (fs_error_message cause)
+       | Right names =>
+           let sorted := quality_sort String str_le in
+           nasc_require (list_eq String str_eq (sorted names) (sorted expected)) (str_concat "inventory " path)
+       end
+
+def nasc_file (path : String) : IO Unit :=
+    match! fs_kind_checked path with
+    | Left cause => nman_fail nasc_tag (fs_error_message cause)
+    | Right kind => if let FsRegularFile := kind then io_unit else nman_fail nasc_tag path
+    end;
+
+def nasc_read (path : String) : IO String :=
+    do nasc_file path;
+       selftest_fs_read (nman_prefix nasc_tag) path
+
+def nasc_expect (path text : String) : IO Unit :=
+    do nasc_file path;
+       nman_expect nasc_tag path text
+
+private def nasc_receipt (limits : ProcessCaptureLimits) (name cwd : String) (words : List String) (elapsed : Nat)
+    (observed : NativeAnvilObservation) : String :=
+    let fields : List (Pair String Json) :=
+      [qr_jstr "case" name, qr_jstr "cwd" cwd, qr_jbool "pass" True, qr_jstr "failure" ""] in
+    str_concat (json_print (JObj (append (Pair String Json) fields
+      (native_capture_fields_with_limits limits words elapsed observed)))) "\n";
+
+-- Rebuild the complete record using the two independent raw streams and
+-- the declared invocation. The three measured numbers must round-trip as
+-- numbers. Reject extra or duplicate keys, unsuccessful captures and
+-- unmeasured peaks even when the recorded pass flag is true.
+private def nasc_capture (limits : ProcessCaptureLimits) (duration : Maybe Nat)
+    (name cwd : String) (words : List String) (raw output errors : String)
+    : Maybe NativeAnvilObservation :=
+    let row := jsonx_parse_or_null raw in
+    let number (field : String) := fromMaybe Nat 0 (jsonx_get_nat row field) in
+    let peak := number "peak_bytes" in
+    let elapsed := fromMaybe Nat (number "elapsed_ms") duration in
+    let observed := MkNativeAnvilObservation "ok" "" (Just Nat (number "exit_code")) (Just Nat peak) output errors in
+    let (ProcessCaptureLimitsOf _ memory _ out_cap err_cap) := limits in
+    if notb (eq_nat peak 0) && leb_nat peak (mul memory (mul nasc_kib nasc_kib)) &&
+       leb_nat (str_len output) out_cap && leb_nat (str_len errors) err_cap &&
+       str_eq raw (nasc_receipt limits name cwd words elapsed observed) &&
+       (if let NativeAnvilExit _ _ _ := native_anvil_process observed then True else False)
+    then Just NativeAnvilObservation observed else Nothing NativeAnvilObservation;
+
+private def nasc_streams : List String := ["stdout.bin", "stderr.bin", "observation.json"];
+
+def nasc_process_with_limits (limits : ProcessCaptureLimits) (duration : Maybe Nat)
+    (dir cwd name : String) (words extra : List String)
+    (judge : NativeAnvilObservation -> String) : IO Unit :=
+    let read (leaf : String) := nasc_read (fs_child dir leaf) in
+    do nasc_dir dir (append String nasc_streams extra);
+       let! output := read "stdout.bin";
+       let! errors := read "stderr.bin";
+       let! raw := read "observation.json";
+       match nasc_capture limits duration name cwd words raw output errors with
+       | Nothing => nman_fail nasc_tag (str_concat "process " dir)
+       | Just observed =>
+           let issue := judge observed in
+           nasc_require (str_null issue) (str_cat3 dir " " issue)
+       end
+
+def nasc_process (dir cwd name : String) (words extra : List String)
+    (judge : NativeAnvilObservation -> String) : IO Unit :=
+    nasc_process_with_limits native_anvil_limits (Nothing Nat) dir cwd name words extra judge;
+
+def nasc_tool (root worker : String) : String :=
+    str_replace (str_cat3 root "/_build/bin/" worker) "/" "\\";
+
+private def nasc_worker (root worker : String) : String :=
+    nasc_tool root (str_concat "ouro-" worker);
+
+def nasc_image (root work : String) (item : AnvilRuntimeCase) : IO Unit :=
+    let (MkAnvilRuntimeCase name source expected) := item in
+    let at := fs_child work in
+    let exe := at (str_cat3 "bin/" name ".exe") in
+    let src := at (str_cat3 "src/" name ".ouro") in
+    let dir := at (fs_child "results" name) in
+    do nasc_file exe;
+       nasc_expect src source;
+       nasc_process dir (fs_child root dir) name [fs_child root exe] [] (nart_issue expected)
+
+def nasc_core (dir stem : String) : IO String :=
+    let path := fs_child dir (str_concat stem ".checked") in
+    do let! raw := nasc_read path;
+       match nap_snapshot raw with
+       | Nothing => do nman_fail nasc_tag path; io_pure String ""
+       | Just core => io_pure String core
+       end
+
+def nasc_variant (dir core stem source : String) : IO Unit :=
+    do nasc_expect (fs_child dir (str_concat stem ".ouro")) source;
+       let! actual := nasc_core dir stem;
+       nasc_require (str_eq core actual) (str_cat4 dir "/" stem " core differs")
+
+def nasc_frontend_step (root dir name worker : String) (args : List String) (expect : AnvilExpectation)
+    : IO (List String) :=
+    let judge (observed : NativeAnvilObservation) := nap_issue expect (native_anvil_process observed) in
+    let words := Cons String (nasc_worker root worker) args in
+    do nasc_process (fs_child dir name) (fs_child root dir) name words [] judge;
+       io_pure (List String) (nscov_step name expect)
+
+def nasc_frontend (root dir : String) (item : AnvilPositive) : IO (List String) :=
+    let cwd := fs_child root dir in
+    let source := AnvilPositive_source item in
+    let step := nasc_frontend_step root dir in
+    let file (stem : String) := fs_child cwd (str_concat stem ".ouro") in
+    let check (name stem : String) :=
+      let target := fs_child cwd (str_concat stem ".checked") in
+      step name "anvil-check.exe" ["check",file stem,"999999","--emit-checked-program",target]
+        (NapChecked target (Nothing String)) in
+    let files (stem : String) : List String := [str_concat stem ".ouro",str_concat stem ".checked"] in
+    let programs := concat_map String String files ["main","messy","commented","renamed"] in
+    let steps : List String :=
+      ["check","lint-clean","fmt-layout","fmt-check-clean","fmt-check-dirty","fmt-roundtrip",
+      "fmt-idempotent","fmt-core-equality","comment-core-equality","alpha-core-equality"] in
+    let fmt (name : String) := step name "fmt.exe" in
+    do nasc_dir dir (append String programs steps);
+       nasc_expect (fs_child dir "main.ouro") source;
+       let! checked := check "check" "main";
+       let! core := nasc_core dir "main";
+       let! linted := step "lint-clean" "lint.exe" [file "main"] NapSilent;
+       let! layout := fmt "fmt-layout" [file "main"] (NapLayout source);
+       let! clean := fmt "fmt-check-clean" ["--check",file "main"] NapClean;
+       let! dirty := fmt "fmt-check-dirty" ["--check",file "messy"] NapDirty;
+       let! formatted := fmt "fmt-roundtrip" [file "messy"] (NapLayout source);
+       let! again := fmt "fmt-idempotent" [file "messy"] (NapLayout source);
+       let! restored := check "fmt-core-equality" "messy";
+       nasc_variant dir core "messy" source;
+       let! commented := check "comment-core-equality" "commented";
+       nasc_variant dir core "commented" (AnvilPositive_commented item);
+       let! renamed := check "alpha-core-equality" "renamed";
+       nasc_variant dir core "renamed" (AnvilPositive_renamed item);
+       io_pure (List String) (flatten String
+         [checked,linted,layout,clean,dirty,formatted,again,restored,commented,renamed])
+
+private def nasc_positive (root : String) (item : AnvilPositive) : IO (List String) :=
+    let name := nap_id item in
+    let source := AnvilPositive_source item in
+    let at := "_build/anvil_runtime" in
+    do let! steps := nasc_frontend root (fs_child "_build/anvil_positive" name) item;
+       nasc_require (str_starts source nman_prelude) (fs_child at (str_cat3 "src/" name ".ouro"));
+       nasc_image root at (MkAnvilRuntimeCase name (nart_render (str_drop source (str_len nman_prelude)))
+          (nap_nat_output (AnvilPositive_value item)));
+       io_pure (List String) steps
+
+def nasc_rejection (root work : String) (seed : Nat) (item : AnvilNegative) (saved : Bool) : IO Unit :=
+    let (MkAnvilNegative _ source deps tool _ _) := item in
+    let name := nasr_case_name seed item in
+    let dir := fs_child work name in
+    let cwd := fs_child root dir in
+    let worker := if str_eq tool "check" then "anvil-check.exe" else "lint.exe" in
+    let words := Cons String (nasc_worker root worker) (nasr_words cwd item) in
+    let files := Cons (Pair String String) (nman_dep "bad.ouro" source) deps in
+    let verify (pair : Pair String String) :=
+      let (MkPair path text) := pair in nasc_expect (fs_child dir path) text in
+    do nasc_directory dir;
+       match! fs_kind_checked (fs_child dir "bad.checked") with
+       | Left cause => nman_fail nasc_tag (fs_error_message cause)
+       | Right state =>
+           let artifact := if let FsPathUnavailable := state then False else True in
+           let judge (observed : NativeAnvilObservation) :=
+             if saved && notb (str_null (NativeAnvilObservation_output observed)) then "saved rejection stdout"
+             else nasr_case_issue cwd item (native_anvil_process observed) artifact in
+           do nasc_process dir cwd name words (map (Pair String String) String (fst String String) files) judge;
+              io_foreach (Pair String String) verify files
+       end
+
+def nasc_inputs (dir content : String) (names : List String) : IO Unit :=
+    do nasc_dir dir (Cons String "inputs.json" names);
+       nasc_expect (fs_child dir "inputs.json") content
+
+def nasc_images (work inputs : String) (names : List String) : IO Unit :=
+    let with_ext (ext : String) := map String String (fun (name : String) => str_concat name ext) names in
+    do nasc_inputs work inputs ["bin","src","results"];
+       nasc_dir (fs_child work "bin") (with_ext ".exe");
+       nasc_dir (fs_child work "src") (with_ext ".ouro");
+       nasc_dir (fs_child work "results") names
+
+private def nasc_plan (positives : List AnvilPositive) (ordered : List AnvilNegative) : IO Unit :=
+    let names := map AnvilPositive String nap_id positives in
+    let positive := str_concat (nap_inputs positives) "\n" in
+    let negative := str_concat (json_print (JArr (nasi_inputs ordered))) "\n" in
+    let group (tool : String) :=
+      let rows := nasr_cases tool ordered in
+      let batch (seed : Nat) := map AnvilNegative String (nasr_case_name seed) rows in
+      let expected := concat_map Nat String batch (take Nat 2 nas_seeds) in
+      do nasc_require (eq_nat (length String expected) (nasr_count tool)) tool;
+         nasc_inputs (str_concat "_build/anvil_" tool) negative expected
+    in
+    do nasc_inputs "_build/anvil_positive" positive names;
+       nasc_images "_build/anvil_runtime" positive names;
+       group "check";
+       group "lint"
+
+-- Add a seed only after its ten frontend observations, four snapshots
+-- and independent runtime result all passed. A mutation requires its own
+-- captured invocation, dependencies, exact input and diagnostic oracle.
+private def nasc_step (root : String) (ordered : List AnvilNegative) (acc : AnvilSeedCoverage)
+    (item : AnvilPositive) : IO AnvilSeedCoverage :=
+    let seed := AnvilPositive_seed item in
+    let index := sub seed 1 in
+    let key (name : String) := str_cat3 (str_of_nat index) "/" name in
+    let check (done : AnvilSeedCoverage) (template : AnvilNegative) :=
+      let row := nasi_seed seed template in
+      let dir := str_concat "_build/anvil_" (AnvilNegative_tool row) in
+      do nasc_rejection root dir seed row False;
+         io_pure AnvilSeedCoverage (nscov_negative done (key (nasr_case_name seed row)) row)
+    in
+    do let! steps := nasc_positive root item;
+       io_fold AnvilNegative AnvilSeedCoverage check (nscov_positive acc (key (nap_id item)) item steps)
+         (if index < 2 then ordered else [])
+
+private def nasc_publish (coverage : Bool) (root : String) (ordered : List AnvilNegative) : IO Unit :=
+    let items := nap_cases nas_seeds in
+    do nasc_plan items ordered;
+       let! evidence := io_fold AnvilPositive AnvilSeedCoverage (nasc_step root ordered) nscov_start items;
+       let names := reverse_lin String (AnvilSeedCoverage_keys evidence) in
+       let counts := JObj (map String (Pair String Json) (fun (name : String) => qr_jnum name 1) names) in
+       do nasc_require (list_eq String str_eq names nas_plan &&
+            nullb String (nas_case_problems nas_plan counts)) "seed coverage";
+          println (json_print (if coverage then nscov_render evidence counts
+            else JObj [MkPair String Json "seed_cases" counts]))
+
+private def nasc_root (root : String) : Bool :=
+    path_has_drive root && is_alpha (prim_string_byte_at root 0) && str_eq (str_slice root 2 1) "/" &&
+      notb (str_ends root "/") && notb (str_contains root "\\") &&
+      all String (fun (part : String) => notb (elem String str_eq part ["", ".", ".."])) (str_split root path_sep);
+
+def nasc_verified (root : String) (action : Json -> List AnvilNegative -> IO Unit) : IO Unit :=
+    let load (file : String) :=
+      do let! raw := nasc_read (fs_child "quality/smith" file);
+         io_pure Json (jsonx_parse_or_null raw)
+    in
+    do nasc_require (nasc_root root) "expected Windows checkout with forward slashes";
+       io_foreach String nasc_directory ["_build","quality","quality/smith"];
+       let! config := load "seeds.json";
+       let! registry := load "strategies.json";
+       let! contract := load "diagnostic_contract.json";
+       nasc_require (nas_pr_seed_plan config 1 && nap_plan config registry contract) "PR plan";
+       match nasi_ordered nasi_catalog (qr_obj contract "mutations") with
+       | Nothing => nman_fail nasc_tag "diagnostic contract"
+       | Just ordered => action registry ordered
+       end
+
+private def nasc_replay (coverage : Bool) (root : String) : IO Unit :=
+    nasc_verified root (fun (_registry : Json) => nasc_publish coverage root);
+
+def nasc_run (root : String) : IO Unit := nasc_replay False root;
+def nasc_coverage (root : String) : IO Unit := nasc_replay True root;
+
+def nasc_seed_laws : Bool :=
+    let words : List String := ["compiler","source"] in
+    let observation := MkNativeAnvilObservation "ok" "" (Just Nat 1) (Just Nat 128) "ok" "bad" in
+    let raw := nasc_receipt native_anvil_limits "check" "dir" words 10 observation in
+    let accepts (args : List String) (text : String) :=
+      if let Just _ := nasc_capture native_anvil_limits (Nothing Nat) "check" "dir" args text "ok" "bad" then True else False in
+    let duration (elapsed : Nat) :=
+      if let Just _ := nasc_capture native_anvil_limits (Just Nat elapsed) "check" "dir" words raw "ok" "bad"
+      then True else False in
+    let changed (key value : String) := notb (accepts words (str_replace raw key value)) in
+    nscov_laws && nasc_root "D:/a/ouro/ouro" && notb (nasc_root "C:/../bad") && notb (nasc_root "C:relative") &&
+      duration 10 && notb (duration 11) && accepts words raw && notb (accepts ["compiler"] raw) && changed "\"pass\":true" "\"pass\":false" &&
+      changed "\"elapsed_ms\":10" "\"elapsed_ms\":\"10\"" && changed "\"exit_code\":1" "\"exit_code\":null" &&
+      changed "\"peak_bytes\":128" "\"peak_bytes\":0" && changed "\"stdout\":\"ok\"" "\"stdout\":\"BAD\"" &&
+      changed "\"status\":\"ok\"" "\"status\":\"timeout\"";

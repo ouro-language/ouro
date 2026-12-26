@@ -1,0 +1,670 @@
+-- Lexical input to the Python structural projections. Positions are offsets
+-- in the original UTF-8 bytes, including CRLF. Rows start at one, columns
+-- at zero. Physical newlines in strings never start statements.
+import "lex.ouro", "../../std/utf8_scalar.ouro", "../../std/collections.ouro";
+
+record STPythonScanError : Type where
+    offset : Nat;
+    reason : String;
+end;
+
+record STPythonStatement : Type where
+    line : Nat;
+    column : Nat;
+    start : Nat;
+    stop : Nat;
+    indent : Nat;
+    alternate : Nat;
+    words : List String;
+end;
+
+inductive STPyPosition : Type :=
+  | STPyAt : Nat -> Nat -> Nat -> STPyPosition;
+
+private def stps_next_line (source : String) (p : Nat) : Nat :=
+    if st_starts_at source p "\r\n" then p + 2 else p + 1;
+
+private def stps_nl (c : Nat) : Bool := eq_nat c 10 || eq_nat c 13;
+
+private def stps_quote (c : Nat) : Bool := eq_nat c 34 || eq_nat c 39;
+
+private def stps_space (c : Nat) : Bool := eq_nat c 32 || eq_nat c 9 || eq_nat c 12;
+
+private def stps_name (c : Nat) : Bool := st_name_rest c || 128 <= c;
+
+private def stps_byte_error (source : String) : Maybe STPythonScanError :=
+    let byte := prim_string_byte_at source in
+    let size := str_len source in
+    let continuation (p : Nat) := let c := byte p in 128 <= c && c < 192 in
+    (fix scan (fuel p : Nat) : Maybe STPythonScanError :=
+      match fuel with
+      | Z => Just STPythonScanError (MkSTPythonScanError p "UTF-8 scanner exhausted")
+      | S next => if size <= p then Nothing STPythonScanError else
+        let first := byte p in
+        if eq_nat first 0 then Just STPythonScanError (MkSTPythonScanError p "NUL in Python source")
+        else if first < 128 then scan next (add 1 p) else
+          let width := utf8_prefix_width first (byte (add 1 p)) in
+          if width < 2 || (2 < width && notb (continuation (p + 2))) ||
+              (3 < width && notb (continuation (p + 3))) then
+            Just STPythonScanError (MkSTPythonScanError p "invalid UTF-8")
+          else scan next (p + width)
+      end) (add 1 size) 0;
+
+private def stps_run (source : String) (p : Nat) (take : Nat -> Bool) : Nat :=
+    let size := str_len source in
+    (fix walk (fuel i : Nat) : Nat := match fuel with
+      | Z => i
+      | S next => if i < size && take (prim_string_byte_at source i) then walk next (add 1 i) else i
+      end) (size - p) p;
+
+private def stps_string (source : String) (begin row base : Nat) : Maybe STPyPosition :=
+    let byte := prim_string_byte_at source in
+    let size := str_len source in
+    let quote := byte begin in
+    let triple (p : Nat) := eq_nat (byte (p + 1)) quote && eq_nat (byte (p + 2)) quote in
+    let wide := triple begin in
+    (fix walk (fuel p line bol : Nat) : Maybe STPyPosition :=
+      match fuel with
+      | Z => Nothing STPyPosition
+      | S next => if size <= p then Nothing STPyPosition else
+        let c := byte p in
+        let close := if eq_nat c quote then (if wide then triple p else True) else False in
+        if close then
+          Just STPyPosition (STPyAt (if wide then p + 3 else p + 1) line bol)
+        else if eq_nat c 92 then
+          if stps_nl (byte (add 1 p)) then
+            let after := stps_next_line source (add 1 p) in walk next after (add 1 line) after
+          else walk next (p + 2) line bol
+        else if stps_nl c then
+          if wide then let after := stps_next_line source p in walk next after (add 1 line) after
+          else Nothing STPyPosition
+        else walk next (add 1 p) line bol
+      end) (size - begin) (if wide then begin + 3 else begin + 1) row base;
+
+private def stps_prefix (s : String) : Bool :=
+    elem String str_eq (str_lower s) ["r", "u", "b", "f", "fr", "rf", "br", "rb"];
+
+private def stps_word (source : String) (p line bol : Nat) : Maybe STPyPosition :=
+    let byte := prim_string_byte_at source in
+    let initial := byte p in
+    let at := if stps_name initial then stps_run source p stps_name else p in
+    -- Fold a prefix only when it can introduce a literal. Ordinary words
+    -- and punctuation need no substring or case conversion.
+    let quoted := if notb (stps_quote (byte at)) then False
+      else if eq_nat at p then True
+      else if at <= p + 2 then stps_prefix (str_slice source p (at - p))
+      else False in
+    if quoted then stps_string source at line bol
+    else Just STPyPosition (STPyAt (if p < at then at else p + 1) line bol);
+
+private def stps_brackets (c : Nat) (stack : List Nat) : Maybe (List Nat) :=
+    let push (end_byte : Nat) := Just (List Nat) (Cons Nat end_byte stack) in
+    if eq_nat c 40 then push 41 else if eq_nat c 91 then push 93 else if eq_nat c 123 then push 125
+    else if eq_nat c 41 || eq_nat c 93 || eq_nat c 125 then
+      if eq_nat c (head Nat 0 stack) then Just (List Nat) (tail Nat stack) else Nothing (List Nat)
+    else Just (List Nat) stack;
+
+-- Python 3.12 permits the same quotes, comments and physical newlines
+-- inside replacement fields. Track literal and expression contexts together
+-- so the statement reader and both projections use the same boundaries.
+inductive STPyFormatMode : Type :=
+  | STPFText : Nat -> Nat -> Nat -> STPyFormatMode
+  | STPFExpression : List Nat -> List String -> STPyFormatMode
+  | STPFSuffix : Bool -> STPyFormatMode;
+
+inductive STPyFormatStep : Type :=
+  | STPFInvalid : STPyFormatStep
+  | STPFAt : Nat -> Nat -> List STPyFormatMode -> List String -> STPyFormatStep;
+
+-- CPython 3.12 has 150 tokenizer modes including the initial normal
+-- mode. Format specifications allow fields at most three levels deep.
+private def stpf_string_limit : Nat := 149;
+private def stpf_field_limit : Nat := 3;
+
+private def stpf_quote (s : String) (p : Nat) : Nat :=
+    let byte := prim_string_byte_at s in
+    let f (n : Nat) := eq_nat n 70 || eq_nat n 102 in
+    let r (n : Nat) := eq_nat n 82 || eq_nat n 114 in
+    let first := byte p in
+    if notb (f first || r first) then p else
+    let second := byte (p + 1) in
+    if f first && stps_quote second then p + 1
+    else if ((f first && r second) || (r first && f second)) && stps_quote (byte (p + 2))
+      then p + 2 else p;
+
+def st_python_fstring (word : String) : Bool := notb (eq_nat (stpf_quote word 0) 0);
+
+private def stpf_wide (s : String) (at : Nat) : Bool :=
+    let byte := prim_string_byte_at s in
+    eq_nat (byte at) (byte (at + 1)) && eq_nat (byte at) (byte (at + 2));
+
+private def stpf_open (s : String) (p at active : Nat) (stack : List STPyFormatMode)
+    (rev : List String) : STPyFormatStep :=
+    if stpf_string_limit <= active then STPFInvalid else
+    let body := if stpf_wide s at then at + 3 else at + 1 in
+    STPFAt body (S active) (Cons STPyFormatMode (STPFText p at 0) stack) rev;
+
+-- Keep a nested literal as one primary in its parent. Its executable
+-- fields are separate groups, so no call or store can cross a boundary.
+private def stpf_close (s : String) (begin stop active : Nat) (rest : List STPyFormatMode)
+    (rev : List String) : STPyFormatStep :=
+    match rest with
+    | Nil => STPFAt stop 0 [] rev
+    | Cons frame more => match frame with
+      | STPFExpression brackets words =>
+        let parent := STPFExpression brackets (Cons String (str_slice s begin (stop - begin)) words) in
+        STPFAt stop (active - 1) (Cons STPyFormatMode parent more) rev
+      | STPFText _ _ _ => STPFInvalid
+      | STPFSuffix _ => STPFInvalid
+      end
+    end;
+
+-- CPython counts replacement openers, brackets in enclosing expressions
+-- and ordinary outer parentheses together. Each format mode with a
+-- positive level represents one open replacement field.
+private def stpf_bracket_limit : Nat := 200;
+
+private def stpf_mode_depth (total : Nat) (mode : STPyFormatMode) : Nat :=
+    match mode with
+    | STPFText _ _ level => if eq_nat level 0 then total else S total
+    | STPFExpression brackets _ => add (S total) (length Nat brackets)
+    | STPFSuffix _ => S total
+    end;
+
+private def stpf_within_limit (outer : Nat) (state : STPyFormatStep) : Bool :=
+    match state with
+    | STPFInvalid => False
+    | STPFAt _ _ stack _ =>
+      leb_nat (foldl STPyFormatMode Nat stpf_mode_depth outer stack) stpf_bracket_limit
+    end;
+
+private def stpf_hex_escape (s : String) (p width : Nat) : Nat :=
+    let digits := str_slice s p width in
+    let valid := eq_nat (str_len digits) width && all Nat is_hex (str_codes digits) in
+    -- Backslash-U may encode any code point through 0010FFFF.
+    let high := str_slice digits 0 4 in
+    if valid && (notb (eq_nat width 8) || str_starts high "000" || str_eq high "0010")
+      then p + width else S (str_len s);
+
+private def stpf_escape (s : String) (p : Nat) (raw binary nested : Bool) : Nat :=
+    let byte := prim_string_byte_at s in
+    let c := byte (p + 1) in
+    if eq_nat c 123 || eq_nat c 125 then p + 1
+    else if stps_nl c then stps_next_line s (p + 1)
+    else if raw then p + 2
+    else if eq_nat c 120 then stpf_hex_escape s (p + 2) 2
+    else if binary then p + 2
+    else if eq_nat c 117 then stpf_hex_escape s (p + 2) 4
+    else if eq_nat c 85 then stpf_hex_escape s (p + 2) 8
+    else if eq_nat c 78 then
+      -- The scanner has no Unicode name table. Keep the existing outer
+      -- literal opaque, but decline named escapes in nested expressions.
+      let stop := stps_run s (p + 3) (fun n => st_name_rest n || eq_nat n 32 || eq_nat n 45) in
+      if notb nested && eq_nat (byte (p + 2)) 123 && p + 3 < stop && eq_nat (byte stop) 125
+      then stop + 1 else S (str_len s)
+    else p + 2;
+
+private def stpf_plain_escapes (word : String) : Bool :=
+    if notb (str_contains word "\\") then True else
+    let prefix := str_lower (str_slice word 0 2) in
+    let raw := str_starts prefix "r" || str_eq prefix "br" in
+    let binary := str_starts prefix "b" in
+    let size := str_len word in
+    (fix scan (fuel p : Nat) : Bool := match fuel with
+      | Z => eq_nat p size
+      | S next => if size <= p then eq_nat p size else
+          if eq_nat (prim_string_byte_at word p) 92 then
+            scan next (stpf_escape word p raw binary True)
+          else scan next (p + 1)
+      end) size 0;
+
+-- A physical newline ends the literal part of a format specifier.
+-- Whitespace and more replacement fields are still possible.
+private def stpf_format_tail (s : String) (p : Nat) : Nat :=
+    let stop := stps_run s p (fun n => stps_space n || stps_nl n) in
+    let c := prim_string_byte_at s stop in
+    if eq_nat c 123 || eq_nat c 125 then stop else S (str_len s);
+
+private def stpf_text (s : String) (p active begin at level : Nat)
+    (rest : List STPyFormatMode) (rev : List String) : STPyFormatStep :=
+    let byte := prim_string_byte_at s in
+    let c := byte p in
+    let literal := eq_nat level 0 in
+    let stack := Cons STPyFormatMode (STPFText begin at level) rest in
+    let step (q : Nat) := STPFAt q active stack rev in
+    if eq_nat c 92 then step (stpf_escape s p (eq_nat at (begin + 2)) False (1 < active))
+    else if notb literal && stps_nl c then step (stpf_format_tail s p)
+    else if literal && (eq_nat c 123 || eq_nat c 125) && eq_nat c (byte (p + 1)) then step (p + 2)
+    else if eq_nat c 123 then
+      if stpf_field_limit <= level then STPFInvalid
+      else STPFAt (p + 1) active (Cons STPyFormatMode (STPFExpression [] []) stack) rev
+    else if eq_nat c 125 then if literal then STPFInvalid else STPFAt (p + 1) active rest rev
+    else if eq_nat c (byte at) && (notb (stpf_wide s at) || stpf_wide s p) then
+      if literal then stpf_close s begin (if stpf_wide s at then p + 3 else p + 1) active rest rev
+      else STPFInvalid
+    else if literal && stps_nl c && notb (stpf_wide s at) then STPFInvalid
+    else step (p + 1);
+
+private def stpf_suffix (s : String) (p active : Nat) (convert : Bool)
+    (rest : List STPyFormatMode) (rev : List String) : STPyFormatStep :=
+    let byte := prim_string_byte_at s in
+    let c := byte p in
+    if eq_nat c 125 then STPFAt (p + 1) active rest rev
+    else if eq_nat c 33 && convert && elem Nat eq_nat (byte (p + 1)) [97,114,115] then
+      STPFAt (p + 2) active (Cons STPyFormatMode (STPFSuffix False) rest) rev
+    else if eq_nat c 58 then match head STPyFormatMode (STPFSuffix False) rest with
+      | STPFText begin at level =>
+        STPFAt (p + 1) active (Cons STPyFormatMode (STPFText begin at (S level)) rest) rev
+      | STPFExpression _ _ => STPFInvalid
+      | STPFSuffix _ => STPFInvalid
+      end
+    else STPFInvalid;
+
+def st_python_reserved (word : String) : Bool :=
+    elem String str_eq word ["and","as","assert","async","await","break","class","continue","def",
+      "del","elif","else","except","finally","for","from","global","if","import","in","is",
+      "lambda","nonlocal","not","or","pass","raise","return","try","while","with","yield"];
+
+private def stpf_quoted (word : String) : Bool :=
+    str_contains word "\"" || str_contains word "'";
+
+private def stpf_operand (word : String) : Bool :=
+    stps_quote (str_head word) || (stps_name (str_head word) && notb (st_python_reserved word));
+
+private def stpf_unfinished (word : String) : Bool :=
+    elem String str_eq word ["+","-","*","/","%","@","&","|","^","~","!","=",
+      "==","!=","<",">","<=",">=","if","else","for","in","and","or","not","is","lambda","as",
+      "await","async"];
+
+private def stpf_start_word (word : String) : Bool :=
+    notb (elem String str_eq word ["if","else","in","or","and","as","is","for","=",
+      "==","!=","<",">","<=",">=","/","%","@","&","|","^",","]);
+
+private def stpf_bad_pair (prior word : String) : Bool :=
+    if elem String str_eq word [",",")","]","}"] then
+      stpf_unfinished prior || (str_eq word "," && elem String str_eq prior ["(","[","{",","]) ||
+      (str_eq prior ":" && (str_eq word ")" || str_eq word "}"))
+    else if stpf_operand prior && stpf_operand word then notb (stpf_quoted prior && stpf_quoted word)
+    else if str_eq word "*" then stpf_unfinished prior && notb (elem String str_eq prior ["*","for"])
+    else str_eq prior "<" && str_eq word ">";
+
+-- Guard field boundaries, incomplete operands and adjacent names. The
+-- authoritative grammar still owns full expression and literal validation.
+private def stpf_expression_ok (rev : List String) : Bool :=
+    let words := reverse_lin String rev in
+    let missing := head String "" rev in
+    let final_dot := str_eq missing "." && notb (st_is_digit (str_head (nth String "" 1 rev)) ||
+      (str_eq (nth String "" 1 rev) "." && str_eq (nth String "" 2 rev) ".")) in
+    if nullb String words || stpf_unfinished missing || final_dot then False else
+    (fix walk (pending : List String) (prior : String) (level conditions : Nat) : Bool :=
+      match pending with
+      | Nil => eq_nat conditions 0
+      | Cons x rest =>
+        let opener := elem String str_eq x ["(","[","{"] in
+        let close := elem String str_eq x [")","]","}"] in
+        let first := str_null prior || elem String str_eq prior ["(","[","{"] in
+        if elem String str_eq x ["assert","break","class","continue","def","del","elif","except",
+            "finally","global","import","nonlocal","pass","raise","return","try","while","with",
+            "as","!","?","$","`"] || (first && notb (stpf_start_word x)) ||
+            stpf_bad_pair prior x then False
+        else if eq_nat level 0 && str_eq x "lambda" then False
+        else if eq_nat level 0 && str_eq x "if" then walk rest x level (S conditions)
+        else if eq_nat level 0 && str_eq x "else" then
+          notb (eq_nat conditions 0) && walk rest x level (conditions - 1)
+        else walk rest x (if opener then S level else if close then level - 1 else level) conditions
+      end) words "" 0 0;
+
+private def stpf_numeric_dot (s : String) (p : Nat) (words : List String) : Bool :=
+    let byte := prim_string_byte_at s in
+    let c := byte (p + 1) in
+    let prev := head String "" words in
+    eq_nat (byte p) 46 && st_name_first c && notb (elem Nat eq_nat c [69,101,74,106]) &&
+      st_is_digit (byte (p - 1)) && all Nat st_is_digit (str_codes prev);
+
+private def stpf_finish (s : String) (p active : Nat) (words : List String)
+    (rest : List STPyFormatMode) (rev : List String) : STPyFormatStep :=
+    if notb (stpf_expression_ok words) then STPFInvalid else
+    let fields := Cons String ")" (append String words (Cons String "(" (Cons String ";" rev))) in
+    if eq_nat (prim_string_byte_at s p) 61 then
+      STPFAt (p + 1) active (Cons STPyFormatMode (STPFSuffix True) rest) fields
+    else stpf_suffix s p active True rest fields;
+
+private def stpf_expression (s : String) (p active : Nat) (brackets : List Nat)
+    (words : List String) (rest : List STPyFormatMode) (rev : List String) : STPyFormatStep :=
+    let byte := prim_string_byte_at s in
+    let c := byte p in
+    let push (stop : Nat) (pending : List Nat) :=
+      let token := str_slice s p (stop - p) in
+      let frame := STPFExpression pending (Cons String token words) in
+      if stpf_plain_escapes token then STPFAt stop active (Cons STPyFormatMode frame rest) rev
+      else STPFInvalid in
+    let at := stpf_quote s p in
+    if p < at then stpf_open s p at active (Cons STPyFormatMode (STPFExpression brackets words) rest) rev
+    else if eq_nat c 59 || stpf_numeric_dot s p words then STPFInvalid
+    else if elem Nat eq_nat c [33,60,61,62] && eq_nat (byte (p + 1)) 61 then push (p + 2) brackets
+    else if nullb Nat brackets && elem Nat eq_nat c [33,58,61,125] then
+      stpf_finish s p active words rest rev
+    else match stps_brackets c brackets with
+      | Nothing => STPFInvalid
+      | Just pending => match stps_word s p 0 0 with
+        | Nothing => STPFInvalid
+        | Just position => let (STPyAt stop _ _) := position in push stop pending
+        end
+      end;
+
+private def stpf_step (s : String) (p active : Nat) (mode : STPyFormatMode)
+    (rest : List STPyFormatMode) (rev : List String) : STPyFormatStep :=
+    let byte := prim_string_byte_at s in
+    let c := byte p in
+    let skip (q : Nat) := STPFAt q active (Cons STPyFormatMode mode rest) rev in
+    let trivia (body : Nat -> STPyFormatStep) :=
+      if stps_space c || stps_nl c then skip (p + 1)
+      else if eq_nat c 35 then skip (stps_run s p (fun n => notb (stps_nl n)))
+      else if eq_nat c 92 then
+        if stps_nl (byte (p + 1)) then skip (stps_next_line s (p + 1)) else STPFInvalid
+      else body p in
+    match mode with
+    | STPFText begin at level => stpf_text s p active begin at level rest rev
+    | STPFExpression brackets words => trivia (fun q => stpf_expression s q active brackets words rest rev)
+    | STPFSuffix convert => trivia (fun q => stpf_suffix s q active convert rest rev)
+    end;
+
+-- Opening brace, expression end and suffix delimiter. A conversion
+-- and comments may intervene. ':' begins an unsupported format spec.
+inductive STPyFormatField : Type :=
+  | STPFField : Nat -> Nat -> Nat -> STPyFormatField;
+
+-- Record original comment starts while the same lexer consumes them.
+-- A hash in text or a format specifier is literal, even inside a field.
+private inductive STPyFormatRead : Type :=
+  | STPFRead : Nat -> List String -> List Nat -> List STPyFormatField -> STPyFormatRead;
+
+-- Observe the scanner's actual transitions, never punctuation in comments,
+-- nested strings or inner brackets. Only the outer literal owns this list.
+private def stpf_observe (rev : List STPyFormatField) (p : Nat) (mode : STPyFormatMode)
+    (after : STPyFormatStep) : List STPyFormatField :=
+    if let STPFAt _ nesting stack _ := after then
+      if notb (eq_nat nesting 1) then rev else
+      if let Cons top _ := stack then
+        if let STPFText _ _ level := mode then
+          if notb (eq_nat level 0) then rev else
+          if let STPFExpression _ _ := top then Cons STPyFormatField (STPFField p p p) rev else rev
+        else if let Cons current rest := rev then
+          let (STPFField left cut _) := current in
+          let finish (stop : Nat) := Cons STPyFormatField (STPFField left stop p) rest in
+          if let STPFExpression _ _ := mode then
+            if let STPFExpression _ _ := top then rev else finish p
+          else if let STPFText _ _ _ := top then finish cut else rev
+        else rev
+      else rev
+    else rev;
+
+private def stpf_scan (s : String) (start at outer : Nat) (comments : List Nat)
+    (capture : Bool) : Maybe STPyFormatRead :=
+    let bad := Nothing STPyFormatRead in
+    let size := str_len s in
+    (fix scan (fuel : Nat) (state : STPyFormatStep) (marks : List Nat) (cuts : List STPyFormatField) : Maybe STPyFormatRead :=
+      match state with
+      | STPFInvalid => bad
+      | STPFAt p active stack rev => match stack with
+        | Nil => Just STPyFormatRead (STPFRead p (reverse_lin String rev) marks cuts)
+        | Cons mode rest => match fuel with
+          | Z => bad
+          | S next => if size <= p then bad else
+            let after := stpf_step s p active mode rest rev in
+            let byte := prim_string_byte_at s p in
+            let note := eq_nat byte 35 && (if let STPFText _ _ _ := mode then False else True) in
+            if elem Nat eq_nat byte [40,91,123] && notb (stpf_within_limit outer after)
+            then bad else
+              -- A specification pushes an extra text frame. Its fields
+              -- cannot replace the enclosing expression's boundaries.
+              let observed := if capture && eq_nat active 1 && nullb STPyFormatMode (tail STPyFormatMode rest)
+                then stpf_observe cuts p mode after else cuts in
+              scan next after (if note then Cons Nat p marks else marks) observed
+          end
+        end
+      end) (size - start) (stpf_open s start at 0 [] []) comments [];
+
+def st_python_field_tokens (word : String) : Maybe (List String) :=
+    let at := stpf_quote word 0 in
+    if eq_nat at 0 then Just (List String) [] else
+    match stps_byte_error word with
+    | Just _ => Nothing (List String)
+    | Nothing => match stpf_scan word 0 at 0 [] False with
+      | Nothing => Nothing (List String)
+      | Just pair => let (STPFRead stop words _ _) := pair in
+        if eq_nat stop (str_len word) then Just (List String) words else Nothing (List String)
+      end
+    end;
+
+record STPythonFormatRanges : Type where
+    raw : Bool;
+    start : Nat;
+    stop : Nat;
+    fields : List STPyFormatField;
+end;
+
+def st_python_format_ranges (word : String) : Maybe STPythonFormatRanges :=
+    let at := stpf_quote word 0 in
+    let bad := Nothing STPythonFormatRanges in
+    if eq_nat at 0 then bad else
+    if let Just _ := stps_byte_error word then bad else
+    if let Just result := stpf_scan word 0 at 0 [] True then
+      let (STPFRead stop _ _ cuts) := result in
+      let width := if stpf_wide word at then 3 else 1 in
+      if notb (eq_nat stop (str_len word)) then bad else
+      Just STPythonFormatRanges (MkSTPythonFormatRanges (eq_nat at 2) (at + width)
+        (stop - width) (reverse_lin STPyFormatField cuts))
+    else bad;
+
+private def stpf_position (s : String) (start at row base outer : Nat) (marks : List Nat)
+    : Pair (Maybe STPyPosition) (List Nat) :=
+    let result := MkPair (Maybe STPyPosition) (List Nat) in
+    match stpf_scan s start at outer marks False with
+    | Nothing => result (Nothing STPyPosition) marks
+    | Just pair => let (STPFRead stop _ comments _) := pair in
+      let finish (line bol : Nat) := Just STPyPosition (STPyAt stop line bol) in
+      let position :=
+        (fix lines (fuel p line bol : Nat) : Maybe STPyPosition :=
+          match fuel with
+          | Z => finish line bol
+          | S next => if stop <= p then finish line bol
+            else if stps_nl (prim_string_byte_at s p) then
+              let after := stps_next_line s p in lines next after (S line) after
+            else lines next (p + 1) line bol
+          end) (stop - start) start row base in
+      result position comments
+    end;
+
+-- Python compares indentation with tab sizes eight and one. Empty physical
+-- lines and all continuation rows are discarded before comparing columns.
+private def stps_indent (source : String) (bol start : Nat) : Pair Nat Nat :=
+    (fix walk (remaining p col alt : Nat) : Pair Nat Nat :=
+      match remaining with
+      | Z => MkPair Nat Nat col alt
+      | S next => let c := prim_string_byte_at source p in
+        if eq_nat c 12 then walk next (add 1 p) 0 0
+        else let next_col := if eq_nat c 9 then 8 + (col - (mod_nat col 8)) else add 1 col in
+          walk next (add 1 p) next_col (add 1 alt)
+      end) (start - bol) bol 0 0;
+
+record STPythonInventory : Type where
+    statements : List STPythonStatement;
+    comment_starts : List Nat;
+end;
+
+-- Keep exact byte spans only for consumers that need to distinguish a
+-- compound operator or decimal literal from separated punctuation.
+record STPythonTokenRows : Type where
+    statements : List STPythonStatement;
+    tokens : List (List STTok);
+end;
+
+record STPythonTokenInventory : Type where
+    inventory : STPythonInventory;
+    rows : List (List STTok);
+end;
+
+private def stps_finish (keep : Bool) (source : String) (base : Nat) (tokens : List STTok) (rev : STPythonTokenRows)
+    : STPythonTokenRows :=
+    match tokens with
+    | Nil => rev
+    | Cons final _ =>
+      let ordered := reverse_lin STTok tokens in
+      let first := head STTok final ordered in
+      let p := st_tok_start first in
+      let (MkPair indent alt) := stps_indent source base p in
+      let statement := MkSTPythonStatement (st_tok_line first) (p - base) p (st_tok_end final)
+        indent alt (map STTok String st_tok_value ordered) in
+      let spans := STPythonTokenRows_tokens rev in
+      MkSTPythonTokenRows (Cons STPythonStatement statement (STPythonTokenRows_statements rev))
+        (if keep then Cons (List STTok) ordered spans else spans)
+    end;
+
+private def stps_logical (source : String) (keep : Bool) : Either STPythonScanError STPythonTokenInventory :=
+    let fail (at : Nat) (message : String) := Left STPythonScanError STPythonTokenInventory
+      (MkSTPythonScanError at message) in
+    let size := str_len source in
+    let byte := prim_string_byte_at source in
+    (fix step (fuel p line bol base : Nat) (stack : List Nat) (tokens : List STTok)
+        (rev : STPythonTokenRows) (comments : List Nat) : Either STPythonScanError STPythonTokenInventory :=
+      match fuel with
+      | Z => fail p "Python scanner exhausted"
+      | S next => if size <= p then
+          if nullb Nat stack then
+            let (MkSTPythonTokenRows rows spans) := stps_finish keep source base tokens rev in
+            let summary := MkSTPythonInventory (reverse_lin STPythonStatement rows) (reverse_lin Nat comments) in
+            Right STPythonScanError STPythonTokenInventory
+              (MkSTPythonTokenInventory summary (reverse_lin (List STTok) spans))
+          else fail p "unclosed delimiter"
+        else let c := byte p in
+          if stps_space c then step next (stps_run source p stps_space) line bol base stack tokens rev comments
+          else if eq_nat c 35 then
+            step next (stps_run source p (fun n => notb (stps_nl n))) line bol base stack tokens rev
+              (Cons Nat p comments)
+          else if stps_nl c then
+            let after := stps_next_line source p in
+            if nullb Nat stack then step next after (add 1 line) after after [] [] (stps_finish keep source base tokens rev) comments
+            else step next after (add 1 line) after base stack tokens rev comments
+          else if eq_nat c 92 then
+            let after := stps_next_line source (add 1 p) in
+            if stps_nl (byte (add 1 p)) && after < size then step next after (add 1 line) after base stack tokens rev comments
+            else fail p "invalid line continuation"
+          else if (eq_nat c 40 || eq_nat c 91 || eq_nat c 123) && stpf_bracket_limit <= length Nat stack then
+            fail p "too many nested parentheses"
+          else match stps_brackets c stack with
+            | Nothing => fail p "unmatched delimiter"
+            | Just pending =>
+              let at := stpf_quote source p in
+              let (MkPair found marks) := if p < at then
+                  stpf_position source p at line bol (length Nat stack) comments
+                else MkPair (Maybe STPyPosition) (List Nat) (stps_word source p line bol) comments in
+              match found with
+              | Nothing => fail p (if p < at then "invalid formatted string" else "unterminated string")
+              | Just position => let (STPyAt stop current start) := position in
+                let token := MkSTTok (str_slice source p (stop - p)) p stop line in
+                step next stop current start (if nullb STTok tokens then bol else base)
+                  pending (Cons STTok token tokens) rev marks
+              end
+            end
+      end) (add 1 size) 0 1 0 0 [] [] (MkSTPythonTokenRows [] []) [];
+
+def st_py_keyword (words : List String) : String :=
+    let first := head String "" words in
+    if str_eq first "async" then nth String "" 1 words else first;
+
+def st_py_compound (word : String) : Bool :=
+    elem String str_eq word ["class","def","if","elif","else","while","for","with",
+      "try","except","finally","case","match"];
+
+def st_py_depth (word : String) (depth : Nat) : Nat :=
+    if notb (eq_nat (str_len word) 1) then depth else
+    let c := prim_string_byte_at word 0 in
+    if eq_nat c 40 || eq_nat c 91 || eq_nat c 123 then S depth
+    else if eq_nat c 41 || eq_nat c 93 || eq_nat c 125 then depth - 1 else depth;
+
+-- Separates the header and inline suite without treating a dictionary
+-- entry, a slice, a lambda parameter list or a walrus as the suite colon.
+def st_py_header (words : List String) : Maybe (Pair (List String) (List String)) :=
+    let key := st_py_keyword words in
+    if notb (st_py_compound key) then Nothing (Pair (List String) (List String)) else
+    (fix scan (pending rev : List String) (depth lambdas : Nat) : Maybe (Pair (List String) (List String)) :=
+      match pending with
+      | Nil => Nothing (Pair (List String) (List String))
+      | Cons x rest =>
+        let separator := eq_nat depth 0 && str_eq x ":" && notb (str_eq (head String "" rest) "=") in
+        if separator && eq_nat lambdas 0 then
+          Just (Pair (List String) (List String))
+            (MkPair (List String) (List String) (reverse_lin String rev) rest)
+        else let count := if separator then lambdas - 1
+          else if eq_nat depth 0 && str_eq x "lambda" then S lambdas else lambdas in
+          scan rest (Cons String x rev) (st_py_depth x depth) count
+      end) words [] 0 0;
+
+private def stps_needs_body (words : List String) : Maybe Bool :=
+    let key := st_py_keyword words in
+    let soft := str_eq key "match" || str_eq key "case" in
+    match st_py_header words with
+    | Nothing => if st_py_compound key && notb soft then Nothing Bool else Just Bool False
+    | Just parts =>
+      let (MkPair prefix suffix) := parts in
+      let no_value := elem String str_eq key ["try","finally","else"] in
+      let has_value := notb (nullb String (tail String prefix)) in
+      if (notb soft && notb (str_eq key "except") &&
+            (if no_value then has_value else notb has_value)) ||
+            (str_eq key "except" && list_eq String str_eq prefix ["except","*"])
+      then Nothing Bool else Just Bool (nullb String suffix)
+    end;
+
+private def stps_layout (rows : List STPythonStatement) : Maybe STPythonScanError :=
+    let bad (row : STPythonStatement) (msg : String) := Just STPythonScanError
+      (MkSTPythonScanError (STPythonStatement_start row) msg) in
+    (fix check (rest : List STPythonStatement) (levels : List (Pair Nat Nat)) (need : Bool)
+        (previous : Nat) : Maybe STPythonScanError :=
+      match rest with
+      | Nil => if need then Just STPythonScanError (MkSTPythonScanError previous "missing suite")
+          else Nothing STPythonScanError
+      | Cons row more =>
+        let col := STPythonStatement_indent row in
+        let alt := STPythonStatement_alternate row in
+        let smaller (pair : Pair Nat Nat) := col < fst Nat Nat pair in
+        let kept := if need then levels else drop_while (Pair Nat Nat) smaller levels in
+        let (MkPair indent alternate) := head (Pair Nat Nat) (MkPair Nat Nat 0 0) kept in
+        let valid := if need then indent < col && alternate < alt
+          else eq_nat col indent && eq_nat alt alternate in
+        if notb valid then bad row "inconsistent indentation" else
+        match stps_needs_body (STPythonStatement_words row) with
+        | Nothing => bad row "invalid compound header"
+        | Just pending =>
+          let active := if need then Cons (Pair Nat Nat) (MkPair Nat Nat col alt) kept else kept in
+          check more active pending (STPythonStatement_start row)
+        end
+      end) rows [MkPair Nat Nat 0 0] False 0;
+
+private def stps_inventory (source : String) (keep : Bool) : Either STPythonScanError STPythonTokenInventory :=
+    let fail := Left STPythonScanError STPythonTokenInventory in
+    match stps_byte_error source with
+    | Just cause => fail cause
+    | Nothing => match stps_logical source keep with
+      | Left cause => fail cause
+      | Right rows => match stps_layout (STPythonInventory_statements (STPythonTokenInventory_inventory rows)) with
+        | Just cause => fail cause
+        | Nothing => Right STPythonScanError STPythonTokenInventory rows
+        end
+      end
+    end;
+
+def st_python_token_inventory (source : String) : Either STPythonScanError STPythonTokenInventory :=
+    stps_inventory source True;
+
+def st_python_inventory (source : String) : Either STPythonScanError STPythonInventory :=
+    match stps_inventory source False with
+    | Left cause => Left STPythonScanError STPythonInventory cause
+    | Right result => Right STPythonScanError STPythonInventory (STPythonTokenInventory_inventory result)
+    end;
+
+def st_python_scan (source : String) : Either STPythonScanError (List STPythonStatement) :=
+    match st_python_inventory source with
+    | Left cause => Left STPythonScanError (List STPythonStatement) cause
+    | Right result => Right STPythonScanError (List STPythonStatement) (STPythonInventory_statements result)
+    end;

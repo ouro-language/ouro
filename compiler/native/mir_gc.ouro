@@ -10,21 +10,28 @@ def mir_gc_is_no_gc (gc : MirGc) : Bool := match gc with | MirNoGc => True | Mir
 def mir_managed_collectors (program : MirProgram) : List Nat :=
     mir_managed_allocation_ids (fun (collector : Nat) (_ : Nat) => collector) program;
 
-def mir_gc_target_no_gc (libraries : List MirLibrary) (collectors : List Nat)
-    (bodies : List Nat) (target : MirCallTarget) : Bool :=
+private def mir_gc_target_with (libraries : List MirLibrary) (is_collector has_body : Nat -> Bool)
+    (target : MirCallTarget) : Bool :=
     match target with | MirIndirect _ _ => False
-    | MirDirect id => match mir_has id collectors with | True => False | False =>
-        match mir_has id bodies with | True => True | False =>
+    | MirDirect id => match is_collector id with | True => False | False =>
+        match has_body id with | True => True | False =>
           match mir_find_extern id libraries with | Nothing => False
           | Just external => mir_gc_is_no_gc (mir_extern_gc external) end end end end;
 
+def mir_gc_target_no_gc (libraries : List MirLibrary) (collectors : List Nat)
+    (bodies : List Nat) : MirCallTarget -> Bool :=
+    mir_gc_target_with libraries (mir_id_membership collectors) (mir_id_membership bodies);
+
+-- Share one membership index within a round. A shrinking candidate list
+-- needs a new index before the next round starts.
 def mir_gc_body_no_gc (libraries : List MirLibrary) (collectors : List Nat)
-    (bodies : List Nat) (function : MirFunction) : Bool :=
-    match function with | MirFunctionDef _ _ _ _ _ _ blocks =>
+    (bodies : List Nat) : MirFunction -> Bool :=
+    let no_gc : MirCallTarget -> Bool := mir_gc_target_no_gc libraries collectors bodies in
+    fun (function : MirFunction) => match function with | MirFunctionDef _ _ _ _ _ _ blocks =>
       all MirBlock (fun (block : MirBlock) => match block with | MirBlockDef _ instructions _ =>
         all MirInstruction (fun (instruction : MirInstruction) => match instruction with
           | MirManagedAlloc _ _ _ _ _ => False
-          | MirCall _ _ target _ => mir_gc_target_no_gc libraries collectors bodies target
+          | MirCall _ _ target _ => no_gc target
           | MirMove _ _ | MirBinaryOp _ _ _ _ | MirCompare _ _ _ _ | MirConvert _ _ _ => True
           | MirLoad _ _ _ | MirStore _ _ _ | MirLoadAt _ _ _ | MirStoreAt _ _ _ => True
           | MirAddress _ _ | MirPointerAdd _ _ _ | MirManagedContext _ => True end)
@@ -47,39 +54,42 @@ def mir_gc_infer (fuel : Nat) (program : MirProgram) : Either MirError (List Nat
           | False => classify next kept end end) fuel functions end;
 
 def mir_gc_check_instruction (libraries : List MirLibrary) (collectors : List Nat)
-    (bodies : List Nat) (caller : Nat) (instruction : MirInstruction) : Either MirError Unit :=
-    match instruction with
+    (bodies : List Nat) : Nat -> MirInstruction -> Either MirError Unit :=
+    let has_body : Nat -> Bool := mir_id_membership bodies in
+    let no_gc : MirCallTarget -> Bool := mir_gc_target_with libraries (mir_id_membership collectors) has_body in
+    fun (caller : Nat) (instruction : MirInstruction) => match instruction with
     | MirCall gc _ target _ =>
-        mir_require (orb(notb (mir_gc_is_no_gc gc), mir_gc_target_no_gc libraries collectors bodies target))
+        mir_require (orb(notb (mir_gc_is_no_gc gc), no_gc target))
           (MirGcCallMismatch(caller, match target with | MirDirect id => id | MirIndirect _ _ => 0 end))
     | MirManagedAlloc _ allocator collector _ _ =>
-        match mir_require(mir_has allocator bodies, MirGcUnsafeRuntime allocator) with
+        match mir_require(has_body allocator, MirGcUnsafeRuntime allocator) with
         | Left err => Left MirError Unit err
-        | Right _ => mir_require(mir_has collector bodies, MirGcUnsafeRuntime collector) end
+        | Right _ => mir_require(has_body collector, MirGcUnsafeRuntime collector) end
     | MirMove _ _ | MirBinaryOp _ _ _ _ | MirCompare _ _ _ _ | MirConvert _ _ _ => Right MirError Unit MkUnit
     | MirLoad _ _ _ | MirStore _ _ _ | MirLoadAt _ _ _ | MirStoreAt _ _ _ => Right MirError Unit MkUnit
     | MirAddress _ _ | MirPointerAdd _ _ _ | MirManagedContext _ => Right MirError Unit MkUnit end;
 
 def mir_gc_check (program : MirProgram) (bodies : List Nat) : Either MirError Unit :=
     match program with | MirProgramDef functions _ libraries _ =>
-      let collectors : List Nat := mir_managed_collectors program in
+      let check : Nat -> MirInstruction -> Either MirError Unit :=
+        mir_gc_check_instruction libraries (mir_managed_collectors program) bodies in
       mir_each MirFunction (fun (function : MirFunction) => match function with
         | MirFunctionDef id _ _ _ _ _ blocks => mir_each MirBlock (fun (block : MirBlock) => match block with
           | MirBlockDef _ instructions _ =>
-            mir_each MirInstruction (mir_gc_check_instruction libraries collectors bodies id) instructions end) blocks end) functions end;
+            mir_each MirInstruction (check id) instructions end) blocks end) functions end;
 
 -- Used only to finish newly lowered MIR. Public validation never calls this
 -- rewrite: a forged NoGc annotation must be rejected, not silently repaired.
 def mir_gc_annotate (program : MirProgram) (bodies : List Nat) : MirProgram :=
     match program with | MirProgramDef functions objects libraries entry =>
-      let collectors : List Nat := mir_managed_collectors program in
+      let no_gc : MirCallTarget -> Bool := mir_gc_target_no_gc libraries (mir_managed_collectors program) bodies in
       MirProgramDef (map MirFunction MirFunction (fun (function : MirFunction) => match function with
         | MirFunctionDef id name args locals result first blocks =>
           MirFunctionDef id name args locals result first
             (map MirBlock MirBlock (fun (block : MirBlock) => match block with | MirBlockDef block_id instructions term =>
               MirBlockDef block_id (map MirInstruction MirInstruction (fun (instruction : MirInstruction) =>
                 match instruction with | MirCall _ dest target values => MirCall
-                    (match mir_gc_target_no_gc libraries collectors bodies target with | True => MirNoGc | False => MirMayGc end)
+                    (match no_gc target with | True => MirNoGc | False => MirMayGc end)
                     dest target values
                 | MirMove _ _ | MirBinaryOp _ _ _ _ | MirCompare _ _ _ _ | MirConvert _ _ _ => instruction
                 | MirLoad _ _ _ | MirStore _ _ _ | MirLoadAt _ _ _ | MirStoreAt _ _ _ => instruction

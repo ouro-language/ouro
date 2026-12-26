@@ -1,0 +1,131 @@
+-- Evaluate only the last checked wrapper body. No application of a host,
+-- foreign import, handle, or effectful primitive is available to this path.
+import "../compiler/checked_program_output.ouro", "../compiler/file_elab_infer.ouro",
+  "../compiler/string_nf_values.ouro", "../compiler/file_elab_core.ouro",
+  "../compiler/file_elab_term.ouro", "../std/stringx.ouro", "../std/listx.ouro", "../std/natx.ouro";
+
+inductive NativeEvalValueError : Type :=
+  | NativeEvalExhausted : NativeEvalValueError
+  | NativeEvalMalformed : NativeEvalValueError
+  | NativeEvalOpenNat : NativeEvalValueError
+  | NativeEvalUnsupported : NativeEvalValueError
+  | NativeEvalMissingEntry : NativeEvalValueError;
+
+def native_eval_value_message (cause : NativeEvalValueError) : String :=
+    match cause with
+    | NativeEvalExhausted => "normalization exhausted"
+    | NativeEvalMalformed => "malformed checked term"
+    | NativeEvalOpenNat => "result is not a closed Nat"
+    | NativeEvalUnsupported => "result has no supported closed runtime representation"
+    | NativeEvalMissingEntry => "expected the final __ouro_eval declaration"
+    end;
+
+private def native_eval_bad : NativeEvalValueError -> Either NativeEvalValueError String :=
+    Left NativeEvalValueError String;
+
+private def native_eval_ok : String -> Either NativeEvalValueError String := Right NativeEvalValueError String;
+
+private def native_eval_nat_limit : Nat := pow_nat 10 5;
+
+-- Match the eval printer for values whose checked type has Nat representation.
+private def native_eval_nat (number : Nat) : String :=
+    let value := match number with
+      | Z => "Z"
+      | S rest => if ltb_nat native_eval_nat_limit number then "<nat-too-large>"
+                  else str_cat3 (str_repeat "S (" rest) "S Z" (str_repeat ")" rest)
+      end in
+    str_concat value " : Nat";
+
+private def native_eval_decode_nat (fuel family : Nat) (term : CoreTerm) : Either NativeEvalValueError String :=
+    match string_value_nat (Normalized CoreTerm) family fuel term with
+    | NormalizeExhausted => native_eval_bad NativeEvalExhausted
+    | NormalizeMalformed _ => native_eval_bad NativeEvalMalformed
+    | Normalized value => match value with
+      | Nothing => native_eval_bad NativeEvalOpenNat
+      | Just number => native_eval_ok (native_eval_nat number)
+      end
+    end;
+
+private def native_eval_fields (show : CoreTerm -> Either NativeEvalValueError String)
+    (tag : Nat) (fields : List CoreTerm)
+    : Either NativeEvalValueError String :=
+    (fix emit (rest : List CoreTerm) (rev : List String) : Either NativeEvalValueError String := match rest with
+      | Nil => native_eval_ok (str_cat4 "{t:" (str_of_nat tag) ",a:["
+          (str_concat (str_join "," (reverse_lin String rev)) "]}"))
+      | Cons first tail => match show first with
+        | Left issue => native_eval_bad issue
+        | Right text => emit tail (Cons String text rev)
+        end
+      end) fields [];
+
+-- Constructor parameters do not occupy runtime fields. Decide arity from
+-- the checked declaration, including when a constructor is only partially applied.
+private def native_eval_constructor (env : CheckEnvironment)
+    (show : CoreTerm -> Either NativeEvalValueError String)
+    (family tag parameters : Nat) (args : List CoreTerm) : Either NativeEvalValueError String :=
+    match infer_constructor_indexed env family tag parameters with
+    | CheckErr _ => native_eval_bad NativeEvalMalformed
+    | CheckOk typ => let arity := pi_arity typ in
+        let used := length CoreTerm args in
+        if ltb_nat used arity then native_eval_ok "<fun>"
+        else if eq_nat arity used && notb (ltb_nat used parameters) then
+          native_eval_fields show tag (drop CoreTerm parameters args)
+        else native_eval_bad NativeEvalMalformed
+    end;
+
+private def native_eval_quoted (bytes : List Nat) : String :=
+    let text := str_of_codes bytes in
+    let visible := match str_index text "\u{0}" with | Nothing => text | Just size => str_take text size end in
+    str_cat3 "\"" visible "\"";
+
+private def native_eval_show (env : CheckEnvironment) : Nat -> CoreTerm -> Either NativeEvalValueError String :=
+  fix show (fuel : Nat) (value : CoreTerm) : Either NativeEvalValueError String := match fuel with
+    | Z => native_eval_bad NativeEvalExhausted
+    | S next => match string_value_spine fuel value ([] : List CoreTerm) with
+      | NormalizeExhausted => native_eval_bad NativeEvalExhausted
+      | NormalizeMalformed _ => native_eval_bad NativeEvalMalformed
+      | Normalized spine => let (StringValueSpineOf first args) := spine in
+        let unsupported := native_eval_bad NativeEvalUnsupported in
+        match first with
+        | CConstruct family tag parameters => native_eval_constructor env
+            (fun (field : CoreTerm) => show next field) family tag parameters args
+        | CLam _ _ => native_eval_ok "<fun>"
+        | CFix _ _ arity _ _ => if ltb_nat (length CoreTerm args) arity then native_eval_ok "<fun>" else unsupported
+        | CStrBytes bytes _ => native_eval_ok (native_eval_quoted bytes)
+        | CRel _ | CSort _ | CPi _ _ | CApp _ _ | CLetIn _ _ _ | CConst _ | CInd _
+        | CCase _ _ _ _ | CStrLit _ _ => unsupported
+        end
+      end
+    end;
+
+private def native_eval_normal (fuel : Nat) (program : CheckedProgram) (entry : Nat) (body : CoreTerm)
+    : Either NativeEvalValueError String :=
+    let env := check_environment_from_entries (checked_program_entries program) in
+    match normalize_checked_indexed fuel env body with
+    | NormalizeExhausted => native_eval_bad NativeEvalExhausted
+    | NormalizeMalformed _ => native_eval_bad NativeEvalMalformed
+    | Normalized value => match check_environment_type entry env with
+      | Nothing => native_eval_bad NativeEvalMalformed
+      | Just typ => match normalize_checked_indexed fuel env typ with
+        | NormalizeExhausted => native_eval_bad NativeEvalExhausted
+        | NormalizeMalformed _ => native_eval_bad NativeEvalMalformed
+        | Normalized result =>
+            if checked_program_eval_is_nat normalize_checked_indexed fuel program then
+              if let CInd family := result then native_eval_decode_nat fuel family value
+              else native_eval_bad NativeEvalMalformed
+            else native_eval_show env fuel value
+        end
+      end
+    end;
+
+def native_eval_checked (fuel : Nat) (program : CheckedProgram) : Either NativeEvalValueError String :=
+    let (MkIntern names _ _ _) := checked_program_intern program in
+    let invalid := native_eval_bad NativeEvalMissingEntry in
+    match reverse_lin (Pair Nat CoreTerm) (checked_program_cores program) with
+    | Nil => invalid
+    | Cons item _ => let (MkPair name body) := item in
+        match source_lookup_id names b"__ouro_eval" with
+        | Nothing => invalid
+        | Just entry => if eq_nat entry name then native_eval_normal fuel program entry body else invalid
+        end
+    end;

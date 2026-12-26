@@ -1,0 +1,131 @@
+-- Kernel downloads isolated ci-result-ATTEMPT-JOB directories. A partial
+-- rerun keeps earlier successful jobs. Select the newest attempt per job
+-- before opening any summaries, never falling back to an older report.
+import "coverage_plan.ouro", "coverage_results.ouro", "coverage.ouro", "../quality/json_report.ouro",
+  "../../std/collections.ouro", "../../std/char.ouro", "../../std/listx.ouro", "../../std/text.ouro",
+  "../../std/json_types.ouro";
+
+inductive CiReportError : Type :=
+  | CiReportBadRun : CiReportError
+  | CiReportBadDirectory : CiReportError
+  | CiReportBadArtifact : CiReportError
+  | CiReportFuture : String -> CiReportError
+  | CiReportMissing : String -> CiReportError
+  | CiReportBadStage : CiReportError
+  | CiReportBadDemand : CiReportError
+  | CiReportUnsafe : String -> CiReportError
+  | CiReportBadJson : String -> CiReportError
+  | CiReportBadOwner : String -> CiReportError
+  | CiReportBadBuild : String -> CiReportError
+  | CiReportIncomplete : String -> CiReportError
+  | CiReportBadGates : String -> CiReportError
+  | CiReportBadCommand : String -> CiReportError
+  | CiReportBadPreparation : String -> CiReportError
+  | CiReportBadFixtures : String -> CiReportError
+  | CiReportBadRegistry : String -> CiReportError
+  | CiReportBadProbes : String -> CiReportError
+  | CiReportBadQuality : String -> CiReportError
+  | CiReportBadPolicy : String -> CiReportError
+  | CiReportBadSmith : String -> CiReportError;
+
+def ci_report_error (cause : CiReportError) : String :=
+    match cause with
+    | CiReportBadRun => "invalid run ID or attempt"
+    | CiReportBadDirectory => "cannot list safe result directories"
+    | CiReportBadArtifact => "invalid or unplanned result artifact"
+    | CiReportFuture name => str_concat "future report attempt: " name
+    | CiReportMissing name => str_concat "missing report: " name
+    | CiReportBadStage => "stage archive or attempt differs"
+    | CiReportBadDemand => "prepared consumers differ"
+    | CiReportUnsafe name => str_concat "expected one regular ci-summary.json: " name
+    | CiReportBadJson name => str_concat "invalid report JSON: " name
+    | CiReportBadOwner name => str_concat "report identity differs: " name
+    | CiReportBadBuild name => str_concat "build identity differs: " name
+    | CiReportIncomplete name => str_concat "failed or incomplete report: " name
+    | CiReportBadGates name => str_concat "gate coverage or order differs: " name
+    | CiReportBadCommand name => str_concat "scoped command differs: " name
+    | CiReportBadPreparation name => str_concat "invalid preparation: " name
+    | CiReportBadFixtures name => str_concat "ordered fixtures differ: " name
+    | CiReportBadRegistry name => str_concat "registered command differs: " name
+    | CiReportBadProbes name => str_concat "kernel probe evidence differs: " name
+    | CiReportBadQuality name => str_concat "quality cases differ: " name
+    | CiReportBadPolicy name => str_concat "policy receipt differs: " name
+    | CiReportBadSmith name => str_concat "Anvil evidence differs: " name
+    end;
+
+record CiReportAttempt : Type where
+    job : CiCoverageJob;
+    attempt : String;
+end;
+
+def ci_report_name (job : CiCoverageJob) : String :=
+    CiGateOwner_name (CiCoverageJob_owner job);
+
+def ci_report_directory (row : CiReportAttempt) : String :=
+    str_join "" ["ci-result-", CiReportAttempt_attempt row, "-", ci_report_name (CiReportAttempt_job row)];
+
+-- Compare canonical decimals directly, including run IDs larger than a word.
+private def ca_le (a b : String) : Bool :=
+    if eq_nat (str_len a) (str_len b) then str_le a b else ltb_nat (str_len a) (str_len b);
+
+private def ca_job_id (name : String) : Bool :=
+    let allowed (c : Nat) := is_lower c || is_digit c || eq_nat c ch_minus in
+    notb (str_null name || str_starts name "-") && str_char_all allowed name;
+
+private def ca_parse (current : String) (expected : List String) (entry : String)
+    : Either CiReportError (Pair String String) :=
+    let bad := Left CiReportError (Pair String String) in
+    if notb (str_starts entry "ci-result-") then bad CiReportBadArtifact else
+    match str_split_first (str_after entry "ci-result-") "-" with
+    | Nothing => bad CiReportBadArtifact
+    | Just pair =>
+        let (MkPair attempt name) := pair in
+        if notb (ca_job_id name && ci_coverage_positive_id attempt && elem String str_eq name expected)
+          then bad CiReportBadArtifact
+        else if notb (ca_le attempt current) then bad (CiReportFuture name)
+        else Right CiReportError (Pair String String) (MkPair String String name attempt)
+    end;
+
+private def ca_latest (files : List (Pair String String)) (job : CiCoverageJob) : Either CiReportError CiReportAttempt :=
+    let name := ci_report_name job in
+    let attempt := foldl (Pair String String) String
+      (fun (best : String) (entry : Pair String String) =>
+         let owner := fst String String entry in
+         let value := snd String String entry in
+         if str_eq owner name && ca_le best value then value else best) "" files in
+    if str_null attempt then Left CiReportError CiReportAttempt (CiReportMissing name)
+    else Right CiReportError CiReportAttempt (MkCiReportAttempt job attempt);
+
+private def ca_stage (needs : Json) (run : String) (rows : List CiReportAttempt) : Bool :=
+    let generation (name : String) := find_map CiReportAttempt String (fun (row : CiReportAttempt) =>
+      if str_eq name (ci_report_name (CiReportAttempt_job row)) then Just String (CiReportAttempt_attempt row)
+      else Nothing String) rows in
+    let owner (row : CiReportAttempt) := CiGateOwner_workflow (CiCoverageJob_owner (CiReportAttempt_job row)) in
+    let scheduled (name : String) := any CiReportAttempt (fun (row : CiReportAttempt) => str_eq name (owner row)) rows in
+    match generation "stage-fixpoint" with
+    | Nothing => notb (scheduled "stage-fixpoint" || scheduled "prepared-nightly")
+    | Just stage =>
+        let expected := str_join "" ["ci-fixpoint-", run, "-", stage] in
+        let actual := qr_str_or (ci_result_outputs needs "stage-fixpoint") "artifact" "" in
+        match generation "smith-nightly" with
+        | Nothing => False
+        | Just nightly => scheduled "prepared-nightly" && ca_le stage nightly && str_eq expected actual
+        end
+    end;
+
+def ci_report_attempts (checked : CiWorkflowCoverage) (run current : String) (entries : List String)
+    : Either CiReportError (List CiReportAttempt) :=
+    let bad := Left CiReportError (List CiReportAttempt) in
+    let reports (job : CiCoverageJob) := notb (nullb String (CiGateOwner_gates (CiCoverageJob_owner job))) in
+    let jobs := filter CiCoverageJob reports (CiWorkflowCoverage_jobs checked) in
+    let names := map CiCoverageJob String ci_report_name jobs in
+    if notb (ci_coverage_positive_id run && ci_coverage_positive_id current) then bad CiReportBadRun
+    else if nullb String names || notb (ci_coverage_identifiers entries) then bad CiReportBadArtifact else
+    match list_traverse_result CiReportError String (Pair String String) (ca_parse current names) entries with
+    | Left cause => bad cause
+    | Right files => match list_traverse_result CiReportError CiCoverageJob CiReportAttempt (ca_latest files) jobs with
+      | Left cause => bad cause
+      | Right rows => if ca_stage (CiWorkflowCoverage_needs checked) run rows
+          then Right CiReportError (List CiReportAttempt) rows else bad CiReportBadStage
+      end
+    end;

@@ -1,16 +1,16 @@
+-- Test companion source_span_prepare.ouro
 -- The spanned lexer and parser agree with the production ones, and every
 -- recorded token range selects exactly the source bytes of its expression.
 
 import "../compiler/source_spans.ouro",
   "../compiler/parser.ouro",
   "../compiler/preprocess_import.ouro",
-  "../compiler/preprocess_record.ouro",
+  "../std/stringx.ouro",
   "../std/listx.ouro",
-  "../std/fs.ouro",
-  "../std/processx.ouro",
+  "source_span_host.ouro", "source_span_process.ouro",
   "../std/text.ouro",
-  "analyze/precision/assertions.ouro",
-  "character_literal_cases.ouro";
+  "precision_results.ouro",
+  "character_literal_cases.ouro", "source_span_wire.ouro";
 
 -- Tagged, length-prefixed codes: equal code lists mean equal trees. ESpan keeps
 -- its own tag, so a wrapper left behind by strip_spans changes the codes.
@@ -611,15 +611,13 @@ def ss_token_index_span_bytes (total : Nat) (tree : SsTokenIndex) (first : Nat) 
     end;
 
 
--- Check each span before folding its exact byte slice. A partition runs in a
--- separate process so the runtime can release its arena between partitions.
--- A saved observation must come from ss_lex_spans applied to the same bytes.
-private def ss_fold_slices_part (A : Type) (codes : List Nat) (part : Nat) (parts : Nat)
+-- Parse the exact snapshot and construct its suffix index once. Each
+-- partition still checks bounds, reparses every assigned expression and
+-- re-lexes each byte slice. The returned function owns this snapshot.
+private def ss_slice_folder (A : Type) (codes : List Nat)
     (observation : Maybe (Pair Nat LexSpanned))
-    (step : String -> A -> A) (initial : A) : Maybe A :=
-    match ltb_nat part parts with
-    | False => Nothing A
-    | True =>
+    (step : String -> A -> A) (initial : A) : Nat -> Nat -> Maybe A :=
+    let fail (_part _parts : Nat) := Nothing A in
     let text : String := prim_string_of_char_codes codes in
     let (MkPair fuel lexed) := match observation with
       | Nothing => ss_lex_spans codes
@@ -627,7 +625,7 @@ private def ss_fold_slices_part (A : Type) (codes : List Nat) (part : Nat) (part
       end in
     if let LexOk tokens _ := (lex_spanned_result lexed : LexResult) then
       match parse_file parse_spanned fuel tokens 0 with
-      | PErr _ => Nothing A
+      | PErr _ => fail
       | POk decls _ _ =>
           let count : Nat := length Token tokens in
           let ranges : List SsRange :=
@@ -635,8 +633,9 @@ private def ss_fold_slices_part (A : Type) (codes : List Nat) (part : Nat) (part
               (Nil SsRange) decls in
           let (MkTokenSpans total marks) := lex_spanned_tokens lexed in
           match ss_token_index_make_with_count tokens marks (fun (_ : Unit) => count) with
-          | Nothing => Nothing A
-          | Just indexed =>
+          | Nothing => fail
+          | Just indexed => fun (part parts : Nat) =>
+              if notb (ltb_nat part parts) then Nothing A else
               (fix go (rs : List SsRange) (acc : A) (slot : Nat) : Maybe A :=
                 match rs with
                 | Nil => Just(A, acc)
@@ -676,12 +675,11 @@ private def ss_fold_slices_part (A : Type) (codes : List Nat) (part : Nat) (part
                 end) ranges initial Z
           end
       end
-    else Nothing A
-    end;
+    else fail;
 
 def ss_fold_slices_codes_part (A : Type) (codes : List Nat) (part : Nat) (parts : Nat)
     (step : String -> A -> A) (initial : A) : Maybe A :=
-    ss_fold_slices_part A codes part parts (Nothing (Pair Nat LexSpanned)) step initial;
+    ss_slice_folder A codes (Nothing (Pair Nat LexSpanned)) step initial part parts;
 
 -- Byte slices of all spans, or Nothing when any check above fails.
 def ss_slices_codes (codes : List Nat) : Maybe (List String) :=
@@ -694,16 +692,18 @@ def ss_slices_codes (codes : List Nat) : Maybe (List String) :=
 def ss_slices (text : String) : Maybe (List String) :=
     ss_slices_codes (prim_string_to_char_codes text);
 
-private def ss_well_formed_part (codes : List Nat) (part : Nat) (parts : Nat)
-    (observation : Maybe (Pair Nat LexSpanned)) : Bool :=
-    match ss_fold_slices_part Bool codes part parts observation
-        (fun (slice : String) (ok : Bool) => andb(ss_trimmed slice, ok)) True with
-    | Nothing => False
-    | Just ok => ok
-    end;
+private def ss_range_checks (codes : List Nat) (observation : Maybe (Pair Nat LexSpanned))
+    : Nat -> Nat -> Bool :=
+    let fold := ss_slice_folder Bool codes observation
+      (fun (slice : String) (ok : Bool) => andb(ss_trimmed slice, ok)) True in
+    fun (part parts : Nat) =>
+      match fold part parts with
+      | Nothing => False
+      | Just ok => ok
+      end;
 
 def ss_well_formed_codes_part (codes : List Nat) (part : Nat) (parts : Nat) : Bool :=
-    ss_well_formed_part codes part parts (Nothing (Pair Nat LexSpanned));
+    ss_range_checks codes (Nothing (Pair Nat LexSpanned)) part parts;
 
 def ss_well_formed_codes (codes : List Nat) : Bool :=
     ss_well_formed_codes_part codes Z 1;
@@ -723,10 +723,10 @@ def ss_parts_agree_with_whole (text : String) : Bool :=
     let codes : List Nat := prim_string_to_char_codes text in
     let parts : Bool := all Nat
       (fun (part : Nat) => ss_well_formed_codes_part codes part 4) [0, 1, 2, 3] in
-    match ss_well_formed_codes codes with
-    | True => parts
-    | False => notb parts
-    end;
+    let shared := ss_range_checks codes (Just (Pair Nat LexSpanned) (ss_lex_spans codes)) in
+    let same (part : Nat) := compiler_bool_equal (shared part 4) (ss_well_formed_codes_part codes part 4) in
+    notb (shared 4 4) && notb (shared 0 0) && all Nat same [0,1,2,3] &&
+      compiler_bool_equal (ss_well_formed_codes codes) parts;
 
 -- Well-formed spans that include every expected slice and none of the absent ones.
 def ss_spans_expect (text : String) (present : List String) (absent : List String) : Bool :=
@@ -919,19 +919,48 @@ def ss_samples : List String :=
     , "def bad : String := r#\"open"
     ];
 
-def ss_expanded (text : String) : Maybe (List Nat) :=
-    let (MkPair aliases imported) := preprocess_imports_reg empty_imp_reg
-      (prim_string_to_char_codes text) in
-    match imported with
-    | ImpErr _ _ => Nothing (List Nat)
-    | ImpOk prepared =>
-        let (MkPair _ tagged) := preprocess_records_reg (Nil Nat) aliases empty_rec_reg prepared in
-        let (MkPair _ result) := tagged in
-        match result with
-        | PrepErr _ _ => Nothing (List Nat)
-        | PrepOk expanded => Just(List Nat, expanded)
+-- The suite checks and builds this companion next to the executable. Its
+-- stdout is a single length-prefixed byte string, including embedded NULs.
+private def ss_unpack (name : String) (data : String) : Maybe (List Nat) :=
+    match str_split_first data "\n" with
+    | Nothing => Nothing (List Nat)
+    | Just pair =>
+        let (MkPair header encoded) := pair in
+        if let Just body := ss_wire_decode encoded then
+          if notb (str_null body) && str_eq header (str_cat3 name " " (str_of_nat (str_len body)))
+            then Just (List Nat) (prim_string_to_char_codes body)
+          else Nothing (List Nat)
+        else Nothing (List Nat)
+    end;
+
+private def ss_prepared (program mode name : String) : IO (List Nat) :=
+    let fail (message : String) : IO (List Nat) :=
+      do eprintln (str_cat4 "source-spans: " name ": " message);
+         exit 1;
+         io_pure (List Nat) (Nil Nat) in
+    match! ss_capture_checked (str_concat program ".prepare.exe") [mode, name] with
+    | Left error => fail error
+    | Right streams =>
+        let (MkPair output errors) := streams in
+        if notb (str_null errors) then fail errors else
+        match ss_unpack name output with
+        | Nothing => fail "invalid preprocessor output"
+        | Just bytes => io_pure (List Nat) bytes
         end
     end;
+
+private def ss_transfer_law : Bool :=
+    let reject (data : String) : Bool := if let Nothing := ss_unpack "x" data then True else False in
+    let bytes : List Nat := [0, 10, 13, 255, 37, 48, 48] in
+    let body := str_cat3 "%00" (prim_string_of_char_codes [10, 13, 255]) "%2500" in
+    if let Just result := ss_unpack "x" (str_concat "x 7\n" body) then
+      source_bytes_equal result bytes &&
+        all String reject ["", "x 0\n", "y 1\na", "x 2\na", "x 1\nab", "x 01\na", "x 1\r\na",
+          "x 3\n%00", "x 3\n%01", "x 1\n%", str_concat "x 1\n" (prim_string_of_char_codes [0])]
+    else False;
+
+private def ss_record_spans (expanded : List Nat) : Bool :=
+    andb (ss_agrees_codes expanded) (ss_well_formed_codes_part expanded 0 1);
 
 private def ss_raw_copy (body : List Nat) : Bool :=
     let literal : List Nat := append Nat source_raw_prefix (append Nat body [34, 35]) in
@@ -1000,7 +1029,7 @@ def ss_laws_first : List (Pair String Bool) :=
           ["let? (Nothing, Just) : Maybe Nat do let x : Nat := source?; x end", "source?", "?"] [])
     ];
 
-def ss_laws_rest : List (Pair String Bool) :=
+def ss_laws_rest (update nested pun : List Nat) : List (Pair String Bool) :=
     [ MkPair String Bool "spans/do-binds-stay-unwrapped"
         (ss_spans_expect "def main : IO Unit :=\n  do let! line := readLine;\n     println ((let y := line in y))"
           ["IO Unit", "readLine", "println ((let y := line in y))", "(let y := line in y)",
@@ -1040,31 +1069,9 @@ def ss_laws_rest : List (Pair String Bool) :=
         (ss_stream_agrees_with_slices "def count : Nat := 1_024;")
     , MkPair String Bool "spans/list-literal"
         (ss_spans_expect "def xs : List Nat := [one, two];" ["[one, two]", "one", "two", "List Nat"] [])
-    , MkPair String Bool "spans/preprocessed-record-update"
-        (match ss_expanded
-            "record Point : Type where x : Nat; y : Nat; end; def x : Nat := Z; def y : Nat := S Z; def p : Point := {x,y}; def q : Point := {p with y := Z -- field\n, x := S Z};" with
-         | Nothing => False
-         | Just expanded =>
-             andb (ss_agrees_codes expanded) (ss_well_formed_codes_part expanded 0 1)
-         end)
-    , MkPair String Bool "spans/preprocessed-nested-record-update"
-        (match ss_expanded
-            "record Address : Type where city : Nat; zip : Nat; end; record User : Type where address : Address; age : Nat; end; def home : Address := {city := Z, zip := Z}; def user : User := {address := home, age := Z}; def next : User := {user with address.city := S Z -- first\n, address.zip := Z};" with
-         | Nothing => False
-         | Just expanded =>
-             andb (ss_agrees_codes expanded) (ss_well_formed_codes_part expanded 0 1)
-         end)
-    , MkPair String Bool "spans/preprocessed-record-pun"
-        (match preprocess_imports (prim_string_to_char_codes
-            "record Point : Type where x : Nat; y : Nat; end; def x : Nat := Z; def y : Nat := S Z; def p : Point := { y, -- field\n x };") with
-         | ImpErr _ _ => False
-         | ImpOk imported =>
-             match preprocess_records imported with
-             | PrepErr _ _ => False
-             | PrepOk expanded =>
-                 andb (ss_agrees_codes expanded) (ss_well_formed_codes_part expanded 0 1)
-             end
-         end)
+    , MkPair String Bool "spans/preprocessed-record-update" (ss_record_spans update)
+    , MkPair String Bool "spans/preprocessed-nested-record-update" (ss_record_spans nested)
+    , MkPair String Bool "spans/preprocessed-record-pun" (ss_record_spans pun)
     , MkPair String Bool "spans/dependent-functions"
         (ss_spans_expect "def app (A : Type) (B : A -> Type) (f : (x : A) -> B x) (x : A) : B x := f x;"
           ["A -> Type", "(x : A) -> B x", "B x", "f x", "Type"] [])
@@ -1357,36 +1364,32 @@ def ss_slice_byte_codes_law : Bool :=
 private def ss_pack_source (codes : List Nat) : List Nat :=
     prim_string_to_char_codes (prim_string_of_char_codes codes);
 
-private def ss_packed_source_keeps (text : String) (check : List Nat -> Bool) : Bool :=
-    match ss_expanded text with
-    | Nothing => False
-    | Just codes =>
-        let packed : List Nat := ss_pack_source codes in
-        andb (source_bytes_equal codes packed) (andb (check codes) (check packed))
-    end;
+private def ss_packed_source_keeps (codes : List Nat) (check : List Nat -> Bool) : Bool :=
+    let packed : List Nat := ss_pack_source codes in
+    andb (source_bytes_equal codes packed) (andb (check codes) (check packed));
 
-private def ss_packed_source_offsets : Bool :=
+private def ss_packed_source_offsets (expanded : List Nat) : Bool :=
     let codes : List Nat := append Nat (prim_string_to_char_codes "import \"base.ouro\";\r\n-- ")
       (append Nat [0, 195, 169, 255, 13, 10] (prim_string_to_char_codes "def n : Nat := 42;")) in
-    ss_packed_source_keeps (prim_string_of_char_codes codes) (fun (source : List Nat) =>
+    ss_packed_source_keeps expanded (fun (source : List Nat) =>
       let (MkPair _ lexed) := ss_lex_spans source in
       andb (source_bytes_equal source codes)
         (ss_token_index_bytes_equal (token_span_bytes (lex_spanned_tokens lexed) 8 9)
           (Just (Pair Nat Nat) (MkPair Nat Nat 45 47))));
 
-private def ss_packed_source_errors : Bool :=
-    andb (ss_packed_source_keeps "import \"base.ouro\";\r\ndef n : Nat := ~;" (fun (codes : List Nat) =>
+private def ss_packed_source_errors (malformed parse_error : List Nat) : Bool :=
+    andb (ss_packed_source_keeps malformed (fun (codes : List Nat) =>
       let (MkPair _ lexed) := ss_lex_spans codes in
       if let LexMalformed _ := lex_spanned_result lexed then True else False))
-      (ss_packed_source_keeps "import \"base.ouro\";\r\ndef n : Nat := ;" (fun (codes : List Nat) =>
+      (ss_packed_source_keeps parse_error (fun (codes : List Nat) =>
         let (MkPair fuel lexed) := ss_lex_spans codes in
         if let LexOk tokens _ := lex_spanned_result lexed then
           if let PErr position := parse_file parse_spanned fuel tokens 0 then eqNat position 8 else False
         else False));
 
-def ss_laws : List (Pair String Bool) :=
+def ss_laws (update nested pun offsets malformed parse_error : List Nat) : List (Pair String Bool) :=
     append (Pair String Bool) ss_laws_first
-      (append (Pair String Bool) ss_laws_rest
+      (append (Pair String Bool) (ss_laws_rest update nested pun)
         (append (Pair String Bool) ss_laws_do
           (append (Pair String Bool) ss_laws_destructure
             (append (Pair String Bool) ss_laws_multiline
@@ -1399,8 +1402,9 @@ def ss_laws : List (Pair String Bool) :=
                           (append (Pair String Bool) ss_laws_character
                             [ MkPair String Bool "slices/native-byte-list-equation" ss_slice_byte_codes_law
                             , MkPair String Bool "slices/subtraction-adjacent-to-digits" ss_subtraction_offsets
-                            , MkPair String Bool "slices/packed-source-offsets" ss_packed_source_offsets
-                            , MkPair String Bool "slices/packed-source-errors" ss_packed_source_errors
+                            , MkPair String Bool "slices/packed-source-offsets" (ss_packed_source_offsets offsets)
+                            , MkPair String Bool "slices/packed-source-errors" (ss_packed_source_errors malformed parse_error)
+                            , MkPair String Bool "slices/checked-transfer" ss_transfer_law
                             , MkPair String Bool "index/token-suffix-equation"
                                 (all String ss_token_index_tails_agree ss_token_index_examples)
                             , MkPair String Bool "index/byte-range-equation"
@@ -1409,6 +1413,16 @@ def ss_laws : List (Pair String Bool) :=
                                 (andb ss_token_index_rejects_mismatch
                                   (andb ss_token_index_reparse_controls ss_slice_window_controls))
                             ])))))))))));
+
+private def ss_check_laws (program : String) : IO Unit :=
+    let prepare := ss_prepared program "--case" in
+    do let! update := prepare "record-update";
+       let! nested := prepare "nested-update";
+       let! pun := prepare "record-pun";
+       let! offsets := prepare "offsets";
+       let! malformed := prepare "malformed";
+       let! parse_error := prepare "parse-error";
+       precision_batch "source-spans" (ss_laws update nested pun offsets malformed parse_error)
 
 -- Repository sources after the same import and record preprocessing that
 -- tools apply before lexing.
@@ -1419,48 +1433,6 @@ def ss_files : List String :=
     , "samples/examples/handler_demo.ouro", "samples/tutorial/06_effects.ouro", "samples/examples/nat.ouro"
     ];
 
-def ss_progress (phase : String) : IO Unit :=
-    do let! written := fs_write_checked "_build/source_spans.progress" phase;
-       match written with
-       | Left error => do eprintln (fs_error_message error); exit 1
-       | Right _ => io_unit
-       end
-
-def ss_file_rows_part (path : String) (part : Nat) (parts : Nat)
-    : IO (List (Pair String Bool)) :=
-    let label : String := str_cat4 path "#" (show_nat part) (str_concat "/" (show_nat parts)) in
-    do ss_progress (str_concat "file " label);
-       let! loaded := fs_read_checked path;
-       match loaded with
-       | Left _ => io_pure(List (Pair String Bool), [MkPair String Bool (concat "file/read " path) False])
-       | Right text =>
-           match ss_expanded text with
-           | Nothing => io_pure(List (Pair String Bool), [MkPair String Bool (concat "file/preprocess " path) False])
-           | Just codes =>
-               let packed : List Nat := ss_pack_source codes in
-               do let! observation := match eqNat part Z with
-                    | True => do ss_progress (str_concat "agree " label);
-                                 io_pure (Maybe (Pair Nat LexSpanned))
-                                   (Just (Pair Nat LexSpanned) (ss_lex_spans packed))
-                    | False => io_pure (Maybe (Pair Nat LexSpanned)) (Nothing (Pair Nat LexSpanned))
-                    end;
-                  let! agree_rows := io_pure (List (Pair String Bool))
-                    (match observation with
-                     | Nothing => Nil (Pair String Bool)
-                     | Just observed => let (MkPair fuel lexed) := observed in
-                         [MkPair String Bool (concat "file/agree " path) (ss_agrees_lexed codes fuel lexed)]
-                     end);
-                  ss_progress (str_concat "spans " label);
-                  let! spans := io_pure Bool
-                    (if source_bytes_equal codes packed then ss_well_formed_part packed part parts observation
-                     else False);
-                  ss_progress (str_concat "done " label);
-                  io_pure (List (Pair String Bool))
-                    (append (Pair String Bool) agree_rows
-                      [MkPair String Bool (concat "file/spans " label) spans])
-           end
-       end
-
 def ss_file_parts (path : String) : List Nat :=
     match str_eq path "compiler/desugar_match.ouro" with
     | True => [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
@@ -1468,27 +1440,48 @@ def ss_file_parts (path : String) : List Nat :=
     end;
 
 def ss_run_child (program : String) (args : List String) (label : String) : IO Unit :=
-    do let! result := process_run_spec_checked (command_spec program args);
+    do let! result := ss_capture_checked program args;
        match result with
-       | Left error => do eprintln (str_concat label (process_error_message error)); exit 1
-       | Right child => do print (proc_stdout child); eprint (proc_stderr child)
+       | Left error => do eprintln (str_concat label error); exit 1
+       | Right streams => let (MkPair output errors) := streams in do print output; eprint errors
        end
 
-def ss_run_part (program : String) (path : String) (parts : Nat) (part : Nat) : IO Unit :=
-    let part_text : String := show_nat part in
-    ss_run_child program ["--source-span-part", path, part_text, show_nat parts]
-      (str_cat4 "source-spans: failed " path " part " (str_concat part_text ": "));
+-- One child per repository source bounds the lifetime of the prepared
+-- bytes, token stream and parse tree. Explicit part requests follow the
+-- same path with only the requested partition selected.
+private def ss_file_checks (program path : String) (selected : List Nat) : IO Unit :=
+    let parts : Nat := length Nat (ss_file_parts path) in
+    let label (part : Nat) := str_cat4 path "#" (show_nat part) (str_concat "/" (show_nat parts)) in
+    do ss_progress (str_concat "file " (label (head Nat 0 selected)));
+       let! codes := ss_prepared program "--file" path;
+       let packed : List Nat := ss_pack_source codes in
+       let observed := ss_lex_spans packed in
+       let (MkPair fuel lexed) := observed in
+       let check := ss_range_checks packed (Just (Pair Nat LexSpanned) observed) in
+       let matched := source_bytes_equal codes packed in
+       let run (part : Nat) :=
+         let name := label part in
+         do let! agreement := if eqNat part Z then
+                do ss_progress (str_concat "agree " name);
+                   io_pure (List (Pair String Bool))
+                     [MkPair String Bool (str_concat "file/agree " path) (ss_agrees_lexed codes fuel lexed)]
+              else io_pure (List (Pair String Bool)) [];
+            ss_progress (str_concat "spans " name);
+            let! spans := io_pure Bool (matched && check part parts);
+            ss_progress (str_concat "done " name);
+            precision_batch "source-spans" (append (Pair String Bool) agreement
+              [MkPair String Bool (str_concat "file/spans " name) spans]) in
+       io_foreach Nat run selected
 
-def ss_run_file (program : String) (path : String) : IO Unit :=
-    let parts : List Nat := ss_file_parts path in
-    io_foreach Nat (ss_run_part program path (length Nat parts)) parts;
+def ss_run_file (program path : String) : IO Unit :=
+    ss_run_child program ["--source-span-file",path] (str_cat3 "source-spans: failed " path ": ");
 
 def ss_run_laws (program : String) : IO Unit :=
     ss_run_child program ["--source-span-laws"] "source-spans: laws failed: ";
 
 -- @entry main
 def main : IO Unit :=
-    do let! argv := prim_argv;
+    do let! argv := ss_host_arguments;
        match argv with
        | Nil => do eprintln "source-spans: missing executable path"; exit 2
        | Cons program rest =>
@@ -1498,7 +1491,7 @@ def main : IO Unit :=
            | Cons mode args =>
                match args with
                | Nil => match str_eq mode "--source-span-laws" with
-                   | True => precision_run("source-spans", ss_laws)
+                   | True => ss_check_laws program
                    | False => do eprintln "source-spans: invalid arguments"; exit 2
                    end
                | Cons path tail =>
@@ -1520,8 +1513,7 @@ def main : IO Unit :=
                                        | Just parts =>
                                            match andb(eqNat parts (length Nat (ss_file_parts path)), ltb_nat part parts) with
                                            | False => do eprintln "source-spans: invalid partition"; exit 2
-                                           | True => do let! rows := ss_file_rows_part path part parts;
-                                                        precision_run("source-spans", rows)
+                                           | True => ss_file_checks program path [part]
                                            end
                                        end
                                    end
@@ -1530,7 +1522,10 @@ def main : IO Unit :=
                            end
                        | Nil => do eprintln "source-spans: invalid arguments"; exit 2
                        end
-                   | Nil => do eprintln "source-spans: invalid arguments"; exit 2
+                   | Nil =>
+                       if str_eq mode "--source-span-file" && elem String prim_string_eq path ss_files
+                       then ss_file_checks program path (ss_file_parts path)
+                       else do eprintln "source-spans: invalid arguments"; exit 2
                    end
                end
            end

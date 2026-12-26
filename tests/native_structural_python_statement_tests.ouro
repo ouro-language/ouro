@@ -1,0 +1,124 @@
+-- Parse a whole row to check both assignment context and field order.
+import "../tools/structural/python_statement.ouro", "../tools/structural/python_tokens.ouro",
+  "../tools/structural/python_ast.ouro", "../tools/structural/python_scan.ouro",
+  "../tools/structural/lex.ouro", "../std/collections.ouro", "../std/stringx.ouro";
+
+private def spstmt_parse (source : String) : STPythonValue :=
+    if let Right found := st_python_token_inventory source then
+      if let Cons row more := STPythonTokenInventory_rows found then
+        if notb (nullb (List STTok) more) then STPyMissing else
+        if let Right tokens := st_python_lexemes row then
+          if let Right node := st_python_simple_statement tokens then node else STPyMissing
+        else STPyMissing
+      else STPyMissing
+    else STPyMissing;
+
+private def spstmt_reject (items : List String) : Bool :=
+    all String (fun raw => if let STPyMissing := spstmt_parse raw then True else False) items;
+
+
+private def spstmt_at (tree : STPythonValue) (key : String) (index : Nat) : STPythonValue :=
+    nth STPythonValue STPyMissing index (stpa_list tree key);
+
+private def spstmt_context (tree : STPythonValue) (tag : String) : Bool :=
+    stpa_is (stpa_field tree "ctx") tag;
+
+private def spstmt_chain : Bool :=
+    let tree := spstmt_parse "a = f().x = obj[i] = v" in
+    let target := spstmt_at tree "targets" in
+    let subscript := target 2 in
+    stpa_is tree "Assign" && str_eq (stpa_string (target 0) "id") "a" &&
+      spstmt_context (target 0) "Store" && spstmt_context (target 1) "Store" &&
+      stpa_is (stpa_field (target 1) "value") "Call" && spstmt_context subscript "Store" &&
+      spstmt_context (stpa_field subscript "value") "Load" && spstmt_context (stpa_field subscript "slice") "Load" &&
+      spstmt_context (stpa_field tree "value") "Load";
+
+private def spstmt_star : Bool :=
+    let tree := spstmt_parse "a, [b, *xs] = head, *rest" in
+    let tuple := spstmt_at tree "targets" 0 in
+    let group := spstmt_at tuple "elts" 1 in
+    let star := spstmt_at group "elts" 1 in
+    let value := spstmt_at (stpa_field tree "value") "elts" 1 in
+    spstmt_context tuple "Store" && spstmt_context group "Store" &&
+      stpa_is star "Starred" && spstmt_context star "Store" &&
+      spstmt_context (stpa_field star "value") "Store" &&
+      stpa_is value "Starred" && spstmt_context value "Load" &&
+      spstmt_context (stpa_field value "value") "Load";
+
+private def spstmt_hint (source simple : String) : Bool :=
+    let tree := spstmt_parse source in
+    stpa_is tree "AnnAssign" && spstmt_context (stpa_field tree "target") "Store" &&
+      (if let STPyNumber n := stpa_field tree "simple" then str_eq n simple else False);
+
+private def spstmt_lines : Bool :=
+    let tree := spstmt_parse "return (x if y else z), (\n t, u\n )," in
+    let value := stpa_field tree "value" in
+    if let STPyLocated start stop _ _ := value then
+      stpa_is tree "Return" && stpa_is value "Tuple" && eq_nat start 1 && eq_nat stop 3 &&
+        stpa_is (spstmt_at value "elts" 0) "IfExp" && stpa_is (spstmt_at value "elts" 1) "Tuple"
+    else False;
+
+private def spstmt_scope (word tag : String) : Bool :=
+    let tree := spstmt_parse (str_concat word " first, case, type") in
+    let name (index : Nat) :=
+      if let STPyString value := spstmt_at tree "names" index then value else "" in
+    stpa_is tree tag && eq_nat (length STPythonValue (stpa_list tree "names")) 3 &&
+      str_eq (name 0) "first" && str_eq (name 1) "case" && str_eq (name 2) "type";
+
+private def spstmt_delete : Bool :=
+    let tree := spstmt_parse "del (x, obj.a), [y, a[i]], z," in
+    let target := spstmt_at tree "targets" in
+    let attr := spstmt_at (target 0) "elts" 1 in
+    let indexed := spstmt_at (target 1) "elts" 1 in
+    stpa_is tree "Delete" && eq_nat (length STPythonValue (stpa_list tree "targets")) 3 &&
+      stpa_is (target 0) "Tuple" && stpa_is (target 1) "List" && stpa_is (target 2) "Name" &&
+      all STPythonValue (fun item => spstmt_context item "Del")
+        [target 0,target 1,target 2,attr,indexed,spstmt_at (target 0) "elts" 0,spstmt_at (target 1) "elts" 0] &&
+      spstmt_context (stpa_field attr "value") "Load" && spstmt_context (stpa_field indexed "value") "Load" &&
+      spstmt_context (stpa_field indexed "slice") "Load";
+
+private def spstmt_yield : Bool :=
+    let tree := spstmt_parse "yield x, (\n y, z\n )," in
+    let value := stpa_field tree "value" in
+    let empty := stpa_field (spstmt_parse "yield") "value" in
+    let delegate := stpa_field (spstmt_parse "yield from f(xs)") "value" in
+    if let STPyLocated start stop _ _ := value then
+      stpa_is tree "Expr" && stpa_is value "Yield" && eq_nat start 1 && eq_nat stop 3 &&
+      stpa_is (stpa_field value "value") "Tuple" && stpa_is delegate "YieldFrom" &&
+      stpa_is (stpa_field delegate "value") "Call" && stpa_is empty "Yield" &&
+      (if let STPyNone := stpa_field empty "value" then True else False)
+    else False;
+
+def st_python_statement_laws : List (Pair String Bool) :=
+    let law (label : String) := MkPair String Bool (str_concat "structural/python-statement-" label) in
+    let aug := spstmt_parse "a[i:j] **= g(k=2)" in
+    let raised := spstmt_parse "raise E(x) from cause" in
+    let checked := spstmt_parse "assert p(x, y), message" in
+    [ law "chain" spstmt_chain
+    , law "unpack" spstmt_star
+    , law "annotation" (spstmt_hint "x: int" "1" && spstmt_hint "(x): list[T] = []" "0" &&
+        spstmt_hint "self.x: int = 0" "0")
+    , law "augmented" (stpa_is aug "AugAssign" && stpa_is (stpa_field aug "op") "Pow" &&
+        spstmt_context (stpa_field aug "target") "Store" && stpa_is (stpa_field aug "value") "Call")
+    , law "return" spstmt_lines
+    , law "raise" (stpa_is raised "Raise" && stpa_is (stpa_field raised "exc") "Call" &&
+        str_eq (stpa_string (stpa_field raised "cause") "id") "cause" && stpa_is (spstmt_parse "raise") "Raise")
+    , law "assert" (stpa_is checked "Assert" && stpa_is (stpa_field checked "test") "Call" &&
+        str_eq (stpa_string (stpa_field checked "msg") "id") "message")
+    , law "simple" (stpa_is (spstmt_parse "pass") "Pass" && stpa_is (spstmt_parse "break") "Break" &&
+        stpa_is (spstmt_parse "continue") "Continue" && stpa_is (spstmt_parse "return") "Return" &&
+        stpa_is (spstmt_parse "f(a=1, b=x[1:])") "Expr")
+    , law "scope" (spstmt_scope "global" "Global" && spstmt_scope "nonlocal" "Nonlocal")
+    , law "scope-invalid" (spstmt_reject ["global","nonlocal x,","nonlocal x.y","global (x)","global a,,b",
+        "global yield","nonlocal x, True","nonlocal x = 1"])
+    , law "delete" spstmt_delete
+    , law "delete-invalid" (spstmt_reject ["del","del x,,y","del f()","del a, *b","del [a, (x, *y)]",
+        "del x = y","del a, b+c","del (x and y)"])
+    , law "yield" spstmt_yield
+    , law "yield-invalid" (spstmt_reject ["yield from","yield from x, y","yield from *xs","yield 1, ,",
+        "yield from from x","yield y = z"])
+    , law "bad-target" (spstmt_reject ["a, b += c","[x]: T","a = 3 = b","1 = b","f() = 0",
+        "a, *f() = b","(a+b) = x","a, 1 = b","x, ="])
+    , law "refusal" (spstmt_reject ["a:","x: T =","a = = x","a = *x or y","x = *not y","a += b = c",
+        "assert","assert a,","assert a,b,c","raise from e","raise x from","pass x","break 1","continue x"])
+    ];

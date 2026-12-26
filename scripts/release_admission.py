@@ -53,9 +53,9 @@ def candidate_evidence(source_sha: str, result: str, tested_sha: str, manifest_s
     from ci_timing_report import CI_WORKFLOW
 
     repository = os.environ.get("GITHUB_REPOSITORY", "")
-    require(repository == "eluvane/ouro" and os.environ.get("GITHUB_REF") == "refs/heads/main"
+    require(repository == "ouro-language/ouro" and os.environ.get("GITHUB_REF") == "refs/heads/main"
             and re.fullmatch(r"[a-f0-9]{40}", source_sha) and os.environ.get("GITHUB_SHA") == source_sha,
-            "snapshot requires the triggering main commit in eluvane/ouro")
+            "snapshot requires the triggering main commit in ouro-language/ouro")
     require(result == "skipped" and not any((tested_sha, manifest_sha256, complete)),
             "unexpected Full result for snapshot")
     run = latest_run(api, repository, "main", CI_WORKFLOW, "push", sha=source_sha)

@@ -1,0 +1,151 @@
+-- In-memory input to the structural function analysis. The grammar owner
+-- supplies decoded names and strings, scalar spellings and fields in AST
+-- order. Ordinary arrays and node fields must stay distinguishable.
+import "metrics_index.ouro", "../quality/text.ouro", "../quality/order.ouro", "../../std/assoc.ouro",
+  "../../std/char.ouro", "../../std/collections.ouro", "../../std/json.ouro",
+  "../../std/stringx.ouro";
+
+inductive STPythonValue : Type :=
+  | STPyLocated : Nat -> Nat -> String -> List (Pair String STPythonValue) -> STPythonValue
+  | STPyNode : String -> List (Pair String STPythonValue) -> STPythonValue
+  | STPyList : List STPythonValue -> STPythonValue
+  | STPyString : String -> STPythonValue
+  | STPyCodepoints : List Nat -> STPythonValue
+  | STPyNumber : String -> STPythonValue
+  | STPyBoolean : Bool -> STPythonValue
+  | STPyBytes : String -> STPythonValue
+  | STPyComplex : String -> STPythonValue
+  | STPyEllipsis : STPythonValue
+  | STPyNone : STPythonValue
+  | STPyMissing : STPythonValue;
+
+-- Source positions are metadata, never entries in ast.iter_fields. Keep
+-- locations on the original children visited by the breadth-first walk.
+def stpa_plain (node : STPythonValue) : STPythonValue :=
+    if let STPyLocated _ _ tag fields := node then STPyNode tag fields else node;
+
+def stpa_tag (node : STPythonValue) : String :=
+    if let STPyLocated _ _ tag _ := node then tag else
+    if let STPyNode tag _ := node then tag else "";
+
+-- Inspect locations in place. A lookup or child walk needs only the
+-- original fields and should not allocate an unlocated copy of the node.
+private def stpa_fields (node : STPythonValue) : List (Pair String STPythonValue) :=
+    if let STPyLocated _ _ _ pairs := node then pairs else
+    if let STPyNode _ pairs := node then pairs else [];
+
+def stpa_is (node : STPythonValue) (tag : String) : Bool := prim_string_eq (stpa_tag node) tag;
+
+def stpa_field (node : STPythonValue) (key : String) : STPythonValue :=
+    fromMaybe STPythonValue STPyMissing (assoc_get String STPythonValue prim_string_eq key (stpa_fields node));
+
+def stpa_string (node : STPythonValue) (key : String) : String :=
+    if let STPyString text := stpa_field node key then text else "";
+
+def stpa_list (node : STPythonValue) (key : String) : List STPythonValue :=
+    if let STPyList items := stpa_field node key then items else [];
+
+def stpa_optional (value : STPythonValue) : Bool :=
+    if let STPyNone := value then True else notb (str_null (stpa_tag value));
+
+-- Python escape sequences may denote surrogate code points. Keep them
+-- as numbers, so no invalid UTF-8 needs to enter an Ouro string.
+def stpa_codepoint_limit : Nat := mul 17 qt_n64k;
+
+private def stpa_surrogate_end : Nat := add qt_lo_surrogate qt_n1024;
+
+def stpa_surrogate (cp : Nat) : Bool := qt_hi_surrogate <= cp && cp < stpa_surrogate_end;
+
+def stpa_valid_codepoints (codes : List Nat) : Bool :=
+    any Nat stpa_surrogate codes && all Nat (fun cp => cp < stpa_codepoint_limit) codes;
+
+def stpa_doc (item : STPythonValue) : Bool :=
+    if notb (stpa_is item "Expr") then False else
+    let value := stpa_field item "value" in
+    let body := stpa_field value "value" in
+    stpa_is value "Constant" && (if let STPyString _ := body then True
+      else if let STPyCodepoints codes := body then stpa_valid_codepoints codes else False);
+
+private def stpa_node (value : STPythonValue) : Bool :=
+    if let STPyLocated _ _ _ _ := value then True else
+    if let STPyNode _ _ := value then True else False;
+
+private def stpa_direct (value : STPythonValue) : List STPythonValue :=
+    if let STPyList items := value then filter STPythonValue stpa_node items else
+    if stpa_node value then [value] else [];
+
+def stpa_children (node : STPythonValue) : List STPythonValue :=
+    let expand (pair : Pair String STPythonValue) := stpa_direct (snd String STPythonValue pair) in
+    concat_map (Pair String STPythonValue) STPythonValue expand (stpa_fields node);
+
+-- ast.walk visits fields and list elements left to right, level by level.
+-- It includes string expression statements even though the canonical
+-- tuple skips them. Exhaustion must not produce a partial inventory.
+def stpa_walk (roots : List STPythonValue) : Maybe (List STPythonValue) :=
+    (fix breadth (fuel : Nat) (level rev : List STPythonValue) : Maybe (List STPythonValue) :=
+      if nullb STPythonValue level then Just (List STPythonValue) (reverse_lin STPythonValue rev) else
+      match fuel with
+      | Z => Nothing (List STPythonValue)
+      | S rest => breadth rest (concat_map STPythonValue STPythonValue stpa_children level)
+          (rev_append STPythonValue level rev)
+      end) json_max_depth (concat_map STPythonValue STPythonValue stpa_direct roots) [];
+
+def stpa_set (names : List String) : List String :=
+    dedup_adjacent String prim_string_eq (quality_sort String prim_string_le names);
+
+private def stpa_valid_fields (pairs : List (Pair String STPythonValue)) : Bool :=
+    let names := map (Pair String STPythonValue) String (fst String STPythonValue) pairs in
+    notb (any String str_null names) && eq_nat (length String names) (length String (stpa_set names));
+
+private def stpa_valid_constant (value : STPythonValue) : Bool :=
+    match value with
+    | STPyString _ | STPyBoolean _ | STPyEllipsis | STPyNone => True
+    | STPyCodepoints codes => stpa_valid_codepoints codes
+    | STPyNumber raw => json_number_valid raw
+    | STPyComplex raw => notb (str_null raw)
+    | STPyBytes raw => str_starts raw "b'" || str_starts raw "b\""
+    | STPyMissing | STPyNode _ _ | STPyLocated _ _ _ _ | STPyList _ => False
+    end;
+
+-- Check the shapes consumed here. Full Python grammar and spelling
+-- validity remain responsibilities of the parser.
+def stpa_valid_node (node : STPythonValue) : Bool :=
+    let field := stpa_field node in
+    let named (key : String) := notb (str_null (stpa_string node key)) in
+    let child (key : String) := notb (str_null (stpa_tag (field key))) in
+    let many (key : String) := if let STPyList _ := field key then True else False in
+    if let STPyNode tag pairs := stpa_plain node then
+      if str_null tag || notb (stpa_valid_fields pairs) then False else
+      if prim_string_eq tag "Name" then named "id" &&
+        elem String prim_string_eq (stpa_tag (field "ctx")) ["Load","Store","Del"] else
+      if prim_string_eq tag "Attribute" then named "attr" && child "value" else
+      if prim_string_eq tag "Call" then child "func" && many "args" && many "keywords" else
+      if prim_string_eq tag "Constant" then stpa_valid_constant (field "value") else
+      if prim_string_eq tag "arg" then named "arg" else
+      if prim_string_eq tag "Expr" then child "value" else
+      if prim_string_eq tag "Return" then stpa_optional (field "value") else
+      if prim_string_eq tag "ExceptHandler" then if let STPyNone := field "name" then True else named "name"
+      else True
+    else False;
+
+-- ast_name preserves the leading dot of an attribute over a complex base.
+def stpa_name (node : STPythonValue) : String :=
+    (fix render (fuel : Nat) (item : STPythonValue) (suffix : List String) : String :=
+      match fuel with
+      | Z => ""
+      | S rest => if stpa_is item "Attribute" then
+          render rest (stpa_field item "value") (Cons String (stpa_string item "attr") suffix)
+        else str_join "." (Cons String (if stpa_is item "Name" then stpa_string item "id" else "") suffix)
+      end) json_max_depth node [];
+
+-- WORD is [A-Za-z_][A-Za-z_0-9']*. Non-ASCII UTF-8 bytes are separators.
+def stpa_word_codes (codes : List Nat) : List String :=
+    let finish (bytes : List Nat) (acc : List String) := if nullb Nat bytes then acc
+      else Cons String (str_of_codes (reverse_lin Nat bytes)) acc in
+    (fix scan (pending rev : List Nat) (words : List String) : List String := match pending with
+      | Nil => reverse_lin String (finish rev words)
+      | Cons byte rest => if is_ident_start byte || (notb (nullb Nat rev) && is_ident_cont byte)
+          then scan rest (Cons Nat byte rev) words else scan rest [] (finish rev words)
+      end) codes [] [];
+
+def stpa_words (text : String) : List String := stpa_word_codes (str_codes text);

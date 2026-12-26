@@ -1,0 +1,145 @@
+-- Windows development observations for compiler_parity. The independent
+-- hosted wrapper, stage proof and runtime comparison remain separate.
+import "native_anvil_parity_model.ouro", "native_anvil_parity_inputs.ouro",
+  "native_anvil_process.ouro", "native_anvil_surface_model.ouro", "native_directory_signal.ouro", "../std/fs.ouro";
+
+private def npar_workspace (root : String) : String := fs_child root "_build/anvil_parity";
+
+private def npar_materialize (tag base : String) (create : Bool) (items : List AnvilParityCase) : IO Unit :=
+    let action : String -> String -> IO Unit := if create then nman_write tag else nman_expect tag in
+    let write (item : AnvilParityCase) :=
+      let dir := npar_case_dir base (AnvilParityCase_name item) in
+      do if create then nman_mkdir tag dir else io_unit;
+         action (npar_entry dir) (AnvilParityCase_source item);
+         io_foreach (Pair String String) (nman_materialize tag dir create) (AnvilParityCase_files item) in
+    do (if create then
+          do nman_mkdir tag base;
+             nman_mkdir tag (fs_child base "cases");
+             nman_mkdir tag (fs_child base "results");
+             action (fs_child base "switch.ouro") (npar_switch False)
+        else io_unit);
+       action (fs_child base "inputs.json") (npar_inputs items);
+       io_foreach AnvilParityCase write items
+
+def npar_core (tag dir : String) : IO (Maybe String) :=
+    let fail (issue : String) := do nman_fail tag issue; io_pure (Maybe String) (Nothing String) in
+    let path := fs_child dir "main.checked" in
+    match! fs_kind_checked path with
+    | Left cause => fail (fs_error_message cause)
+    | Right kind => match kind with
+      | FsRegularFile => do let! raw := selftest_fs_read (nman_prefix tag) path;
+                            io_pure (Maybe String) (Just String raw)
+      | FsPathUnavailable => match! fs_list_checked dir with
+        | Left cause => fail (fs_error_message cause)
+        | Right names => if elem String str_eq "main.ouro" names && notb (elem String str_eq "main.checked" names)
+            then io_pure (Maybe String) (Nothing String) else fail "indeterminate parity output"
+        end
+      | FsDirectory | FsUnsafeEntry => fail (str_concat "unsafe checked program " path)
+      end
+    end;
+
+private def npar_logs (base label : String) : String := fs_child (fs_child base "results") label;
+
+private def npar_direct (tag image base : String) (item : AnvilParityCase) : IO Unit :=
+    let name := AnvilParityCase_name item in
+    let dir := npar_case_dir base name in
+    let label := str_concat "check-" name in
+    let logs := npar_logs base label in
+    match native_sibling_command image "ouro-anvil-check.exe" (npar_check_words dir item) with
+    | Left cause => nman_fail tag (native_sibling_error_message cause)
+    | Right command =>
+        do nman_mkdir tag logs;
+           let! stale := npar_core tag dir;
+           nman_require tag (if let Nothing := stale then True else False) "stale checked program";
+           let! start := nasr_time tag;
+           let! observed := nasr_capture dir command;
+           let! stop := nasr_time tag;
+           let! core := npar_core tag dir;
+           let issue := if ltb_nat stop start then "process clock reversed" else
+             npar_check_issue item (native_anvil_process observed) core in
+           nasr_observation tag dir logs label command (sub stop start) observed issue
+    end;
+
+-- eval_pair has its own 60-second allowance on each of its two tasks.
+private def npar_seconds : Nat := 60;
+private def npar_milliseconds : Nat := 1000;
+def npar_limits : ProcessCaptureLimits :=
+    let (ProcessCaptureLimitsOf _ memory cpu out err) := native_anvil_limits in
+    ProcessCaptureLimitsOf (mul npar_seconds npar_milliseconds) memory cpu out err;
+
+def npar_interval (start stop : Nat) : String :=
+    let row := JObj [qr_jnum "start_ms" start,qr_jnum "stop_ms" stop] in
+    str_concat (json_print row) "\n";
+
+private def npar_observe (tag image base : String) (item : AnvilParityCall) : IO Unit :=
+    let (MkAnvilParityCall label dir words _ _ _) := item in
+    let logs := npar_logs base label in
+    match native_sibling_command image "coil.exe" words with
+    | Left cause => nman_fail tag (native_sibling_error_message cause)
+    | Right command =>
+        do nman_mkdir tag logs;
+           -- The first supervisor can finish setup long before the second.
+           -- Coordinate before measuring either capture, outside its interval.
+           (match npar_peer label with
+            | Nothing => io_unit
+            | Just peer => native_wait_for_signal tag (npar_logs base peer) peer
+            end);
+           let! start := nasr_time tag;
+           let! observed := native_capture_bounded npar_limits dir command;
+           let! stop := nasr_time tag;
+           let issue := if ltb_nat stop start then "process clock reversed" else npar_issue item observed in
+           do nasr_save_with_limits npar_limits tag dir logs label command (sub stop start) observed issue;
+              nman_require tag (str_null issue) (str_cat3 label " " issue);
+              if str_starts label "parallel-" then
+                nman_write tag (fs_child logs "interval.json") (npar_interval start stop)
+              else io_unit
+    end;
+
+private def npar_run (tag image root base phase : String) (items : List AnvilParityCase) : IO Unit :=
+    let run := io_foreach AnvilParityCall (npar_observe tag image base) in
+    if str_eq phase "inputs" then io_unit
+    else if str_eq phase "direct" then io_foreach AnvilParityCase (npar_direct tag image base) items
+    else if str_eq phase "eval" then
+      do run (concat_map AnvilParityCase AnvilParityCall (npar_modes base False) items);
+         run (npar_constructors base)
+    else if str_eq phase "replace" then nman_write tag (fs_child base "switch.ouro") (npar_switch True)
+    else if str_eq phase "extras" then run (npar_extras root base)
+    else match items with
+      | Nil => nman_fail tag "empty parity inventory"
+      | Cons first _ =>
+        let label := str_concat "parallel-" phase in
+        let calls := npar_modes base True first in
+        match find AnvilParityCall (fun (entry : AnvilParityCall) => str_eq (AnvilParityCall_label entry) label) calls with
+        | Nothing => nman_fail tag "unknown parity phase"
+        | Just call => npar_observe tag image base call
+        end
+      end;
+
+def npar_requested (words : List String) : Bool :=
+    list_eq String str_eq words ["--parity",nth String "" 1 words] &&
+      elem String str_eq (nth String "" 1 words) ["inputs","direct","eval","replace","extras","print","expr"];
+
+def npar_workers (phase : String) : List String :=
+    if str_eq phase "direct" then ["ouro-anvil-check.exe"]
+    else if str_eq phase "inputs" || str_eq phase "replace" then [] else ["coil.exe","ouro-eval.exe"];
+
+def npar_batch (tag phase image root : String) : IO Unit :=
+    let base := npar_workspace root in
+    let path := fs_child base "switch.ouro" in
+    let seed := nth Nat 0 0 nas_seeds in
+    let items := npar_plan seed in
+    let old := elem String str_eq phase ["inputs","direct","eval","replace"] in
+    let plan := "quality/smith/strategies.json" in
+    let config := "quality/smith/seeds.json" in
+    do let! raw := selftest_fs_read (nman_prefix tag) plan;
+       let! profile := selftest_fs_read (nman_prefix tag) config;
+       nman_require tag (npar_valid items && nas_pr_seed_plan (jsonx_parse_or_null profile) seed &&
+         npar_registry (jsonx_parse_or_null raw)) "Anvil parity plan";
+       npar_materialize tag base (str_eq phase "inputs") items;
+       nman_expect tag path (npar_switch (notb old));
+       npar_run tag image root base phase items;
+       nman_expect tag path (npar_switch (notb old || str_eq phase "replace"));
+       npar_materialize tag base False items;
+       nman_expect tag plan raw;
+       nman_expect tag config profile;
+       println (str_concat "ANVIL_PARITY_OK " phase)

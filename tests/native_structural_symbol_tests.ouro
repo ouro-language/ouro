@@ -1,0 +1,126 @@
+-- Exact lexical evidence, including fields that determine clone identity,
+-- root visibility, duplicate numbering and source locations in the report.
+import "../tools/structural/symbols.ouro", "../tools/structural/lex.ouro",
+  "../tools/structural/binders.ouro", "../tools/quality/json_report.ouro",
+  "../std/collections.ouro", "../std/text.ouro", "../std/json.ouro";
+
+private def ssy_check (path source : String) (verify : List STSymbol -> Bool) : Bool :=
+    match st_lexical_symbols path source with
+    | Left _ => False
+    | Right lexed => verify (STLexicalSymbols_symbols lexed)
+    end;
+
+private def ssy_one (path source : String) (verify : STSymbol -> Bool) : Bool :=
+    ssy_check path source (fun (rows : List STSymbol) =>
+      if let Cons row rest := rows then nullb STSymbol rest && verify row else False);
+
+private def ssy_bad (path source expected : String) : Bool :=
+    let rejected (result : Either STError STLexicalSymbols) :=
+      match result with
+      | Left reason => str_eq (st_error_message reason) expected | Right _ => False end in
+    rejected (st_lexical_byte_symbols path source) && rejected (st_lexical_symbols path source);
+
+private def ssy_exported : Bool :=
+    let source := str_concat "-- @entry other; @api foo, wrong\n"
+      "private static def foo (x y : Nat) : Nat := call x y;" in
+    ssy_one "m.ouro" source (fun (s : STSymbol) =>
+      STSymbol_module_private s && STSymbol_public s && str_eq (st_symbol_key s) "m.ouro#foo" &&
+      str_eq (STSymbol_wrapper s) "call" && eq_nat (STSymbol_line s) 2 &&
+      list_eq String str_eq (STSymbol_normalized s)
+        ["(", "$local0", "$local1", ":", "Nat", ")", ":", "Nat", ":=", "call", "$local0", "$local1", ";"] &&
+      list_eq String str_eq (STSymbol_refs s) ["Nat", "call"]);
+
+private def ssy_delimiters : Bool :=
+    let links := st_pairs ["a", "(", "[", "]", ")"] in
+    let at (pos : Nat) := fromMaybe Nat 99 (st_link_at pos links) in
+    list_eq Nat eq_nat (map Nat Nat at [1, 2, 3, 4]) [4, 3, 2, 1] &&
+      nullb (Pair Nat Nat) (st_pairs ["(", "[", ")", "]"]);
+
+private def ssy_patterns : Bool :=
+    ssy_one "m.ouro" "def first (p : Nat) := match p with | MkPair left _ => f left | Nil => g end;"
+      (fun (s : STSymbol) => list_eq String str_eq (STSymbol_bindings s) ["p", "left"] &&
+        list_eq String str_eq (STSymbol_calls s) ["MkPair", "f", "Nil", "g"] &&
+        list_eq String str_eq (STSymbol_controls s) ["match", "with", "end"]);
+
+private def ssy_scalar_tokens : Bool :=
+    let source := "-- λ\ndef q := x ?? 2;" in
+    let bytes := match st_lexical_byte_symbols "m.ouro" source with
+      | Left _ => False
+      | Right doc =>
+        let tokens := STLexicalSymbols_tokens doc in
+        list_eq Nat eq_nat (map STTok Nat st_tok_start tokens) [6, 10, 12, 15, 17, 18, 20, 21] &&
+        list_eq Nat eq_nat (map STTok Nat st_tok_end tokens) [9, 11, 14, 16, 18, 19, 21, 22] &&
+        all STTok (fun (t : STTok) => eq_nat (st_tok_line t) 2) tokens
+      end in
+    match st_lexical_symbols "m.ouro" source with
+    | Left _ => False
+    | Right doc =>
+      let tokens := STLexicalSymbols_tokens doc in
+      bytes && list_eq String str_eq (map STTok String st_tok_value tokens) ["def", "q", ":=", "x", "?", "?", "2", ";"] &&
+        list_eq Nat eq_nat (map STTok Nat st_tok_start tokens) [5, 9, 11, 14, 16, 17, 19, 20] &&
+        list_eq Nat eq_nat (map STTok Nat st_tok_end tokens) [8, 10, 13, 15, 17, 18, 20, 21] &&
+        list_eq Nat eq_nat (map (Pair Nat String) Nat (fst Nat String) (STLexicalSymbols_comments doc)) [1]
+    end;
+
+private def ssy_c : Bool :=
+    let src := "static int f(int x) { int i=0; if (g(x)) { return f(x); } else return sizeof(i); }" in
+    ssy_one "m.c" src (fun (s : STSymbol) =>
+      notb (STSymbol_public s) && list_eq String str_eq (STSymbol_calls s) ["g"] &&
+      list_eq String str_eq (STSymbol_bindings s) ["x", "i"] &&
+      list_eq String str_eq (STSymbol_controls s) ["if", "return", "else", "return"]);
+
+private def ssy_mark_order : Bool :=
+    let src := str_cat3 "/* ouro-structural: detached */\n\n"
+      "/* ouro-structural: {\"id\":\"a\"} */ /* ouro-structural: {\"id\":\"b\"} */\n"
+      "static int f(void) { return 1; }\n/* @api f */" in
+    ssy_one "m.h" src (fun (s : STSymbol) => notb (STSymbol_public s) &&
+      list_eq String str_eq (map Json String (fun (v : Json) => qr_str_or v "id" "")
+        (STSymbol_classifications s)) ["a", "b"]);
+
+private def ssy_shell : Bool :=
+    let src := "case foo in a) echo ${x};; esac\nr() { exec run \"$@\"; }\nr" in
+    ssy_check "m.sh" src (fun (rows : List STSymbol) =>
+      list_eq String str_eq (map STSymbol String STSymbol_name rows) ["r", "<module>"] &&
+      list_eq String str_eq (map STSymbol String STSymbol_wrapper rows) ["run", ""] &&
+      list_eq Nat eq_nat (map STSymbol Nat STSymbol_last_line rows) [2, 3]);
+
+private def ssy_rebound : Bool :=
+    let src := "let rec f a = g a\n  let missed b = 4\nand g x = f x\nlet f a = a\n" in
+    ssy_check "m.ml" src (fun (rows : List STSymbol) =>
+      list_eq String str_eq (map STSymbol String STSymbol_name rows) ["f@1", "g", "f@2"] &&
+      list_eq Nat eq_nat (map STSymbol Nat STSymbol_line rows) [1, 3, 4] &&
+      list_eq Nat eq_nat (map STSymbol Nat STSymbol_last_line rows) [2, 3, 4] &&
+      all STSymbol STSymbol_public rows);
+
+private def ssy_spaces : Bool :=
+    let space (text : String) := st_comment_space (str_concat "x" text) 1 in
+    all String space ["\u{85}", "\u{A0}", "\u{1680}", "\u{2000}", "\u{200A}",
+      "\u{2028}", "\u{2029}", "\u{202F}", "\u{205F}", "\u{3000}"] &&
+    notb (any String space ["", "\u{84}", "\u{86}", "\u{9F}", "\u{A1}", "\u{167F}", "\u{1681}",
+      "\u{1FFF}", "\u{200B}", "\u{2027}", "\u{202A}", "\u{202E}", "\u{2030}",
+      "\u{205E}", "\u{2060}", "\u{2FFF}", "\u{3001}"]);
+
+def st_symbol_laws : List (Pair String Bool) :=
+    let law (label : String) := MkPair String Bool (str_concat "structural/" label) in
+    let binds (source : String) (names : List String) := ssy_one "m.ouro" source
+      (fun (s : STSymbol) => list_eq String str_eq (STSymbol_bindings s) names) in
+    [ law "symbol-pairs" ssy_delimiters
+    , law "symbol-offsets" ssy_scalar_tokens
+    , law "symbol-forward" (ssy_exported && ssy_spaces)
+    , law "symbol-private" (ssy_one "std/t.ouro" "private def f := 3;"
+        (fun (s : STSymbol) => STSymbol_module_private s && notb (STSymbol_public s)))
+    , law "symbol-typed" (binds "def first (p : (x : Nat) -> T) := (f z : Nat);" ["p", "x"])
+    , law "symbol-pattern" ssy_patterns
+    , law "symbol-if-let" (binds "def f (p : T) := if let Elem t := p then t else z;" ["p"])
+    , law "symbol-shadow" (list_eq String str_eq (st_normalize ["f", "x", "y"] "f" ["x", "x", "y"])
+        ["$self", "x", "y"])
+    , law "symbol-c" ssy_c
+    , law "symbol-marks" ssy_mark_order
+    , law "symbol-shell" ssy_shell
+    , law "symbol-rebind" ssy_rebound
+    , law "symbol-unbalanced" (ssy_bad "m.c" "int f(void) { return 0;" "unbalanced C delimiter regions")
+    , law "symbol-mark-error" (ssy_bad "m.ouro" "-- ouro-structural: {bad}\ndef x := 2;"
+        "invalid structural classification at line 1")
+    , law "symbol-lex-error" (ssy_bad "m.ouro" "def x :=\n\"unfinished" "unclosed string at line 2")
+    , law "symbol-non-source" (ssy_check "m.js" "function foo() { return 2; }" (nullb STSymbol))
+    ];

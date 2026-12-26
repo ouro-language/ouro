@@ -1,0 +1,143 @@
+-- In-memory fixtures independently exercise status, streams and the JSON
+-- fields consumed by generated-artifact-hashes. Never write stage0 inputs.
+import "../tools/native_generated_report.ouro", "../std/io.ouro", "../std/json.ouro",
+  "../std/stringx.ouro", "../std/listx.ouro";
+
+private def first_path : String := "compiler/stage0/backend_u.c";
+private def second_path : String := "compiler/stage0/driver_u.c";
+private def first_digest : String := str_repeat "a" 64;
+private def second_digest : String := str_repeat "b" 64;
+private def first_row : String := str_cat4 first_digest "  " first_path "\n";
+private def second_row : String := str_cat4 second_digest "  " second_path "\n";
+private def good_text : String := str_concat first_row second_row;
+private def valid_manifest : GeneratedManifest := GeneratedManifestText good_text;
+private def backend_image : GeneratedArtifact := GeneratedObserved first_digest 10 True;
+private def driver_image : GeneratedArtifact := GeneratedObserved second_digest 20 True;
+
+private def field (doc : Json) (key : String) : Json := fromMaybe Json JNull (json_lookup doc key);
+private def values (doc : Json) (key : String) : List Json :=
+    if let JArr entries := field doc key then entries else [];
+private def string_is (doc : Json) (key expected : String) : Bool :=
+    if let JStr text := field doc key then str_eq text expected else False;
+private def number_is (doc : Json) (key expected : String) : Bool :=
+    if let JNum text := field doc key then str_eq text expected else False;
+private def flag_is (doc : Json) (expected : Bool) : Bool :=
+    if let JBool actual := field doc "pass" then (if expected then actual else notb actual) else False;
+private def rows (doc : Json) : List Json := values (field doc "details") "manifest_artifacts";
+private def issue_at (doc : Json) (i : Nat) : Json := nth Json JNull i (values doc "issues");
+
+private def check_case (manifest : GeneratedManifest) (backend driver : GeneratedArtifact)
+    (elapsed : Nat) (reasons : List String) (extra : Json -> Bool) : Bool :=
+    match native_generated_report manifest backend driver elapsed "_build/drift.json" with
+    | Left _ => False
+    | Right result =>
+      let (GeneratedReportOf pass body output errors) := result in
+      let good := nullb String reasons in
+      let tag := if good then "PASS" else "FAIL" in
+      let message := str_join "" ["GENERATED_ARTIFACT_DRIFT: ",tag," mode=hashes issues=",
+        str_of_nat (length String reasons)," report=_build/drift.json\n"] in
+      let error_lines := map String String
+        (fun (s : String) => str_cat3 "GENERATED_ARTIFACT_DRIFT_ISSUE " s "\n") reasons in
+      match parse_json body with
+      | Nothing => False
+      | Just doc =>
+        let issue_reason (item : Json) := if let JStr reason := field item "reason" then reason else "" in
+        let actual := map Json String issue_reason (values doc "issues") in
+        (if good then pass else notb pass) && flag_is doc good && prim_string_eq output message &&
+          prim_string_eq errors (str_join "" error_lines) && list_eq String str_eq reasons actual &&
+          str_ends body "\n" && eq_nat (str_count body "\n") 1 &&
+          string_is doc "kind" "ouro.generated-artifact-drift-report.v2" && string_is doc "mode" "hashes" &&
+          extra doc
+      end
+    end;
+
+private def check_text (text : String) : List String -> (Json -> Bool) -> Bool :=
+    check_case (GeneratedManifestText text) backend_image driver_image 0;
+
+private def checked_row (row : Json) (path digest size : String) : Bool :=
+    string_is row "path" path && string_is row "expected_sha256" digest &&
+      string_is row "actual_sha256" digest && number_is row "bytes" size && flag_is row True;
+
+private def clean_rows (doc : Json) : Bool :=
+    let observed := rows doc in
+    eq_nat (length Json observed) 2 && checked_row (nth Json JNull 0 observed) first_path first_digest "10" &&
+      checked_row (nth Json JNull 1 observed) second_path second_digest "20";
+
+private def policy_ok (doc : Json) : Bool :=
+    let policy := field doc "policy" in
+    string_is policy "hash_manifest" "committed stage0 blobs must match docs/generated_artifact_hashes.sha256" &&
+    string_is policy "frontend" (str_concat "fresh frontend regeneration must reproduce verified current P2 driver_u.c "
+      "after promotion newline normalization") &&
+    string_is policy "stage_loop" (str_concat "full mode must reach a frontend/backend fixpoint and reproduce both "
+      "verified current P2 C artifacts after promotion newline normalization");
+
+private def absent : String := "stage0 artifact missing from manifest";
+private def malformed : String := "malformed hash manifest line";
+private def changed : String := "manifest hash drift";
+private def invalid_shape : String := "unexpected generated artifact shape";
+
+private def omitted (text missing kept : String) : Bool :=
+    check_text text [absent] (fun (doc : Json) =>
+      let observed := rows doc in
+      string_is (issue_at doc 0) "path" missing && eq_nat (length Json observed) 1 &&
+        string_is (nth Json JNull 0 observed) "path" kept);
+
+private def invalid_first (text : String) : Bool :=
+    check_text (str_concat text second_row) [malformed,absent] (fun (doc : Json) =>
+      number_is (issue_at doc 0) "line" "1" && string_is (issue_at doc 1) "path" first_path);
+
+private def trailing (text : String) : Bool :=
+    check_text (str_concat good_text text) [malformed] (fun (doc : Json) =>
+      clean_rows doc && number_is (issue_at doc 0) "line" "3" &&
+        string_is (issue_at doc 0) "path" "docs/generated_artifact_hashes.sha256");
+
+private def drifted (doc : Json) : Bool :=
+    let fault := issue_at doc 0 in
+    let row := nth Json JNull 0 (rows doc) in
+    string_is fault "path" first_path && string_is fault "expected_sha256" first_digest &&
+      string_is fault "actual_sha256" second_digest && string_is row "actual_sha256" second_digest &&
+      flag_is row False && flag_is (nth Json JNull 1 (rows doc)) True;
+
+private def expect (name : String) (ok : Bool) : IO Unit :=
+    if ok then println (str_concat "NATIVE_GENERATED_REPORT_OK " name)
+    else do eprintln (str_concat "NATIVE_GENERATED_REPORT_FAIL " name); exit 1;
+
+-- @entry main
+def main : IO Unit :=
+    let check := check_case valid_manifest in
+    let error := "read \"failed\"\n" in
+    do expect "hashes" (check_text good_text [] (fun (doc : Json) => clean_rows doc && number_is doc "elapsed_s" "0.000"));
+       expect "policy-clock" (check backend_image driver_image 10007 []
+         (fun (doc : Json) => policy_ok doc && number_is doc "elapsed_s" "10.007"));
+       expect "missing-manifest" (check_case GeneratedManifestMissing GeneratedMissing GeneratedMissing 3
+         ["missing manifest"] (fun (doc : Json) => nullb Json (rows doc) && number_is doc "elapsed_s" "0.003"));
+       expect "unreadable-manifest"
+         (check_case (GeneratedManifestUnreadable error) backend_image driver_image 0 ["unreadable manifest"]
+           (fun (doc : Json) => string_is (issue_at doc 0) "error" error) &&
+          (match native_generated_report (GeneratedManifestUnreadable (str_repeat "x" (S (pow_nat 2 12))))
+              backend_image driver_image 0 "_build/drift.json" with
+           | Left cause => str_eq (native_generated_report_message cause)
+               "generated artifact report validation or size limit"
+           | Right _ => False end));
+       expect "empty-manifest" (check_text "" [absent,absent] (fun (doc : Json) =>
+         string_is (issue_at doc 0) "path" first_path && string_is (issue_at doc 1) "path" second_path));
+       expect "missing-row" (omitted first_row second_path first_path && omitted second_row first_path second_path);
+       expect "malformed-row" (invalid_first "wrong\n" && invalid_first (str_replace first_row "\n" "\r\n"));
+       expect "row-order" (check_text (str_concat second_row first_row) [malformed,malformed]
+         (fun (doc : Json) => number_is (issue_at doc 1) "line" "2" && clean_rows doc));
+       expect "closed-inventory" (trailing first_row && trailing (str_concat first_digest "  ../outside\n"));
+       expect "canonical-digests" (invalid_first (str_replace first_row first_digest (str_repeat "A" 64)) &&
+         check_text (str_concat first_row (str_trim second_row)) [malformed,absent]
+           (fun (doc : Json) => number_is (issue_at doc 0) "line" "2"));
+       expect "digest-drift" (check (GeneratedObserved second_digest 10 True) driver_image 1 [changed] drifted);
+       expect "shape" (check backend_image (GeneratedObserved second_digest 20 False) 1 [invalid_shape]
+         (fun (doc : Json) => clean_rows doc && string_is (issue_at doc 0) "path" second_path));
+       expect "missing-file" (check GeneratedMissing driver_image 1 ["manifest artifact missing","stage0 artifact missing"]
+         (fun (doc : Json) => eq_nat (length Json (rows doc)) 1 && string_is (issue_at doc 1) "path" first_path));
+       expect "unreadable-file" (check (GeneratedUnreadable error) driver_image 1 ["unreadable generated artifact"]
+         (fun (doc : Json) => string_is (issue_at doc 0) "error" error));
+       expect "drift-and-shape" (check (GeneratedObserved second_digest 10 False) driver_image 1
+         [changed,invalid_shape] drifted);
+       expect "empty-file" (check (GeneratedObserved first_digest 0 True) driver_image 1 [invalid_shape]
+         (fun (doc : Json) => number_is (nth Json JNull 0 (rows doc)) "bytes" "0"));
+       println "NATIVE_GENERATED_REPORT_TESTS_OK";

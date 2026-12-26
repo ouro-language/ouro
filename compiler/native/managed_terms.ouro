@@ -1,4 +1,4 @@
-import "managed_primitives.ouro";
+import "managed_primitives.ouro", "mir_flow.ouro", "../file_check_environment.ouro";
 
 def managed_service_intrinsic_value (compiler : ManagedCompiler) (primitive : PrimitiveId)
     (state : ManagedState) : Either NativeLowerError ManagedResult :=
@@ -49,17 +49,45 @@ def managed_global_expression (compiler : ManagedCompiler) (fuel : Nat) (id : Na
     (body : CoreTerm) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     managed_global_expression_with managed_expression compiler fuel id body state;
 
-def managed_global_function (compiler : ManagedCompiler) (fuel : Nat) (id : Nat) (state : ManagedState)
-    : Either NativeLowerError ManagedState :=
-    managed_global_function_with (managed_global_expression compiler fuel id) compiler fuel id state;
+-- Role lookup ignores other entries. Retain all matching IDs in source order.
+def managed_role_entries (compiler : ManagedCompiler) : List Entry :=
+    let (ManagedLookupsOf _ _ _ roles _) := managed_compiler_lookups compiler in roles;
+
+def managed_global_function (compiler : ManagedCompiler) (fuel : Nat)
+    : Nat -> ManagedState -> Either NativeLowerError ManagedState :=
+    let roles := managed_role_entries compiler in
+    let expression := managed_expression_using True roles managed_host_intrinsic_value managed_primitive compiler in
+    fun (id : Nat) (state : ManagedState) =>
+      managed_global_function_with
+        (managed_global_expression_with (fun (_ : ManagedCompiler) => expression) compiler fuel id)
+        compiler fuel id state;
 
 def managed_global_functions_with
     (run_global : (Unit -> Either NativeLowerError ManagedState) -> Either NativeLowerError ManagedState)
     (compiler : ManagedCompiler) (body_fuel : Nat)
     : Nat -> ManagedState -> Either NativeLowerError ManagedState :=
-    managed_compile_globals managed_global_function run_global compiler body_fuel;
+    managed_compile_globals managed_global_function run_global (managed_compiler_for_link compiler) body_fuel;
 
 def managed_global_functions (compiler : ManagedCompiler) (body_fuel : Nat)
-    : Nat -> ManagedState -> Either NativeLowerError ManagedState :=
-    managed_global_functions_with
-      (fun (work : Unit -> Either NativeLowerError ManagedState) => work MkUnit) compiler body_fuel;
+    (fuel : Nat) (state : ManagedState) : Either NativeLowerError ManagedState :=
+    -- Each global records requests in reverse discovery order. Merge them
+    -- against the prior index before exposing the next pending function.
+    let lower_global := managed_global_function (managed_compiler_for_link compiler) body_fuel in
+    let (ManagedStateOf _ _ _ _ existing _ _) := state in
+    let seen : EntryIndex := foldl Nat EntryIndex
+      (fun (index : EntryIndex) (id : Nat) => entry_index_reserve id index) EntryIndexEmpty existing in
+    (fix compile_globals (left : Nat) (index : EntryIndex) (before : ManagedState)
+        : Either NativeLowerError ManagedState :=
+      let (ManagedStateOf symbol functions data pending known flow origins) := before in
+      match pending with | Nil => Right NativeLowerError ManagedState before
+      | Cons id rest => match left with | Z => Left NativeLowerError ManagedState LowerResourceExhausted
+        | S next => lower_bind ManagedState ManagedState
+            (lower_global id (ManagedStateOf symbol functions data [] [] flow origins))
+            (fun (result : ManagedState) =>
+              let (ManagedStateOf fresh generated objects requests _ continuation parents) := result in
+              let (MkPair updated added) := foldr Nat (Pair EntryIndex (List Nat))
+                (fun (name : Nat) (work : Pair EntryIndex (List Nat)) => mir_discover_target work name)
+                (MkPair EntryIndex (List Nat) index []) requests in
+              compile_globals next updated (ManagedStateOf fresh generated objects
+                (append Nat added rest) (append Nat added known) continuation parents))
+        end end) fuel seen state;

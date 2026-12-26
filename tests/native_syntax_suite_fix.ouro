@@ -1,0 +1,190 @@
+-- Editor syntax fragments test the byte-level contract. All public writes
+-- use real compiler checks, including negative cases and unchanged programs.
+import "native_syntax_suite_support.ouro", "native_syntax_suite_cases.ouro";
+
+private def ns_fix_nat : String := "inductive Nat : Type := | Z : Nat | S : Nat -> Nat;\n";
+
+private def ns_fix_deps (root : String) (typed : Bool) : IO Unit :=
+    let prefix := if typed then ns_fix_import root "std/types.ouro" else ns_fix_nat in
+    let content := str_concat prefix "def count : Nat := Z;\ndef limit : Nat := S Z;\n" in
+    do nsyntax_write (fs_child root "module1.ouro") content;
+       nsyntax_write (fs_child root "module6.ouro") content
+
+private def ns_fix_cli (out label : String) (args : List String) : Nat -> IO ProcResult :=
+    nsyntax_run 300 out label "ouro-fix.exe" args "";
+
+private def ns_fix_reject (out label file original diagnostic : String) : IO Unit :=
+    do let! full := nsyntax_absolute file;
+       let! failure := ns_fix_cli out label ["--write",full] 1;
+       nsyntax_refusal failure label;
+       nsyntax_require (str_contains (proc_stderr failure) diagnostic) (str_concat "lost reason " label);
+       nsyntax_expect file original
+
+private def ns_fix_editor_case (root results : String) (create : Bool) (item : NsFixCase) : IO Unit :=
+    let (NsFixCaseOf name source expected _) := item in
+    let input := fs_child root (str_concat name ".in") in
+    let golden := fs_child root (str_concat name ".golden") in
+    if create then do nsyntax_write input source; nsyntax_write golden expected
+    else do nsyntax_expect input source;
+            nsyntax_expect golden expected;
+            nsyntax_expect (fs_child results (str_concat name ".out")) expected;
+            nsyntax_expect (fs_child results (str_concat name ".again")) expected;
+            let! _report := nsyntax_read (fs_child results (str_concat name ".report"));
+            if str_ends name "-fix-numeral" then ns_fix_reject results (str_concat "reject-" name) input source "compiler rejected source"
+            else io_unit;
+
+private def ns_fix_safety : List String :=
+    [ "empty-cone-at-zero-budget"
+    , "incomplete-cone-is-an-error"
+    , "duplicate-cone-edge-spends-a-queue-step"
+    , "constructor-order-follows-the-breadth-first-cone"
+    , "cyclic-cone-keeps-lowercase-constructors"
+    , "missing-import-never-writes"
+    , "transitive-group-keeps-lowercase-constructors"
+    , "malformed-root-import-is-an-error"
+    , "malformed-transitive-import-is-an-error"
+    , "missing-second-import-never-writes" ];
+
+private def ns_fix_editor (out : String) : IO Unit :=
+    let root := fs_child out "editor" in
+    let results := fs_child out "byte-selftest" in
+    let cases := ns_fix_cases root False in
+    let names := str_sort_uniq (map NsFixCase String ns_fix_name cases) in
+    let rows := append String (map String String (str_concat "FIX_OK ") names)
+      (map String String (str_concat "FIX_SAFE_OK ") ns_fix_safety) in
+    let expected := str_cat4 (str_unlines rows) "\nFIX_SUITE: PASS rows=24 out=" results "\n" in
+    do nsyntax_require (eq_nat (length String names) 24) "syntax fixture count";
+       nsyntax_create root;
+       nsyntax_create results;
+       ns_fix_deps root False;
+       io_foreach NsFixCase (ns_fix_editor_case root results True) cases;
+       let! run := nsyntax_run (mul 30 60) out "editor-suite" "ouro-fix.exe"
+         ["--selftest",str_concat "--fixtures=" root,str_concat "--out=" results] "" 0;
+       nsyntax_require (str_eq (proc_stdout run) expected) "incomplete editor results";
+       let err := proc_stderr run in
+       do nsyntax_require (andb (str_contains err "precision-missing.ouro: fix refused: cannot read import")
+            (andb (str_contains err "precision-grouped-missing.ouro: fix refused: cannot read import")
+              (eq_nat (length String (str_lines (str_trim err))) 2))) "unexpected editor diagnostics";
+          io_foreach NsFixCase (ns_fix_editor_case root results False) cases;
+          nsyntax_group "editor-fixtures"
+
+private def ns_fix_diagnostics (label : String) (review : Bool) (result : ProcResult) : IO Unit :=
+    let err := proc_stderr result in
+    if review then nsyntax_require (str_contains err "review-required suggestions (not applied)") label
+    else nsyntax_success result label;
+
+private def ns_fix_preview (out path : String) (item : NsFixCase) : IO Unit :=
+    let (NsFixCaseOf name source expected review) := item in
+    do nsyntax_write path source;
+       let! preview := ns_fix_cli out (str_concat "preview-" name) [path] 0;
+       ns_fix_diagnostics name review preview;
+       nsyntax_require (str_eq (proc_stdout preview) expected) (str_concat "wrong preview " name);
+       nsyntax_expect path source
+
+private def ns_fix_recheck (out path : String) (item : NsFixCase) : IO Unit :=
+    let (NsFixCaseOf name _ expected review) := item in
+    do nsyntax_expect path expected;
+       let! check := ns_fix_cli out (str_concat "check-" name) ["--check",path] (if review then 1 else 0);
+       ns_fix_diagnostics name review check;
+       nsyntax_require (str_null (proc_stdout check)) (str_concat "check wrote " name);
+       nsyntax_expect path expected;
+       let! repeat := ns_fix_cli out (str_concat "repeat-" name) ["--write",path] 0;
+       ns_fix_diagnostics name review repeat;
+       nsyntax_require (str_null (proc_stdout repeat)) (str_concat "write did not converge " name);
+       nsyntax_expect path expected
+
+-- A single-source check resolves imported names and reports exact source
+-- offsets. Keep plain lowering failures distinct from classified syntax errors.
+private def ns_fix_worker (out : String) : IO Unit :=
+    let dir := fs_child out "worker" in
+    let provider := fs_child dir "provider.ouro" in
+    let path := fs_child dir "overlay.ouro" in
+    let declaration := "inductive Test : Type := | Yes : Test | No : Test;\n" in
+    let text (body : String) := str_cat3 "import \"provider.ouro\";\ndef value : Test := " body ";\n" in
+    let original := text "No" in
+    do nsyntax_create dir;
+       nsyntax_write provider declaration;
+       nsyntax_write path original;
+       let! full := nsyntax_absolute path;
+       let run (label source : String) (status : Nat) :=
+           nsyntax_run 120 dir label "ouro-fix-check.exe" [full, str_of_nat (str_len source)] source status in
+       let reject (label body code : String) :=
+         do let! result := run label (text body) 1;
+            nsyntax_require (str_eq (proc_stdout result) "ouro.fix-check.v1\trejected\n") label;
+            nsyntax_require (str_eq (proc_stderr result)
+              (str_cat3 "fix check: compiler rejected source:" code "\n")) label;
+            nsyntax_expect path original;
+            nsyntax_expect provider declaration in
+       do let! accepted := run "closed" original 0;
+          nsyntax_success accepted "closed";
+          nsyntax_require (str_eq (proc_stdout accepted) "ouro.fix-check.v1\t48\t2\tcomplete\n") "closed";
+          nsyntax_expect path original;
+          nsyntax_expect provider declaration;
+          reject "unknown" "absence" "2:0";
+          reject "hole" "?name" "61:44";
+          reject "bind" "let! y := Yes; y" "62:44";
+          reject "pipe" "Yes |> " "63:48";
+          reject "list" "[Yes]" "64:44";
+          reject "separator" "[Yes,,]" "65:44"
+
+private def ns_fix_typed_batch (out : String) : IO Unit :=
+    let root := fs_child out "typed" in
+    let cases := ns_fix_cases root True in
+    do nsyntax_create root;
+       ns_fix_deps root True;
+       let! full := nsyntax_absolute root;
+       let path (item : NsFixCase) := fs_child full (str_cat3 "checked-write-" (ns_fix_name item) ".ouro") in
+       let files := map NsFixCase String path cases in
+       do nsyntax_require (eq_nat (length String (str_sort_uniq files)) 24) "typed program count";
+          io_foreach NsFixCase (fun (item : NsFixCase) => ns_fix_preview out (path item) item) cases;
+          let! batch := nsyntax_run (mul 60 60) out "write-typed" "ouro-fix.exe"
+            (Cons String "--write" files) "" 0;
+          ns_fix_diagnostics "typed batch" True batch;
+          nsyntax_require (str_contains (proc_stdout batch) "fixed ") "missing publication";
+          io_foreach NsFixCase (fun (item : NsFixCase) => ns_fix_recheck out (path item) item) cases;
+          nsyntax_group "checked-writes"
+
+private def ns_fix_boundaries (out : String) : IO Unit :=
+    let root := fs_child out "boundaries" in
+    let prefix := ns_fix_import root "std/string_prims.ouro" in
+    let missing := fs_child root "missing-import.ouro" in
+    let bad := "import \"does-not-exist.ouro\";\ndef value : Nat := S (S (S Z));\n" in
+    do nsyntax_create root;
+       nsyntax_write (fs_child root "alias_source.ouro") (str_concat prefix "def value : Nat := 1;\n");
+       let! full := nsyntax_absolute root;
+       let clean (name input : String) :=
+         let text := str_concat prefix input in
+         let item := NsFixCaseOf name text text False in
+         let path := fs_child full (str_concat name ".ouro") in
+         do ns_fix_preview out path item;
+            let! write := ns_fix_cli out (str_concat "write-" name) ["--write",path] 0;
+            nsyntax_success write name;
+            nsyntax_require (str_null (proc_stdout write)) name;
+            ns_fix_recheck out path item in
+       do clean "literal-peano" "def text : String := \"S (S (S Z))\";\n";
+          clean "literal-bind" "def text : String := \"do x <- action;\";\n";
+          clean "comment-bind" "-- do x <- action; S (S (S Z))\ndef value : Nat := 0;\n";
+          clean "distinct-aliases" (str_concat "import \"alias_source.ouro\" as Alpha;\nimport \"alias_source.ouro\" as Beta;\n"
+            "def combined : Nat := add Alpha.value Beta.value;\n");
+          nsyntax_write missing bad;
+          ns_fix_reject out "missing-import" missing bad "cannot read import";
+          nsyntax_group "fix-boundaries"
+
+-- The Windows observer also checks NTFS attributes and alternate data streams.
+private def ns_fix_retained (out : String) : IO Unit :=
+    let path := fs_child out "native-source-metadata.ouro" in
+    let before := str_concat ns_fix_nat "def retained_value : Nat :=0;\n" in
+    let after := str_concat ns_fix_nat "def retained_value : Nat := 0;\n" in
+    do nsyntax_write path before;
+       let! write := ns_fix_cli out "write-retained" ["--write",path] 0;
+       nsyntax_success write "retained";
+       nsyntax_require (str_contains (proc_stdout write) "fixed ") "retained publication";
+       ns_fix_recheck out path (NsFixCaseOf "retained" before after False);
+       nsyntax_group "retained-bytes"
+
+def nsyntax_writes (out : String) : IO Unit :=
+    do ns_fix_editor out;
+       ns_fix_worker out;
+       ns_fix_typed_batch out;
+       ns_fix_boundaries out;
+       ns_fix_retained out

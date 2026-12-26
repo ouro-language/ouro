@@ -1,0 +1,80 @@
+-- The protocol cases construct the expected wire text directly. They
+-- never ask the parser or RPC implementation under test for its answer.
+import "native_anvil_library_support.ouro", "../std/natx.ouro";
+
+private def nalp_json (seed : Nat) : List (Pair String String) :=
+    let word := str_concat "value" (str_of_nat seed) in
+    let small (limit : Nat) := str_of_nat (mod_nat seed limit) in
+    let values : List String := [small 50,str_concat "-" (str_of_nat (S (mod_nat seed 20))),"1.5","0","true","null",
+      nlib_quote (str_concat word "\n\"quoted\""),"[]","{}",str_cat3 "[" (small 10) ",false]",
+      str_cat3 "{\"key\":" (nlib_quote word) "}"] in
+    let invalid : List String := ["--1","1.2.3","-","1.","01","\"\\q\"","[1,]","[1, \n ]","{\"x\":1,}",
+      "{\"x\":[1,]}","{\"x\":}","true false"] in
+    let good (text : String) := nlib_row
+      (str_cat3 "maybe Json String \"rejected\" json_print (parse_json " (nlib_quote text) ")") text in
+    let bad (text : String) := nlib_row (str_cat3
+      "show_bool (maybe Json Bool False (fun (_value : Json) => True) (parse_json " (nlib_quote text) "))") "false" in
+    append (Pair String String) (map String (Pair String String) good values)
+      (map String (Pair String String) bad invalid);
+
+private def nalp_frames (body frame : String) : List (Pair String String) :=
+    let packet := nlib_quote (str_concat frame "tail") in
+    let part (name : String) := nlib_row (str_join ""
+      ["maybe (Pair String String) String \"incomplete\" (",name," String String) (rpc_take ",packet,")"]) in
+    [nlib_row (str_cat3 "json_print (JStr (rpc_frame " (nlib_quote body) "))") (nlib_quote frame),
+     part "fst" body,part "snd" "tail"];
+
+private def nalp_incomplete (frame : String) : List (Pair String String) :=
+    let reject (text : String) := nlib_row (str_join ""
+      ["show_bool (maybe (Pair String String) Bool False (fun (_value : Pair String String) => True) ",
+       "(rpc_take ",nlib_quote text,"))"]) "false" in
+    map String (Pair String String) reject ["Content-Length: 99\r\n\r\n{}","{}",
+      "Content-Length: bad\r\n\r\n{}",str_take frame (sub (str_len frame) 1)];
+
+private def nalp_rpc (seed : Nat) : List (Pair String String) :=
+    let number := mod_nat seed 100 in
+    let ident := str_of_nat number in
+    let param := str_of_nat (S number) in
+    let method := str_concat "ping" (str_of_nat seed) in
+    let header := str_concat "{\"jsonrpc\":\"2.0\",\"id\":" ident in
+    let body := str_join "" [header,",\"method\":",nlib_quote method,",\"params\":{\"n\":",param,"}}"] in
+    let frame := str_cat4 "Content-Length: " (str_of_nat (str_len body)) "\r\n\r\n" body in
+    let message := str_cat3 "(fromMaybe Json JNull (parse_json " (nlib_quote body) "))" in
+    let commands : List (Pair String String) := [
+      nlib_row (str_concat "rpc_method " message) method,
+      nlib_row (str_cat3 "show_nat (json_nat_or (rpc_id " message ") 0)") ident,
+      nlib_row (str_cat3 "show_nat (json_field_nat (rpc_params " message ") \"n\" 0)") param,
+      nlib_row (str_cat3 "show_bool (rpc_is_notification " message ")") "false",
+      nlib_row (str_cat3 "show_bool (rpc_is_notification (rpc_notify \"ping\" (json_num " ident ")))") "true",
+      nlib_row (str_cat3 "json_print (rpc_result (json_num " ident ") (JStr \"pong\"))")
+        (str_concat header ",\"result\":\"pong\"}"),
+      nlib_row (str_cat3 "json_print (rpc_error (json_num " ident ") rpc_err_method_not_found \"nope\")")
+        (str_concat header ",\"error\":{\"code\":-32601,\"message\":\"nope\"}}")] in
+    flatten (Pair String String) [nalp_frames body frame,commands,nalp_incomplete frame];
+
+private def nalp_requests (seed : Nat) (text : String) : List (Pair String String) :=
+    let headers := "([MkPair String String \"Content-Type\" \"text/plain\"] : List (Pair String String))" in
+    let request (method target expected : String) :=
+      nlib_row (str_join "" ["json_print (JStr (render_request (MkHttpReq ",nlib_quote method," ",
+        nlib_quote target," ",headers," ",nlib_quote text,")))"]) (nlib_quote expected) in
+    let path := str_concat "/echo" (str_of_nat seed) in
+    let ok := str_join "" ["POST ",path," HTTP/1.0\r\nContent-Type: text/plain\r\nContent-Length: ",
+       str_of_nat (str_len text),"\r\n\r\n",text] in
+    [request "POST" path ok,request "POST\r\n" "/echo" "",request "POST" "/x\r\nX: y" ""];
+
+private def nalp_responses (text : String) : List (Pair String String) :=
+    let rows (code : Nat) :=
+      let value := str_of_nat code in
+      let raw := str_cat4 "HTTP/1.0 " value " Status\r\nContent-Type: text/plain\r\n\r\n" text in
+      let parsed := str_cat3 "(parse_response " (nlib_quote raw) ")" in
+      [nlib_row (str_cat3 "show_nat (http_status " parsed ")") value,
+       nlib_row (str_concat "http_body " parsed) text,
+       nlib_row (str_cat3 "show_bool (http_ok " parsed ")") (nlib_bool (leb_nat 200 code && ltb_nat code 300))] in
+    let malformed (raw : String) :=
+      nlib_row (str_cat3 "http_reason (parse_response " (nlib_quote raw) ")") "unparsed" in
+    flatten (Pair String String) [rows 200,rows 299,rows 300,rows 404,
+      [malformed "HTTP/1.0 200 OK\r\nNotAHeader\r\n\r\nbody",malformed "hello\n\nbody"]];
+
+def nalp_protocols (seed : Nat) : List (Pair String String) :=
+    let text := str_concat "body" (str_of_nat seed) in
+    flatten (Pair String String) [nalp_json seed,nalp_rpc seed,nalp_requests seed text,nalp_responses text];

@@ -31,6 +31,18 @@ def load_tests(loader, tests, _pattern):
     return tests
 
 
+def temporary_root(test: unittest.TestCase, *, strict: bool = False) -> Path:
+    temporary = tempfile.TemporaryDirectory()
+    test.addCleanup(temporary.cleanup)
+    return Path(temporary.name).resolve(strict=strict)
+
+
+def write_fixture_file(path: Path, data: bytes) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
 class BrowserPackagedAssetsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -39,9 +51,7 @@ class BrowserPackagedAssetsTests(unittest.TestCase):
         spec.loader.exec_module(cls.artifacts)
 
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name).resolve()
+        self.root = temporary_root(self)
         self.package = self.root / "package"
         self.receipt_path = self.root / "compiler-receipt.json"
 
@@ -80,9 +90,7 @@ class BrowserPackagedAssetsTests(unittest.TestCase):
         receipt_bytes = json.dumps(receipt).encode()
         self.receipt_path.write_bytes(receipt_bytes)
         for name, data in assets.items():
-            path = self.package / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
+            write_fixture_file(self.package / name, data)
         browser.write_json(self.package / "build.json", {
             **record,
             "compilerReceiptSha256": browser.sha256_bytes(receipt_bytes),
@@ -603,15 +611,10 @@ class BrowserDebugMapTests(unittest.TestCase):
 
 class BrowserDependencyReceiptTests(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name).resolve()
+        self.root = temporary_root(self)
 
     def write(self, name, data):
-        path = self.root / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
-        return path
+        return write_fixture_file(self.root / name, data)
 
     def test_depfile_decodes_clang_make_escapes(self):
         depfile = self.write("inputs.d", (
@@ -889,14 +892,10 @@ library.close();
 
 class BrowserSourceTests(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name).resolve(strict=True)
+        self.root = temporary_root(self, strict=True)
 
     def write(self, name, data):
-        path = self.root / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
+        write_fixture_file(self.root / name, data)
 
     def test_dependency_order_and_exact_staging(self):
         expected = {
@@ -1108,17 +1107,14 @@ def write_locked_fixture(root, extra_files=()):
     for name in sorted(package, key=str.encode):
         path, body = name.encode(), package[name]
         transcript += str(len(path)).encode() + b":" + path + str(len(body)).encode() + b":" + body
-        destination = root / LOCKED_PACKAGE / name
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes(body)
+        write_fixture_file(root / LOCKED_PACKAGE / name, body)
     locked = {"name": "asset", "version": "0.1.0", "source": "../../unused registry/asset",
               "digest": f"sha256:{browser.sha256_bytes(transcript)}"}
     listed_only = {**locked, "name": "unused", "source": "invalid-unused-source"}
     lock_path = root / pkg_lock.LOCK_NAME
     lock_path.write_bytes(json.dumps({"lockVersion": 2, "packages": [locked, listed_only]}).encode())
-    entry = root / LOCKED_ENTRY
-    entry.parent.mkdir(parents=True, exist_ok=True)
-    entry.write_bytes(
+    entry = write_fixture_file(
+        root / LOCKED_ENTRY,
         b'import "../std/types.ouro";\n'
         b'import "../_ouro_pkgs/asset/a/helper.ouro" as Asset;\n'
         b'def invert (input : Bool) : Bool := Asset.opposite input;\n')
@@ -1127,9 +1123,7 @@ def write_locked_fixture(root, extra_files=()):
 
 class BrowserLockedProjectTests(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name).resolve()
+        self.root = temporary_root(self)
         self.entry, self.lock_path, self.locked = write_locked_fixture(self.root)
 
     def capture(self):
@@ -1281,6 +1275,24 @@ class BrowserLockedProjectTests(unittest.TestCase):
             lock.verify(sources)
 
 
+def build_library(command, *args, output: Path, timeout: int = 60) -> None:
+    subprocess.run([*command, *args, "--out", output], check=True, timeout=timeout, cwd=ROOT)
+
+
+def capture_build(command, *args, output: Path, timeout: int = 30) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run([*command, *args, "--out", output], capture_output=True, timeout=timeout,
+                          cwd=ROOT, check=False)
+
+
+def run_node_probe(node, probe: str, output: Path, *, timeout: int = 30) -> None:
+    subprocess.run([node, "--input-type=module", "-e", probe, output, output / "abi.mjs"],
+                   check=True, timeout=timeout, cwd=ROOT)
+
+
+def source_hashes(*paths: Path) -> dict[str, str]:
+    return {path.relative_to(ROOT).as_posix(): digest(path) for path in paths}
+
+
 def check_locked_project(command, node, work):
     project = work / "locked-project"
     notice_name = "docs/LICENSE-MIT.txt"
@@ -1288,7 +1300,7 @@ def check_locked_project(command, node, work):
     source, lock, locked = write_locked_fixture(project, {notice_name: notice_body})
     output = work / "locked-library"
     args = [*command, source, "--project-root", project, "--locked"]
-    subprocess.run([*args, "--out", output], check=True, timeout=30, cwd=ROOT)
+    build_library(args, output=output, timeout=30)
     manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["packageLock"] == {
         "lockVersion": 2, "sha256": digest(lock), "packages": {"asset": locked["digest"]},
@@ -1304,11 +1316,10 @@ def check_locked_project(command, node, work):
         assert flags[flags.index("-c") + 1] == name
         assert flags[flags.index("--sysroot") + 1] == "emscripten/cache/sysroot"
     assert c_inputs["lldArgs"][-2:] == ["-o", "generated/linked.wasm"]
-    subprocess.run([node, "--input-type=module", "-e", NODE_PROBE, output, output / "abi.mjs"],
-                   check=True, timeout=15, cwd=ROOT)
+    run_node_probe(node, NODE_PROBE, output, timeout=15)
     (project / LOCKED_PAYLOAD).write_bytes(b"\x00\xfe\x01")
     declined = work / "locked-declined"
-    result = subprocess.run([*args, "--out", declined], capture_output=True, timeout=15, cwd=ROOT)
+    result = capture_build(args, output=declined, timeout=15)
     assert result.returncode == 1 and not declined.exists() and b"locked package 'asset': expected sha256:" in result.stderr, result
 
 
@@ -1329,7 +1340,7 @@ def check_external_project(command, node, work):
         encoding="utf-8",
     )
     output = work / "external"
-    subprocess.run([*command, source, "--project-root", project, "--out", output], check=True, timeout=60, cwd=ROOT)
+    build_library(command, source, "--project-root", project, output=output)
     manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["source"]["path"] == "src/main.ouro"
     assert manifest["sourceUnits"] == {
@@ -1339,15 +1350,11 @@ def check_external_project(command, node, work):
     relocated = work / "relocated extension"
     shutil.copytree(project, relocated)
     second_output = work / "relocated-library"
-    subprocess.run([*command, relocated / "src/main.ouro", "--project-root", relocated,
-                    "--out", second_output], check=True, timeout=60, cwd=ROOT)
+    build_library(command, relocated / "src/main.ouro", "--project-root", relocated, output=second_output)
     for name in ("module.wasm", "abi.json", "abi.mjs", "manifest.json"):
         if digest(output / name) != digest(second_output / name):
             raise AssertionError(f"relocated project changed {name}")
-    subprocess.run(
-        [node, "--input-type=module", "-e", NODE_U64_PROBE, output, output / "abi.mjs"],
-        check=True, timeout=30, cwd=ROOT,
-    )
+    run_node_probe(node, NODE_U64_PROBE, output)
 
 
 def check_declared_library(command, node, work):
@@ -1355,22 +1362,16 @@ def check_declared_library(command, node, work):
     selected_abi = source.with_name("checked_wasm_library_abi.json")
     schema = json.loads(selected_abi.read_text(encoding="utf-8"))
     output = work / "declared-library"
-    subprocess.run([*command, source, "--abi", selected_abi, "--out", output], check=True, timeout=60, cwd=ROOT)
+    build_library(command, source, "--abi", selected_abi, output=output)
     assert json.loads((output / "abi.json").read_text(encoding="utf-8")) == schema
     assert not (output / "debug-map.json").exists()
-    subprocess.run(
-        [node, "--input-type=module", "-e", NODE_LIBRARY_PROBE, output, output / "abi.mjs"],
-        check=True, timeout=30, cwd=ROOT,
-    )
+    run_node_probe(node, NODE_LIBRARY_PROBE, output)
 
     next(entry for entry in schema["exports"] if entry["name"] == "choose")["result"] = "bool"
     wrong_schema = work / "wrong-browser-library-abi.json"
     wrong_schema.write_text(json.dumps(schema), encoding="utf-8")
     declined = work / "declined-library"
-    result = subprocess.run(
-        [*command, source, "--abi", wrong_schema, "--out", declined],
-        capture_output=True, timeout=60, cwd=ROOT,
-    )
+    result = capture_build(command, source, "--abi", wrong_schema, output=declined, timeout=60)
     if (result.returncode != 1 or declined.exists() or b"Ouro check and C emission" not in result.stderr
             or b"type mismatch" not in result.stderr):
         raise AssertionError(f"expected declared library type mismatch without publication: {result}")
@@ -1407,8 +1408,7 @@ def check_debug_maps(command, node, validator, work):
          (("increment_first", "invoke_bytes", "invoke_bytes"),)),
     )
     for source, output, flags, expected in cases:
-        subprocess.run([*command, source, *flags, "--debug-map", "--out", output],
-                       check=True, timeout=60, cwd=ROOT)
+        build_library(command, source, *flags, "--debug-map", output=output)
         wasm = output / "module.wasm"
         mapping = json.loads((output / "debug-map.json").read_text(encoding="utf-8"))
         assert mapping["kind"] == "ouro.browser-debug-map.v1"
@@ -1462,7 +1462,7 @@ try {
 def check_async_app(command: list, project: Path, output: Path) -> None:
     fixture = Path("tests/browser/checked_wasm_async_app.ouro")
     build = [*command, "--signature", "bytes", "--export", "step_digest"]
-    subprocess.run([*build, ROOT / fixture, "--out", output], check=True, timeout=60, cwd=ROOT)
+    build_library(build, ROOT / fixture, output=output)
     receipt = json.loads((output / "manifest.json").read_bytes())
     units = (fixture, Path("std/natx.ouro"), Path("std/data.ouro"), Path("std/prelude.ouro"), Path("std/types.ouro"))
     assert receipt["sourceUnits"] == {unit.as_posix(): digest(ROOT / unit) for unit in units}
@@ -1471,10 +1471,7 @@ def check_async_app(command: list, project: Path, output: Path) -> None:
     invalid.parent.mkdir(parents=True)
     invalid.write_bytes((ROOT / fixture).read_bytes() + b"\ndef invalid_digest_result : Nat := True;\n")
     declined = project / "declined"
-    result = subprocess.run(
-        [*build, invalid, "--project-root", project, "--out", declined],
-        capture_output=True, timeout=30, cwd=ROOT, check=False,
-    )
+    result = capture_build(build, invalid, "--project-root", project, output=declined)
     if (result.returncode != 1 or declined.exists() or b"Ouro check and C emission" not in result.stderr
             or b"type mismatch" not in result.stderr):
         raise AssertionError(f"expected invalid digest application source to be rejected: {result}")
@@ -1553,16 +1550,10 @@ def check_wasm_conformance(args: argparse.Namespace, work: Path, command: list) 
 def check_uleb128(command, node, validator, work):
     fixture = ROOT / "tests/browser/checked_wasm_uleb128.ouro"
     output = work / "uleb128"
-    subprocess.run(
-        [*command, fixture, "--signature", "bytes", "--export", "probe_uleb128",
-         "--optimize-size", "--debug-map", "--out", output],
-        check=True, timeout=60, cwd=ROOT,
-    )
+    build_library(command, fixture, "--signature", "bytes", "--export", "probe_uleb128",
+                  "--optimize-size", "--debug-map", output=output)
     manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["sourceUnits"] == {
-        path.relative_to(ROOT).as_posix(): digest(path)
-        for path in (fixture, ROOT / "std/leb128.ouro", ROOT / BOOL_TYPES)
-    }
+    assert manifest["sourceUnits"] == source_hashes(fixture, ROOT / "std/leb128.ouro", ROOT / BOOL_TYPES)
     c_inputs = manifest["cInputs"]
     assert c_inputs["clangArgs"]
     assert all(args.count("-Oz") == 1 and "-O2" not in args for args in c_inputs["clangArgs"].values())
@@ -1616,8 +1607,7 @@ def check_byte_libraries(command, node, work):
     for name, imports in fixtures:
         fixture = Path(f"tests/browser/checked_wasm_{name}.ouro")
         output = work / name.replace("_", "-")
-        subprocess.run([*command, ROOT / fixture, "--signature", "bytes", "--export", f"probe_{name}", "--out", output],
-                       check=True, timeout=60, cwd=ROOT)
+        build_library(command, ROOT / fixture, "--signature", "bytes", "--export", f"probe_{name}", output=output)
         receipt = json.loads((output / "manifest.json").read_bytes())
         expected_sources = {
             path: digest(ROOT / path) for path in (fixture.as_posix(), BOOL_TYPES.as_posix(), *imports)
@@ -1638,10 +1628,7 @@ def check_owned_bytes(command, node, validator, work):
     source.write_bytes(fixture.read_bytes())
     output = work / "owned-bytes"
     project_command = [*command, "--signature", "bytes", "--project-root", project]
-    subprocess.run(
-        [*project_command, source, "--export", "increment_first", "--out", output],
-        check=True, timeout=60, cwd=ROOT,
-    )
+    build_library(project_command, source, "--export", "increment_first", output=output)
     manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["target"]["profile"] == "wasm32-browser-bytes-v1"
     assert manifest["sourceUnits"] == {
@@ -1661,18 +1648,12 @@ def check_owned_bytes(command, node, validator, work):
     invalid.write_bytes(fixture.read_bytes() + b"\ndef unused : Nat := True;\n")
     for entry, export in ((source, "first_or_zero"), (invalid, "increment_first")):
         declined = work / f"declined-{export}"
-        result = subprocess.run(
-            [*project_command, entry, "--export", export, "--out", declined],
-            capture_output=True, timeout=30, cwd=ROOT, check=False,
-        )
+        result = capture_build(project_command, entry, "--export", export, output=declined)
         assert result.returncode == 1 and not declined.exists(), result
         assert b"Ouro check and C emission" in result.stderr and b"type mismatch" in result.stderr, result
     string_output = work / "unsupported-string"
-    result = subprocess.run(
-        [*command, ROOT / "tests/browser/unsupported_wasm_string_length.ouro", "--signature", "bytes",
-         "--export", "text_byte_length", "--out", string_output],
-        capture_output=True, timeout=30, cwd=ROOT,
-    )
+    result = capture_build(command, ROOT / "tests/browser/unsupported_wasm_string_length.ouro",
+                           "--signature", "bytes", "--export", "text_byte_length", output=string_output)
     assert result.returncode == 1 and not string_output.exists(), result
     assert b"compile checked.c: exit 1" in result.stderr, result
     assert b"unsupported browser String primitive ouro.string.length" in result.stderr, result
@@ -1693,10 +1674,7 @@ def check_u64_shift_refusal(command, work, operation, *, valid_signature):
         encoding="utf-8",
     )
     declined = work / name
-    result = subprocess.run(
-        [*command, entry, "--signature", "u64", "--export", "identity_u64", "--out", declined],
-        capture_output=True, timeout=30, cwd=ROOT,
-    )
+    result = capture_build(command, entry, "--signature", "u64", "--export", "identity_u64", output=declined)
     assert result.returncode == 1 and not declined.exists(), result
     if valid_signature:
         assert b"compile checked.c: exit 1" in result.stderr, result
@@ -1719,7 +1697,7 @@ def check_u64_arithmetic(command, node, work):
     )
     entry = work / "arithmetic.ouro"
     entry.write_bytes(b'import "shift-declarations.ouro" as UnusedShifts;\n' + source.read_bytes())
-    subprocess.run([*command, entry, "--abi", abi, "--out", output], check=True, timeout=60, cwd=ROOT)
+    build_library(command, entry, "--abi", abi, output=output)
     subprocess.run([node, source.with_suffix(".mjs"), output], check=True, timeout=30, cwd=ROOT)
     receipt = json.loads((output / "manifest.json").read_bytes())
     assert sorted(receipt["target"]["supported_intrinsics"]) == [
@@ -1809,45 +1787,32 @@ def main() -> int:
         outputs = [work / "first", work / "second"]
         bool_command = [*common, "--export", "invert"]
         for output in outputs:
-            subprocess.run([*bool_command, source, "--out", output], check=True, timeout=60, cwd=ROOT)
+            build_library(bool_command, source, output=output)
         first, second = outputs
         manifest = json.loads((first / "manifest.json").read_text(encoding="utf-8"))
-        assert manifest["sourceUnits"] == {
-            path.relative_to(ROOT).as_posix(): digest(path)
-            for path in (ROOT / BOOL_TYPES, helper, source)
-        }
+        assert manifest["sourceUnits"] == source_hashes(ROOT / BOOL_TYPES, helper, source)
         assert digest(first / "manifest.json") == digest(second / "manifest.json")
         for name in ("module.wasm", "abi.json", "abi.mjs"):
             assert digest(first / name) == digest(second / name) == manifest["artifacts"][name]["sha256"], name
-        subprocess.run(
-            [args.node, "--input-type=module", "-e", NODE_PROBE, first, first / "abi.mjs"],
-            check=True, timeout=30, cwd=ROOT,
-        )
+        run_node_probe(args.node, NODE_PROBE, first)
         invalid = work / "invalid.ouro"
         invalid.write_text(
             'import "../../std/types.ouro";\ndef invert (input : Bool) : Bool := Type;\n',
             encoding="utf-8",
         )
         declined = work / "declined"
-        run = subprocess.run(
-            [*bool_command, invalid, "--out", declined], capture_output=True, timeout=60, cwd=ROOT,
-        )
+        run = capture_build(bool_command, invalid, output=declined, timeout=60)
         if run.returncode != 1 or declined.exists() or b"Ouro check and C emission" not in run.stderr:
             raise AssertionError(f"expected source rejection without publication: {run}")
 
         u64_source = ROOT / "tests/browser/checked_wasm_u64.ouro"
         u64_command = [*common, "--signature", "u64", "--export", "identity_u64"]
         u64_output = work / "u64"
-        subprocess.run([*u64_command, u64_source, "--out", u64_output], check=True, timeout=60, cwd=ROOT)
+        build_library(u64_command, u64_source, output=u64_output)
         u64_manifest = json.loads((u64_output / "manifest.json").read_text(encoding="utf-8"))
         assert u64_manifest["target"]["profile"] == "wasm32-browser-u64-v1"
-        assert u64_manifest["sourceUnits"] == {
-            path.relative_to(ROOT).as_posix(): digest(path) for path in (ROOT / U64_TYPES, u64_source)
-        }
-        subprocess.run(
-            [args.node, "--input-type=module", "-e", NODE_U64_PROBE, u64_output, u64_output / "abi.mjs"],
-            check=True, timeout=30, cwd=ROOT,
-        )
+        assert u64_manifest["sourceUnits"] == source_hashes(ROOT / U64_TYPES, u64_source)
+        run_node_probe(args.node, NODE_U64_PROBE, u64_output)
 
         wrong_word = work / "wrong_word.ouro"
         wrong_word.write_text(
@@ -1855,9 +1820,7 @@ def main() -> int:
             encoding="utf-8",
         )
         declined_word = work / "declined_word"
-        run = subprocess.run(
-            [*u64_command, wrong_word, "--out", declined_word], capture_output=True, timeout=60, cwd=ROOT,
-        )
+        run = capture_build(u64_command, wrong_word, output=declined_word, timeout=60)
         source_name = wrong_word.relative_to(ROOT).as_posix()
         expected_context = (
             f"{source_name}:2:5: checking browser export identity_u64 (expected MachineU64 -> MachineU64)"

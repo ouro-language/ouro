@@ -1,0 +1,89 @@
+-- Project quality_shadow.analyzer_cases and EXPECTED["lint"] from the
+-- checked command. The worker must report exactly these observations.
+import "coverage.ouro", "coverage_plan.ouro", "../quality/json_report.ouro",
+  "../../std/collections.ouro", "../../std/json_types.ouro", "../../std/jsonx.ouro",
+  "../../std/text.ouro", "../../std/stringx.ouro", "../../std/listx.ouro";
+
+private def cq_families : List String :=
+    ["absint", "api_surface", "architecture", "capability", "cfg", "contracts", "dataflow", "deadcode",
+     "duplication", "effects", "errors", "format", "naming", "perf", "property", "semantic", "simplify",
+     "suppressions", "symexec", "taint", "trust", "extract", "match", "metrics"];
+
+private def cq_cores : List String :=
+    ["absint", "lint", "format_fix", "host", "style", "kernel_mirror", "frontend_helpers",
+     "deadcode_patterns", "architecture", "imports", "bounded_report"];
+
+private def cq_extra (family : String) : List (Pair String String) :=
+    let item := MkPair String String in
+    if str_eq family "architecture" then [item "grouped_imports_bad" "1"]
+    else if str_eq family "deadcode" then
+      [item "deadcode_ctor_bad" "1", item "deadcode_ctor_good" "0", item "deadcode_branch_bad" "1",
+       item "deadcode_patterns_good" "0", item "deadcode_module_bad" "1"]
+    else if elem String str_eq family ["effects", "capability", "taint"] then
+      [item (str_cat3 "runtime_" family "_bad") "1", item (str_cat3 "runtime_" family "_good") "0"]
+    else if str_eq family "perf" then [item "repeated_match_call_requires_audit" "0"]
+    else [];
+
+private def cq_analyzer (families cores : List String) : List (Pair String String) :=
+    let item := MkPair String String in
+    let selected (name : String) := elem String str_eq name ["contracts", "trust"] ||
+        elem String str_eq "all" families || elem String str_eq name families in
+    let group (family : String) := append (Pair String String)
+      [item (str_concat family "_bad") "1", item (str_concat family "_good") "0"] (cq_extra family) in
+    let core (name : String) := item (str_concat "precision_run_" name) "0" in
+    flatten (Pair String String)
+      [[item "facts_dump_ok" "0", item "native_incomplete_facts" "1"],
+       map String (Pair String String) core cores,
+       concat_map String (Pair String String) group (filter String selected cq_families)];
+
+private def cq_lint : List (Pair String String) :=
+    let item := MkPair String String in
+    [item "lsp-declarations-distinct" "0", item "lsp-declarations-ambiguous" "1",
+     item "pure-parse-match" "0", item "pure-parse-nat-discard" "1", item "unresolved-callee" "1"];
+
+private def cq_observed (cases : Json) (expected : Pair String String) : Bool :=
+    let (MkPair name code) := expected in
+    let row := qr_get_or cases name JNull in
+    let number (key : String) := if let JNum n := qr_get_or row key JNull then n else "" in
+    str_eq "passed" (qr_str_or row "status" "") && str_is_digits (number "elapsed_ms") &&
+      str_eq code (number "expected_exit_code") && str_eq code (number "actual_exit_code");
+
+private def cq_cases (report : Json) (expected : List (Pair String String)) : Bool :=
+    let cases := qr_get_or report "cases" JNull in
+    eq_nat (length String (jsonx_object_keys cases)) (length (Pair String String) expected) &&
+      all (Pair String String) (cq_observed cases) expected;
+
+-- Derive the affected arguments from the plan as well. A worker command
+-- and planned_commands edited together cannot select a different suite.
+def ci_analyzer_command (plan : Json) (command : List String) : Bool :=
+    let known (values allowed : List String) := ci_coverage_identifiers values &&
+        all String (fun (item : String) => elem String str_eq item allowed) values in
+    match ci_coverage_ids plan "analyzer_families" with
+    | Nothing => False
+    | Just families => match ci_coverage_ids plan "analyzer_cores" with
+      | Nothing => False
+      | Just cores =>
+          let expected := flatten String [["sh", "scripts/analyze_precision_suite.sh", "--profile=contracts"],
+            map String String (str_concat "--family=") families, map String String (str_concat "--core=") cores] in
+          notb (nullb String families && nullb String cores) &&
+            known families (Cons String "all" cq_families) && known cores cq_cores &&
+            list_eq String str_eq command expected
+      end
+    end;
+
+def ci_quality_evidence (plan row : Json) (gate : String) : Bool :=
+    let analyzer := str_eq gate "analyze-precision-affected" in
+    if notb (analyzer || elem String str_eq gate ["lint-clippy", "lint-semantic-contracts"]) then True else
+    let report := qr_get_or row "quality_cases" JNull in
+    let matches (key value : String) := str_eq value (qr_str_or report key "") in
+    matches "kind" "ouro.quality-shadow.v1" && matches "github_sha" (qr_str_or plan "tested_sha" "") &&
+      matches "status" "passed" && matches "suite" (if analyzer then "analyze-precision" else "lint") &&
+      matches "profile" (if str_eq gate "lint-clippy" then "clippy" else "contracts") &&
+      (if notb analyzer then cq_cases report cq_lint else
+        match ci_coverage_ids plan "analyzer_families" with
+        | Nothing => False
+        | Just families => match ci_coverage_ids plan "analyzer_cores" with
+          | Nothing => False
+          | Just cores => cq_cases report (cq_analyzer families cores)
+          end
+        end);

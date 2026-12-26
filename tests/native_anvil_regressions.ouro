@@ -1,0 +1,103 @@
+-- Replay the saved checker regressions separately from generated mutations.
+-- The shared inventory covers other recipes, which are not executed here.
+import "native_anvil_regression_files.ouro", "native_anvil_surface_inputs.ouro", "native_check_manifest_support.ouro",
+  "../tools/selftest_fs.ouro", "../std/fs.ouro";
+
+private def nreg_fuel : Nat := 999999;
+
+-- Four original records predate the optional tool, fuel and dependency
+-- fields. Their defaults come from the same registered mutation as in replay.
+private def nreg_legacy (name : String) : Bool :=
+    elem String str_eq name ["constructor-pattern-arity", "lambda-domain", "non-inductive", "termination"];
+
+private def nreg_input (item : AnvilNegative) : Json :=
+    let (MkAnvilNegative name source _ tool fuel diagnostics) := item in
+    let fields : List (Pair String Json) := [qr_jstr "mutation" name, qr_jstr "source" source, qr_jarr "diagnostics" (qr_str_items diagnostics)] in
+    JObj (if nreg_legacy name then fields else append (Pair String Json) fields
+      [qr_jarr "dependencies" [], qr_jnum "fuel" fuel, qr_jstr "tool" tool]);
+
+private def nreg_valid (item : AnvilNegative) (entry : Json) : Bool :=
+    let (MkAnvilNegative name _ deps tool fuel diagnostics) := item in
+    let keys := map (Pair String Json) String (fst String Json) (qr_pairs entry) in
+    let marker := if str_eq name "constructor-pattern-arity" then "CErr code=2" else "CErr code=41" in
+    elem String str_eq name nreg_names && str_eq tool "check" && eq_nat fuel nreg_fuel &&
+      nullb (Pair String String) deps && list_eq String str_eq diagnostics [marker] &&
+      list_eq String str_eq (quality_sort String str_le keys)
+        ["expected", "input", "kind", "name", "origin", "profile", "property", "seed"] &&
+      str_eq (qr_str_or entry "kind" "") "ouro.smith-surface-regression.v1" &&
+      str_eq (qr_str_or entry "name" "") (nreg_stem name) &&
+      str_eq (qr_str_or entry "profile" "") "pr" && str_eq (qr_str_or entry "property" "") name &&
+      str_eq (qr_str_or (qr_obj entry "origin") "phase" "") name &&
+      str_eq (json_print (qr_get_or entry "seed" JNull)) "1" &&
+      str_eq (json_print (qr_get_or entry "expected" JNull)) (json_print (JArr [JStr marker])) &&
+      str_eq (qr_dumps (qr_obj entry "input")) (qr_dumps (nreg_input item));
+
+private def nreg_select (catalog : List AnvilNegative) : List AnvilNegative :=
+    filter_map String AnvilNegative (fun (name : String) =>
+      find AnvilNegative (fun (item : AnvilNegative) => str_eq (AnvilNegative_name item) name) catalog) nreg_names;
+
+private def NregSaved : Type := Pair String AnvilNegative;
+
+private def nreg_read (tag : String) (prior : List NregSaved) (template : AnvilNegative) : IO (List NregSaved) :=
+    let item := nasi_seed 1 template in
+    let (MkAnvilNegative name _ deps tool fuel diagnostics) := item in
+    let path := fs_child nreg_base (nreg_file name) in
+    do let! raw := selftest_fs_read (nman_prefix tag) path;
+       let entry := jsonx_parse_or_null raw in
+       let source := qr_str_or (qr_obj entry "input") "source" "" in
+       let saved := MkAnvilNegative name source deps tool fuel diagnostics in
+       do nman_require tag (nreg_valid item entry) (str_concat "stale or invalid regression " path);
+          io_pure (List NregSaved) (Cons NregSaved (MkPair String AnvilNegative raw saved) prior)
+
+private def nreg_unchanged (tag : String) (snapshot : NregSaved) : IO Unit :=
+    let (MkPair raw item) := snapshot in
+    nman_expect tag (fs_child nreg_base (nreg_file (AnvilNegative_name item))) raw;
+
+def nreg_verified (A : Type) (tag : String) (ordered : List AnvilNegative)
+    (action : String -> List AnvilNegative -> IO A) : IO A :=
+    let rows := nreg_select ordered in
+    do nman_require tag (eq_nat_list (take Nat 2 nas_seeds) [1,2] && eq_nat (length AnvilNegative rows) 9 &&
+         list_eq String str_eq (map AnvilNegative String AnvilNegative_name rows) nreg_names) "Anvil regression plan";
+       nreg_check_inventory tag;
+       let! snapshots := io_fold AnvilNegative (List NregSaved) (nreg_read tag) [] rows;
+       let saved := map NregSaved AnvilNegative (snd String AnvilNegative) (reverse_lin NregSaved snapshots) in
+       let inputs := str_concat (json_print (JArr (take Json 9 (nasi_inputs saved)))) "\n" in
+       do let! value := action inputs saved;
+          nreg_check_inventory tag;
+          io_foreach NregSaved (nreg_unchanged tag) snapshots;
+          io_pure A value
+
+def nreg_batch (tag root : String) (ordered : List AnvilNegative)
+    (run : String -> Nat -> AnvilNegative -> IO Unit) : IO Unit :=
+    let work := fs_child root "_build/anvil_regressions_check" in
+    let manifest := fs_child work "inputs.json" in
+    let execute (inputs : String) (saved : List AnvilNegative) :=
+      do nman_mkdir tag work;
+         nman_write tag manifest inputs;
+         io_foreach AnvilNegative (run work 1) saved;
+         io_pure String inputs
+    in
+    do let! inputs := nreg_verified String tag ordered execute;
+       nman_expect tag manifest inputs;
+       println "ANVIL_REGRESSIONS_CHECK: PASS cases=9"
+
+private def nreg_law (name marker : String) : Bool :=
+    let row (text : String) (fuel : Nat) := MkAnvilNegative name text [] "check" fuel [marker] in
+    let item := row "bad" nreg_fuel in
+    let accepted (input seed : Json) := nreg_valid item (JObj
+      [qr_jstr "kind" "ouro.smith-surface-regression.v1", qr_jstr "name" (nreg_stem name),
+       qr_jstr "profile" "pr", qr_jstr "property" name, qr_jarr "expected" [JStr marker],
+       MkPair String Json "origin" (JObj [qr_jstr "phase" name]), MkPair String Json "seed" seed,
+       MkPair String Json "input" input]) in
+    let one := JNum "1" in
+    let expected := nreg_input item in
+    accepted expected one && notb (accepted expected (JStr "1")) && notb (accepted expected (JNum "2")) &&
+      notb (accepted (nreg_input (row "stale" nreg_fuel)) one) && notb (accepted JNull one) &&
+      notb (accepted (JObj (Cons (Pair String Json) (qr_jstr "source" "bad") (qr_pairs expected))) one) &&
+      (nreg_legacy name || notb (accepted (nreg_input (row "bad" 1)) one));
+
+def nreg_laws : Bool :=
+    nreg_layout (reverse_lin String nreg_inventory) &&
+      notb (nreg_layout (drop String 1 nreg_inventory)) &&
+      notb (nreg_layout (Cons String "extra.json" nreg_inventory)) &&
+      nreg_law "case-branch-type" "CErr code=41" && nreg_law "constructor-pattern-arity" "CErr code=2";

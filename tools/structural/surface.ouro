@@ -1,0 +1,140 @@
+-- Advisory API and configuration evidence, in declaration order. Repeated
+-- defaults in one declaration remain separate until report consolidation.
+import "surface_runtime.ouro", "metrics_finding.ouro", "metrics_index.ouro",
+  "symbols.ouro", "stext.ouro", "../quality/json_report.ouro", "../quality/text.ouro",
+  "../../std/char.ouro", "../../std/collections.ouro", "../../std/json.ouro", "../../std/stringx.ouro";
+
+private def sfs_callers (symbol : STSymbol) (refs : String -> List String) : List String :=
+    let other (path : String) := notb (str_eq path (STSymbol_path symbol)) in
+    st_sorted_unique (filter String other (refs (STSymbol_name symbol)));
+
+private def sfs_surface (symbol : STSymbol) (refs : String -> List String) : List Json :=
+    let name := STSymbol_name symbol in
+    let kind := STSymbol_kind symbol in
+    let word (part : String) := elem String prim_string_eq part ["legacy", "deprecated", "compat", "obsolete"] in
+    let legacy := any String word (str_split (str_lower name) 95) in
+    let wrapper := STSymbol_wrapper symbol in
+    let std := str_starts (STSymbol_path symbol) "std/" in
+    let alias : List Json := if str_null wrapper || notb (STSymbol_public symbol && legacy) then [] else
+      [st_make_finding (if std then "STRUCT_STDLIB_ALIAS" else "STRUCT_REDUNDANT_ALIAS")
+        (if std then "stdlib" else "compatibility") symbol []
+        (JObj [qr_jstr "target" wrapper, qr_jbool "external_api" True])
+        "An externally visible adapter forwards arguments unchanged."
+        "Preserve stable API adapters; share their implementation and review undocumented aliases." "candidate" False] in
+    if legacy && str_eq kind "def" then
+      Cons Json (st_make_finding "STRUCT_COMPAT_RESIDUE" "compatibility" symbol []
+        (JObj [st_finding_strings "callers" (sfs_callers symbol refs), qr_jbool "public" (STSymbol_public symbol)])
+        "The declaration advertises a retained historical compatibility surface."
+        "Check documented callers and migration requirements before retiring the surface." "candidate" False) alias
+    else if str_eq kind "axiom" && str_starts name "prim_" && nullb String (sfs_callers symbol refs) then
+      Cons Json (st_make_finding "STRUCT_UNUSED_RUNTIME_PRIMITIVE" "runtime" symbol []
+        (JObj [qr_jbool "external_api" True, qr_jarr "incoming_files" []])
+        "No repository consumer names this exported host primitive."
+        "Audit runtime dispatch and external API compatibility before removal." "candidate" False) alias
+    else alias;
+
+private def sfs_std_aliases (symbols : List STSymbol) : List Json :=
+    let std (item : STSymbol) := str_starts (STSymbol_path item) "std/" && notb (str_null (STSymbol_wrapper item)) in
+    let key (item : STSymbol) : List String := [STSymbol_wrapper item] in
+    let groups := stm_groups STSymbol key (filter STSymbol std symbols) in
+    let emit (group : List STSymbol) : List Json := match group with
+      | Nil => []
+      | Cons first rest => if nullb STSymbol rest then [] else
+        [st_make_finding "STRUCT_STDLIB_ALIAS" "stdlib" first rest (JObj [qr_jstr "target" (STSymbol_wrapper first)])
+          "Several public adapters forward to the same operation."
+          "Review API roles and retain documented compatibility names without copying implementation." "candidate" False]
+      end in
+    concat_map (List STSymbol) Json emit groups;
+
+private def sfs_env_end (token : String) (pos : Nat) : Nat :=
+    if ltb_nat pos (str_len token) && is_ident_start (prim_string_byte_at token pos) then
+      qt_skip_while (fun (code : Nat) => is_ident_start code || is_digit code) token (pos + 1)
+    else pos;
+
+private def sfs_shell (symbol : STSymbol) (token : String) : List Json :=
+    let size := str_len token in
+    if notb (str_contains token "${") then [] else
+    (fix scan (fuel pos : Nat) : List Json := match fuel with
+      | Z => []
+      | S more => if notb (ltb_nat pos size) then [] else
+        if notb (st_starts_at token pos "${") then scan more (pos + 1) else
+        let first := pos + 2 in
+        let limit := sfs_env_end token first in
+        if eq_nat limit first || notb (st_starts_at token limit ":-${") then scan more first else
+        let second := limit + 4 in
+        let stop := sfs_env_end token second in
+        if eq_nat stop second then scan more second else
+        let knobs : List String := [str_slice token first (limit - first), str_slice token second (stop - second)] in
+        Cons Json (st_make_finding "STRUCT_CONFIG_ALIAS_CHAIN" "configuration" symbol []
+          (JObj [st_finding_strings "knobs" knobs])
+          "Two environment names participate in one shell default chain."
+          "Keep documented overrides and remove stale aliases with a migration note." "candidate" False)
+          (scan more stop)
+      end) size 0;
+
+-- The AST producer supplies each Call in ast.walk order. The first
+-- positional argument projects to Just only for a string constant. The
+-- second projects to Just only for a Call, with its own first argument.
+record STSurfaceCall : Type where
+    line : Nat;
+    callee : String;
+    first : Maybe String;
+    second : Maybe (Pair String (Maybe String));
+end;
+
+record STPythonSurface : Type where
+    key : String;
+    line : Nat;
+    calls : List STSurfaceCall;
+end;
+
+private def sfs_python (symbol : STSymbol) (call : STSurfaceCall) : List Json :=
+    let env (name : String) := str_eq name "os.getenv" || str_eq name "os.environ.get" in
+    let (MkSTSurfaceCall line callee first second) := call in
+    if notb (env callee) then [] else
+    if let Just a := first then
+      if let Just fallback := second then
+        let (MkPair nested arg) := fallback in
+        if notb (env nested) then [] else
+        if let Just b := arg then
+          [st_make_finding "STRUCT_CONFIG_ALIAS_CHAIN" "configuration" symbol []
+            (JObj [qr_jnum "line" line, st_finding_strings "knobs" [a, b]])
+            "Two environment names participate in one default chain."
+            "Check whether these are supported overrides or obsolete independent knobs." "candidate" False]
+        else []
+      else []
+    else [];
+
+private def sfs_non_ast (symbol : STSymbol) : List Json :=
+    if str_eq (STSymbol_language symbol) "sh" && str_eq (STSymbol_kind symbol) "script" then
+      concat_map String Json (sfs_shell symbol) (STSymbol_tokens symbol)
+    else st_surface_runtime symbol;
+
+def st_surface_with_python (symbols : List STSymbol) (source_refs : String -> List String)
+    (facts : List STPythonSurface) : Either STError (List Json) :=
+    let bad := Left STError (List Json) in
+    let has_tree (s : STSymbol) := str_eq (STSymbol_language s) "py" &&
+      notb (elem String str_eq (STSymbol_kind s) ["config", "mode"]) in
+    let located (call : STSurfaceCall) := ltb_nat 0 (STSurfaceCall_line call) in
+    (fix walk (items : List STSymbol) (pending : List STPythonSurface) (rev : List Json) : Either STError (List Json) :=
+      match items with
+      | Nil => if nullb STPythonSurface pending then
+          Right STError (List Json) (rev_append Json rev (sfs_std_aliases symbols))
+        else bad STExcessPythonSurface
+      | Cons s rest =>
+        let prior := rev_append Json (sfs_surface s source_refs) rev in
+        if notb (has_tree s) then walk rest pending (rev_append Json (sfs_non_ast s) prior) else
+        let missing := bad (STMissingPythonSurface (st_symbol_key s)) in
+        match pending with
+        | Nil => missing
+        | Cons fact more =>
+          let (MkSTPythonSurface key line calls) := fact in
+          if notb (str_eq key (st_symbol_key s) && eq_nat line (STSymbol_line s)) then missing else
+          if notb (all STSurfaceCall located calls) then bad (STInvalidPythonCall key) else
+          walk rest more (rev_append Json (concat_map STSurfaceCall Json (sfs_python s) calls) prior)
+        end
+      end) symbols facts [];
+
+def st_surface_findings (symbols : List STSymbol) (source_refs : String -> List String)
+    : Either STError (List Json) :=
+    st_surface_with_python symbols source_refs [];

@@ -634,8 +634,18 @@ class HarnessTests(unittest.TestCase):
                     self.assertEqual(prepare(group, out, 1, stable=True), stable)
                 entries = [file.relative_to(ROOT).as_posix() for file in stable.glob("*.ouro")]
                 self.assertEqual(len(entries), 4)
-                closures = collect_units_many(entries)
-                self.assertTrue(all(units[-1] == entry and "std/io.ouro" in units for entry, units in closures.items()))
+                closures = collect_units_many([*entries, "std/output.ouro", "std/test.ouro"])
+                self.assertEqual(closures["std/test.ouro"], [*closures["std/output.ouro"], "std/test.ouro"])
+                for entry in entries:
+                    units = closures[entry]
+                    self.assertEqual(units[-1], entry)
+                    self.assertIn("std/output.ouro", units)
+                    if group == "test" and Path(entry).name in {"success.ouro", "failure.ouro"}:
+                        self.assertEqual(units, [*closures["std/test.ouro"], entry])
+                        self.assertNotIn("std/io.ouro", units)
+                        self.assertNotIn("std/runtime.ouro", units)
+                    else:
+                        self.assertIn("std/io.ouro", units)
                 seed_two = prepare(group, out, 2, stable=True)
                 self.assertNotEqual(stable, seed_two)
                 self.assertEqual(set(out.glob(group + "-*")), {fresh, stable, seed_two})

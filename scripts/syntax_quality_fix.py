@@ -67,17 +67,19 @@ def validate_literal_report(report: object, text: str) -> NativeLiteralFacts:
     return NativeLiteralFacts(spans, set(lines))
 
 
-def native_literal_facts(text: str, binary: Path) -> NativeLiteralFacts:
+def _run_quality_report(worker: str, argv: list[str], *, stdin_text: str | None = None) -> object:
     from ourosmith.limits import run_limited
 
-    result = run_limited(
-        [str(binary), "--literal-spans", str(len(text.encode("utf-8")))],
-        cwd=ROOT, timeout_s=120, memory_mb=3072, stdin_text=text,
-    )
+    result = run_limited(argv, cwd=ROOT, timeout_s=120, memory_mb=3072, stdin_text=stdin_text)
     if not result.ok or result.stderr:
-        raise ValueError(f"native literal worker failed status={result.status} exit={result.returncode}: "
+        raise ValueError(f"native {worker} failed status={result.status} exit={result.returncode}: "
                          + result.stderr)
-    return validate_literal_report(json.loads(result.stdout, object_pairs_hook=native_report_fields), text)
+    return json.loads(result.stdout, object_pairs_hook=native_report_fields)
+
+
+def native_literal_facts(text: str, binary: Path) -> NativeLiteralFacts:
+    argv = [str(binary), "--literal-spans", str(len(text.encode("utf-8")))]
+    return validate_literal_report(_run_quality_report("literal worker", argv, stdin_text=text), text)
 
 
 def native_report_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -92,19 +94,12 @@ def native_report_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
 def native_quality_inventory(mode: str, scopes: Sequence[str], include_fixtures: bool) -> list[Path]:
     """Checked transport only: selection and exclusions belong to Ouro."""
     from ourosmith.host import prepare_entry
-    from ourosmith.limits import run_limited
 
     executable = prepare_entry("tools/quality/inventory.ouro", "ouro-quality-inputs")
     # Do not resolve before invoking the owner: that would hide symlink roots.
     requested = [str(ROOT / scope) for scope in scopes]
-    result = run_limited(
-        [str(executable), mode, "include" if include_fixtures else "exclude", str(ROOT), *requested],
-        cwd=ROOT, timeout_s=120, memory_mb=3072,
-    )
-    if not result.ok or result.stderr:
-        raise ValueError(f"native quality inventory failed status={result.status} exit={result.returncode}: "
-                         + result.stderr)
-    report = json.loads(result.stdout, object_pairs_hook=native_report_fields)
+    argv = [str(executable), mode, "include" if include_fixtures else "exclude", str(ROOT), *requested]
+    report = _run_quality_report("quality inventory", argv)
     fields = {"kind", "mode", "include_fixtures", "root", "scopes", "files", "complete"}
     if (not isinstance(report, dict) or set(report) != fields or report["kind"] != "ouro.quality-inputs.v1"
             or report["mode"] != mode or report["include_fixtures"] is not include_fixtures

@@ -1,0 +1,79 @@
+-- Common read observer. The caller supplies one fixed driver and an empty
+-- result directory. Each Job and its binary streams survive a failed check.
+import "native_fs_bounded_small.ouro", "native_fs_bounded_observation.ouro";
+
+def nfr_unicode_dir : String := "каталог 漢字 🧪";
+def nfr_utf8 : String := str_cat3 "unicode source" (str_of_codes [0]) (str_concat "bytes" (str_of_codes [255, 10]));
+private def nfr_report (section out digest : String) (rows : List Json) (complete : Bool) : IO Unit :=
+    let kind := if str_eq section "native-raw" then "ouro.native-fs-read.v1" else "ouro.fs-read.v1" in
+    let report := JObj [qr_jstr "kind" kind, qr_jbool "complete" complete, qr_jstr "mode" section,
+      qr_jstr "driver_sha256" digest, qr_jarr "checks" (reverse_lin Json rows)] in
+    nfb_publish (nfb_child out "report.json") (str_concat (json_print report) "\n");
+
+private def nfr_payload_digest : String := "7d212b9c884f5c77896de960ae17cc341cda43b14d6a971f34ca29ebd4badf7f";
+
+def nfr_confirm (section path content : String) : IO Unit :=
+    let digest := if str_eq section "drive" then
+        "dc32fdb5cca3e657332dab93b2ca78f002e5d6ed8ced20943e576f8cc5cd8b20" else nfr_payload_digest in
+    do let! _checked := nfb_verify path content digest;
+       io_unit
+
+def nfr_before (section out content name path : String) : IO Unit :=
+    let write := nman_write nfb_tag path in
+    if str_eq name "empty-file" then write ""
+    else if str_eq name "complete-file" then do write content; nfr_confirm section path content
+    else if str_eq name "empty-directory" then nman_mkdir nfb_tag path
+    else if str_eq name "missing-file" || str_eq name "checked-missing-file" then nfb_absent path
+    else if str_eq name "unicode-path" then write nfr_utf8
+    else if str_eq name "locked-file" then nfbs_signal out "lock-ready" "lock-held"
+    else if str_eq name "read-after-refusal" then nfr_confirm section path content
+    else io_unit;
+
+private def nfr_driver_hash (driver : String) : IO String :=
+    match! native_release_hash_file_windows driver (native_toolchain_image_cap native_toolchain_policy)
+      (fun (_ : Nat) => io_pure (Either String Unit) (Right String Unit MkUnit)) with
+    | Left cause => do nman_fail nfb_tag cause; io_pure String ""
+    | Right digest => io_pure String digest
+    end;
+
+private def nfr_folder (out name : String) : String := nfb_child (nfb_child out "raw") name;
+
+def nfr_capture (root out driver name : String) (timeout : Nat) (args : List String) : IO NativeAnvilObservation :=
+    let limits := ProcessCaptureLimitsOf timeout nfb_mib 1 native_sibling_capture_bytes native_sibling_capture_bytes in
+    nfb_capture limits root out (nfr_folder out name) name driver args;
+
+def nfr_streams (out name : String) (observed : NativeAnvilObservation) : IO Unit :=
+    let dir := nfr_folder out name in
+    do nman_expect nfb_tag (nfb_child dir "stdout.bin") (NativeAnvilObservation_output observed);
+       nman_expect nfb_tag (nfb_child dir "stderr.bin") (NativeAnvilObservation_errors observed)
+
+def nfr_checkpoint (section out digest name : String) (announce ok : Bool)
+    (observed : NativeAnvilObservation) (rows : List Json) : IO (List Json) :=
+    let timed := str_eq (NativeAnvilObservation_capture observed) "process_capture_timeout" in
+    let status := if timed then "timeout" else if ok then "pass" else "fail" in
+    let rc := if let Just n := NativeAnvilObservation_code observed then JNum (str_of_nat n) else JNull in
+    let row := JObj [qr_jstr "name" name, nuser_field "exit" rc, qr_jstr "status" status] in
+    let next := Cons Json row rows in
+    do nfr_report section out digest next False;
+       nfb_require ok name;
+       nfr_streams out name observed;
+       if announce then println (str_concat "FS_READ_OK " name) else io_unit;
+       io_pure (List Json) next
+
+def nfr_begin (section out driver : String) : IO String :=
+    let files := nfb_child out "files" in
+    do nfb_absent (nfb_child out "report.json");
+       let! digest := nfr_driver_hash driver;
+       nfr_report section out digest [] False;
+       io_foreach String (fun (signal : String) => nfb_absent (nfb_child out signal))
+         ["lock-ready", "lock-held", "lock-done", "lock-closed"];
+       nman_mkdir nfb_tag files;
+       if str_eq section "drive" then io_unit else nman_mkdir nfb_tag (nfb_child files nfr_unicode_dir);
+       nman_mkdir nfb_tag (nfb_child out "raw");
+       io_pure String digest
+
+def nfr_end (section out driver digest : String) (rows : List Json) (count : Nat) : IO Unit :=
+    do let! after := nfr_driver_hash driver;
+       nfb_require (str_eq digest after && eq_nat (length Json rows) count)
+         (str_cat3 "read " section " image or inventory");
+       nfr_report section out digest rows True

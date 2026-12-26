@@ -1,0 +1,205 @@
+-- Native source replacement and recovery byte checks. External metadata,
+-- file sharing and link-count probes remain in scripts/fs_replace_suite.py.
+-- @entry main
+import "../tools/quality/source_write.ouro", "../tools/selftest_fs.ouro",
+  "../std/args.ouro", "../std/fs_create.ouro", "../std/fs_replace.ouro", "../std/fsx.ouro";
+
+def nreplace_prefix : String := "NATIVE_REPLACE: FAIL ";
+
+def nreplace_fail (message : String) : IO Unit := do eprintln (str_concat nreplace_prefix message); exit 1
+
+def nreplace_assert (ok : Bool) (message : String) : IO Unit := if ok then io_unit else nreplace_fail message;
+
+def nreplace_expect (path : String) (expected : String) : IO Unit :=
+    do let! actual := selftest_fs_read nreplace_prefix path;
+       nreplace_assert (prim_string_eq actual expected) (str_concat "unexpected bytes: " path)
+
+def nreplace_absent (path : String) : IO Unit :=
+    do let! exists := fs_exists path;
+       nreplace_assert (notb exists) (str_concat "unexpected file: " path)
+
+def nreplace_write (path : String) (expected : String) : IO Unit :=
+    do selftest_fs_require nreplace_prefix (fs_write_checked path expected);
+       nreplace_expect path expected
+
+def nreplace_exclusive (folder : String) : IO Unit :=
+    match! fs_create_dir_exclusive_checked folder with
+    | Left cause => nreplace_fail (fs_create_dir_error_message cause)
+    | Right _ => io_unit
+    end
+
+private def nreplace_refuse_action (source stage backup : String) (action : IO FsReplaceResult) : IO Unit :=
+    match! action with
+    | FsReplaced => nreplace_fail (str_concat "unexpected replacement: " source)
+    | FsReplaceFailed code =>
+        nreplace_assert (if any String str_null [source, stage, backup] then eq_nat code 87 else ltb_nat 0 code)
+          (str_concat "wrong refusal status: " (str_of_nat code))
+    end
+
+def nreplace_refuse (source : String) (stage : String) (backup : String) : IO Unit :=
+    nreplace_refuse_action source stage backup (fs_replace_file source stage backup);
+
+def nreplace_before : String := "original\n";
+def nreplace_after : String := "candidate\n";
+
+def nreplace_case (out : String) (name : String)
+    (action : String -> String -> String -> IO Unit) : IO Unit :=
+    let folder : String := fs_child out name in
+    let original : String := if str_eq name "unicode" then "漢字 файл с пробелами.ouro" else "original.ouro" in
+    let source : String := fs_child folder original in
+    let stage : String := fs_child folder "stage.ouro" in
+    let backup : String := fs_child folder "backup.ouro" in
+    do nreplace_exclusive folder;
+       nreplace_write source nreplace_before;
+       nreplace_write stage nreplace_after;
+       nreplace_write backup "";
+       action source stage backup;
+       println (str_concat "NATIVE_REPLACE_OK " name)
+
+def nreplace_refusals (out : String) : IO Unit :=
+    let name : String := "refusals" in
+    let folder : String := fs_child out name in
+    let missing : String := fs_child folder "missing" in
+    nreplace_case out name (fun (source : String) (stage : String) (backup : String) =>
+      let reject (first : String) (second : String) (third : String) : IO Unit :=
+        do nreplace_refuse first second third;
+           nreplace_expect source nreplace_before;
+           nreplace_expect stage nreplace_after;
+           nreplace_expect backup "";
+           nreplace_absent missing in
+      let reject_positions (invalid : String) : IO Unit :=
+        do reject invalid stage backup;
+           reject source invalid backup;
+           reject source stage invalid in
+      do reject source source backup;
+         reject source stage source;
+         reject source stage stage;
+         reject_positions "";
+         reject_positions missing;
+         reject_positions folder;
+         nreplace_write backup "somebody else's recovery";
+         nreplace_refuse source stage backup;
+         nreplace_expect source nreplace_before;
+         nreplace_expect stage nreplace_after;
+         nreplace_expect backup "somebody else's recovery")
+
+def nreplace_publish (before : String) (after : String)
+    (source : String) (stage : String) (backup : String) : IO Unit :=
+    -- Construct once while all three files are valid. Reusing the action
+    -- must observe the consumed stage and leave the recovery bytes intact.
+    let saved : IO FsReplaceResult := fs_replace_file source stage backup in
+    let verify : IO Unit :=
+      do nreplace_expect source after;
+         nreplace_absent stage;
+         nreplace_expect backup before in
+    do nreplace_expect source before;
+       nreplace_expect stage after;
+       nreplace_expect backup "";
+       match! saved with
+       | FsReplaceFailed status => nreplace_fail (str_cat3 source " replace status=" (str_of_nat status))
+       | FsReplaced =>
+           do verify;
+              nreplace_refuse_action source stage backup saved;
+              verify;
+              nreplace_refuse source stage backup;
+              verify
+       end
+
+-- Build all 256 bytes repeated 32768 times with logarithmic concatenations.
+def nreplace_bytes : Nat -> List Nat -> String :=
+  fix bytes (left : Nat) (tail_bytes : List Nat) : String :=
+    match left with
+    | Z => str_of_codes tail_bytes
+    | S n => bytes n (Cons Nat n tail_bytes)
+    end;
+
+def nreplace_double : Nat -> String -> String :=
+  fix double (left : Nat) (text : String) : String :=
+    match left with | Z => text | S n => double n (str_concat text text) end;
+
+def nreplace_binary (source : String) (stage : String) (backup : String) : IO Unit :=
+    let before : String := nreplace_double 15 (nreplace_bytes 256 []) in
+    let size : Nat := 8 * ((32 * 32) * (32 * 32)) in
+    let after : String := str_cat3 (str_slice before 0 (size - 1)) "changed" (str_of_codes [0, 255]) in
+    do nreplace_assert (eq_nat (str_len before) size) "binary input length";
+       nreplace_assert (eq_nat (str_len after) (size + 8)) "binary candidate length";
+       nreplace_write source before;
+       nreplace_write stage after;
+       nreplace_publish before after source stage backup
+
+def nreplace_failure (result : Either FsError Unit) (fragment : String) : IO Unit :=
+    match result with
+    | Right _ => nreplace_fail (str_concat "expected refusal: " fragment)
+    | Left cause => nreplace_assert (str_contains (fs_error_message cause) fragment) (fs_error_message cause)
+    end;
+
+def nreplace_checked (source : String) (stage : String) (backup : String) : IO Unit :=
+    do selftest_fs_require nreplace_prefix (quality_write_source_checked source nreplace_before nreplace_after);
+       nreplace_expect source nreplace_after;
+       let! stale := quality_write_source_checked source nreplace_before nreplace_after;
+       nreplace_failure stale "source bytes changed";
+       nreplace_expect source nreplace_after;
+       nreplace_expect stage nreplace_after;
+       nreplace_expect backup "";
+       let! files := fs_list (path_dirname source);
+       nreplace_assert (list_eq String str_eq (str_sort files) ["backup.ouro", "original.ouro", "stage.ouro"])
+         "publication left temporary files"
+
+def nreplace_recover (source : String) (stage : String) (backup : String) (fragment : String) : IO Unit :=
+    do let! recovery := quality_source_recover source stage backup nreplace_before nreplace_after
+                         (add (mul 11 100) 77) "injected partial publication state";
+       nreplace_failure recovery fragment
+
+def nreplace_partial (source : String) (stage : String) (backup : String) : IO Unit :=
+    do selftest_fs_require nreplace_prefix (fsx_remove_if_exists backup);
+       selftest_fs_require nreplace_prefix (fs_rename_checked source backup);
+       nreplace_absent source;
+       nreplace_recover source stage backup "original restored";
+       nreplace_expect source nreplace_before;
+       nreplace_absent stage;
+       nreplace_absent backup
+
+def nreplace_retain (current : Maybe String) (saved : String)
+    (source : String) (stage : String) (backup : String) : IO Unit :=
+    do match current with
+       | Nothing => selftest_fs_require nreplace_prefix (fsx_remove_if_exists source)
+       | Just contents => nreplace_write source contents
+       end;
+       nreplace_write backup saved;
+       nreplace_recover source stage backup "recovery retained at";
+       match current with
+       | Nothing => nreplace_absent source
+       | Just contents => nreplace_expect source contents
+       end;
+       nreplace_expect stage nreplace_after;
+       nreplace_expect backup saved
+
+def nreplace_suite (out : String) : IO Unit :=
+    let damaged : String := "damaged recovery\n" in
+    do nreplace_exclusive out;
+       nreplace_refusals out;
+       nreplace_case out "publish-and-repeat" (nreplace_publish nreplace_before nreplace_after);
+       nreplace_case out "unicode" (nreplace_publish nreplace_before nreplace_after);
+       nreplace_case out "large-binary-with-nul" nreplace_binary;
+       nreplace_case out "checked-publish" nreplace_checked;
+       nreplace_case out "documented-partial-state-restored" nreplace_partial;
+       nreplace_case out "concurrent-source-retained"
+         (nreplace_retain (Just String "concurrent editor\n") nreplace_before);
+       nreplace_case out "uncertain-source-retains-recovery"
+         (nreplace_retain (Just String "corrupted or external bytes\n") nreplace_before);
+       nreplace_case out "corrupt-recovery-candidate-source" (nreplace_retain (Just String nreplace_after) damaged);
+       nreplace_case out "corrupt-recovery-missing-source" (nreplace_retain (Nothing String) damaged);
+       println (str_concat "NATIVE_REPLACE: PASS groups=10 out=" out)
+
+def main : IO Unit :=
+    do let! raw := argv;
+       let error : IO Unit := do eprintln "usage: native-format-replace-tests --out NEW_DIR"; exit 2 in
+       match tail String raw with
+       | Cons flag values => match values with
+         | Cons out rest =>
+             if andb (str_eq flag "--out") (andb (nullb String rest)
+                 (notb (orb (str_null out) (is_dashed out)))) then nreplace_suite out else error
+         | Nil => error
+         end
+       | Nil => error
+       end

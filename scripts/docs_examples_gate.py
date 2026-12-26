@@ -16,6 +16,7 @@ from repo_support import (
     NativeGateOutcome,
     bind_relative_path,
     native_gate_compatibility_metadata,
+    native_gate_metrics,
     native_gate_options,
     run_native_repo_gate,
     write_json_atomic,
@@ -28,22 +29,11 @@ REPORT_KIND = 'ouro.docs-examples-gate.v2'
 
 def metric_lookup(native: dict[str, Any]) -> dict[str, str]:
     found: dict[str, str] = {}
-    gates = native.get('gates', [])
-    if not isinstance(gates, list):
-        return found
-    for gate in gates:
-        if not isinstance(gate, dict):
-            continue
-        metrics = gate.get('metrics', [])
-        if not isinstance(metrics, list):
-            continue
-        for metric in metrics:
-            if not isinstance(metric, dict):
-                continue
-            name = metric.get('name')
-            value = metric.get('value')
-            if isinstance(name, str):
-                found[name] = '' if value is None else str(value)
+    for metric in native_gate_metrics(native):
+        name = metric.get('name')
+        value = metric.get('value')
+        if isinstance(name, str):
+            found[name] = '' if value is None else str(value)
     return found
 
 

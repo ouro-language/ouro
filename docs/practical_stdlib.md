@@ -906,10 +906,12 @@ a scheduler or streaming pipeline.
 The [runtime contract](effects_design.md#networking) defines Windows transport,
 response/error fields, and C-host behavior.
 
-On the C path, [validate-http](../samples/examples/validate_http.ouro) serves
+[validate-http](../samples/examples/validate_http.ouro) serves
 `POST /validate` on `127.0.0.1`. It validates the JSON field `port` as an integer
-from 1 to 65535. Build and run it from the repository root with a current C
-compiler. If the compiler predates the loopback intrinsic, rebuild it first
+from 1 to 65535. From the repository root with the native Windows tools,
+run `coil run samples/examples/validate_http.ouro 8080 1`.
+
+For the C path, use a current C compiler. If the compiler predates the loopback intrinsic, rebuild it first
 with `sh scripts/bootstrap.sh`.
 
 ```sh
@@ -1000,6 +1002,21 @@ The [sample suite](ci.md#validation-matrix) also checks registered examples.
 [Anvil](ouro_smith.md) covers generated workflow and runtime compositions.
 
 ## Selective import migrations
+
+Plain imports of `std/io.ouro` and `std/runtime.ouro` retain their existing
+names. For aliases and `exposing` lists, import the moved declarations from
+their direct owners.
+
+| Former module | Direct owner | Declarations |
+|---|---|---|
+| `std/io.ouro` | [`std/output.ouro`](../std/output.ouro) | `io_unit`, `print`, `eprint`, `println`, `eprintln`, `exit`, `io_foreach` |
+| `std/runtime.ouro` | [`std/output_prims.ouro`](../std/output_prims.ouro) | `IO`, `io_pure`, `io_bind`, `prim_stdout_write`, `prim_stderr_write`, `prim_exit` |
+
+[`std/test.ouro`](../std/test.ouro) imports the output helpers for assertions
+and reporting. Import other helpers from their own modules. For example,
+use [`std/string.ouro`](../std/string.ouro) for `str_eq` and `str_concat`,
+[`std/listx.ouro`](../std/listx.ouro) for `foldl`, [`std/natx.ouro`](../std/natx.ouro)
+for `eq_nat` and [`std/io.ouro`](../std/io.ouro) for `argv` and `readLine`.
 
 The public API baseline at `d394c757` still listed the 26 entries below under
 paths that no longer exported them. A selective import needs the direct

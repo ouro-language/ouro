@@ -1,0 +1,67 @@
+-- Select the action only after source checking and complete native replay.
+import "native_word_checked_fixtures.ouro", "compiler_startup_test_support.ouro",
+  "../compiler/native/managed_byte_copy.ouro", "../compiler/native/managed_terms.ouro",
+  "../std/string_prims.ouro";
+
+private def copy_source : String :=
+    r#"inductive Nat : Type := | Z : Nat | S : Nat -> Nat;
+       representation Nat := "ouro.nat";
+       inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A;
+       representation List := "ouro.list";
+       intrinsic U8 : Type := "ouro.u8";
+       intrinsic USize : Type := "ouro.usize";
+       intrinsic RawPtr : Type -> Type := "ouro.raw_ptr";
+       intrinsic Runtime : Type -> Type := "ouro.runtime";
+       intrinsic String : Type := "ouro.string";
+       intrinsic pure : (A : Type) -> A -> Runtime A := "ouro.runtime.pure";
+       intrinsic bind : (A : Type) -> (B : Type) -> Runtime A -> (A -> Runtime B) -> Runtime B := "ouro.runtime.bind";
+       intrinsic load : RawPtr U8 -> Runtime U8 := "ouro.raw.load" U8;
+       intrinsic step : (A : Type) -> RawPtr A -> USize -> Runtime (RawPtr A) := "ouro.raw.add.wrap";
+       intrinsic size : Nat -> USize := "ouro.usize.literal";
+       intrinsic join : String -> String -> String := "ouro.string.concat";
+       intrinsic codes : List Nat -> String := "ouro.string.of_char_codes";
+       intrinsic widen : U8 -> Nat := "ouro.u8.to_nat.bits";
+       def span : Nat -> RawPtr U8 -> Runtime String :=
+         fix copy (n : Nat) (p : RawPtr U8) : Runtime String :=
+           match n with
+           | Z => pure String (codes (Nil Nat))
+           | S rest =>
+             bind U8 String (load p) (fun (b : U8) =>
+               bind (RawPtr U8) String (step U8 p (size 1)) (fun (q : RawPtr U8) =>
+                 bind String String (copy rest q) (fun (tail : String) =>
+                   pure String (join (codes [widen b]) tail))))
+           end;"#;
+
+private def copy_emitted (compiler : ManagedCompiler) (fuel id : Nat) (expected : Bool) : Bool :=
+    if let Right state := managed_global_function compiler fuel id (checked_word_state 0) then
+      let (ManagedStateOf _ functions _ _ _ _ _) := state in
+      let fused : Bool := any MirFunction (fun (function : MirFunction) =>
+        let (MirFunctionDef _ name _ _ _ _ _) := function in pe_bytes_equal name b"ouro_copy_bytes") functions in
+      if expected then fused else notb fused
+    else False;
+
+private def copy_checked (source : String) (expected : Bool) : Bool :=
+    let fuel : Nat := 3000 in
+    if let COk program := compile_checked_source fuel (prim_string_to_char_codes source) then
+    if let Right checked := lower_recheck_program fuel program then
+    if let COk compiler := checked_word_source_compiler fuel checked then
+    if let Just id := compiler_test_name checked "span" then
+    if let Just annotation := check_environment_type id (managed_compiler_environment compiler) then
+    if let Right body := managed_global_body compiler fuel id then
+      let selected := managed_byte_copy_recognize compiler fuel annotation body in
+      notb (managed_byte_copy_recognize compiler 0 annotation body) &&
+        notb (managed_byte_copy_recognize compiler fuel (CSort 0) body) &&
+        (if expected then selected else notb selected) && copy_emitted compiler fuel id expected
+    else False else False else False else False else False else False;
+
+def native_byte_copy_tests (_ : Unit) : List StartupTest :=
+    let ordinary (before after : String) := copy_checked (prim_string_replace copy_source before after) False in
+    [startup_test_assert "An exact checked byte span emits one deferred copy" (copy_checked copy_source True),
+     startup_test_assert "A two-byte stride retains the recursive action" (ordinary "size 1" "size 2"),
+     startup_test_assert "The recursive call must advance the pointer" (ordinary "rest q" "rest p"),
+     startup_test_assert "A transformed byte retains the recursive action" (ordinary "[widen b]" "[S (widen b)]"),
+     startup_test_assert "The order of string concatenation is significant"
+       (ordinary "join (codes [widen b]) tail" "join tail (codes [widen b])"),
+     startup_test_assert "A user-defined load has no raw access authority"
+       (ordinary "intrinsic load : RawPtr U8 -> Runtime U8 := \"ouro.raw.load\" U8;"
+         "intrinsic byte : Nat -> U8 := \"ouro.u8.literal\"; def load (p : RawPtr U8) : Runtime U8 := pure U8 (byte 0);")];

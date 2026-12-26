@@ -1,0 +1,82 @@
+-- Exact duplicates block the gate. Loosening literal values is exclusively
+-- for advisory comparisons and never participates in resolving helper names.
+import "metrics_finding.ouro", "metrics_index.ouro", "metrics_purposes.ouro",
+  "metrics_rows.ouro", "symbols.ouro", "../quality/json_report.ouro",
+  "../quality/order.ouro", "../../std/collections.ouro", "../../std/json.ouro", "../../std/stringx.ouro";
+
+private def stm_landmark (name : String) (row : STMetric) : Bool :=
+    let same (role : STPurpose) := let (STPurposeOf kind _ _) := role in str_eq kind name in
+    any STPurpose same (STMetric_purposes row);
+
+private def stm_diagnostic (row : STMetric) : Bool :=
+    let name := STSymbol_name (STMetric_symbol row) in
+    stm_landmark "report" row && any String (str_contains name) ["error", "diagnostic", "format"];
+
+private def stm_rules (language : String) (rows : List STMetric) : List String :=
+    let purpose_rule (role : STPurpose) := let (STPurposeOf _ rule _) := role in rule in
+    let roles := concat_map STMetric STPurpose STMetric_purposes rows in
+    let special := map STPurpose String purpose_rule roles in
+    let std (row : STMetric) := str_starts (STSymbol_path (STMetric_symbol row)) "std/" in
+    let libs := if any STMetric std rows then Cons String "STRUCT_STDLIB_OVERLAP" special else special in
+    let scripts := if str_eq language "sh" || str_eq language "py" then
+      append String ["STRUCT_SCRIPT_DUPLICATE_HELPER", "STRUCT_HOST_POLICY_DUPLICATION"] libs else libs in
+    st_sorted_unique (if any STMetric stm_diagnostic rows then
+      Cons String "STRUCT_DUPLICATE_DIAGNOSTIC_FORMAT" scripts else scripts);
+
+private def stm_shared (first : STSymbol) (rest : List STSymbol) : List String :=
+    let common (word : String) := all STSymbol
+      (fun (symbol : STSymbol) => elem String prim_string_eq word (STSymbol_calls symbol)) rest in
+    take String 20 (filter String common (st_sorted_unique (STSymbol_calls first)));
+
+private def stm_clone (fingerprint : String) (first : STMetric) (rest : List STMetric) : Json :=
+    let symbol := STMetric_symbol first in
+    let language := STSymbol_language symbol in
+    let others := map STMetric STSymbol STMetric_symbol rest in
+    let size (item : STSymbol) := JNum (prim_string_of_nat (length String (STSymbol_tokens item))) in
+    let evidence := JObj [qr_jstr "fingerprint" fingerprint, qr_jnum "similarity" 100,
+      st_finding_strings "shared_calls" (stm_shared symbol others),
+      st_finding_strings "rule_families" (stm_rules language (Cons STMetric first rest)),
+      qr_jstr "representation" (if str_eq language "py" then "python-ast" else "bound-token-operation-sequence"),
+      qr_jarr "structural_differences" [], qr_jarr "sizes" (map STSymbol Json size (Cons STSymbol symbol others))] in
+    st_make_finding "STRUCT_DUPLICATE_IMPLEMENTATION" "clone" symbol others evidence
+      "Bodies agree after local binding normalization and resolved helper ownership; types, literals and operations agree."
+      "Choose the existing owner with the smallest valid dependency cone; delegate or delete copies." "high" True;
+
+private def stm_near (first : STMetric) (rest : List STMetric) : Json :=
+    let parser := any STMetric (stm_landmark "parser") (Cons STMetric first rest) in
+    let rule := if parser then "STRUCT_PARSER_DRIFT" else "STRUCT_PARALLEL_SEMANTICS" in
+    let evidence := JObj [qr_jstr "similarity" "same operation shape",
+      qr_jstr "structural_differences" "call kind, literal values or global ownership"] in
+    st_make_finding rule "semantics" (STMetric_symbol first) (map STMetric STSymbol STMetric_symbol rest) evidence
+      "Operation shapes agree. Call kinds, constants or owners may change the contract."
+      "Compare the concrete constants, helper owners and callers before sharing implementation." "medium" False;
+
+-- Membership uses full sequences. Published fingerprints and deterministic
+-- result order use SHA-256 of the compact JSON representation.
+inductive STComparison : Type :=
+  | STComparisonOf : List String -> List String -> Json -> STComparison;
+
+private def stm_compare (exact : Bool) (group : List STMetric) : List STComparison :=
+    match group with
+    | Nil => []
+    | Cons first rest =>
+      let different (select : STMetric -> List String) :=
+        any STMetric (fun (row : STMetric) => notb (list_eq String prim_string_eq (select first) (select row))) rest in
+      if nullb STMetric rest || (notb exact && notb (different STMetric_resolved && different STMetric_normalized)) then []
+      else
+        let key (row : STMetric) := st_symbol_key (STMetric_symbol row) in
+        let members := st_sorted_unique (map STMetric String key group) in
+        let language := STSymbol_language (STMetric_symbol first) in
+        let digest := st_metric_digest first (if exact then STMetric_resolved first else STMetric_shape first) in
+        let finding := if exact then stm_clone digest first rest else stm_near first rest in
+        [STComparisonOf [language, digest] members finding]
+    end;
+
+def stm_comparisons (exact : Bool) (rows : List STMetric) : List STComparison :=
+    let selected (row : STMetric) := if exact then STMetric_clone row else notb (nullb String (STMetric_shape row)) in
+    let key (row : STMetric) := Cons String (STSymbol_language (STMetric_symbol row))
+      (if exact then STMetric_resolved row else STMetric_shape row) in
+    let groups := stm_groups STMetric key (filter STMetric selected rows) in
+    let order (item : STComparison) := let (STComparisonOf label _ _) := item in label in
+    let le (a b : STComparison) := stm_words_le (order a) (order b) in
+    quality_sort STComparison le (concat_map (List STMetric) STComparison (stm_compare exact) groups);

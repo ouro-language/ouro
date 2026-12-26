@@ -1,0 +1,161 @@
+-- Read immutable, externally supplied input directories only. The caller
+-- obtains platform artifacts from the authenticated workflow. File names
+-- are derived from the compiled release inventory, never from receipts.
+import "native_release_digest.ouro", "native_release_assemble_model.ouro", "native_release_assemble_manifest.ouro",
+  "native_release_sum_error.ouro", "native_release_cli.ouro", "native_release_admission_cli.ouro", "native_release_policy.ouro",
+  "native_release_check_model.ouro", "native_release_package_cli.ouro", "native_release_hash_windows.ouro",
+  "native_release_model.ouro", "native_release_io.ouro", "quality/order.ouro",
+  "../std/json.ouro", "../std/fs.ouro", "../std/stringx.ouro", "../std/collections.ouro";
+
+private def assemble_directory_safe (root : String) : IO (Either String Unit) :=
+    (fix walk (pending : List String) (parent : String) : IO (Either String Unit) :=
+      match pending with
+      | Nil => release_ok Unit MkUnit
+      | Cons part rest =>
+        let path := if str_null parent then part else fs_child parent part in
+        match! fs_kind_checked path with
+        | Left cause => release_fail Unit (fs_error_message cause)
+        | Right kind => if let FsDirectory := kind then walk rest path
+            else release_fail Unit (str_concat "missing or unsafe directory: " path)
+        end
+      end) (path_split root) "";
+
+private def assemble_inventory (root : String) (expected : List String) : IO (Either String Unit) :=
+    match! assemble_directory_safe root with
+    | Left reason => release_fail Unit reason
+    | Right _ => match! fs_list_checked root with
+      | Left cause => release_fail Unit (fs_error_message cause)
+      | Right actual =>
+          let ordered := quality_sort String prim_string_le in
+          if list_eq String str_eq (ordered expected) (ordered actual) then release_ok Unit MkUnit
+          else release_fail Unit (str_concat "unexpected directory inventory: " root)
+      end
+    end;
+
+private def assemble_bound_text (root name digest : String) (limit : Nat) : IO (Either String String) :=
+    let path := fs_child root name in
+    match! native_release_archive_read path limit with
+    | Left cause => release_fail String cause
+    | Right bytes => match! native_release_text_digest path bytes with
+      | Left cause => release_fail String cause
+      | Right measured => if str_eq measured digest then release_ok String bytes
+          else release_fail String (str_concat "metadata digest mismatch: " name)
+      end
+    end;
+
+private def assemble_source_documents (args : NativeAssembly) (hashes : List String) : IO (Either String Json) :=
+    let root := NativeAssembly_metadata args in
+    let bad := release_fail Json in
+    match! assemble_bound_text root native_release_check_manifest_name (head String "" hashes) assemble_manifest_limit with
+    | Left reason => bad reason
+    | Right raw => match assemble_object raw with
+      | Left reason => bad (assemble_manifest_error_message reason)
+      | Right manifest =>
+        match! assemble_bound_text root native_release_check_report_name (nth String "" 1 hashes) (pow_nat 2 12) with
+        | Left reason => bad reason
+        | Right text => match assemble_object text with
+          | Left reason => bad (assemble_manifest_error_message reason)
+          | Right report => if assemble_metadata_valid (assemble_source_sha args) root manifest report
+            then release_ok Json manifest else bad "invalid source manifest or preflight report"
+          end
+        end
+      end
+    end;
+
+private def assemble_read_metadata (args : NativeAssembly) : IO (Either String Json) :=
+    let root := NativeAssembly_metadata args in
+    match! assemble_inventory root (Cons String "SHA256SUMS" assemble_meta_names) with
+    | Left reason => release_fail Json reason
+    | Right _ => match! assemble_bound_text root "SHA256SUMS" (NativeAssembly_digest args) (pow_nat 2 12) with
+      | Left reason => release_fail Json reason
+      | Right sums => match native_release_sums_checked assemble_meta_names sums with
+        | Left reason => release_fail Json (native_release_sum_error_message reason)
+        | Right hashes => assemble_source_documents args hashes
+        end
+      end
+    end;
+
+private def assemble_measure_archives (folder : String)
+    : List String -> IO (Either String (List (Pair String String))) :=
+  fix gather (names : List String) : IO (Either String (List (Pair String String))) :=
+    let minimum (size : Nat) := if leb_nat 32 size then release_ok Unit MkUnit
+      else release_fail Unit "archive smaller than 32 bytes" in
+    match names with
+    | Nil => release_ok (List (Pair String String)) []
+    | Cons name rest =>
+      match! native_release_hash_file_windows (fs_child folder name) (sub native_release_sha256_limit 1) minimum with
+      | Left cause => release_fail (List (Pair String String)) (str_cat3 name ": " cause)
+      | Right digest => match! gather rest with
+        | Left reason => release_fail (List (Pair String String)) reason
+        | Right tail => release_ok (List (Pair String String)) (Cons (Pair String String) (MkPair String String name digest) tail)
+        end
+      end
+    end;
+
+private def assemble_observe_host (root platform : String) : IO (Either String AssemblyHost) :=
+    let dir := fs_child root (assemble_directory platform) in
+    let files := assemble_archives platform in
+    let bad := release_fail AssemblyHost in
+    match! assemble_inventory dir (Cons String assemble_receipt files) with
+    | Left cause => bad cause
+    | Right _ => match! native_release_archive_read (fs_child dir assemble_receipt) (pow_nat 2 14) with
+      | Left cause => bad cause
+      | Right raw => match assemble_object raw with
+        | Left cause => bad (assemble_manifest_error_message cause)
+        | Right receipt => match! assemble_measure_archives dir files with
+          | Left cause => bad cause
+          | Right digests => release_ok AssemblyHost (MkAssemblyHost platform receipt raw digests)
+          end
+        end
+      end
+    end;
+
+private def assemble_collect_hosts (root : String) : List String -> IO (Either String (List AssemblyHost)) :=
+  fix collect (hosts : List String) : IO (Either String (List AssemblyHost)) :=
+    let bad := release_fail (List AssemblyHost) in
+    match hosts with
+    | Nil => release_ok (List AssemblyHost) []
+    | Cons name rest => match! assemble_observe_host root name with
+      | Left cause => bad (str_cat3 name ": " cause)
+      | Right item => match! collect rest with
+        | Left cause => bad cause
+        | Right tail => release_ok (List AssemblyHost) (Cons AssemblyHost item tail)
+        end
+      end
+    end;
+
+record AssemblyInputs : Type where
+    document : String;
+    hosts : List AssemblyHost;
+end;
+
+private def assemble_collect (args : NativeAssembly) (validation : Json) : IO (Either String AssemblyInputs) :=
+    let packages := NativeAssembly_packages args in
+    let bad := release_fail AssemblyInputs in
+    match! assemble_inventory packages (map String String assemble_directory native_release_host_platforms) with
+    | Left cause => bad cause
+    | Right _ => match! assemble_read_metadata args with
+      | Left cause => bad cause
+      | Right manifest => match! assemble_collect_hosts packages native_release_host_platforms with
+        | Left cause => bad cause
+        | Right hosts => match assemble_manifest validation manifest hosts with
+          | Left cause => bad (assemble_manifest_error_message cause)
+          | Right document => release_ok AssemblyInputs (MkAssemblyInputs document hosts)
+          end
+        end
+      end
+    end;
+
+def assemble_observe (args : NativeAssembly) : IO (Either String AssemblyInputs) :=
+    match! native_release_admission_run (NativeAssembly_candidate args) with
+    | Left reason => release_fail AssemblyInputs reason
+    | Right result => match assemble_object result with
+      | Left reason => release_fail AssemblyInputs (assemble_manifest_error_message reason)
+      | Right validation => assemble_collect args validation
+      end
+    end;
+
+def assemble_unchanged (before after : AssemblyInputs) : Bool :=
+    let same (left right : AssemblyHost) := str_eq (AssemblyHost_raw left) (AssemblyHost_raw right) in
+    andb (str_eq (AssemblyInputs_document before) (AssemblyInputs_document after))
+      (list_eq AssemblyHost same (AssemblyInputs_hosts before) (AssemblyInputs_hosts after));

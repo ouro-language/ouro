@@ -751,7 +751,8 @@ def build_native_report(*, root: Path, out: Path, result_path: Path) -> tuple[di
                        and len(imports) == len(set(imports)) and bool(imports) and set(imports) <= NATIVE_IMPORTS,
                        "native image has undeclared or legacy imports")
         native_require(64 <= path.stat().st_size <= 256 * 1024 * 1024, "native image exceeds 256 MiB")
-        inspect_image(path, imports, required_symbols={})
+        inspected = inspect_image(path, imports, required_symbols={})
+        native_require(inspected["sha256"] == pinned[path], "native image changed during inspection")
         with path.open("rb") as stream:
             stream.seek(0x3C)
             pe, = struct.unpack("<I", stream.read(4))

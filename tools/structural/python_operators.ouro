@@ -1,0 +1,125 @@
+-- Python expression precedence, weakest first. Keep a chain open until
+-- its last operand so parentheses are never flattened into an outer node.
+import "python_ast.ouro", "python_primary.ouro", "../../std/collections.ouro", "../../std/stringx.ouro";
+
+inductive STPyOperator : Type :=
+  | STPyBind : Nat -> String -> STPyOperator
+  | STPyPrefix : Nat -> Nat -> String -> STPyOperator
+  | STPyBinary : Nat -> Nat -> String -> STPythonValue -> STPyOperator
+  | STPyBooleanChain : Nat -> Nat -> String -> List STPythonValue -> STPyOperator
+  | STPyComparison : Nat -> STPythonValue -> List STPythonValue -> List STPythonValue -> STPyOperator
+  | STPyCondition : Nat -> STPythonValue -> STPyOperator
+  | STPyAlternative : Nat -> STPythonValue -> STPythonValue -> STPyOperator;
+
+def st_op_level (op : STPyOperator) : Nat :=
+    match op with
+    | STPyBind _ _ => 0
+    | STPyPrefix rank _ _ => rank
+    | STPyBinary rank _ _ _ => rank
+    | STPyBooleanChain rank _ _ _ => rank
+    | STPyComparison _ _ _ _ => 5
+    | STPyCondition _ _ | STPyAlternative _ _ _ => 1
+    end;
+
+def st_op_binary (word next : String) : Pair Nat String :=
+    let result := MkPair Nat String in
+    if str_eq word "if" || str_eq word "else" then result 1 word else
+    if str_eq word "or" then result 2 "Or" else
+    if str_eq word "and" then result 3 "And" else
+    if str_eq word "==" then result 5 "Eq" else
+    if str_eq word "!=" then result 5 "NotEq" else
+    if str_eq word "<" then result 5 "Lt" else
+    if str_eq word "<=" then result 5 "LtE" else
+    if str_eq word ">" then result 5 "Gt" else
+    if str_eq word ">=" then result 5 "GtE" else
+    if str_eq word "in" then result 5 "In" else
+    if str_eq word "is" then result 5 (if str_eq next "not" then "IsNot" else "Is") else
+    if str_eq word "not" then if str_eq next "in" then result 5 "NotIn" else result 0 "" else
+    if str_eq word "|" then result 6 "BitOr" else
+    if str_eq word "^" then result 7 "BitXor" else
+    if str_eq word "&" then result 8 "BitAnd" else
+    if str_eq word "<<" then result 9 "LShift" else
+    if str_eq word ">>" then result 9 "RShift" else
+    if str_eq word "+" then result 10 "Add" else
+    if str_eq word "-" then result 10 "Sub" else
+    if str_eq word "*" then result 11 "Mult" else
+    if str_eq word "@" then result 11 "MatMult" else
+    if str_eq word "/" then result 11 "Div" else
+    if str_eq word "//" then result 11 "FloorDiv" else
+    if str_eq word "%" then result 11 "Mod" else
+    if str_eq word "**" then result 13 "Pow" else
+    result 0 "";
+
+private def st_op_apply (op : STPyOperator) (stop : Nat) (right : STPythonValue) : STPyPrimaryHead :=
+    let field := MkPair String STPythonValue in
+    let node (start : Nat) (tag : String) (fields : List (Pair String STPythonValue)) :=
+      STPriHead start stop (STPyLocated start stop tag fields) in
+    match op with
+    | STPyBind start name =>
+      let target := STPyLocated start start "Name"
+        [field "id" (STPyString name),field "ctx" (STPyNode "Store" [])] in
+      node start "NamedExpr" [field "target" target,field "value" right]
+    | STPyPrefix _ start tag =>
+      if str_eq tag "Await" then node start tag [field "value" right]
+      else node start "UnaryOp" [field "op" (STPyNode tag []),field "operand" right]
+    | STPyBinary _ start tag left =>
+      node start "BinOp" [field "left" left,field "op" (STPyNode tag []),field "right" right]
+    | STPyBooleanChain _ start tag rev =>
+      node start "BoolOp" [field "op" (STPyNode tag []),
+        field "values" (STPyList (reverse_lin STPythonValue (Cons STPythonValue right rev)))]
+    | STPyComparison start left tags values =>
+      node start "Compare" [field "left" left,field "ops" (STPyList (reverse_lin STPythonValue tags)),
+        field "comparators" (STPyList (reverse_lin STPythonValue (Cons STPythonValue right values)))]
+    | STPyCondition _ _ => STPriEmpty
+    | STPyAlternative start body test =>
+      node start "IfExp" [field "test" test,field "body" body,field "orelse" right]
+    end;
+
+def st_op_reduce (threshold : Nat) (term : STPyPrimaryHead) (ops : List STPyOperator)
+    : Maybe (Pair STPyPrimaryHead (List STPyOperator)) :=
+    let done (head_value : STPyPrimaryHead) (tail_ops : List STPyOperator) :=
+      Just (Pair STPyPrimaryHead (List STPyOperator))
+        (MkPair STPyPrimaryHead (List STPyOperator) head_value tail_ops) in
+    (fix step (items : List STPyOperator) (head_value : STPyPrimaryHead)
+        : Maybe (Pair STPyPrimaryHead (List STPyOperator)) :=
+      match items with
+      | Nil => done head_value (Nil STPyOperator)
+      | Cons top rest =>
+        if st_op_level top < threshold then done head_value items else
+        let fail := Nothing (Pair STPyPrimaryHead (List STPyOperator)) in
+        if let STPriHead _ stop value := head_value then
+          let combined := st_op_apply top stop value in
+          if let STPriEmpty := combined then fail else step rest combined
+        else fail
+      end) ops term;
+
+def st_op_push (level start : Nat) (tag : String) (left : STPythonValue) (ops : List STPyOperator)
+    : Maybe (List STPyOperator) :=
+    let push (item : STPyOperator) (tail_ops : List STPyOperator) :=
+      Just (List STPyOperator) (Cons STPyOperator item tail_ops) in
+    let fail := Nothing (List STPyOperator) in
+    if str_eq tag "else" then
+      if let Cons top rest := ops then
+        if let STPyCondition first body := top then push (STPyAlternative first body left) rest else fail
+      else fail
+    else if str_eq tag "if" then
+      let fresh := push (STPyCondition start left) ops in
+      if let Cons top _ := ops then
+        if let STPyCondition _ _ := top then fail else fresh
+      else fresh
+    else if eq_nat level 5 then
+      let action := STPyNode tag [] in
+      let fresh := push (STPyComparison start left [action] []) ops in
+      if let Cons top rest := ops then
+        if let STPyComparison first initial tags rev := top then
+          push (STPyComparison first initial (Cons STPythonValue action tags) (Cons STPythonValue left rev)) rest
+        else fresh
+      else fresh
+    else if eq_nat level 2 || eq_nat level 3 then
+      let fresh := push (STPyBooleanChain level start tag [left]) ops in
+      if let Cons top rest := ops then
+        if let STPyBooleanChain rank first name rev := top then
+          if eq_nat rank level then push (STPyBooleanChain rank first name (Cons STPythonValue left rev)) rest else fresh
+        else fresh
+      else fresh
+    else push (STPyBinary level start tag left) ops;

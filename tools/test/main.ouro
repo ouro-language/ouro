@@ -10,8 +10,10 @@ import "../selftest_fs.ouro",
   "../../std/text.ouro",
   "suites.ouro",
   "sample_cases.ouro",
+  "sample_diagnostics.ouro",
   "common.ouro",
   "cli.ouro",
+  "runtime_slices.ouro",
   "discovery.ouro",
   "manifest.ouro";
 import "entry.ouro" as TestEntry exposing (test_source_runnable);
@@ -36,11 +38,23 @@ def run_check (path : String) : IO Bool :=
     | Right result => io_pure(Bool, check_result_ok result)
     end
 
-def run_build (src : String) (bin : String) : IO Bool :=
+private def run_build_one (src : String) (bin : String) : IO Bool :=
     match! test_build_process src bin with
     | Left error => do eprintln (test_process_error_message error); io_pure Bool False
     | Right result => if proc_ok result then io_pure Bool True
       else do eprint (str_concat(proc_stdout result, proc_stderr result)); io_pure Bool False
+    end
+
+def run_build (src source bin : String) : IO Bool :=
+    match test_explicit_companion src source bin with
+    | Nothing => run_build_one src bin
+    | Just pair =>
+        let (MkPair helper target) := pair in
+        do let! checked := run_check helper;
+           if checked then
+             do let! built := run_build_one helper target;
+                if built then run_build_one src bin else io_pure Bool False
+           else io_pure Bool False
     end
 
 def run_prog (bin : String) : IO (Pair Bool String) :=
@@ -58,10 +72,10 @@ def native_suite_mkdir (path : String) : IO Unit :=
     selftest_fs_require "NATIVE_SUITE_ERROR " (fs_mkdir_p_checked path);
 
 
-def test_run_io (path : String) (out_dir : String) (expected : Maybe String) : IO Bool :=
+def test_run_io (path out_dir source : String) (expected : Maybe String) : IO Bool :=
     let bin : String := bin_of out_dir path in
     do native_suite_mkdir out_dir;
-       let! ok_build := run_build path bin;
+       let! ok_build := run_build path source bin;
        (if ok_build then
          do let! ran := run_prog bin;
             let (MkPair ok_run out) := ran in
@@ -78,13 +92,13 @@ private def test_read_failure (path : String) (error : FsError) : IO Bool :=
 private def test_checked_file (path out_dir : String) : IO Bool :=
     let golden := golden_of path in
     match! fs_read_checked golden with
-    | Right expected => test_run_io path out_dir (Just String expected)
+    | Right expected => test_run_io path out_dir "" (Just String expected)
     | Left error => if let FsMissing _ := (error : FsError) then
         match! fs_read_checked path with
         | Left issue => test_read_failure path issue
         | Right source => match TestEntry.test_source_runnable source with
           | Left issue => do eprintln (str_cat3 path ": " issue); fail_msg "entry" path
-          | Right run => if run then test_run_io path out_dir (Nothing String) else pass_msg "check" path
+          | Right run => if run then test_run_io path out_dir source (Nothing String) else pass_msg "check" path
           end
         end
       else test_read_failure golden error
@@ -167,12 +181,33 @@ def native_suite_check (out : String) (artifact : String) (path : String)
        do native_suite_write(fs_child(out, str_concat artifact ".check"), log_output);
           io_pure(Either NativeTestProcessError ProcResult, outcome)
 
-def native_suite_build (out : String) (artifact : String) (path : String) (bin : String)
+private def native_suite_build_one (out : String) (artifact : String) (path : String) (bin : String)
     : IO (Pair Bool String) :=
     do let! outcome := test_build_process path bin;
        let output : String := test_process_output outcome in
        do native_suite_write(fs_child(out, str_concat artifact ".build"), output);
           io_pure(Pair Bool String, MkPair Bool String (test_process_exit_is outcome 0) output)
+
+def native_suite_build (out : String) (artifact : String) (path : String) (bin : String)
+    : IO (Pair Bool String) :=
+    match test_fixture_companion path bin with
+    | Nothing => native_suite_build_one out artifact path bin
+    | Just pair =>
+        let (MkPair helper target) := pair in
+        let name := str_concat artifact ".prepare" in
+        let fail (phase output : String) : IO (Pair Bool String) :=
+          io_pure (Pair Bool String) (MkPair Bool String False (str_cat4 helper phase ": " output)) in
+        match! native_suite_check out name helper with
+        | Left error => fail " check" (test_process_error_message error)
+        | Right result =>
+            if check_result_ok result then
+              match! native_suite_build_one out name helper target with
+              | MkPair ok output =>
+                  if ok then native_suite_build_one out artifact path bin else fail " build" output
+              end
+            else fail " check" (str_concat (proc_stdout result) (proc_stderr result))
+        end
+    end
 
 private def native_suite_golden_diff (matched : Bool) : String :=
     if matched then "" else "stdout mismatch\n";
@@ -210,11 +245,13 @@ def native_suite_fixture_row_name (runtime_mode : Bool) (fixture : SuiteFixture)
     if runtime_mode then suite_fixture_name fixture else str_cat3 (suite_fixture_name fixture) "-" phase;
 
 
-def native_suite_run_built (label : String) (runtime_mode : Bool) (probe_failure : Bool)
+def native_suite_run_built (label : String) (runtime_mode sliced probe_failure : Bool)
     (out : String) (run : NativeSuiteRun) (fixture : SuiteFixture) (bin : String)
     : IO NativeSuiteRun :=
     let name : String := suite_fixture_name fixture in
-    do let! outcome := test_run_process test_runtime_limits bin [] "";
+    let execute := if andb sliced (str_eq name "crypto") then runtime_slices_run out bin
+      else test_run_process test_runtime_limits bin [] "" in
+    do let! outcome := execute;
        native_suite_write_process_logs out name outcome;
        match outcome with
        | Left error =>
@@ -235,7 +272,7 @@ def native_suite_run_built (label : String) (runtime_mode : Bool) (probe_failure
                              (show_nat (native_suite_expected_exit probe_failure fixture))) run
        end
 
-def native_suite_run_fixture (label : String) (runtime_mode : Bool)
+def native_suite_run_fixture (label : String) (runtime_mode sliced : Bool)
     (probe_failure : Bool) (out : String) (run : NativeSuiteRun) (fixture : SuiteFixture)
     : IO NativeSuiteRun :=
     let name : String := suite_fixture_name fixture in
@@ -249,7 +286,7 @@ def native_suite_run_fixture (label : String) (runtime_mode : Bool)
            do let! built := native_suite_build out name path bin;
               let (MkPair build_pass build_output) := built in
               if build_pass then
-                native_suite_run_built label runtime_mode probe_failure out run fixture bin
+                native_suite_run_built label runtime_mode sliced probe_failure out run fixture bin
               else
                 do eprint build_output;
                             native_suite_record label (native_suite_fixture_row_name runtime_mode fixture "build")
@@ -260,14 +297,14 @@ def native_suite_run_fixture (label : String) (runtime_mode : Bool)
                          (match runtime_mode with | True => "check" | False => "checker failed or CHECK_OK missing" end) run
        end
 
-def native_suite_run_fixtures (label : String) (runtime_mode : Bool)
+def native_suite_run_fixtures (label : String) (runtime_mode sliced : Bool)
     (probe_failure : Bool) (out : String) : List SuiteFixture -> NativeSuiteRun -> IO NativeSuiteRun :=
   fix native_suite_run_fixtures (fixtures : List SuiteFixture) (run : NativeSuiteRun)
       : IO NativeSuiteRun :=
     match fixtures with
     | Nil => io_pure NativeSuiteRun run
     | Cons fixture rest =>
-        do let! next := native_suite_run_fixture label runtime_mode probe_failure
+        do let! next := native_suite_run_fixture label runtime_mode sliced probe_failure
              out run fixture;
            native_suite_run_fixtures rest next
     end;
@@ -356,13 +393,14 @@ def sample_suite_missing (c : SampleCase) (run : NativeSuiteRun)
          (MkNativeSuiteRun(native_suite_rows run, S (native_suite_failures run)))
 
 
-def sample_suite_check_issue (c : SampleCase) (outcome : Either NativeTestProcessError ProcResult) : String :=
+def sample_suite_check_issue (wrapper : Maybe String) (c : SampleCase)
+    (outcome : Either NativeTestProcessError ProcResult) : String :=
     match outcome with
     | Left error => test_process_error_message error
     | Right result => if sample_case_accept c then
         match check_result_ok result with | True => "" | False => "check" end
       else
-        if test_process_rejected(result, sample_case_diagnostic c) then ""
+        if test_sample_rejected wrapper result (sample_case_path c) (sample_case_diagnostic c) then ""
         else str_concat("expected ", sample_case_diagnostic c)
     end;
 
@@ -371,10 +409,31 @@ def sample_suite_expected_exit (probe_failure : Bool) (c : SampleCase) : Nat :=
     else sample_case_exit c;
 
 
+-- CreateProcess receives an explicit executable name. Bare commands inside
+-- a sample resolve in its working directory, independently of PATH.
+private def sample_run_external (bin : String) : IO (Either NativeTestProcessError ProcResult) :=
+    match! prim_env_get "OURO_TEST_CHECK" with
+    | Just _ => test_run_process test_runtime_limits bin [] ""
+    | Nothing =>
+        do let! image := executable_path_checked;
+           match native_sibling_command_checked image "sample-commands" [] with
+           | Left error => io_pure (Either NativeTestProcessError ProcResult)
+               (Left NativeTestProcessError ProcResult (NativeTestSiblingError error))
+           | Right directory =>
+               let cwd := fs_child (command_program directory) "usr/bin" in
+               do let! result := process_run_captured_bounded_at test_runtime_limits cwd bin [];
+                  io_pure (Either NativeTestProcessError ProcResult) (match result with
+                  | Left error => Left NativeTestProcessError ProcResult (NativeTestDirectoryError bin error)
+                  | Right captured => Right NativeTestProcessError ProcResult (process_capture_proc_result captured)
+                  end)
+           end
+    end
+
 def sample_suite_run_process (c : SampleCase) (bin : String)
     : IO (Either NativeTestProcessError ProcResult) :=
     match sample_case_stdin c with
-    | Nothing => test_run_process test_runtime_limits bin [] ""
+    | Nothing => if sample_external_command (sample_case_path c) then sample_run_external bin
+      else test_run_process test_runtime_limits bin [] ""
     | Just input => test_run_input_file bin input
     end;
 
@@ -430,7 +489,9 @@ def sample_suite_run_case (probe_failure : Bool) (out : String)
     do let! present := fs_exists path;
        (if present then
          do let! checked := native_suite_check out slug path;
-            let check_issue : String := sample_suite_check_issue c checked in
+            let! wrapper := if sample_case_accept c then io_pure (Maybe String) (Nothing String)
+                            else native_hosted_compiler_wrapper;
+            let check_issue : String := sample_suite_check_issue wrapper c checked in
             if str_null check_issue then
               if sample_case_run c then
                 let bin : String := test_binary_path out slug in
@@ -493,30 +554,60 @@ def sample_suite_cli_error : IO Unit :=
        exit 2
 
 
+private def run_sample_selection (args : Args) (cases : List SampleCase) : IO Unit :=
+    if args_flag args "list" then
+      io_foreach SampleCase (fun (c : SampleCase) =>
+        println (str_cat3 (sample_case_slug c) " "
+          (match sample_case_run c with | True => "native" | False => "check" end))) cases
+    else run_samples_selected args cases;
+
 def run_samples_native_suite (raw : List String) (args : Args) : IO Unit :=
     if sample_suite_cli_valid raw args then
       match sample_suite_selection (args_opt_or args "shard" "all") with
       | Nothing => sample_suite_cli_error
-      | Just cases =>
-          if args_flag args "list" then
-            io_foreach SampleCase (fun (c : SampleCase) =>
-              println (str_cat3 (sample_case_slug c) " "
-                (match sample_case_run c with | True => "native" | False => "check" end))) cases
-          else run_samples_selected args cases
+      | Just cases => run_sample_selection args cases
       end
     else sample_suite_cli_error;
 
+-- A second suite option must not hide a parallel request in the Args map.
+private def sample_parallel_requested : List String -> Bool :=
+  fix scan (words : List String) : Bool := match words with
+    | Nil => False
+    | Cons word rest =>
+        if str_eq word "--native-suite=samples-parallel" then True
+        else if str_eq word "--native-suite" && str_eq (head String "" rest) "samples-parallel" then True
+        else scan rest
+    end;
 
-def run_runtime_io_native_suite (raw : List String) (args : Args) : IO Unit :=
-    (if test_user_suite_cli_valid raw args then
+private def run_samples_parallel (raw : List String) (args : Args) : IO Unit :=
+    let keys := map String String (fun (word : String) => str_before word "=")
+      (filter String is_dashed (tail String raw)) in
+    let valid := test_native_suite_cli_valid raw args ["native-suite", "out", "shard"] &&
+      str_eq (args_opt_or args "native-suite" "") "samples-parallel" &&
+      all String (fun (word : String) => str_starts word "--" && notb (str_eq word "--")) keys &&
+      eq_nat (length String keys) (length String (nub String str_eq keys)) in
+    let selection := if valid then sample_suite_parallel_selection (args_opt_or args "shard" "all") sample_suite_cases
+      else Nothing (List SampleCase) in
+    match selection with
+    | Nothing =>
+        do eprintln "usage: ouro-test --native-suite=samples-parallel [--out DIR] [--shard=all|1/4|2/4|3/4|4/4] [--list]";
+           exit 2
+    | Just cases => run_sample_selection args cases
+    end;
+
+
+def run_runtime_io_selected (args : Args) (sliced : Bool) : IO Unit :=
       let out : String := test_resolve_out args "_build/runtime_io" in
       let fixtures : String := args_opt_or args "fixtures" "_build/smith/fixtures/runtime" in
       do native_suite_mkdir out;
-         let! run := native_suite_run_fixtures "RUNTIME_IO" True
+         let! run := native_suite_run_fixtures "RUNTIME_IO" True sliced
            (args_flag args "suite-probe-failure") out
            (runtime_io_suite_fixtures fixtures) (MkNativeSuiteRun Z Z);
          native_suite_finish "RUNTIME_IO" out run
-    else do eprintln test_usage; exit 2)
+
+def run_runtime_io_native_suite (raw : List String) (args : Args) : IO Unit :=
+    if test_user_suite_cli_valid raw args then run_runtime_io_selected args False
+    else do eprintln test_usage; exit 2
 
 
 def native_suite_lines_row (out : String) (run : NativeSuiteRun) : IO NativeSuiteRun :=
@@ -539,7 +630,7 @@ def run_user_test_native_suite_selected (args : Args) : IO Unit :=
        let! run2 := native_suite_check_row "TEST" out "test_tool"
          "tools/test/main.ouro" "test-tool-check" run1;
        let! run3 := native_suite_build_row "TEST" out run2;
-       let! run4 := native_suite_run_fixtures "TEST" False
+       let! run4 := native_suite_run_fixtures "TEST" False False
          (args_flag args "suite-probe-failure") out
          (user_test_suite_fixtures fixtures) run3;
        let! run5 := native_suite_lines_row out run4;
@@ -569,7 +660,7 @@ def run_compiler_check_native_suite (raw : List String) (args : Args) : IO Unit 
           else
             let out : String := args_opt_or args "out" "_build/compiler_check_suite" in
             do native_suite_mkdir out;
-               let! run := native_suite_run_fixtures "COMPILER_CHECK" False
+               let! run := native_suite_run_fixtures "COMPILER_CHECK" False False
                  (args_flag args "suite-probe-failure") out
                  fixtures (MkNativeSuiteRun Z Z);
                native_suite_finish "COMPILER_CHECK" out run
@@ -579,7 +670,8 @@ def run_compiler_check_native_suite (raw : List String) (args : Args) : IO Unit 
 
 
 def run_native_suite_cli (raw : List String) (args : Args) (name : String) : IO Unit :=
-    (if str_eq name "runtime-io" then run_runtime_io_native_suite raw args
+    (if sample_parallel_requested (tail String raw) then run_samples_parallel raw args
+    else if str_eq name "runtime-io" then run_runtime_io_native_suite raw args
     else
       if str_eq name "test" then run_user_test_native_suite raw args
       else
@@ -606,7 +698,12 @@ def test_run_user_cli (raw : List String) (args : Args) : IO Unit :=
 def main : IO Unit :=
     do let! xs := argv;
        let args : Args := args_of_argv_bools test_cli_bools xs in
-       if args_flag args "help" then
+       if test_runtime_slices_requested args then
+         if test_runtime_slices_cli_valid xs args then
+           do runtime_slices_require_native;
+              run_runtime_io_selected args True
+         else do eprintln test_usage; exit 2
+       else if args_flag args "help" then
          do println test_usage;
                     exit 0
        else

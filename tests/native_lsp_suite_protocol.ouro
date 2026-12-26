@@ -1,0 +1,154 @@
+-- Byte-exact stdio sessions through the public native launcher. No server
+-- implementation is linked into this client. Each expected row consumes
+-- exactly one complete frame, including notifications, in wire order.
+import "../tools/native_sibling.ouro", "../std/fs.ouro", "../std/jsonrpc.ouro";
+
+def lsp_suite_fail (cause : String) : IO Unit :=
+    do eprintln (str_concat "NATIVE_LSP_FAIL " cause); exit 1;
+
+def lsp_suite_field (key : String) (value : Json) : Pair String Json :=
+    MkPair String Json key value;
+
+def lsp_suite_exact (expected : Json) (actual : Json) : Bool :=
+    prim_string_eq (json_print actual) (json_print expected);
+
+def lsp_suite_result (id : Nat) (check : Json -> Bool) (message : Json) : Bool :=
+    match json_lookup message "result" with
+    | Nothing => False
+    | Just result => andb (lsp_suite_exact (rpc_result (json_num id) result) message) (check result)
+    end;
+
+def lsp_suite_value (id : Nat) (value : Json) : Json -> Bool :=
+    lsp_suite_exact (rpc_result (json_num id) value);
+
+def lsp_suite_unsupported (id : Json) (method : String) : Json -> Bool :=
+    lsp_suite_exact (rpc_error id (JNum "-32601") (str_concat "unsupported method: " method));
+
+def lsp_suite_request (id : Nat) (method : String) (params : Json) : String :=
+    rpc_send_json (rpc_request (json_num id) method params);
+
+def lsp_suite_notify (method : String) (params : Json) : String :=
+    rpc_send_json (rpc_notify method params);
+
+def lsp_suite_symbols (id : Nat) (query : String) : String :=
+    lsp_suite_request id "workspace/symbol" (JObj [lsp_suite_field "query" (JStr query)]);
+
+def lsp_suite_handshake (result : Json) : Bool :=
+    let capabilities := json_field result "capabilities" in
+    let provides (key : String) : Bool := lsp_suite_exact (JBool True) (json_field capabilities key) in
+    let triggers := json_field (json_field capabilities "completionProvider") "triggerCharacters" in
+    str_eq (json_field_str (json_field result "serverInfo") "name" "") "ouro-lsp" &&
+      str_eq (json_field_str capabilities "positionEncoding" "") "utf-16" &&
+      eq_nat (json_field_nat capabilities "textDocumentSync" 0) 1 &&
+      all String provides ["hoverProvider", "definitionProvider", "documentFormattingProvider",
+        "documentSymbolProvider", "workspaceSymbolProvider"] &&
+      lsp_suite_exact (JArr [JStr "#"]) triggers &&
+      (match json_lookup capabilities "renameProvider" with | Nothing => True | Just _ => False end);
+
+def lsp_suite_rows : List (Json -> Bool) -> String -> Nat -> Maybe Nat :=
+    fix consume (expected : List (Json -> Bool)) (text : String) (index : Nat) : Maybe Nat :=
+      let mismatch := Just Nat index in
+      match expected with
+      | Nil => if str_null text then Nothing Nat else mismatch
+      | Cons check rest => match rpc_take text with
+        | Nothing => mismatch
+        | Just pair =>
+            let (MkPair body suffix) := pair in
+            if str_starts text (rpc_frame body) then match parse_json body with
+              | Nothing => mismatch
+              | Just row => if check row then consume rest suffix (S index) else mismatch
+              end
+            else mismatch
+        end
+      end;
+
+def lsp_suite_observe (out name : String) (expected : Nat) (rows : List (Json -> Bool))
+    (result : ProcResult) : IO Unit :=
+    let prefix := fs_child out name in
+    let fail (message : String) : IO Unit := lsp_suite_fail (str_cat3 name " " message) in
+    let response := proc_stdout result in
+    let errors := proc_stderr result in
+    let status := proc_code result in
+    do fs_write (str_concat prefix ".out") response;
+       fs_write (str_concat prefix ".err") errors;
+       fs_write (str_concat prefix ".status") (str_of_nat status);
+       if notb (eq_nat status expected) then fail (str_concat "exit=" (str_of_nat status))
+       else if notb (str_null errors) then fail "unexpected stderr"
+       else match lsp_suite_rows rows response 1 with
+         | Just index => fail (str_concat "unexpected response at frame " (str_of_nat index))
+         | Nothing => println (str_concat "NATIVE_LSP_OK " name)
+         end;
+
+private def lsp_suite_run (out name input : String) (expected : Nat) (rows : List (Json -> Bool)) : IO Unit :=
+    let prefix := fs_child out name in
+    let fail (message : String) : IO Unit := lsp_suite_fail (str_cat3 name " " message) in
+    do fs_write (str_concat prefix ".in") input;
+       match! native_sibling_capture (native_sibling_limits (mul 300 1000)) "coil.exe" ["lsp"] input with
+       | Left error => fail (native_sibling_error_message error)
+       | Right result => lsp_suite_observe out name expected rows result
+       end;
+
+private def lsp_suite_start : String :=
+    str_concat (lsp_suite_request 1 "initialize" (JObj [])) (lsp_suite_notify "initialized" (JObj []));
+
+private def lsp_suite_shutdown : String := lsp_suite_request 99 "shutdown" (JObj []);
+private def lsp_suite_exit : String := lsp_suite_notify "exit" (JObj []);
+private def lsp_suite_finish : String := str_concat lsp_suite_shutdown lsp_suite_exit;
+
+def lsp_suite_session (out name : String) (messages : List String) (checks : List (Json -> Bool)) : IO Unit :=
+    let input := str_cat3 lsp_suite_start (str_join "" messages) lsp_suite_finish in
+    let rows := append (Json -> Bool) checks [lsp_suite_value 99 JNull] in
+    lsp_suite_run out name input 0 (Cons (Json -> Bool) (lsp_suite_result 1 lsp_suite_handshake) rows);
+
+private def lsp_suite_envelopes (out : String) : IO Unit :=
+    let invalid (id : Json) : Json -> Bool :=
+      lsp_suite_exact (rpc_error id (JNum "-32600") "invalid JSON-RPC request") in
+    let no_id := invalid JNull in
+    let params := JObj [] in
+    lsp_suite_session out "envelopes"
+      [ rpc_frame "null", rpc_frame "0", rpc_frame "[]"
+      , rpc_frame "{\"jsonrpc\":\"1.0\",\"id\":701,\"method\":\"initialize\"}"
+      , rpc_frame "{\"jsonrpc\":\"2.0\",\"id\":[],\"method\":\"initialize\"}"
+      , rpc_frame "{\"jsonrpc\":\"2.0\",\"id\":702,\"method\":false}"
+      , rpc_send_json (rpc_request JNull "unknown" params)
+      , lsp_suite_notify "unknown" params
+      , lsp_suite_notify "textDocument/rename" params
+      , lsp_suite_notify "initialize" params
+      , rpc_frame (str_cat3 (str_repeat "[" 129) "0" (str_repeat "]" 129)) ]
+      [ no_id, no_id, no_id, invalid (json_num 701), no_id, invalid (json_num 702)
+      , lsp_suite_unsupported JNull "unknown"
+      , lsp_suite_exact (rpc_error JNull (JNum "-32700") "invalid JSON") ];
+
+private def lsp_suite_padded (size : Nat) : String :=
+    let body := json_print (rpc_request (json_num size) "initialize" (JObj [])) in
+    let prefix := str_cat3 "Content-Length: " (str_of_nat (str_len body)) "\r\nX-Fill: " in
+    let filler := str_repeat "x" (size - (str_len prefix + 4)) in
+    str_cat4 prefix filler "\r\n\r\n" body;
+
+private def lsp_suite_headers (out : String) : IO Unit :=
+    let sizes : List Nat := [64, 65, 66, 67, 68, 4095] in
+    let frames := str_join "" (map Nat String lsp_suite_padded sizes) in
+    let ready := map Nat (Json -> Bool) (fun (n : Nat) => lsp_suite_result n lsp_suite_handshake) sizes in
+    let oversized := lsp_suite_padded 4096 in
+    let padded := lsp_suite_padded 130 in
+    let nul := str_of_codes [0] in
+    let reject (name bytes : String) : IO Unit := lsp_suite_run out name bytes 1 [] in
+    do lsp_suite_run out "header-boundary" (str_concat frames lsp_suite_finish) 0
+         (append (Json -> Bool) ready [lsp_suite_value 99 JNull]);
+       reject "header-overflow" oversized;
+       reject "header-incomplete" (str_take oversized 100);
+       reject "header-first-nul" (str_replace padded "X-Fill: x" (str_concat "X-Fill: " nul));
+       reject "header-last-nul" (str_replace padded "x\r\n\r\n" (str_concat nul "\r\n\r\n"));
+       reject "duplicate-length" "Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}";
+       reject "body-overflow" "Content-Length: 1048577\r\n\r\n";
+       reject "body-incomplete" "Content-Length: 3\r\n\r\n{}";
+
+def lsp_suite_protocol (out : String) : IO Unit :=
+    let input := str_concat lsp_suite_start (lsp_suite_symbols 2 "") in
+    let rows : List (Json -> Bool) := [lsp_suite_result 1 lsp_suite_handshake, lsp_suite_value 2 (JArr [])] in
+    let stopped := append (Json -> Bool) rows [lsp_suite_value 99 JNull] in
+    do lsp_suite_envelopes out;
+       lsp_suite_headers out;
+       lsp_suite_run out "early-eof" input 1 rows;
+       lsp_suite_run out "shutdown-eof" (str_concat input lsp_suite_shutdown) 0 stopped;
+       lsp_suite_run out "shutdown-exit" (str_concat input lsp_suite_finish) 0 stopped;

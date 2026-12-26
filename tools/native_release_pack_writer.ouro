@@ -1,0 +1,136 @@
+-- Deterministic, in-memory control packages. ZIP method 8 and gzip use
+-- byte-aligned DEFLATE stored blocks. Zstd uses the project's raw fallback.
+-- No compressor process, clock, output path or publication operation.
+import "native_release_archive_zip.ouro", "native_release_package_tar.ouro",
+  "native_release_model.ouro", "../std/listx.ouro", "../std/string.ouro";
+
+private def pack_low (value : Nat) : Nat := mod_nat value archive_byte_radix;
+
+private def pack_u16 (value : Nat) : String :=
+    str_of_codes [pack_low value,pack_low (div_nat value archive_byte_radix)];
+
+private def pack_u32 (value : Nat) : String :=
+    str_concat (pack_u16 value) (pack_u16 (div_nat value (mul archive_byte_radix archive_byte_radix)));
+
+-- All callers bound lengths before encoding. The low bit terminates the
+-- stream, including the single empty DEFLATE block of a zero-length file.
+private def pack_block_header (raw last : Bool) (size : Nat) : String :=
+    let final := if last then 1 else 0 in
+    if raw then str_slice (pack_u32 (add (mul size 8) final)) 0 3
+    else str_cat3 (str_of_codes [final]) (pack_u16 size) (pack_u16 (sub (pred (mul archive_byte_radix archive_byte_radix)) size));
+
+private def pack_blocks (raw : Bool) (content : String) : Maybe String :=
+    let size := str_len content in
+    let width := if raw then pow_nat 2 17 else pred (mul archive_byte_radix archive_byte_radix) in
+    let count := S (div_nat (sub size 1) width) in
+    let overhead := mul count (if raw then 3 else 5) in
+    if leb_nat (add size overhead) archive_zip_size_cap then
+      (fix collect (remaining at : Nat) (rev : List String) : Maybe String := match remaining with
+        | Z => if eq_nat at size then native_release_package_merge (reverse_lin String rev) else Nothing String
+        | S left =>
+          let n := minNat width (sub size at) in
+          let chunk := str_concat (pack_block_header raw (eq_nat left 0) n) (str_slice content at n) in
+          collect left (add at n) (Cons String chunk rev)
+        end) count 0 (Nil String)
+    else Nothing String;
+
+private def pack_tar_gzip (tar : String) : Either NativeArchiveError String :=
+    let bad := Left NativeArchiveError String in
+    match pack_blocks False tar with
+    | Nothing => bad ArchiveGzipBudget
+    | Just body => if leb_nat (add 18 (str_len body)) archive_zip_size_cap then
+        match native_release_archive_crc32_value tar with
+        | Nothing => bad ArchiveGzipCrc
+        | Just crc =>
+          let header := str_of_codes [31,139,8,0,0,0,0,0,0,255] in
+          Right NativeArchiveError String (str_cat4 header body (pack_u32 crc) (pack_u32 (str_len tar)))
+        end
+      else bad ArchiveGzipSize
+    end;
+
+private def pack_tar_zstd (tar : String) : Either NativeArchiveError String :=
+    match pack_blocks True tar with
+    | Nothing => Left NativeArchiveError String ArchiveZstdBudget
+    | Just body => if leb_nat (add 13 (str_len body)) archive_zip_size_cap then
+        let header := str_cat3 (str_of_codes [40,181,47,253,224]) (pack_u32 (str_len tar)) (pack_u32 0) in
+        Right NativeArchiveError String (str_concat header body)
+      else Left NativeArchiveError String ArchiveZstdSize
+    end;
+
+def native_release_pack_tar (format : NativeReleaseTarFormat) (prefix : String)
+    (members : List NativeReleaseArchiveMember) : Either NativeArchiveError String :=
+    match native_release_package_tar_bytes prefix members with
+    | Left reason => Left NativeArchiveError String reason
+    | Right tar => match format with
+      | ReleaseTarPlain => Right NativeArchiveError String tar
+      | ReleaseTarGzip => pack_tar_gzip tar
+      | ReleaseTarZstdRaw => pack_tar_zstd tar
+      end
+    end;
+
+-- ZIP32 local and central records agree on every common field. Set UTF-8
+-- only for non-ASCII names. Creator UNIX, normalized DOS epoch 1980-01-01.
+private def pack_zip_fields (name : String) (crc packed size : Nat) : String :=
+    let ascii := all Nat (fun (n : Nat) => ltb_nat n 128) (str_codes name) in
+    str_join ""
+      [ str_of_codes [20,0,0,if ascii then 0 else 8,8,0,0,0,33,0]
+      , pack_u32 crc,pack_u32 packed,pack_u32 size,pack_u16 (str_len name),pack_u16 0 ];
+
+private def pack_zip_end (count span offset : Nat) : String :=
+    let total := pack_u16 count in
+    str_join "" [str_of_codes [80,75,5,6,0,0,0,0],total,total,pack_u32 span,pack_u32 offset,pack_u16 0];
+
+private def pack_zip_finish (count span offset : Nat) (parts index : List String) : Either NativeArchiveError String :=
+    let bad := Left NativeArchiveError String ArchiveZipLayout in
+    match native_release_package_merge (reverse_lin String parts) with
+    | Nothing => bad
+    | Just body => match native_release_package_merge (reverse_lin String index) with
+      | Nothing => bad
+      | Just directory =>
+        if andb (eq_nat (str_len body) offset) (eq_nat (str_len directory) span) then
+          Right NativeArchiveError String (str_cat3 body directory (pack_zip_end count span offset))
+        else bad
+      end
+    end;
+
+private def pack_zip_members (checksum : String -> Maybe Nat)
+    (prefix : String) (members : List NativeReleaseArchiveMember)
+    : Either NativeArchiveError String :=
+    let bad := Left NativeArchiveError String in
+    (fix emit (files : List NativeReleaseArchiveMember) (count span offset : Nat)
+        (parts index : List String) : Either NativeArchiveError String := match files with
+      | Nil => pack_zip_finish count span offset parts index
+      | Cons member rest =>
+        let (NativeReleaseArchiveMemberOf path mode bytes) := member in
+        let name := str_cat3 prefix "/" path in
+        let width := str_len name in
+        match pack_blocks False bytes with
+        | Nothing => bad (ArchiveZipBudget path)
+        | Just packed =>
+          let stored := str_len packed in
+          let next_offset := add offset (add 30 (add width stored)) in
+          let next_span := add span (add 46 width) in
+          if leb_nat (add 22 (add next_span next_offset)) archive_zip_size_cap then
+            match checksum bytes with
+            | Nothing => bad (ArchiveZipCrcUnavailable path)
+            | Just crc =>
+              let fields := pack_zip_fields name crc stored (str_len bytes) in
+              let local := str_cat4 (str_of_codes [80,75,3,4]) fields name packed in
+              let attributes := str_cat4 (pack_u32 0) (pack_u32 0) (pack_u16 mode) (pack_u32 offset) in
+              let entry := str_cat4 (str_of_codes [80,75,1,2,20,3]) fields attributes name in
+              emit rest (S count) next_span next_offset (Cons String local parts) (Cons String entry index)
+            end
+          else bad ArchiveZipSize
+        end
+      end) members 0 0 0 (Nil String) (Nil String);
+
+def native_release_pack_zip (prefix : String) (members : List NativeReleaseArchiveMember)
+    : Either NativeArchiveError String :=
+    let bad := Left NativeArchiveError String in
+    if leb_nat (str_len prefix) archive_zip_name_cap then
+      if andb (native_release_path_valid prefix) (notb (str_contains prefix "/")) then
+        if native_release_archive_inventory_valid members then
+          pack_zip_members native_release_archive_crc32_value prefix members
+        else bad ArchiveZipInventory
+      else bad ArchiveZipPrefix
+    else bad ArchiveZipPrefixSize;

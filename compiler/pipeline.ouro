@@ -313,6 +313,24 @@ def parse_units (lex_go : Nat -> List Nat -> InternState -> List Token -> LexRes
     (parse_units_observed False (pipeline_lex_unobserved lex_go) intern_string
       (pipeline_parse_unobserved parse_file) fuel initial input []);
 
+-- Share lexer indexes between files. Report the same partial intern
+-- state as the single-unit parser on the first failure.
+def parse_units_indexed (lex_go : Nat -> List Nat -> LexerIntern -> List Token -> IndexedLexResult)
+  (parse_file : Nat -> List Token -> Nat -> ParseResult ParsedFile)
+  (fuel : Nat) (initial : InternState) (files : List (Pair (List Nat) (List Nat))) : UnitsParse :=
+  (fix parse_all (remaining : List (Pair (List Nat) (List Nat))) (state : LexerIntern)
+      (parsed : List SrcUnit) : UnitsParse :=
+    match remaining with
+    | Nil => UsOk (reverse_lin SrcUnit parsed) (lexer_intern_state state)
+    | Cons file rest => let (MkPair path source) := file in
+        match parse_unit_indexed lex_go parse_file fuel state path source with
+        | IndexedUnitErr code position final =>
+            let (ErrCode failure detail) := frontend_parse_error [file] code position in
+            UsErr failure detail final
+        | IndexedUnitOk unit next => parse_all rest next (Cons SrcUnit unit parsed)
+        end
+    end) files (lexer_intern_from initial) [];
+
 -- Source hints refine only generic parser/lowering failures. A typed checker
 -- error already identifies its phase and declaration; scanning unrelated source
 -- can replace that error and allocate an entire second diagnostic traversal.
@@ -507,6 +525,23 @@ def stitch_parsed_units (retain_slots : Bool) (A : Type)
       end
   end;
 
+private def stitch_file_units (retain_slots : Bool) (A : Type)
+  (intern_string : InternState -> List Nat -> Pair Nat InternState)
+  (resolve_imports : List SrcUnit -> Nat -> ResolveResult (List SourceDecl))
+  (compile : List (Pair (List Nat) (List Nat)) -> List Nat -> Nat -> InternState -> List SourceDecl -> List SourceModuleSlot -> A)
+  (reject : CompError -> A) (fuel : Nat) (root : List Nat)
+  (prepared : FilesPrep)
+  (parse_files : List (Pair (List Nat) (List Nat)) ->
+    Pair UnitsParse (Either SourceOriginError (List OwnedSourceOccurrence))) : Pair (Pair A InternState)
+      (Either SourceOriginError (Pair (List SourceModuleSlot) (List OwnedSourceOccurrence))) :=
+  match prepared with
+  | FilesPrepErr code detail => pipeline_origin_stitch A (reject (ErrCode code detail)) empty_intern []
+      (Right SourceOriginError (List OwnedSourceOccurrence) [])
+  | FilesPrepOk files1 alias_files => stitch_parsed_units retain_slots A intern_string resolve_imports
+      compile reject fuel root files1 alias_files
+      (parse_files files1)
+  end;
+
 def stitch_prepared_units (retain_origin retain_slots : Bool) (A : Type)
   (lex_go : Nat -> List Nat -> InternState -> Pair LexResult (Maybe TokenSpans))
   (intern_string : InternState -> List Nat -> Pair Nat InternState)
@@ -517,13 +552,9 @@ def stitch_prepared_units (retain_origin retain_slots : Bool) (A : Type)
   (prepared : FilesPrep)
   (origin_files : List (Pair (List Nat) (Either SourceOriginError (Maybe OriginalSourceMap)))) : Pair (Pair A InternState)
       (Either SourceOriginError (Pair (List SourceModuleSlot) (List OwnedSourceOccurrence))) :=
-  match prepared with
-  | FilesPrepErr code detail => pipeline_origin_stitch A (reject (ErrCode code detail)) empty_intern []
-      (Right SourceOriginError (List OwnedSourceOccurrence) [])
-  | FilesPrepOk files1 alias_files => stitch_parsed_units retain_slots A intern_string resolve_imports
-      compile reject fuel root files1 alias_files
-      (parse_units_observed retain_origin lex_go intern_string parse_file fuel empty_intern files1 origin_files)
-  end;
+  stitch_file_units retain_slots A intern_string resolve_imports compile reject fuel root prepared
+    (fun (files : List (Pair (List Nat) (List Nat))) =>
+      parse_units_observed retain_origin lex_go intern_string parse_file fuel empty_intern files origin_files);
 
 def stitch_units_observed (retain_origin retain_slots : Bool) (A : Type)
   (lex_go : Nat -> List Nat -> InternState -> Pair LexResult (Maybe TokenSpans))
@@ -645,6 +676,26 @@ def stitch_checked_units_with_source_origins
           compile_program elaborate_surfaces elaborate check_module slots selected budget state sources)
       (fun (error : CompError) => SourceErr CheckedSourcePacket (source_failure_unknown error))
       preprocess_imports_reg preprocess_records_reg fuel root files);
+
+def stitch_indexed_units_with_origin (lex_go : Nat -> List Nat -> LexerIntern -> List Token -> IndexedLexResult)
+  (intern_string : InternState -> List Nat -> Pair Nat InternState)
+  (parse_file : Nat -> List Token -> Nat -> ParseResult ParsedFile)
+  (resolve_imports : List SrcUnit -> Nat -> ResolveResult (List SourceDecl))
+  (compile : List Nat -> Nat -> InternState -> List SourceDecl -> SourceResult CheckedProgram)
+  (preprocess_imports_reg : ImpReg -> List Nat -> Pair ImpReg ImpPrep)
+  (preprocess_records_reg : List Nat -> ImpReg -> RecReg -> List Nat -> Pair RecReg (Pair ImpReg PrepResult))
+  (fuel : Nat) (root : List Nat) (files : List (Pair (List Nat) (List Nat)))
+  : Pair (SourceResult CheckedProgram) InternState :=
+  let prepared := preprocess_file_list_for root preprocess_imports_reg preprocess_records_reg files in
+  let (MkPair result _) := stitch_file_units False (SourceResult CheckedProgram) intern_string resolve_imports
+    (fun (_ : List (Pair (List Nat) (List Nat))) (names : List Nat) (budget : Nat) (state : InternState)
+        (sources : List SourceDecl) (_ : List SourceModuleSlot) => compile names budget state sources)
+    (fun (error : CompError) => SourceErr CheckedProgram (source_failure_unknown error))
+    fuel root prepared (fun (units : List (Pair (List Nat) (List Nat))) =>
+      MkPair UnitsParse (Either SourceOriginError (List OwnedSourceOccurrence))
+        (parse_units_indexed lex_go parse_file fuel empty_intern units)
+        (Right SourceOriginError (List OwnedSourceOccurrence) [])) in
+  result;
 
 -- @export stitch_checked_units_with_origin; @doc docs/tcb.md
 def stitch_checked_units_with_origin (lex_go : Nat -> List Nat -> InternState -> List Token -> LexResult)

@@ -35,6 +35,26 @@ def heap_trace(rows):
                    for label, value in rows).encode()
 
 
+def two_fixture_timing(root: Path, *, golden: bool) -> compiler_shards.FixtureTiming:
+    second = 1_000_000_000
+    epoch = 1_700_000_000 * second
+    device = root.stat().st_dev
+    logs = [("first.check", 2), ("first.build", 3), ("first.err", 4),
+            ("next.check", 5), ("next.build", 7), ("next.err", 8)]
+    if golden:
+        (root / "next.golden").touch()
+        logs.append(("next.diff", 9))
+    for name, offset in logs:
+        artifact = root / name
+        artifact.touch()
+        os.utime(artifact, ns=(epoch, epoch + offset * second))
+    return compiler_shards.FixtureTiming(
+        start=compiler_shards.PhaseClockReading(epoch, second, second, device),
+        finish=compiler_shards.PhaseClockReading(epoch + 10 * second, 11 * second, 11 * second, device),
+        native_interval=(second, 11 * second),
+    )
+
+
 class CompilerShardTests(unittest.TestCase):
     def test_preprocessing_profile_measures_repeated_visits_on_the_same_source_bytes(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -419,20 +439,8 @@ class CompilerShardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             index = {"first": "first.ouro", "next": "next.ouro"}
-            (root / "next.golden").touch()
             base = 1_000_000_000
-            epoch = 1_700_000_000 * base
-            device = root.stat().st_dev
-            for name, offset in (("first.check", 2), ("first.build", 3), ("first.err", 4),
-                                 ("next.check", 5), ("next.build", 7), ("next.err", 8), ("next.diff", 9)):
-                artifact = root / name
-                artifact.touch()
-                os.utime(artifact, ns=(epoch, epoch + offset * base))
-            timing = compiler_shards.FixtureTiming(
-                start=compiler_shards.PhaseClockReading(epoch, base, base, device),
-                finish=compiler_shards.PhaseClockReading(epoch + 10 * base, 11 * base, 11 * base, device),
-                native_interval=(base, 11 * base),
-            )
+            timing = two_fixture_timing(root, golden=True)
             phases = compiler_shards.fixture_metrics(root, root, index, passed=True, timing=timing,
                                                     prewarmed={"first.ouro": 5 * base, "next.ouro": 4 * base},
                                                     prewarm_ns=6 * base)
@@ -454,21 +462,10 @@ class CompilerShardTests(unittest.TestCase):
 
     def test_incomplete_prewarm_preserves_only_valid_native_fixture_costs(self):
         second = 1_000_000_000
-        epoch = 1_700_000_000 * second
         fixtures = {"first": "first.ouro", "next": "next.ouro"}
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            device = root.stat().st_dev
-            finish = compiler_shards.PhaseClockReading(epoch + 10 * second, 11 * second, 11 * second, device)
-            timing = compiler_shards.FixtureTiming(
-                start=compiler_shards.PhaseClockReading(epoch, second, second, device),
-                finish=finish, native_interval=(second, 11 * second),
-            )
-            for name, offset in (("first.check", 2), ("first.build", 3), ("first.err", 4),
-                                 ("next.check", 5), ("next.build", 7), ("next.err", 8)):
-                artifact = root / name
-                artifact.touch()
-                os.utime(artifact, ns=(epoch, epoch + offset * second))
+            timing = two_fixture_timing(root, golden=False)
 
             def measure(current, *, passed=True):
                 return compiler_shards.fixture_metrics(
@@ -485,6 +482,8 @@ class CompilerShardTests(unittest.TestCase):
                     {"fixture": "next.ouro", "check_ns": second, "build_ns": 2 * second, "run_ns": second},
                 ],
             })
+            finish = timing.finish
+            assert finish is not None
             shifted = replace(timing, finish=replace(finish, mtime_ns=finish.mtime_ns + second))
             bad_clock = measure(shifted)
             (root / "next.err").unlink()

@@ -71,8 +71,7 @@ test('maps unavailable and rejected opens to stable error codes', async (t) => {
 test('closes a delayed connection when cancel or blocked retires the task', async (t) => {
   for (const event of ['cancel', 'blocked']) {
     const request = {};
-    let started;
-    const opened = new Promise((resolve) => { started = resolve; });
+    const { promise: opened, resolve: started } = Promise.withResolvers();
     const { scheduler, storage } = fixture(t, {
       indexedDB: { open() { started(); return request; } },
     });
@@ -95,8 +94,7 @@ test('closes a delayed connection when cancel or blocked retires the task', asyn
 
 test('uses transaction completion for writes and maps transaction quota failure', async (t) => {
   for (const event of ['complete', 'abort']) {
-    let started;
-    const opened = new Promise((resolve) => { started = resolve; });
+    const { promise: opened, resolve: started } = Promise.withResolvers();
     const { scheduler, authority, storage, run } = fixture(t, {
       indexedDB: { open() { started(); return request; } },
     });

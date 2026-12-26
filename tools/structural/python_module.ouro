@@ -1,0 +1,185 @@
+-- Project a complete, located AST in the order used by python_symbols.
+-- The parser supplies the tree. Locations never participate in a tuple.
+import "python_ast.ouro", "python_normalization.ouro", "python_convergence.ouro",
+  "python_module_lines.ouro", "symbols.ouro",
+  "../../std/collections.ouro", "../../std/json.ouro", "../../std/pathx.ouro", "../../std/stringx.ouro";
+
+inductive STPythonModuleError : Type :=
+  | STPyModuleSource : STPythonModuleError
+  | STPyModuleShape : String -> STPythonModuleError
+  | STPyModuleLocation : String -> Nat -> Nat -> STPythonModuleError
+  | STPyModuleMarker : Nat -> STPythonModuleError
+  | STPyModuleFunction : String -> STPythonNormalizationError -> STPythonModuleError
+  | STPyModuleDepth : STPythonModuleError;
+
+private def stpm_function (node : STPythonValue) : Bool :=
+    stpa_is node "FunctionDef" || stpa_is node "AsyncFunctionDef";
+
+private def stpm_class (node : STPythonValue) : Bool := stpa_is node "ClassDef";
+
+private def stpm_mode (node : STPythonValue) : String :=
+    if notb (stpa_is node "Assign" && stpa_is (stpa_field node "value") "Constant") then "" else
+    match stpa_list node "targets" with
+    | Nil => ""
+    | Cons target rest =>
+      if notb (nullb STPythonValue rest && stpa_is target "Name") then "" else
+      let name := stpa_string target "id" in
+      if notb (str_starts name "_") then "" else
+      let parts := str_split (str_lower name) 95 in
+      let has (word : String) := elem String prim_string_eq word parts in
+      if has "mode" then "mode" else if has "config" || has "flag" then "config" else ""
+    end;
+
+private def stpm_nodes (node : STPythonValue) (key : String) : Bool :=
+    if let STPyList children := stpa_field node key then
+      all STPythonValue (fun item => notb (str_null (stpa_tag item))) children
+    else False;
+
+private def stpm_valid (node : STPythonValue) : Bool :=
+    let named := notb (str_null (stpa_string node "name")) in
+    if notb (stpa_valid_node node) then False else
+    if stpa_is node "Module" then stpm_nodes node "body" && stpm_nodes node "type_ignores" else
+    if stpm_function node || stpm_class node then
+      named && stpm_nodes node "body" && notb (nullb STPythonValue (stpa_list node "body")) &&
+        (notb (stpm_class node) || stpm_nodes node "bases")
+    else if stpa_is node "Assign" then stpm_nodes node "targets" &&
+      notb (nullb STPythonValue (stpa_list node "targets") || str_null (stpa_tag (stpa_field node "value")))
+    else True;
+
+private def stpm_error (physical : Nat) (node : STPythonValue) : Maybe STPythonModuleError :=
+    let fail := Just STPythonModuleError in
+    let tag := stpa_tag node in
+    if notb (stpm_valid node) then fail (STPyModuleShape tag) else
+    if let STPyLocated line stop _ _ := node then
+      if eq_nat line 0 || ltb_nat stop line || ltb_nat physical stop then fail (STPyModuleLocation tag line stop)
+      else Nothing STPythonModuleError
+    else if stpm_function node || stpm_class node || notb (str_null (stpm_mode node)) then
+      fail (STPyModuleLocation tag 0 0)
+    else Nothing STPythonModuleError;
+
+-- A method cannot precede or outlive its class. Only direct children are
+-- compared here. Decorators may precede the start of their definition.
+private def stpm_child (start finish : Nat) (item : STPythonValue) : Maybe STPythonModuleError :=
+    if let STPyLocated line stop tag _ := item then
+      if ltb_nat line start || ltb_nat finish stop ||
+          (eq_nat start line && (stpm_function item || stpm_class item))
+      then Just STPythonModuleError (STPyModuleLocation tag line stop)
+      else Nothing STPythonModuleError
+    else Nothing STPythonModuleError;
+
+private def stpm_extent (parent : STPythonValue) : Maybe STPythonModuleError :=
+    if let STPyLocated start finish _ _ := parent then
+      find_map STPythonValue STPythonModuleError (stpm_child start finish) (stpa_list parent "body")
+    else Nothing STPythonModuleError;
+
+private record STPMMember : Type where
+    prefix : String;
+    test_class : Bool;
+    node : STPythonValue;
+end;
+
+private def stpm_members (parent : STPythonValue) : List STPMMember :=
+    let prefix := if stpm_class parent then str_concat (stpa_string parent "name") "." else "" in
+    let test (base : STPythonValue) := prim_string_eq (last String "" (str_split (stpa_name base) 46)) "TestCase" in
+    let member := MkSTPMMember prefix (any STPythonValue test (stpa_list parent "bases")) in
+    map STPythonValue STPMMember member (filter STPythonValue stpm_function (stpa_list parent "body"));
+
+private def stpm_declaration (path : String) (lines : STPythonModuleLines) (entry : STPMMember)
+    : Either STPythonModuleError STPythonDeclaration :=
+    let fail := Left STPythonModuleError STPythonDeclaration in
+    let (MkSTPMMember prefix test_class node) := entry in
+    if let STPyLocated line stop _ _ := node then
+      match st_python_normalize_function node with
+      | Left cause => fail (STPyModuleFunction (stpa_string node "name") cause)
+      | Right result =>
+        let (MkSTPythonFunction name decorated raw tokens refs calls controls wrapper operations) := result in
+        let public := notb (str_null prefix) || notb (str_starts name "_") || decorated in
+        let kind := if test_class && str_starts name "test_" then "test" else "def" in
+        if let Just marks := st_python_module_marks lines line then
+          let symbol := MkSTSymbol path (str_concat prefix name) line stop "py" kind tokens [] refs calls
+            public wrapper controls marks [] [] False in
+          Right STPythonModuleError STPythonDeclaration (MkSTPythonDeclaration symbol raw operations)
+        else fail (STPyModuleMarker (line - 1))
+      end
+    else fail (STPyModuleLocation (stpa_tag node) 0 0);
+
+private def stpm_setting (path : String) (node : STPythonValue) : Maybe STPythonDeclaration :=
+    let kind := stpm_mode node in
+    if str_null kind then Nothing STPythonDeclaration else
+    if let STPyLocated line stop _ _ := node then
+      let target := head STPythonValue STPyMissing (stpa_list node "targets") in
+      let symbol := MkSTSymbol path (stpa_string target "id") line stop "py" kind [] [] [] []
+        False "" [] [] [] [] False in
+      Just STPythonDeclaration (MkSTPythonDeclaration symbol "[]" [])
+    else Nothing STPythonDeclaration;
+
+private def stpm_top_body (tree : STPythonValue) : List STPythonValue :=
+    let keep (node : STPythonValue) := notb (stpm_function node || stpm_class node) in
+    filter STPythonValue keep (stpa_list tree "body");
+
+private def stpm_top (path : String) (lines : STPythonModuleLines) (tree : STPythonValue)
+    : Either STPythonModuleError (List STPythonDeclaration) :=
+    let body := stpm_top_body tree in
+    let settings := filter_map STPythonValue STPythonDeclaration (stpm_setting path) body in
+    if let Just nodes := stpa_walk body then
+      let symbol := MkSTSymbol path "<module>" 1 (STPythonModuleLines_logical lines) "py" "module"
+        [] [] (stpa_set (st_python_ast_loads nodes)) (st_python_ast_calls nodes) True "" [] [] [] [] False in
+      let top := MkSTPythonDeclaration symbol "[]" (st_python_ast_operations nodes) in
+      Right STPythonModuleError (List STPythonDeclaration) (append STPythonDeclaration settings [top])
+    else Left STPythonModuleError (List STPythonDeclaration) STPyModuleDepth;
+
+private def stpm_entries (tree : STPythonValue) (nodes : List STPythonValue) : List STPMMember :=
+    let parents := Cons STPythonValue tree (filter STPythonValue stpm_class nodes) in
+    concat_map STPythonValue STPMMember stpm_members parents;
+
+private def stpm_project (path : String) (lines : STPythonModuleLines) (module_value : STPythonValue)
+    (nodes : List STPythonValue) : Either STPythonModuleError (List STPythonDeclaration) :=
+    let fail := Left STPythonModuleError (List STPythonDeclaration) in
+    let validate := stpm_error (STPythonModuleLines_physical lines) in
+    if let Just issue := find_map STPythonValue STPythonModuleError validate nodes then fail issue else
+    if let Just issue := find_map STPythonValue STPythonModuleError stpm_extent nodes then fail issue else
+    let entries := stpm_entries module_value nodes in
+    match list_traverse_result STPythonModuleError STPMMember STPythonDeclaration
+        (stpm_declaration path lines) entries with
+    | Left issue => fail issue
+    | Right rows => match stpm_top path lines module_value with
+      | Left issue => fail issue
+      | Right top => Right STPythonModuleError (List STPythonDeclaration) (append STPythonDeclaration rows top)
+      end
+    end;
+
+-- Keep the full AST walk for the file-level scan. The synthetic module
+-- has already excluded classes and functions and cannot supply its roots.
+record STPythonModuleInventory : Type where
+    declarations : List STPythonDeclaration;
+    nodes : List STPythonValue;
+end;
+
+-- Each real function owns its complete subtree. The synthetic module
+-- owns only the remaining top-level statements. Settings have no tree.
+def st_python_owner_roots (tree : STPythonValue) (inventory : STPythonModuleInventory)
+    : List (List STPythonValue) :=
+    let entries := stpm_entries tree (STPythonModuleInventory_nodes inventory) in
+    let roots := map STPMMember (List STPythonValue) (fun item => [STPMMember_node item]) entries in
+    append (List STPythonValue) roots [stpm_top_body tree];
+
+def st_python_module_inventory (path source : String) (tree : STPythonValue)
+    : Either STPythonModuleError STPythonModuleInventory :=
+    let fail := Left STPythonModuleError STPythonModuleInventory in
+    if notb (path_ends_py path && str_eq path (path_normalize path)) ||
+        path_is_abs path || str_starts path "../" || str_contains source (str_of_codes [0])
+      then fail STPyModuleSource else
+    if notb (stpa_is tree "Module") then fail (STPyModuleShape (stpa_tag tree)) else
+    if let Just nodes := stpa_walk [tree] then
+      match stpm_project path (st_python_module_lines source) tree nodes with
+      | Left cause => fail cause
+      | Right rows => Right STPythonModuleError STPythonModuleInventory (MkSTPythonModuleInventory rows nodes)
+      end
+    else fail STPyModuleDepth;
+
+def st_python_module_declarations (path source : String) (tree : STPythonValue)
+    : Either STPythonModuleError (List STPythonDeclaration) :=
+    match st_python_module_inventory path source tree with
+    | Left cause => Left STPythonModuleError (List STPythonDeclaration) cause
+    | Right result => Right STPythonModuleError (List STPythonDeclaration) (STPythonModuleInventory_declarations result)
+    end;

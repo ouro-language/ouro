@@ -1,0 +1,168 @@
+-- Project _python_owner_bindings from the AST already checked by
+-- st_python_source_file. The caller supplies its declarations and the
+-- exact successful source inventory used by owned_fingerprints.
+import "python_ast.ouro", "python_primary.ouro", "python_imports.ouro", "python_bindings.ouro",
+  "python_convergence.ouro", "python_module.ouro", "python_targets.ouro", "symbols.ouro",
+  "metrics_index.ouro", "../quality/order.ouro", "../../std/char.ouro", "../../std/collections.ouro",
+  "../../std/json.ouro", "../../std/pathx.ouro", "../../std/stringx.ouro";
+
+-- A dict update replaces the value without moving the first insertion.
+private def stpab_dict (A : Type) (key : A -> String) (rows : List A) : List A :=
+    let group (pair : Pair Nat A) : List String := [key (snd Nat A pair)] in
+    let choose (bucket : List (Pair Nat A)) :=
+      if let Cons first rest := bucket then
+        Just (Pair Nat A) (MkPair Nat A (fst Nat A first) (snd Nat A (last (Pair Nat A) first rest)))
+      else Nothing (Pair Nat A) in
+    let winners := filter_map (List (Pair Nat A)) (Pair Nat A) choose
+      (stm_groups (Pair Nat A) group (indexed A rows)) in
+    let earlier (x y : Pair Nat A) := leb_nat (fst Nat A x) (fst Nat A y) in
+    map (Pair Nat A) A (snd Nat A) (quality_sort (Pair Nat A) earlier winners);
+
+private def stpab_shape (node : STPythonValue) (keys : List String) : Bool :=
+    if let STPyNode _ fields := stpa_plain node then
+      list_eq String str_eq keys (map (Pair String STPythonValue) String (fst String STPythonValue) fields)
+    else False;
+
+private def stpab_located (node : STPythonValue) : Bool :=
+    if let STPyLocated line stop _ _ := node then ltb_nat 0 line && leb_nat line stop else False;
+
+private def stpab_dotted (name : String) : Bool :=
+    notb (str_null name) && all String st_python_name (str_split name path_dot);
+
+private def stpab_alias (origin : Maybe (Pair String String)) (single : Bool) (node : STPythonValue)
+    : Maybe STPythonBinding :=
+    let fail := Nothing STPythonBinding in
+    if notb (stpab_located node && stpa_is node "alias" && stpab_shape node ["name","asname"]) then fail else
+    let member := stpa_string node "name" in
+    let star := str_eq member "*" in
+    let asname := stpa_field node "asname" in
+    let local := if let STPyNone := asname then head String "" (str_split member path_dot)
+      else if star then "" else stpa_string node "asname" in
+    if notb (if star then single && str_eq local "*" else st_python_name local) then fail else
+    let entry (prefix : String) := MkSTPythonBinding local (str_join ":" ["import",prefix,member]) in
+    if let Just source := origin then
+      let (MkPair module_name target) := source in
+      if star || st_python_name member then
+        Just STPythonBinding (entry module_name (Just (Pair String String) (MkPair String String target member)))
+      else fail
+    else if stpab_dotted member then Just STPythonBinding (entry member (Nothing (Pair String String))) else fail;
+
+-- ImportFrom.level does not cause a parent-directory lookup. Even a bare
+-- relative import has a candidate: the sibling file named ".py".
+private def stpab_import (path : String) (node : STPythonValue) : Maybe (List STPythonBinding) :=
+    let fail := Nothing (List STPythonBinding) in
+    let items := stpa_list node "names" in
+    if nullb STPythonValue items then fail else
+    let aliases (origin : Maybe (Pair String String)) := list_traverse_maybe STPythonValue STPythonBinding
+      (stpab_alias origin (st_python_one_item STPythonValue items)) items in
+    if stpa_is node "Import" then
+      (if stpab_shape node ["names"] then aliases (Nothing (Pair String String)) else fail)
+    else if notb (stpab_shape node ["module","names","level"]) then fail else
+    if let STPyNumber level := stpa_field node "level" then
+      let module_name := stpa_string node "module" in
+      let valid := if let STPyNone := stpa_field node "module" then notb (str_eq level "0")
+        else stpab_dotted module_name in
+      if notb (valid && json_number_valid level && all Nat is_digit (str_codes level)) then fail else
+      let file := str_concat (str_replace module_name "." "/") ".py" in
+      let dir := path_dirname path in
+      let target := if str_eq dir "." then file else str_cat3 dir "/" file in
+      aliases (Just (Pair String String) (MkPair String String module_name target))
+    else fail;
+
+private def stpab_target (node : STPythonValue) : Bool :=
+    (fix check (fuel : Nat) (item : STPythonValue) : Bool := match fuel with
+      | Z => False
+      | S next =>
+        if notb (stpab_located item && stpa_is (stpa_field item "ctx") "Store") then False else
+        if st_python_single_target item then True else
+        if stpa_is item "Starred" then check next (stpa_field item "value") else
+        if elem String str_eq (stpa_tag item) ["List","Tuple"] then
+          (if let STPyList values := stpa_field item "elts" then
+            all STPythonValue (fun (child : STPythonValue) => check next child) values else False)
+        else False
+      end) json_max_depth node;
+
+private def stpab_assignment (node : STPythonValue) : Bool :=
+    let field := stpa_field node in
+    if stpa_is node "Assign" then
+      let targets := stpa_list node "targets" in
+      stpab_shape node ["targets","value","type_comment"] && notb (nullb STPythonValue targets) &&
+        all STPythonValue stpab_target targets && notb (str_null (stpa_tag (field "value")))
+    else
+      let target := field "target" in
+      stpab_shape node ["target","annotation","value","simple"] &&
+        st_python_single_target target && stpab_target target &&
+        notb (str_null (stpa_tag (field "annotation"))) && stpa_optional (field "value") &&
+        (if let STPyNumber simple := field "simple" then
+          str_eq simple "0" || (str_eq simple "1" && stpa_is target "Name")
+        else False);
+
+-- Walk the whole assignment, including annotations and the right-hand
+-- side. Comprehension targets and named expressions also introduce Store.
+private def stpab_stores (path : String) (node : STPythonValue) : Maybe (List STPythonBinding) :=
+    let fail := Nothing (List STPythonBinding) in
+    if notb (stpab_assignment node) then fail else
+    if let Just nodes := stpa_walk [node] then
+      let names := filter STPythonValue (fun item => stpa_is item "Name") nodes in
+      let valid (item : STPythonValue) := stpab_located item && stpab_shape item ["id","ctx"] &&
+        st_python_name (stpa_string item "id") && stpa_valid_node item in
+      let select (item : STPythonValue) := if stpa_is (stpa_field item "ctx") "Store"
+        then Just STPythonBinding (st_python_local_binding path (stpa_string item "id")) else Nothing STPythonBinding in
+      if all STPythonValue valid names then Just (List STPythonBinding)
+        (filter_map STPythonValue STPythonBinding select names) else fail
+    else fail;
+
+private def stpab_statement (path : String) (node : STPythonValue) : Maybe (List STPythonBinding) :=
+    let fail := Nothing (List STPythonBinding) in
+    let kind := stpa_tag node in
+    if notb (stpab_located node && stpa_valid_node node) then fail else
+    if elem String str_eq kind ["Import","ImportFrom"] then stpab_import path node else
+    if elem String str_eq kind ["Assign","AnnAssign"] then stpab_stores path node else
+    if str_eq kind "ClassDef" then
+      let name := stpa_string node "name" in
+      if st_python_name name && notb (nullb STPythonValue (stpa_list node "body")) then
+        Just (List STPythonBinding) [st_python_local_binding path name] else fail
+    else if elem String str_eq kind ["FunctionDef","AsyncFunctionDef","Return","Delete","AugAssign","TypeAlias",
+        "For","AsyncFor","While","If","With","AsyncWith","Match","Raise","Try","TryStar","Assert","Global",
+        "Nonlocal","Expr","Pass","Break","Continue"] then Just (List STPythonBinding) []
+    else fail;
+
+private def stpab_seed (path : String) (rows : List STPythonDeclaration) : Bool :=
+    (fix scan (items : List STPythonDeclaration) : Bool := match items with
+      | Nil => False
+      | Cons item rest =>
+        let symbol := STPythonDeclaration_symbol item in
+        let name := STSymbol_name symbol in
+        if notb (str_eq (STSymbol_path symbol) path && str_eq (STSymbol_language symbol) "py") then False else
+        if str_eq (STSymbol_kind symbol) "module" then str_eq name "<module>" && nullb STPythonDeclaration rest
+        else stpab_dotted name && scan rest
+      end) rows;
+
+def st_python_ast_ownership (path : String) (tree : STPythonValue) (entries : List STPythonDeclaration)
+    (present : String -> Bool) : Either STPythonModuleError STPythonOwnership :=
+    let fail := Left STPythonModuleError STPythonOwnership in
+    if path_is_abs path || str_starts path "../" || notb (path_ends_py path && str_eq path (path_normalize path))
+      then fail STPyModuleSource else
+    if notb (stpab_seed path entries) then fail (STPyModuleShape "declarations") else
+    if notb (stpa_is tree "Module" && stpab_shape tree ["body","type_ignores"]) then fail (STPyModuleShape "Module") else
+    if notb (if let STPyList ignored := stpa_field tree "type_ignores" then nullb STPythonValue ignored else False)
+      then fail (STPyModuleShape "type_ignores") else
+    if let STPyList body := stpa_field tree "body" then
+      let finish (rev : List STPythonBinding) :=
+        let bindings := stpab_dict STPythonBinding STPythonBinding_name (reverse_lin STPythonBinding rev) in
+        let seed (item : STPythonDeclaration) :=
+          let symbol := STPythonDeclaration_symbol item in MkPair String String (STSymbol_name symbol) (st_symbol_key symbol) in
+        let resolve (item : STPythonBinding) :=
+          MkPair String String (STPythonBinding_name item) (st_python_binding_owner present item) in
+        let owners := append (Pair String String) (map STPythonDeclaration (Pair String String) seed entries)
+          (map STPythonBinding (Pair String String) resolve bindings) in
+        Right STPythonModuleError STPythonOwnership
+          (MkSTPythonOwnership bindings (stpab_dict (Pair String String) (fst String String) owners)) in
+      (fix scan (items : List STPythonValue) (rev : List STPythonBinding) : Either STPythonModuleError STPythonOwnership :=
+         match items with
+         | Nil => finish rev
+         | Cons node rest => if let Just found := stpab_statement path node then
+             scan rest (rev_append STPythonBinding found rev)
+           else fail (STPyModuleShape (stpa_tag node))
+         end) body []
+    else fail (STPyModuleShape "body");

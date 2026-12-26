@@ -1,4 +1,5 @@
-import "native_indexed_memory_tests.ouro",
+import "../std/io.ouro";
+import "../compiler/native/mir_lookup.ouro", "native_indexed_memory_tests.ouro", "../compiler/native/nat_index.ouro",
   "native_codegen_assembly_tests.ouro",
   "native_codegen_register_tests.ouro";
 import "native_binary64_abi_mir_tests.ouro" as Binary64Abi exposing (native_binary64_abi_tests);
@@ -62,7 +63,11 @@ def mir_codegen_accept (name : String) (program : MirProgram) : Test :=
     match codegen_program mir_default_limits program with
     | Left err => test_fail(name, mir_codegen_error_text err)
     | Right image => match image with | NativeImageOf pe _ => match pe with | PeImageFile bytes _ =>
-        assert_true(name, ltb_nat(0, length Nat bytes)) end end end;
+        match codegen_program_bytes mir_default_limits program with
+        | Left err => test_fail name (mir_codegen_error_text err)
+        | Right packed => assert_true name
+            (ltb_nat 0 (length Nat bytes) && prim_string_eq packed (prim_string_of_char_codes bytes))
+        end end end end;
 
 def mir_test_roots (roots : List NativeRootSlot) : String := str_join ","
     (map NativeRootSlot String (fun (root : NativeRootSlot) => match root with
@@ -91,6 +96,8 @@ def mir_fixture_reordered : MirProgram := mir_fixture_program
       mir_fixture_void 7 ([mir_fixture_exit_block 8 42, MirBlockDef(7, [] : List MirInstruction, MirJump 8)] : List MirBlock));
 
 def mir_fixture_named (name : String) : Maybe MirProgram :=
+    if str_eq name "word_calls" then Just MirProgram (word_access_program MirNoGc) else
+    if str_eq name "word_conservative" then Just MirProgram (word_access_program MirMayGc) else
     match str_eq name "indexed_memory" with | True => Just MirProgram indexed_fixture_raw | False =>
     match str_eq name "control" with | True => Just MirProgram mir_fixture_control | False =>
     match str_eq name "arithmetic" with | True => Just MirProgram mir_fixture_arithmetic | False =>
@@ -131,11 +138,15 @@ def mir_emit_metadata (name : String) : IO Unit :=
 def mir_tests : List Test := append Test (append Test mir_validation_tests indexed_memory_tests) (append Test mir_encoding_tests
     (append Test mir_metadata_tests ([
       mir_codegen_accept "MIR control graph emits a PE" mir_fixture_control,
+      mir_codegen_accept "MIR roots and call sites preserve every PE byte" mir_fixture_calls,
       mir_codegen_accept "MIR arithmetic emits a PE" mir_fixture_arithmetic,
       mir_codegen_accept "MIR byte/word/pointer memory emits a PE" mir_fixture_memory,
       mir_codegen_accept "MIR large probed frame emits a PE" mir_fixture_large,
       mir_codegen_accept "MIR five-argument WinAPI call emits a PE" mir_fixture_stdout,
       mir_codegen_accept "MIR entry block is independent of layout order" mir_fixture_reordered,
+      match codegen_program_bytes mir_default_limits (mir_test_one (MirMove (10, MirUse 11))) with
+      | Left err => assert_eq "buffered codegen requires MIR validation" (mir_codegen_error_text err) "uninitialized:0:11"
+      | Right _ => test_fail "buffered codegen requires MIR validation" "invalid MIR emitted" end,
       match codegen_program(mir_default_limits, mir_test_one (MirMove(10, MirUse 11))) with
       | Left err => match err with | NativeMirError problem =>
           assert_eq "codegen entry cannot bypass MIR validation" (mir_test_error_text problem) "uninitialized:0:11"
@@ -202,6 +213,60 @@ def mir_lookup_validation_outcome (expected : Maybe MirError)
 
 def mir_lookup_validation_wide : Nat := compiler_test_wide_nat_base;
 
+-- All four rotations must keep each key attached to its original payload.
+private def mir_index_rotation (a b c : Nat) : Bool :=
+    let put (key : Nat) : NatIndex Nat -> NatIndex Nat := nat_index_set Nat key (S key) in
+    let tree := put c (put b (put a (NatIndexEmpty Nat))) in
+    let leaf (key : Nat) (child : NatIndex Nat) : Bool :=
+      match child with | NatIndexEmpty => False
+      | NatIndexNode height actual value left right =>
+        eqNat height 1 && eqNat key actual && eqNat value (S key) &&
+          eqNat (nat_index_height Nat left) 0 && eqNat (nat_index_height Nat right) 0 end in
+    match tree with | NatIndexEmpty => False
+    | NatIndexNode height key value left right =>
+      eqNat height 2 && eqNat key 2 && eqNat value 3 && leaf 1 left && leaf 3 right end;
+
+private def mir_index_duplicates (_ : Unit) : Bool :=
+    let entry := nat_index_set Nat 8 41 (NatIndexEmpty Nat) in
+    let first := nat_index_insert Nat False 8 99 entry in
+    let replaced := nat_index_set Nat 8 42 first in
+    let has (tree : NatIndex Nat) (expected : Nat) : Bool :=
+      match nat_index_lookup Nat tree 8 with | Nothing => False | Just value => eqNat value expected end in
+    let absent := match nat_index_lookup Nat replaced 9 with | Nothing => True | Just _ => False end in
+    has first 41 && has replaced 42 && has entry 41 && absent;
+
+-- Check both key and payload across every partially filled last layer.
+private def mir_index_ordered (wide : Nat) : Bool :=
+    let rows := (fix make (count : Nat) (keys : List Nat) : List Nat :=
+      match count with | Z => keys | S rest => make rest (Cons Nat (add wide count) keys) end)
+      33 ([] : List Nat) in
+    let row (id : Nat) : Pair Nat Nat := MkPair Nat Nat id (S id) in
+    let key (item : Pair Nat Nat) : Nat := fst Nat Nat item in
+    let check (keys : List Nat) : Bool :=
+      let entries := map Nat (Pair Nat Nat) row keys in
+      let lookup := mir_read_lookup (Pair Nat Nat) key entries in
+      let has (id : Nat) : Bool := match lookup id with | Nothing => False
+        | Just item => let (MkPair found value) := item in eqNat id found && eqNat value (S id) end in
+      all Nat has keys && (if let Just _ := lookup wide then False else True) in
+    (fix suffixes (pending : List Nat) : Bool :=
+      if check pending then
+        match pending with | Nil => True | Cons _ tail => suffixes tail end
+      else False) rows;
+
+private def mir_index_unordered (wide : Nat) : Bool :=
+    let row (id value : Nat) : Pair Nat Nat := MkPair Nat Nat id value in
+    let entries : List (Pair Nat Nat) := [row wide 43, row 1 7, row wide 5, row 0 2] in
+    let key (item : Pair Nat Nat) : Nat := fst Nat Nat item in
+    let lookup := mir_read_lookup (Pair Nat Nat) key entries in
+    let first := match lookup wide with | Nothing => False | Just value => eqNat (snd Nat Nat value) 43 end in
+    first && notb (mir_strict_keys (Pair Nat Nat) key entries) &&
+      notb (mir_strict_keys Nat (fun (n : Nat) => n) [wide,wide]);
+
+private def mir_duplicate_order (_ : Unit) : Bool :=
+    if let Left error := mir_unique (fun (id : Nat) => MirDuplicateLocal id) [7,9,11,11,7] then
+      if let MirDuplicateLocal id := (error : MirError) then eqNat id 11 else False
+    else False;
+
 def mir_lookup_validation_tests : List Test :=
     let no_result : Maybe MirType := Nothing MirType in
     let no_error : Maybe MirError := Nothing MirError in
@@ -236,7 +301,10 @@ def mir_lookup_validation_tests : List Test :=
     let flow_error (_fuel : Nat) (_entry : Nat) (_args : List Nat) (_locals : List Nat)
         (_blocks : List MirBlock) : Either MirError Unit :=
       Left MirError Unit (MirUnreachableBlock 77) in
-    [ assert_true "MIR function lookup keeps an empty context missing"
+    [ assert_true "MIR ordered lookup preserves incomplete layers and wide IDs" (mir_index_ordered wide)
+    , assert_true "MIR unordered lookup keeps the first repeated ID" (mir_index_unordered wide)
+    , assert_true "MIR uniqueness fallback retains merge error order" (mir_duplicate_order MkUnit)
+    , assert_true "MIR function lookup keeps an empty context missing"
         (mir_lookup_validation_outcome (Just MirError (MirInvalidCall 7)) (check [] 7))
     , assert_true "MIR function lookup finds the first function"
         (mir_lookup_validation_outcome no_error (check ordinary 7))
@@ -312,6 +380,12 @@ def mir_lookup_validation_tests : List Test :=
     , assert_true "MIR function lookup preserves type failure before the flow callback"
         (mir_lookup_validation_outcome (Just MirError (MirInvalidCall 9000))
           (mir_check_function_with run_unit flow_error second_program 64 (caller 7)))
+    , assert_true "MIR numeric index preserves height and payloads under both single rotations"
+        (mir_index_rotation 1 2 3 && mir_index_rotation 3 2 1)
+    , assert_true "MIR numeric index preserves height and payloads under both double rotations"
+        (mir_index_rotation 1 3 2 && mir_index_rotation 3 1 2)
+    , assert_true "MIR numeric index separates first binding, replacement and missing keys"
+        (mir_index_duplicates MkUnit)
     , assert_true "MIR function lookup preserves duplicate diagnostics before entry failure"
         (mir_lookup_validation_outcome (Just MirError (MirDuplicateSymbol 7))
           (mir_check_program_with mir_check_function (MirLimitsWith 1000 1000 64)

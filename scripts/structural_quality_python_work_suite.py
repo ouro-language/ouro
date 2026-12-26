@@ -164,6 +164,27 @@ class PythonWorkPrecision(unittest.TestCase):
         with self.assertRaises(SyntaxError):
             python_redundant_work("broken.py", "def broken(:\n")
 
+    def test_loop_scope_includes_while_condition_but_excludes_else_and_class(self):
+        source = """async def scan(text: str, rows):
+    while text.strip():
+        class Row:
+            name = text.strip()
+    async for row in rows:
+        value = text.strip()
+    else:
+        value = text.strip()
+"""
+        found = python_redundant_work("fixture.py", source)
+        self.assertEqual([(row["rule_id"], row["line"]) for row in found],
+                         [("STRUCT_PY_LOOP_INVARIANT_SCAN", 2), ("STRUCT_PY_LOOP_INVARIANT_SCAN", 6)])
+
+    def test_comprehension_tracks_each_generator_target(self):
+        source = ("def spans(raw: bytes, ends):\n"
+                  "    return [(raw[:start], raw[:end]) for start in ends for end in ends]\n")
+        found = python_redundant_work("fixture.py", source)
+        self.assertEqual([(row["rule_id"], row["snippet"]) for row in found],
+                         [("STRUCT_PY_PREFIX_RESCAN", "raw[:start]"), ("STRUCT_PY_PREFIX_RESCAN", "raw[:end]")])
+
     def test_existing_ast_can_be_reused(self):
         source = "values = [1] + [2]\n"
         self.assertEqual(python_redundant_work("fixture.py", source, tree=ast.parse(source)),

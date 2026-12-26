@@ -1,0 +1,149 @@
+-- Only the generation bounds change. Every candidate runs through the
+-- original sibling, resource limits and transcript checker.
+import "../../std/json.ouro",
+  "native_anvil_client.ouro", "../../std/fs.ouro", "../../std/fs_create.ouro";
+
+record NativeAnvilMinimum : Type where
+    item : NativeAnvilCase;
+    failure : NativeAnvilFailure;
+    attempts : Nat;
+end;
+
+inductive NativeAnvilTrial : Type :=
+  | NativeAnvilUnrecorded : NativeAnvilTrial
+  | NativeAnvilTried : Maybe NativeAnvilFailure -> NativeAnvilTrial;
+
+def NativeAnvilProbe : Type := Nat -> NativeAnvilCase -> IO NativeAnvilTrial;
+
+def native_anvil_shrink_budget (profile : String) : Nat :=
+    if str_eq profile "pr" then 40 else if str_eq profile "kernel" then 60
+    else if str_eq profile "nightly" then 200 else 0;
+
+def native_anvil_shrinkable (classification : String) : Bool :=
+    notb (elem String str_eq classification ["oracle-unavailable", "crash", "timeout", "memory", "generator-error"]);
+
+private def nks_found (item : NativeAnvilCase) (cause : NativeAnvilFailure) (count : Nat)
+    : IO (Maybe NativeAnvilMinimum) :=
+    io_pure (Maybe NativeAnvilMinimum) (Just NativeAnvilMinimum (MkNativeAnvilMinimum item cause count));
+
+-- Stop on the first failure with the original identity on each axis.
+-- A passing or unrelated failure consumes one trial, never a seed case.
+private def nks_reduce (probe : NativeAnvilProbe) (budget : Nat) (defs : Bool)
+    (original : NativeAnvilFailure) (current : NativeAnvilMinimum) : IO (Maybe NativeAnvilMinimum) :=
+    let (MkNativeAnvilMinimum item cause attempts) := current in
+    let (MkNativeAnvilCase profile seed depth maximum) := item in
+    let bound := if defs then maximum else depth in
+    let floor := if defs then 1 else 0 in
+    (fix scan (fuel value count : Nat) : IO (Maybe NativeAnvilMinimum) :=
+       match fuel with
+       | Z => nks_found item cause count
+       | S rest =>
+           let candidate := MkNativeAnvilCase profile seed (if defs then depth else value)
+             (if defs then value else maximum) in
+           io_bind NativeAnvilTrial (Maybe NativeAnvilMinimum) (probe (S count) candidate)
+             (fun (observation : NativeAnvilTrial) => match observation with
+               | NativeAnvilUnrecorded => io_pure (Maybe NativeAnvilMinimum) (Nothing NativeAnvilMinimum)
+               | NativeAnvilTried result => match result with
+                 | Just seen => if native_anvil_same_failure original seen then nks_found candidate seen (S count)
+                     else scan rest (S value) (S count)
+                 | Nothing => scan rest (S value) (S count)
+                 end
+               end)
+       end) (minNat (sub bound floor) (sub budget attempts)) floor attempts;
+
+def native_anvil_shrink (probe : NativeAnvilProbe) (budget : Nat) (item : NativeAnvilCase)
+    (cause : NativeAnvilFailure) : IO (Maybe NativeAnvilMinimum) :=
+    let start := MkNativeAnvilMinimum item cause 0 in
+    match! nks_reduce probe budget True cause start with
+    | Nothing => io_pure (Maybe NativeAnvilMinimum) (Nothing NativeAnvilMinimum)
+    | Just reduced => nks_reduce probe budget False cause reduced
+    end;
+
+private def nks_directory (path : String) : IO Bool :=
+    match! fs_kind_checked path with
+    | Left _ => io_pure Bool False
+    | Right kind => io_pure Bool (if let FsDirectory := kind then True else False)
+    end;
+
+private def nks_results : String := "_build/results";
+
+-- Use only the caller's existing checkout. Never reuse a directory even
+-- when two clients observe the same failure at the same clock tick.
+private def nks_open (image : String) (item : NativeAnvilCase) : IO (Maybe String) :=
+    let missing := io_pure (Maybe String) (Nothing String) in
+    do let! root := prim_fs_realpath ".";
+       let expected := fs_child (path_from_host root) "_build/bin/ouro-suite-anvil-kernel.exe" in
+       if str_null root || notb (str_eq (path_from_host image) expected) then missing else
+       do let! build := nks_directory "_build";
+          if notb build then missing else
+          do let! results := nks_directory nks_results;
+             if notb results then missing else
+             match! time_now_nat with
+             | Nothing => missing
+             | Just tick =>
+                 let name := str_join "-" ["anvil-kernel-shrink", NativeAnvilCase_profile item,
+                   str_of_nat (NativeAnvilCase_seed item), str_of_nat tick] in
+                 let folder := fs_child nks_results name in
+                 match! fs_create_dir_exclusive_checked folder with
+                 | Left _ => missing
+                 | Right _ => io_pure (Maybe String) (Just String folder)
+                 end
+             end;
+
+private def nks_write (folder name : String) (row : Json) : IO Bool :=
+    let path := fs_child folder name in
+    let text := str_concat (json_print row) "\n" in
+    let failed := io_pure Bool False in
+    match! fs_kind_checked path with
+    | Left _ => failed
+    | Right kind => if let FsPathUnavailable := kind then
+        match! fs_write_checked path text with
+        | Left _ => failed
+        | Right _ => match! fs_read_checked path with
+          | Left _ => failed
+          | Right copy => io_pure Bool (str_eq text copy)
+          end
+        end else failed
+    end;
+
+private def nks_probe (image folder : String) (index : Nat) (item : NativeAnvilCase) : IO NativeAnvilTrial :=
+    let name := str_cat3 "attempt-" (str_of_nat index) ".json" in
+    match! native_anvil_invoke image (NativeAnvilSmith item) with
+    | Left _ => io_pure NativeAnvilTrial NativeAnvilUnrecorded
+    | Right invocation =>
+        let (NativeAnvilMeasured program elapsed observed) := invocation in
+        let result := native_anvil_kernel_inspect item (native_anvil_process observed) in
+        let row := native_anvil_row item program elapsed observed result in
+        let trial := match result with
+          | Left cause => Just NativeAnvilFailure cause
+          | Right _ => Nothing NativeAnvilFailure
+          end in
+        do let! saved := nks_write folder name row;
+           io_pure NativeAnvilTrial (if saved then NativeAnvilTried trial else NativeAnvilUnrecorded)
+    end;
+
+-- Supplementary observations, never a generator-bound replay recipe.
+private def nks_summary (item : NativeAnvilCase) (cause : NativeAnvilFailure) (budget : Nat)
+    (outcome : NativeAnvilMinimum) : Json :=
+    let (MkNativeAnvilMinimum reduced seen count) := outcome in
+    let bounds (key : String) (plan : NativeAnvilCase) :=
+      qr_jarr key (qr_str_items (native_anvil_kernel_arguments plan)) in
+    JObj [bounds "original" item, bounds "minimal" reduced,
+      MkPair String Json "failure" (native_anvil_failure_json cause),
+      MkPair String Json "minimal_failure" (native_anvil_failure_json seen),
+      qr_jnum "attempts" count, qr_jnum "shrink_budget" budget];
+
+def native_anvil_shrink_finding (image : String) (finding : NativeAnvilFinding) : IO Unit :=
+    let (MkPair item cause) := finding in
+    let budget := native_anvil_shrink_budget (NativeAnvilCase_profile item) in
+    if notb (native_anvil_kernel_valid item && native_anvil_shrinkable (NativeAnvilFailure_classification cause))
+    then io_unit else
+    match! nks_open image item with
+    | Nothing => io_unit
+    | Just folder => match! native_anvil_shrink (nks_probe image folder) budget item cause with
+      | Nothing => io_unit
+      | Just outcome =>
+          do let! saved := nks_write folder "minimum.json" (nks_summary item cause budget outcome);
+             if saved then io_unit else exit 1
+      end
+    end;

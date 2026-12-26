@@ -1,0 +1,69 @@
+-- All probes run a fixed sibling, save both streams and check the exit code.
+-- Keep stdout/stderr and source byte comparisons independent.
+import "../tools/native_sibling.ouro", "../tools/selftest_fs.ouro",
+  "../std/args.ouro", "../std/fs_create.ouro", "../std/stringx.ouro";
+
+def nfix_prefix : String := "NATIVE_FIX: FAIL ";
+
+def nfix_fail (why : String) : IO Unit := do eprintln (str_concat nfix_prefix why); exit 1
+
+def nfix_assert (ok : Bool) (why : String) : IO Unit :=
+    if ok then io_unit else nfix_fail why;
+
+def nfix_mkdir (path : String) : IO Unit :=
+    match! fs_create_dir_exclusive_checked path with
+    | Left cause => nfix_fail (fs_create_dir_error_message cause)
+    | Right _ => io_unit
+    end
+
+def nfix_read (path : String) : IO String := selftest_fs_read nfix_prefix path;
+
+def nfix_expect (path : String) (expected : String) : IO Unit :=
+    do let! actual := nfix_read path;
+       nfix_assert (prim_string_eq actual expected) (str_concat "changed or unexpected bytes: " path)
+
+def nfix_write (path : String) (value : String) : IO Unit :=
+    do selftest_fs_require nfix_prefix (fs_write_checked path value);
+       nfix_expect path value
+
+def nfix_capture (out : String) (name : String) (image : String) (args : List String)
+    (input : String) (code : Nat) : IO ProcResult :=
+    -- Keep the per-invocation budget of scripts/fix_check_suite.py.
+    let budget : Nat := if str_eq name "selftest" then 30 * (60 * 1000)
+        else if elem String str_eq image ["ouro-fix.exe", "ouro-fix-check.exe"] then 150 * 1000
+        else 300 * 1000 in
+    match! native_sibling_capture (native_sibling_limits budget) image args input with
+    | Left cause => do nfix_fail (native_sibling_error_message cause); io_pure ProcResult (MkProcResult 127 "" "")
+    | Right result =>
+        let target : String := fs_child out name in
+        do nfix_write (str_concat target ".out") (proc_stdout result);
+           nfix_write (str_concat target ".err") (proc_stderr result);
+           nfix_assert (eq_nat code (proc_code result))
+             (str_cat3 name " unexpected status=" (str_of_nat (proc_code result)));
+           io_pure ProcResult result
+    end
+
+def nfix_run (out : String) (name : String) (args : List String) : Nat -> IO ProcResult :=
+    nfix_capture out name "ouro-fix.exe" args "";
+
+def nfix_exact (out : String) (name : String) (args : List String) (code : Nat)
+    (stdout : String) (stderr : String) : IO Unit :=
+    do let! result := nfix_run out name args code;
+       nfix_assert (andb (str_eq (proc_stdout result) stdout) (str_eq (proc_stderr result) stderr))
+         (str_concat "unexpected output: " name)
+
+def nfix_diagnostic (out : String) (name : String) (args : List String) (needle : String) : IO Unit :=
+    do let! result := nfix_run out name args 1;
+       nfix_assert (andb (str_null (proc_stdout result)) (str_contains (proc_stderr result) needle))
+         (str_concat "unexpected diagnostic: " name)
+
+def nfix_nat : String := "inductive Nat : Type := | Z : Nat | S : Nat -> Nat;\n";
+
+def nfix_unit : String := "inductive Unit : Type := | UnitValue : Unit;\n";
+
+def nfix_check_repeat (out : String) (name : String) (path : String) (expected : String) : IO Unit :=
+    do nfix_expect path expected;
+       nfix_exact out (str_concat name "-clean") ["--check", path] 0 "" "";
+       nfix_expect path expected;
+       nfix_exact out (str_concat name "-repeat") ["--write", path] 0 "" "";
+       nfix_expect path expected

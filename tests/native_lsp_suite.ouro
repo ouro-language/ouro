@@ -1,0 +1,73 @@
+-- Launch with OURO_ROOT=<out>/workspace, --out <new directory>.
+-- The client owns every fixture, and verifies that the editor leaves
+-- unsaved buffers in memory and the on-disk files unchanged.
+import "native_lsp_suite_workspace.ouro", "../tools/native_cli_args.ouro", "../std/fs_create.ouro";
+
+private def suite_create (path : String) : IO Unit :=
+    match! fs_create_dir_exclusive_checked path with
+    | Left error => lsp_suite_fail (str_cat3 path " " (fs_create_dir_error_message error))
+    | Right _ => io_unit
+    end;
+
+private def suite_fixture (root : String) (write : Bool) (pair : Pair String String) : IO Unit :=
+    let (MkPair name expected) := pair in
+    let path := fs_child root name in
+    do io_when write (fs_write path expected);
+       let! observed := fs_read path;
+       if prim_string_eq observed expected then io_unit else lsp_suite_fail (str_concat "changed fixture " path);
+
+private def suite_execute (out root : String) : IO Unit :=
+    let outside := fs_child out "outside.ouro" in
+    let sentinel := "def secret_outside : Nat := Z;\n" in
+    let scratch := fs_child root "_build" in
+    let fixtures := lsp_suite_fixtures in
+    do suite_create scratch;
+       fs_write outside sentinel;
+       io_foreach (Pair String String) (suite_fixture root True) fixtures;
+       lsp_suite_protocol out;
+       lsp_suite_workspace out root outside;
+       io_foreach (Pair String String) (suite_fixture root False) fixtures;
+       let! secret := fs_read outside;
+       let! saved := fs_exists (fs_child root "unsaved-root.ouro");
+       if orb saved (notb (prim_string_eq secret sentinel)) then lsp_suite_fail "unexpected save"
+       else match! fs_list_checked scratch with
+         | Left error => lsp_suite_fail (fs_error_message error)
+         | Right names => if nullb String names then println "NATIVE_LSP_SUITE_OK"
+             else lsp_suite_fail "formatter scratch was not removed"
+         end;
+
+private def suite_prepare (destination : String) : IO Unit :=
+    match! prim_env_get "OURO_ROOT" with
+    | Nothing => lsp_suite_fail "missing OURO_ROOT"
+    | Just configured =>
+        do suite_create destination;
+           let! actual := prim_fs_realpath destination;
+           let out := path_from_host actual in
+           if orb (str_null out) (notb (path_has_drive out)) then lsp_suite_fail "expected a local output directory"
+           else let root := fs_child out "workspace" in
+             do suite_create root;
+                let! authorized := prim_fs_realpath configured;
+                if str_eq root (path_from_host authorized) then suite_execute out root
+                else lsp_suite_fail "OURO_ROOT must resolve to the fresh workspace"
+    end;
+
+private def suite_usage : IO Unit := do eprintln "usage: native-lsp-suite --out NEW_DIR"; exit 2;
+
+private def suite_args (words : List String) : IO Unit := match words with
+    | Nil => suite_usage
+    | Cons flag rest => match rest with
+      | Nil => suite_usage
+      | Cons path extra => if str_eq flag "--out" && notb (str_null path) && nullb String extra
+          then suite_prepare path else suite_usage
+      end
+    end;
+
+-- @entry main
+def main : IO Unit :=
+    match! native_cli_read_test_hosted_override with
+    | Just name => lsp_suite_fail (str_concat "hosted override refused: " name)
+    | Nothing => match! prim_env_get "OURO_HOSTED_FMT" with
+      | Just _ => lsp_suite_fail "hosted formatter refused"
+      | Nothing => do let! arguments := argv; suite_args (tail String arguments)
+      end
+    end;

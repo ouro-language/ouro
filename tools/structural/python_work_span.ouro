@@ -1,0 +1,175 @@
+-- Source columns are byte offsets. The AST retains only lines, so accept a
+-- group of token spans only when each can be tied to the same finding.
+import "python_ast.ouro", "../../std/json.ouro", "python_work_scope.ouro", "python_work_detect.ouro", "python_work.ouro",
+  "python_work_fields.ouro", "python_expression.ouro", "python_primary.ouro", "python_tokens.ouro", "python_scan.ouro", "lex.ouro",
+  "../../std/collections.ouro", "../../std/listx.ouro", "../../std/stringx.ouro";
+
+record STWorkSpan : Type where
+    site : STWorkSite;
+    start : Nat;
+    stop : Nat;
+    columns : Pair Nat Nat;
+    context : STWorkTokens;
+end;
+
+private def stws_equivalent (same : STPythonValue -> STPythonValue -> Bool)
+    (a b : STPythonValue) : Bool :=
+    let fields (x y : Pair String STPythonValue) :=
+      str_eq (fst String STPythonValue x) (fst String STPythonValue y) &&
+      same (snd String STPythonValue x) (snd String STPythonValue y) in
+    let row (left right : List (Pair String STPythonValue)) := list_eq (Pair String STPythonValue) fields left right in
+    match a with
+    | STPyLocated start stop tag pairs =>
+      if let STPyLocated first last_line name items := b then
+        eq_nat start first && eq_nat stop last_line && str_eq tag name && row pairs items
+      else False
+    | STPyNode tag pairs => if let STPyNode name items := b then str_eq tag name && row pairs items else False
+    | STPyList items => if let STPyList other := b then list_eq STPythonValue same items other else False
+    | STPyString s => if let STPyString t := b then str_eq s t else False
+    | STPyCodepoints x => if let STPyCodepoints y := b then list_eq Nat eq_nat x y else False
+    | STPyNumber n => if let STPyNumber m := b then str_eq n m else False
+    | STPyBytes s => if let STPyBytes t := b then str_eq s t else False
+    | STPyComplex s => if let STPyComplex t := b then str_eq s t else False
+    | STPyBoolean x => if let STPyBoolean y := b then if x then y else notb y else False
+    | STPyEllipsis => if let STPyEllipsis := b then True else False
+    | STPyNone => if let STPyNone := b then True else False
+    | STPyMissing => False
+    end;
+
+private def stws_equal : STPythonValue -> STPythonValue -> Bool :=
+    (fix compare (depth : Nat) (a b : STPythonValue) : Bool :=
+      match depth with | Z => False
+      | S rest => stws_equivalent (fun x y => compare rest x y) a b end) json_max_depth;
+
+private def stws_matches (target : STPythonValue) (rev : List STTok) : List (List STTok) :=
+    let tokens := reverse_lin STTok rev in
+    if let Right tree := st_python_expression tokens then
+      if stws_equal target tree then [tokens] else []
+    else [];
+
+-- Discard wholly enclosing grouping parentheses. A group forming just
+-- the left operand, function or receiver belongs to the source segment.
+private def stws_ends (target : STPythonValue) (head_token : STTok) (items : List STTok) : List (List STTok) :=
+    let last_line := stwf_stop target in
+    let grouped := str_eq (st_tok_value head_token) "(" in
+    (fix scan (pending rev : List STTok) (depth : Nat) (outside : Bool) : List (List STTok) :=
+      match pending with
+      | Nil => []
+      | Cons item rest =>
+        let word := st_tok_value item in
+        let close := elem String str_eq word [")","]","}"] in
+        if last_line < st_tok_line item || (eq_nat depth 0 && close) then [] else
+        let next := st_py_depth word depth in
+        let top := eq_nat next 0 in
+        let updated := Cons STTok item rev in
+        let found := if top && close && outside && eq_nat (st_python_token_end_line item) last_line then
+          stws_matches target updated else Nil (List STTok) in
+        append (List STTok) found (scan rest updated next (outside || top))
+      end) items (Nil STTok) 0 (notb grouped);
+
+private def stws_starts (site : STWorkSite) (tokens : List STTok) : List (List STTok) :=
+    let node := STWorkSite_node site in
+    let line := stwf_line node in
+    let name := if stpa_is node "BinOp" then "[" else
+      if str_eq (STWorkSite_rule site) "STRUCT_PY_LOOP_CONTAINER_BUILD" then STWorkSite_method site
+      else STWorkSite_receiver site in
+    (fix scan (items : List STTok) : List (List STTok) :=
+      match items with
+      | Nil => []
+      | Cons item rest =>
+        if line < st_tok_line item then [] else
+        let word := st_tok_value item in
+        let found := if eq_nat line (st_tok_line item) && (str_eq word name || str_eq word "(")
+          then stws_ends node item items else Nil (List STTok) in
+        append (List STTok) found (scan rest)
+      end) tokens;
+
+private def stws_line (site : STWorkSite) (row : List STTok) : Maybe (List STWorkTokens) :=
+    let node := STWorkSite_node site in
+    let overlaps (token : STTok) := st_tok_line token <= stwf_stop node &&
+      stwf_line node <= st_python_token_end_line token in
+    let fail := Nothing (List STWorkTokens) in
+    if notb (any STTok overlaps row) then Just (List STWorkTokens) [] else
+    if let Right tokens := st_python_lexemes row then
+      if let Just fields := st_python_work_fields tokens then
+        let matches (part : STWorkTokens) :=
+          let keep (items : List STTok) := MkSTWorkTokens items (STWorkTokens_outer part) in
+          map (List STTok) STWorkTokens keep (stws_starts site (STWorkTokens_code part)) in
+        Just (List STWorkTokens) (concat_map STWorkTokens STWorkTokens matches fields)
+      else fail
+    else fail;
+
+private def stws_location (lines : List (Pair Nat Nat)) (site : STWorkSite) (part : STWorkTokens) : Maybe STWorkSpan :=
+    let node := STWorkSite_node site in
+    let tokens := STWorkTokens_code part in
+    let fail := Nothing STWorkSpan in
+    if let Cons first _ := tokens then
+      if let Just start_line := nth_maybe (Pair Nat Nat) (stwf_line node - 1) lines then
+        if let Just finish_line := nth_maybe (Pair Nat Nat) (stwf_stop node - 1) lines then
+          let start := st_tok_start first in
+          let stop := st_tok_end (last STTok first tokens) in
+          let left := fst Nat Nat start_line in
+          let right := fst Nat Nat finish_line in
+          if left <= start && start < stop && right < stop && stop <= snd Nat Nat finish_line then
+            let columns := MkPair Nat Nat (S (start - left)) (S (stop - right)) in
+            Just STWorkSpan (MkSTWorkSpan site start stop columns part)
+          else fail
+        else fail
+      else fail
+    else fail;
+
+private def stws_resolve (rows : List (List STTok)) (lines : List (Pair Nat Nat)) (site : STWorkSite)
+    : Maybe (List STWorkSpan) :=
+    let fail := Nothing (List STWorkSpan) in
+    let collect (items : List STWorkTokens) :=
+      (fix scan (pending : List STWorkTokens) (rev : List STWorkSpan) : Maybe (List STWorkSpan) :=
+        match pending with
+        | Nil => Just (List STWorkSpan) rev
+        | Cons part more => if let Just span := stws_location lines site part then
+            scan more (Cons STWorkSpan span rev)
+          else fail
+        end) items [] in
+    (fix scan (pending : List (List STTok)) (seen : List STWorkTokens) : Maybe (List STWorkSpan) :=
+      match pending with
+      | Nil => collect seen
+      | Cons row rest => if let Just candidates := stws_line site row then
+          scan rest (rev_append STWorkTokens candidates seen)
+        else fail
+      end) rows [];
+
+-- Distinct columns can have identical line-only ASTs. Accept the whole
+-- group only when every candidate has the same owner, loop and evidence,
+-- and the number of source ranges exactly matches the qualifying nodes.
+private def stws_group (first next : STWorkSite) : Either STWorkSite STWorkSite :=
+    if eq_nat (STWorkSite_line first) (STWorkSite_line next) &&
+        str_eq (STWorkSite_rule first) (STWorkSite_rule next) &&
+        str_eq (STWorkSite_symbol first) (STWorkSite_symbol next) &&
+        str_eq (STWorkSite_method first) (STWorkSite_method next) &&
+        str_eq (STWorkSite_receiver first) (STWorkSite_receiver next) &&
+        stws_equal (STWorkSite_node first) (STWorkSite_node next)
+    then Left STWorkSite STWorkSite next else Right STWorkSite STWorkSite next;
+
+def st_python_scanned_spans (source : String) (inventory : STPythonTokenInventory)
+    (sites : List STWorkSite) : Maybe (List STWorkSpan) :=
+    let fail := Nothing (List STWorkSpan) in
+    if nullb STWorkSite sites then Just (List STWorkSpan) (Nil STWorkSpan) else
+    let resolve := stws_resolve (STPythonTokenInventory_rows inventory) (spw_lines (str_codes source)) in
+    (fix scan (fuel : Nat) (pending : List STWorkSite) (rev : List STWorkSpan) : Maybe (List STWorkSpan) :=
+      match pending with
+      | Nil => Just (List STWorkSpan) rev
+      | Cons site rest => match fuel with
+        | Z => fail
+        | S next =>
+          let (MkPair group other) := partition_map STWorkSite STWorkSite STWorkSite (stws_group site) rest in
+          if let Just found := resolve site then
+            if eq_nat (S (length STWorkSite group)) (length STWorkSpan found) then
+              scan next other (rev_append STWorkSpan found rev)
+            else fail
+          else fail
+        end
+      end) (length STWorkSite sites) sites [];
+
+def st_python_work_spans (source : String) (sites : List STWorkSite) : Maybe (List STWorkSpan) :=
+    if nullb STWorkSite sites then Just (List STWorkSpan) (Nil STWorkSpan) else
+    if let Right inventory := st_python_token_inventory source then st_python_scanned_spans source inventory sites
+    else Nothing (List STWorkSpan);

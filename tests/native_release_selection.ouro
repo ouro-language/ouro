@@ -1,0 +1,110 @@
+-- Exercise the production Git selector and both archive input loaders on
+-- one immutable fixture per invocation. The observer prepares a real index
+-- and replaces tree/linked with a directory junction between invocations.
+import "native_release_package_fixtures.ouro", "../tools/native_release_archive_cli.ouro",
+  "../tools/native_release_package_cli.ouro", "../tools/native_release_pack_writer.ouro",
+  "../tools/native_release_archive_error.ouro", "../tools/native_release_package_tar.ouro", "../std/collections.ouro",
+  "../tools/native_release_sources.ouro", "../tools/native_windows_paths.ouro",
+  "../tools/quality/order.ouro", "../std/fs.ouro", "../std/io.ouro",
+  "../std/pathx.ouro", "../std/listx.ouro", "../std/stringx.ouro", "../std/process.ouro";
+
+private def selection_fail (why : String) : IO Unit :=
+    do eprintln (str_concat "release selection: " why); exit 1
+
+private def selection_require (ok : Bool) (why : String) : IO Unit :=
+    if ok then io_unit else selection_fail why;
+
+-- The release self-test constructs index records, never follows the targets.
+private def selection_invalid_index (target : String) : Bool :=
+    let oid := str_join "" (replicate String "0" 40) in
+    let row := str_join "" ["120000 ",oid," 0\tlink-",target,str_of_codes [0]] in
+    match native_release_git_inventory row "" with
+    | Left cause => if let ReleaseInvalidIndex := cause then True else False
+    | Right _ => False
+    end;
+
+private def selection_laws : IO Unit :=
+    do selection_require (all String selection_invalid_index ["external","excluded","broken","file","directory"])
+         "tracked link refusal";
+       selection_require (notb (any String native_release_path_valid ["nested/../escape","../escape"]))
+         "invalid repository path";
+       selection_require (all String native_release_path_valid native_release_pr_required) "invalid fixture paths"
+
+-- Keep the existing two-file, independently generated controls unchanged.
+-- These extra images contain the same ordinary files and a nested member.
+private def selection_controls (consume : String -> String -> IO Unit) : IO Unit :=
+    let files : List NativeReleaseArchiveMember :=
+          [package_fixture_file "linked/secret.txt" "outside\n",
+                  package_fixture_file "tracked.txt" "tracked\n", package_fixture_file "untracked.txt" "untracked\n"] in
+    let image (name : String) (result : Either NativeArchiveError String) := match result with
+      | Left cause => selection_fail (native_archive_message cause)
+      | Right bytes => consume name bytes
+      end in
+    do consume "source.txt" "0644  linked/secret.txt\n0644  tracked.txt\n0644  untracked.txt\n";
+       image "control.zip" (native_release_pack_zip "control" files);
+       image "control.tar.gz" (native_release_pack_tar ReleaseTarGzip "control" files)
+
+private def selection_inputs (consume : String -> String -> IO Unit) : IO Unit :=
+    do io_foreach String (fun (name : String) => consume (fs_child "tree" name) "fixture\n")
+         native_release_pr_required;
+       consume "tree/tracked.txt" "tracked\n";
+       consume "tree/untracked.txt" "untracked\n";
+       selection_controls consume
+
+def release_selection_fixture (create : String -> IO Unit) (write : String -> String -> IO Unit) : IO Unit :=
+    do selection_laws;
+       io_foreach String create ["tree","tree/docs","tree/editors","tree/editors/vscode",
+         "tree/compiler","tree/compiler/stage0","tree/linked"];
+       selection_inputs write;
+       write "tree/linked/secret.txt" "outside\n";
+       println "NATIVE_RELEASE_SELECTION_FIXTURE_OK"
+
+private def selection_read (base name expected : String) : IO Unit :=
+    match! native_release_archive_read (fs_child base name) (str_len expected) with
+    | Left cause => selection_fail cause
+    | Right bytes => selection_require (str_eq bytes expected) (str_concat "fixture changed: " name)
+    end;
+
+private def selection_git (tree git : String) (junction : Bool) : IO Unit :=
+    let expected := append String native_release_pr_required ["linked/secret.txt","tracked.txt","untracked.txt"] in
+    do let! root := prim_fs_realpath tree;
+       selection_require (process_directory_valid root) "could not resolve fixture tree";
+       match! native_release_source_names_checked root git with
+       | Left cause => selection_require
+          (andb junction (str_eq cause "missing or unsafe release input: linked/secret.txt")) cause
+       | Right names => selection_require
+          (andb (notb junction) (list_eq String str_eq names (quality_sort String prim_string_le expected)))
+          "unexpected Git inventory"
+       end
+
+private def selection_archive (linked : String) (junction : Bool) (cmd : NativeReleaseArchiveCommand) : IO Unit :=
+    match! native_release_archive_run cmd with
+    | Left cause => selection_require
+       (andb junction (str_eq cause (str_concat "missing or unsafe parent: " linked))) cause
+    | Right _ => selection_require (notb junction) "accepted an unsafe archive member"
+    end;
+
+private def selection_kind (linked : String) (junction : Bool) : IO Unit :=
+    match! fs_kind_checked linked with
+    | Left cause => selection_fail (fs_error_message cause)
+    | Right kind => selection_require (match kind with
+        | FsUnsafeEntry => junction
+        | FsDirectory => notb junction
+        | FsRegularFile => False
+        | FsPathUnavailable => False
+        end) "unexpected linked directory kind"
+    end;
+
+def release_selection_verify (base git : String) (junction : Bool) : IO Unit :=
+    let tree := fs_child base "tree" in
+    let linked := fs_child tree "linked" in
+    let manifest := fs_child base "source.txt" in
+    let verify := selection_archive linked junction in
+    do selection_laws;
+       selection_inputs (selection_read base);
+       selection_kind linked junction;
+       selection_read base (if junction then "outside/secret.txt" else "tree/linked/secret.txt") "outside\n";
+       selection_git tree git junction;
+       verify (NativeReleaseArchiveVerifyZip tree manifest "control" (fs_child base "control.zip"));
+       verify (NativeReleaseArchiveVerifyTar ReleaseTarGzip tree manifest "control" (fs_child base "control.tar.gz"));
+       println (if junction then "NATIVE_RELEASE_JUNCTION_OK" else "NATIVE_RELEASE_SELECTION_OK")

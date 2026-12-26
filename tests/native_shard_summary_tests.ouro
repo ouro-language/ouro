@@ -1,0 +1,311 @@
+-- Construct worker output using the production suite inventory, reports and
+-- child argv. Independent changes to any one file must invalidate the set.
+import "../tools/quality/digest.ouro",
+  "../tools/ci_gate/coverage_results.ouro", "../tools/ci_gate/coverage_attempts.ouro", "../tools/ci_gate/coverage_reader.ouro",
+  "../tools/ci_gate/coverage_digest.ouro", "../std/json.ouro",
+  "../tools/ci_gate/coverage.ouro", "../tools/ci_gate/coverage_plan.ouro",
+  "../tools/test/suites.ouro", "../std/collections.ouro", "../tools/test/sample_cases.ouro", "../std/listx.ouro",
+  "../tools/ci_gate/native_shard_summary.ouro", "../tools/ci_gate/native_check_model.ouro",
+  "../tools/ci_gate/report.ouro", "../std/process.ouro", "../std/processx.ouro",
+  "../std/fs.ouro", "analyze/precision/assertions.ouro";
+
+def shard_test_root : String := "_build/ci fixtures";
+def shard_test_runner : String := "C:\\test kit\\ouro-test.exe";
+
+def shard_test_log (command : CommandSpec) (child : ProcResult) : String :=
+    str_join "" ["command=", command_render command, "\nreturncode=", str_of_nat (proc_code child),
+      "\nstdout:\n", proc_stdout child, "\nstderr:\n", proc_stderr child];
+
+def shard_test_fixture (profile : String) (index : Nat) : NativeShardFiles :=
+    let selector : String := native_shard_selector profile index in
+    let dir : String := native_shard_dir shard_test_root index in
+    let cases : String := fs_child dir "cases" in
+    let command : CommandSpec := command_spec shard_test_runner (native_check_suite_args profile selector cases False) in
+    let elapsed : Nat := sub index 1 in
+    let result : CiResult := MkCiResult profile "pass" (command_argv command) True True elapsed (Just Nat 0)
+      (fs_child dir (str_concat profile ".log")) (fs_child dir (str_concat profile ".json")) [] in
+    match native_check_suite profile selector with
+    | Nothing => NativeShardFilesOf 0 "" "" ""
+    | Just plan =>
+        let success : ProcResult := MkProcResult 0 (native_check_expected plan cases) "" in
+        NativeShardFilesOf index (ci_result_report_string profile result)
+          (ci_report_string profile [result]) (shard_test_log command success)
+    end;
+
+def shard_test_reverse (profile : String) : Nat -> List NativeShardFiles :=
+  fix go (count : Nat) : List NativeShardFiles := match count with
+    | Z => []
+    | S next => Cons NativeShardFiles (shard_test_fixture profile count) (go next)
+    end;
+
+def shard_test_restored (profile : String) (count : Nat) (size : Nat) (last_row : String)
+    (bundles : List NativeShardFiles) : Bool :=
+    match native_shard_summary shard_test_log profile shard_test_runner shard_test_root bundles with
+    | Left _ => False
+    | Right summary => match native_check_suite profile "all" with
+      | Nothing => False
+      | Just plan =>
+          let (NativeCheckSuiteOf _ _ expected) := plan in
+          let rows : List String := native_shard_rows summary in
+          let ordered : List CiResult -> Nat -> Bool :=
+            fix verify (pending : List CiResult) (n : Nat) : Bool := match pending with
+              | Nil => eq_nat count n
+              | Cons result rest =>
+                  let dir : String := native_shard_dir shard_test_root (S n) in
+                  andb (andb (eq_nat (ci_result_elapsed result) n)
+                    (str_eq (ci_result_log result) (fs_child dir (str_concat profile ".log"))))
+                    (verify rest (S n))
+              end in
+          andb (ordered (native_shard_results summary) 0)
+            (andb (andb (eq_nat (length String rows) size) (precision_strings rows expected))
+              (str_eq (last String "" rows) last_row))
+      end
+    end;
+
+private def shard_test_refusal (verify : String -> Bool) (profile runner root : String)
+    (files : List NativeShardFiles) : Bool :=
+    match native_shard_summary shard_test_log profile runner root files with
+    | Left reason => verify (native_shard_error_message reason)
+    | Right _ => False
+    end;
+
+def shard_test_rejected (profile : String) (runner : String) (root : String)
+    (files : List NativeShardFiles) : Bool :=
+    shard_test_refusal (fun (message : String) => notb (str_null message)) profile runner root files;
+
+def shard_test_compiler : List (Pair String Bool) :=
+    let files : List NativeShardFiles := shard_test_reverse "compiler-checking" 16 in
+    let reject : List NativeShardFiles -> Bool := shard_test_rejected "compiler-checking" shard_test_runner shard_test_root in
+    match files with
+    | Nil => [MkPair String Bool "shards/compiler-empty" False]
+    | Cons isolated rest =>
+        let (NativeShardFilesOf _ receipt summary log) := isolated in
+        let missing : String := str_replace log "COMPILER_CHECK_OK source_spans-run\n" "" in
+        [ MkPair String Bool "shards/compiler-order"
+            (shard_test_restored "compiler-checking" 16 174 "COMPILER_CHECK_OK source_spans-run" files)
+        , MkPair String Bool "shards/compiler-cardinality" (reject rest)
+        , MkPair String Bool "shards/compiler-isolated"
+            (reject (Cons NativeShardFiles (NativeShardFilesOf 16 receipt summary missing) rest))
+        , MkPair String Bool "shards/compiler-index"
+            (reject (Cons NativeShardFiles (NativeShardFilesOf 17 receipt summary log) rest))
+        ]
+    end;
+
+-- Mutate actual result rows by case ID. These tests read the inventory,
+-- not the example programs or their companion files.
+private def shard_test_sample (slug : String) : String :=
+    match find SampleCase (fun (item : SampleCase) => str_eq (sample_case_slug item) slug) sample_suite_cases with
+    | Nothing => ""
+    | Just item => str_concat "SAMPLES_OK " (sample_case_path item)
+    end;
+
+-- These planner invariants cannot fail with the checked inventory.
+private def shard_test_plan_errors : Bool :=
+    let causes : List NativeShardError :=
+      [NativeShardBadPlan "3/4", NativeShardBadInventory, NativeShardBadCoverage] in
+    precision_strings (map NativeShardError String native_shard_error_message causes)
+      ["invalid shard plan: 3/4", "invalid full suite plan", "incomplete or duplicated suite coverage"];
+
+def shard_test_samples (one : NativeShardFiles) (two : NativeShardFiles) : List (Pair String Bool) :=
+    let reject : List NativeShardFiles -> Bool := shard_test_rejected "samples" shard_test_runner shard_test_root in
+    let files : List NativeShardFiles := [two, one] in
+    let (NativeShardFilesOf _ receipt summary log) := one in
+    let (NativeShardFilesOf _ receipt2 summary2 log2) := two in
+    let wrong (r : String) (s : String) (l : String) : Bool := reject [NativeShardFilesOf 1 r s l, two] in
+    let mismatch (r s l expected : String) := shard_test_refusal (str_eq expected)
+        "samples" shard_test_runner shard_test_root [NativeShardFilesOf 1 r s l, two] in
+    let rewrite (find : String) (replacement : String) : Bool :=
+        wrong (str_replace receipt find replacement) (str_replace summary find replacement) log in
+    let output (find : String) (replacement : String) : Bool :=
+        wrong receipt summary (str_replace log find replacement) in
+    let elapsed : String := "\"elapsed_ms\":0" in
+    let hello : String := shard_test_sample "samples_demo_01_hello" in
+    let echo : String := shard_test_sample "samples_demo_02_io_echo" in
+    let reflection : String := shard_test_sample "samples_examples_reflection" in
+    let row : String := str_concat hello "\n" in
+    [ MkPair String Bool "shards/sample-order"
+        (andb (notb (any String str_null [hello, echo, reflection]))
+          (shard_test_restored "samples" 2 61 reflection files))
+    , MkPair String Bool "shards/unknown" (shard_test_refusal (str_eq "unknown suite or wrong number of shards")
+        "other" shard_test_runner shard_test_root [] && shard_test_plan_errors)
+    , MkPair String Bool "shards/missing" (reject [one])
+    , MkPair String Bool "shards/extra" (reject [one, two, two])
+    , MkPair String Bool "shards/duplicate" (reject [one, one])
+    , MkPair String Bool "shards/zero" (shard_test_refusal (str_eq "missing, repeated or out-of-range shard")
+        "samples" shard_test_runner shard_test_root [NativeShardFilesOf 0 receipt summary log, two])
+    , MkPair String Bool "shards/renumbered" (wrong receipt2 summary2 log2)
+    , MkPair String Bool "shards/runner"
+        (shard_test_rejected "samples" "D:/other/ouro-test.exe" shard_test_root files &&
+          shard_test_refusal (str_eq "invalid runner or output root") "samples" "D:ouro-test.exe" shard_test_root files)
+    , MkPair String Bool "shards/root" (shard_test_rejected "samples" shard_test_runner "other" files)
+    , MkPair String Bool "shards/malformed"
+        (mismatch "{" summary log "1/2: missing or malformed elapsed_ms")
+    , MkPair String Bool "shards/swapped-receipt"
+        (mismatch receipt2 summary log "1/2: gate receipt mismatch")
+    , MkPair String Bool "shards/swapped-summary"
+        (mismatch receipt summary2 log "1/2: CI summary mismatch")
+    , MkPair String Bool "shards/swapped-log"
+        (mismatch receipt summary log2 "1/2: command or complete process output mismatch")
+    , MkPair String Bool "shards/whitespace" (wrong receipt (str_concat summary " ") log)
+    , MkPair String Bool "shards/duplicate-key" (rewrite elapsed (str_cat3 elapsed "," elapsed))
+    , MkPair String Bool "shards/extra-key" (rewrite elapsed "\"elapsed_ms\":0,\"unchecked\":false")
+    , MkPair String Bool "shards/elapsed-mismatch"
+        (wrong (str_replace receipt elapsed "\"elapsed_ms\":1") summary log)
+    , MkPair String Bool "shards/elapsed-negative" (rewrite elapsed "\"elapsed_ms\":-1")
+    , MkPair String Bool "shards/elapsed-fraction" (rewrite elapsed "\"elapsed_ms\":0.0")
+    , MkPair String Bool "shards/elapsed-null" (rewrite elapsed "\"elapsed_ms\":null")
+    , MkPair String Bool "shards/nonblocking" (rewrite "\"blocking\":true" "\"blocking\":false")
+    , MkPair String Bool "shards/optional" (rewrite "\"required\":true" "\"required\":false")
+    , MkPair String Bool "shards/failed" (rewrite "\"pass\"" "\"fail\"")
+    , MkPair String Bool "shards/returncode" (rewrite "\"returncode\":0" "\"returncode\":1")
+    , MkPair String Bool "shards/issues" (rewrite "\"issues\":[]" "\"issues\":[\"changed\"]")
+    , MkPair String Bool "shards/argv" (rewrite "--shard=1/2" "--shard=all")
+    , MkPair String Bool "shards/listing" (output "--out=" "--list=")
+    , MkPair String Bool "shards/process" (output "returncode=0" "returncode=1")
+    , MkPair String Bool "shards/missing-row" (output row "")
+    , MkPair String Bool "shards/extra-row" (output row (str_concat row row))
+    , MkPair String Bool "shards/incorrect-row" (output row (str_concat echo "\n"))
+    , MkPair String Bool "shards/missing-suffix" (output ".ouro rejected" ".ouro")
+    , MkPair String Bool "shards/count" (output "PASS rows=31" "PASS rows=30")
+    , MkPair String Bool "shards/stderr" (wrong receipt summary (str_concat log "error"))
+    , MkPair String Bool "shards/crlf" (output "\n" "\r\n")
+    ];
+
+-- Emit the worker's actual selection into the log. The verifier derives its
+-- own rows by halving each original sample shard a second time.
+private def shard_parallel_fixture (index : Nat) : NativeShardFiles :=
+    let profile := "samples-parallel" in
+    let selector := native_shard_selector profile index in
+    let dir := fs_child (native_shard_dir shard_test_root index) "cases" in
+    let (NativeShardFilesOf _ receipt summary _) := shard_test_fixture profile index in
+    match sample_suite_parallel_selection selector sample_suite_cases with
+    | Nothing => NativeShardFilesOf 0 "" "" ""
+    | Just cases =>
+        let command := command_spec shard_test_runner (native_check_suite_args profile selector dir False) in
+        let rows := map SampleCase String native_check_sample_result cases in
+        let text := str_join "" [str_unlines rows, "\nSAMPLES_SUITE: PASS rows=",
+          str_of_nat (length SampleCase cases), " out=", dir, "\n"] in
+        NativeShardFilesOf index receipt summary (shard_test_log command (MkProcResult 0 text ""))
+    end;
+
+private def shard_parallel_laws : List (Pair String Bool) :=
+    let profile := "samples-parallel" in
+    let one := shard_parallel_fixture 1 in
+    let two := shard_parallel_fixture 2 in
+    let three := shard_parallel_fixture 3 in
+    let four := shard_parallel_fixture 4 in
+    let files : List NativeShardFiles := [four, three, two, one] in
+    let reject := shard_test_rejected profile shard_test_runner shard_test_root in
+    let (NativeShardFilesOf _ receipt summary log) := one in
+    let (NativeShardFilesOf _ receipt2 summary2 log2) := two in
+    let wrong (r s l : String) := reject [NativeShardFilesOf 1 r s l, two, three, four] in
+    let output (before after : String) := wrong receipt summary (str_replace log before after) in
+    let first := str_concat (shard_test_sample "samples_demo_01_hello") "\n" in
+    let second := str_concat (shard_test_sample "samples_demo_05_effect_handler") "\n" in
+    [ MkPair String Bool "shards/parallel-numeric-order"
+        (shard_test_restored profile 4 61 (shard_test_sample "samples_examples_reflection") files)
+    , MkPair String Bool "shards/parallel-inventory-order"
+        (match native_shard_summary shard_test_log profile shard_test_runner shard_test_root files with
+         | Left _ => False
+         | Right result => precision_strings (native_shard_rows result)
+             (map SampleCase String native_check_sample_result sample_suite_cases)
+         end)
+    , MkPair String Bool "shards/parallel-missing" (reject [one, two, four])
+    , MkPair String Bool "shards/parallel-extra" (reject [one, two, three, four, one])
+    , MkPair String Bool "shards/parallel-duplicate" (reject [one, two, three, three])
+    , MkPair String Bool "shards/parallel-zero" (reject [NativeShardFilesOf 0 receipt summary log, two, three, four])
+    , MkPair String Bool "shards/parallel-mixed-profiles"
+        (reject [shard_test_fixture "samples" 1, two, three, four] &&
+          shard_test_rejected "samples" shard_test_runner shard_test_root [one, shard_test_fixture "samples" 2])
+    , MkPair String Bool "shards/parallel-old-denominator"
+        (wrong (str_replace receipt "--shard=1/4" "--shard=1/2")
+          (str_replace summary "--shard=1/4" "--shard=1/2") (str_replace log "--shard=1/4" "--shard=1/2"))
+    , MkPair String Bool "shards/parallel-receipt" (wrong receipt2 summary log)
+    , MkPair String Bool "shards/parallel-summary" (wrong receipt summary2 log)
+    , MkPair String Bool "shards/parallel-log" (wrong receipt summary log2)
+    , MkPair String Bool "shards/parallel-reordered-rows"
+        (output (str_concat first second) (str_concat second first))
+    , MkPair String Bool "shards/parallel-missing-row" (output first "")
+    , MkPair String Bool "shards/parallel-duplicate-row" (output first (str_concat first first))
+    , MkPair String Bool "shards/parallel-missing-suffix" (output ".ouro rejected" ".ouro")
+    , MkPair String Bool "shards/parallel-count" (output "PASS rows=16" "PASS rows=15")
+    , MkPair String Bool "shards/parallel-stderr" (wrong receipt summary (str_concat log "error"))
+    ];
+
+-- Exercise the planner separately from the worker-receipt checks above.
+-- The plan never supplies the expected compiler fixture inventory.
+private def coverage_laws : List (Pair String Bool) :=
+    let owner (group : String) (gates : List String) := MkCiGateOwner group "quick-firewall" True gates in
+    let row := MkPair String Bool in
+    let reject (items : List CiGateOwner) :=
+      match ci_coverage_jobs items with | Left _ => True | Right _ => False end in
+    let first := owner "compiler-1" ["compiler-checking-1"] in
+    let final := owner "compiler-16" ["compiler-checking-16"] in
+    let other := owner "checks" ["pkg", "doc"] in
+    let shard (i : Nat) (_x : Nat) := let number := str_of_nat (S i) in
+        owner (str_concat "compiler-" number) [str_concat "compiler-checking-" number] in
+    let all_shards := map_indexed Nat CiGateOwner shard (replicate Nat 0 16) in
+    let plan := ci_coverage_jobs [other, final] in
+    let correct := match plan with
+      | Left _ => False
+      | Right jobs => precision_strings (ci_coverage_gate_ids jobs) ["compiler-checking-16", "doc", "pkg"] &&
+          precision_strings (ci_coverage_fixture_ids jobs) ["tests/source_span_tests.ouro"]
+      end in
+    let complete := match ci_coverage_jobs all_shards with
+      | Left _ => False
+      | Right jobs => let paths := map SuiteFixture String suite_fixture_path compiler_check_suite_fixtures in
+          eq_nat (length String paths) 174 &&
+            precision_strings (ci_coverage_fixture_ids jobs) (ci_coverage_order paths)
+      end in
+    [ row "coverage/selected" correct
+    , row "coverage/complete" complete
+    , row "coverage/empty" (reject [])
+    , row "coverage/empty-job" (reject [owner "" ["fmt"]])
+    , row "coverage/empty-gate" (reject [owner "checks" [""]])
+    , row "coverage/duplicate-job" (reject [other, owner "checks" ["fmt"]])
+    , row "coverage/duplicate-gate" (reject [owner "checks" ["doc", "doc"]])
+    , row "coverage/shared-gate" (reject [other, owner "other" ["doc"]])
+    , row "coverage/misbound" (reject [owner "compiler-2" ["compiler-checking-1"]])
+    , row "coverage/unknown" (reject [owner "compiler-17" ["compiler-checking-17"]])
+    , row "coverage/mixed" (reject [owner "compiler-1" ["compiler-checking-1", "fmt"]])
+    , row "coverage/non-shard" (reject [first, owner "checks" ["compiler-checking-16"]])
+    ];
+
+-- The expected SHA-256 comes from repo_support.hash_json. Both objects
+-- are in reverse key order and the array order is significant.
+private def coverage_digest_laws : List (Pair String Bool) :=
+    let field := MkPair String Json in
+    let row := MkPair String Bool in
+    let unicode := str_of_codes [195, 169, 240, 159, 152, 128, 127] in
+    let controls := str_of_codes [0, 8, 12, 9, 10, 13, 34, 92] in
+    let nested := JObj [field "b" (JStr unicode), field "a" (JStr controls)] in
+    let values : List Json := [JBool True, JBool False, JNull, JNum "1", JObj [], JArr []] in
+    let doc := JObj [field "z" (JArr values), field "a" nested] in
+    let digest := "67030c98a69665931fa1e14486e83425362937e16d1f23d7d89ed7cdd364a6be" in
+    let check (value : Json) := ci_check_plan_digest value digest in
+    [ row "coverage/digest" (if let Right _ := check doc then True else False)
+    , row "coverage/stale-digest" (if let Left CiCoverageBadDigest := check nested then True else False)
+    , row "coverage/number" (if let Left CiCoverageBadNumber := check (JNum "1.0") then True else False)
+    , row "coverage/lowercase" (qt_sha256_hex digest && notb (qt_sha256_hex (str_upper digest)))
+    ];
+
+private def shard_coverage_file (path : String) : IO (Either String String) :=
+    match! fs_read_checked path with
+    | Left cause => io_pure (Either String String) (Left String String (fs_error_message cause))
+    | Right text => io_pure (Either String String) (Right String String text)
+    end
+
+-- @entry main
+def main : IO Unit :=
+    do let! raw := argv;
+       let words := tail String raw in
+       if nullb String words then precision_run "native-shard-summary"
+         (flatten (Pair String Bool) [shard_test_compiler,
+           shard_test_samples (shard_test_fixture "samples" 1) (shard_test_fixture "samples" 2),
+           shard_parallel_laws, coverage_laws, coverage_digest_laws])
+       else if ci_coverage_arity words then ci_coverage_command shard_coverage_file words
+       else if str_eq (head String "" words) "--verify-report-coverage" then
+         do eprintln "usage: native_shard_summary --verify-report-coverage PLAN NEEDS_JSON REPORTS TESTED_SHA RUN_ID ATTEMPT"; exit 2
+       else if str_eq (head String "" words) "--verify-workflow-results" then
+         do eprintln "usage: native_shard_summary --verify-workflow-results PLAN NEEDS_JSON TESTED_SHA"; exit 2
+       else do eprintln "usage: native_shard_summary [--verify-plan-coverage PLAN OUTPUTS TESTED_SHA]"; exit 2

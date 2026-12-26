@@ -1,0 +1,181 @@
+-- @entry main
+-- The small repository and manifest fixtures from native_repo_selftest.
+-- Run the real Windows siblings in fresh directories and check every stream
+-- and report, including rejected requests that must not produce a report.
+import "../tools/ci_gate/native_repo_controls.ouro", "../tools/repo_gate/report.ouro",
+  "../tools/test/manifest.ouro", "../tools/native_sibling.ouro", "../tools/native_cli_args.ouro",
+  "native_check_manifest_support.ouro", "native_imports_suite_inputs.ouro",
+  "native_user_suite_candidates.ouro", "../std/process.ouro", "../std/fs.ouro", "../std/pathx.ouro",
+  "../std/jsonx.ouro";
+
+def nctrl_tag : String := "NATIVE_REPO_CONTROLS";
+def nctrl_gate : String := "ouro-repo-gate.exe";
+def nctrl_assert : Bool -> String -> IO Unit := nman_require nctrl_tag;
+def nctrl_expect : String -> String -> IO Unit := nman_expect nctrl_tag;
+def nctrl_save : String -> String -> IO Unit := nman_write nctrl_tag;
+def nctrl_dir : String -> IO Unit := nman_mkdir nctrl_tag;
+
+def nctrl_run (out name image : String) (args : List String) (code : Nat)
+    (stdout stderr : String) : IO Unit :=
+    let destination : String := fs_child (fs_child out "logs") name in
+    let limits : ProcessCaptureLimits := ProcessCaptureLimitsOf (300 * 1000) (3 * (32 * 32)) 1
+        native_sibling_capture_bytes native_sibling_capture_bytes in
+    match! native_sibling_capture limits image args "" with
+    | Left reason => nman_fail nctrl_tag (native_sibling_error_message reason)
+    | Right child =>
+        do nctrl_save (str_concat destination ".out") (proc_stdout child);
+           nctrl_save (str_concat destination ".err") (proc_stderr child);
+           nctrl_assert (native_manifest_case_ok child code stdout stderr) (str_concat "unexpected response: " name)
+    end;
+
+def nctrl_fixtures : List (Pair String String) :=
+    let row : String -> String -> Pair String String := MkPair String String in
+    [ row "repo-fixture-present" "fixture-valid"
+    , row "repo-required-missing" "fixture-missing"
+    , row "repo-broken-markdown-link" "fixture-broken-link"
+    , row "repo-documented-path-missing" "fixture-missing-docpath"
+    , row "repo-retired-path-present" "fixture-retired"
+    , row "repo-required-phrase-missing" "fixture-missing-phrase"
+    , row "repo-workflow-dangerous-pattern" "fixture-dangerous-workflow"
+    ];
+
+def nctrl_oracle (fixture : String) : List GateCheck :=
+    let at : String -> Bool := str_eq fixture in
+    let guide : String := "docs/guide.md" in
+    let index : String := "docs/README.md" in
+    let target : String := ".github/workflows/fixture.yml" in
+    let missing : Bool := at "fixture-missing" in
+    let link_issues : List GateIssue := if missing then [gate_issue "broken Markdown link: guide.md" index]
+        else if at "fixture-broken-link" then
+          [gate_issue "relative Markdown link escapes repository: /README.md" guide] else [] in
+    let metrics : List GateMetric := [gate_metric "workflows" "1", gate_metric "composite_actions" "0"] in
+    let workflow (label : String) (reasons : List String) : GateCheck :=
+        let issues : List GateIssue := map String GateIssue (fun (why : String) => gate_issue why target) reasons in
+        gate_check_metrics label metrics (if at "fixture-dangerous-workflow" then issues else []) in
+    [ gate_check "fixture-required-files" (if missing then [gate_issue "missing required file" guide] else [])
+    , gate_check "docs-index-links" []
+    , gate_check "markdown-relative-links" link_issues
+    , gate_check "documented-paths" (if at "fixture-missing-docpath" then
+        [gate_issue "documented path does not exist: docs/missing.md" guide] else [])
+    , gate_check "fixture-retired-paths" (if at "fixture-retired" then
+        [gate_issue "retired path is present" "docs/retired.md"] else [])
+    , gate_check "fixture-required-phrases" (if at "fixture-missing-phrase" then
+        [gate_issue "missing public contract phrase: Fixture docs" index] else [])
+    , workflow "workflow-dangerous-patterns" ["privileged pull_request_target trigger", "write-all permissions"]
+    , workflow "workflow-permissions-sanity"
+        [ "workflow mapping must use block form: permissions", "missing required workflow mapping: concurrency"
+        , "top-level permissions must explicitly set contents: read", "permissions must use an explicit block mapping"
+        , "missing report artifact upload"
+        ]
+    ];
+
+def nctrl_repo (out : String) (pair : Pair String String) : IO Unit :=
+    let (MkPair name fixture) := pair in
+    let root : String := fs_child out fixture in
+    let dir : String := fs_child (fs_child out "repo") name in
+    let report : String := fs_child dir "repo-gate.json" in
+    let expected : List GateCheck := nctrl_oracle fixture in
+    let code : Nat := if str_eq name "repo-fixture-present" then 0 else 1 in
+    let args : List String := ["--profile", "fixture", "--root", root, "--out", dir] in
+    do nctrl_dir dir;
+       nctrl_run out name nctrl_gate args code (str_concat (gate_summary_text "fixture" expected report) "\n") "";
+       nctrl_expect report (gate_report_string "fixture" expected);
+       println (str_concat "NATIVE_REPO_OK " name)
+
+-- Anvil's seed-1 control tables are separate from the complete IMP. manifest.
+def nctrl_tables : List (Pair String String) :=
+    let duplicate : String := "DUP\tIMP.qualified/main.ouro\tcheck\tpass\t0\t\n" in
+    [ nman_dep "valid.tsv" (str_concat "SELF.G\tIMP.qualified/main.ouro\tcheck\tpass\t0\tCHECK_OK\n"
+        "SELF.B\tIMP.import-malformed/main.ouro\tcheck\tfail\t0\tOURO-IMP-001\n")
+    , nman_dep "malformed.tsv" "BAD\tmissing.ouro\tcheck\tpass\t0\n"
+    , nman_dep "duplicate.tsv" (str_concat duplicate duplicate)
+    , nman_dep "unsafe.tsv" "UNSAFE\t../outside.ouro\tcheck\tpass\t0\t\n"
+    , nman_dep "unsupported.tsv" "UNSUPPORTED\tIMP.qualified/main.ouro\tlint\tpass\t0\t\n"
+    , nman_dep "missing.tsv" "MISSING\tnot-present.ouro\tcheck\tpass\t0\t\n"
+    ];
+
+def nctrl_inputs (root : String) (create : Bool) : IO Unit :=
+    let selected (item : NativeManifestCase) : Bool :=
+        elem String str_eq (nman_id item) ["IMP.qualified", "IMP.import-malformed"] in
+    let sources : List NativeManifestCase := filter NativeManifestCase selected
+        (append NativeManifestCase nimp_parity nimp_failures) in
+    let files (item : NativeManifestCase) : IO Unit :=
+        let (NativeManifestRow name body deps _ _) := item in
+        io_foreach (Pair String String) (nman_materialize nctrl_tag (fs_child root name) create)
+          (Cons (Pair String String) (nman_dep "main.ouro" body) deps) in
+    do nctrl_assert (list_eq String str_eq (nman_ids sources) ["IMP.qualified", "IMP.import-malformed"])
+         "manifest source selection changed";
+       io_foreach NativeManifestCase files sources;
+       io_foreach (Pair String String) (nman_materialize nctrl_tag root create) nctrl_tables
+
+def nctrl_manifest_files (root dir table prefix : String) (missing : Bool) : IO Unit :=
+    let file : String -> String := fs_child dir in
+    let result (name : String) (code : Nat) (issue : String) : ManifestResult :=
+        MkManifestResult name (if str_null issue then "pass" else "fail") code
+          (file (str_concat name ".out")) issue in
+    let run : ManifestRun := if missing then MkManifestRun 1 1 [result "MISSING" 127 "missing file"]
+        else MkManifestRun 2 0 [result "SELF.G" 0 "", result "SELF.B" 1 ""] in
+    let expected : String := manifest_report (fs_child root table) root dir "SELF_SUITE" [prefix] run in
+    do nctrl_expect (file "manifest-report.json") expected;
+       if missing then
+         do nctrl_expect (file "rows.tsv") "MISSING|not-present.ouro|check|pass|\n";
+            nctrl_expect (file "MISSING.out") "missing file\n"
+       else
+         do nctrl_expect (file "rows.tsv") (str_concat "SELF.G|IMP.qualified/main.ouro|check|pass|CHECK_OK\n"
+              "SELF.B|IMP.import-malformed/main.ouro|check|fail|OURO-IMP-001\n");
+            nctrl_expect (file "SELF.G.out") "CHECK_OK\n";
+            nctrl_expect (file "SELF.B.out") (str_cat3 "coil: collect_units: OURO-IMP-001 at byte 0 in "
+              (path_from_host (fs_child root "IMP.import-malformed/main.ouro")) "\n")
+
+def nctrl_manifest (out root : String) (probe : NativeManifestProbe) : IO Unit :=
+    let (MkNativeManifestProbe name table prefix code stdout stderr) := probe in
+    let dir : String := fs_child (fs_child out "manifest") name in
+    let args : List String := native_manifest_probe_args out name table prefix root in
+    do nctrl_run out name native_cli_test_sibling args code stdout stderr;
+       (if eq_nat code 2 then
+          do let! kind := prim_fs_kind dir;
+             nctrl_assert (eq_nat kind 0) (str_concat "unexpected output for invalid manifest: " name)
+        else nctrl_manifest_files root dir table prefix (eq_nat code 1));
+       println (str_concat "NATIVE_REPO_OK " name)
+
+def nctrl_image_field (images : List (Pair String Json)) (repo : Json)
+    (pair : Pair String Json) : Pair String Json :=
+    let (MkPair key _) := pair in
+    if str_eq key "images" then nuser_field key
+      (JObj (snoc (Pair String Json) images (nuser_field nctrl_gate repo))) else pair;
+
+def nctrl_receipt (out : String) : IO String :=
+    do let! repo := nuser_image out nctrl_gate;
+       let! test := nuser_snapshot_for "repo-controls" out;
+       nctrl_assert (nman_receipt_ok "repo-controls" test) "incorrect candidate receipt";
+       let doc : Json := jsonx_parse_or_null test;
+       let images : List (Pair String Json) := jsonx_get_object doc "images" ?? [];
+       nctrl_assert (eq_nat (length (Pair String Json) images) 3) "incomplete candidate receipt";
+       let fields : List (Pair String Json) := jsonx_as_object doc ?? [];
+       io_pure String (str_concat (json_print (JObj
+         (map (Pair String Json) (Pair String Json) (nctrl_image_field images repo) fields))) "\n")
+
+def nctrl_suite (out : String) : IO Unit :=
+    let inputs : String := fs_child out "inputs" in
+    let receipt : String := fs_child out "native-candidates.json" in
+    let probes : List NativeManifestProbe := native_manifest_cases out in
+    do nctrl_dir out;
+       nctrl_dir (fs_child out "logs");
+       nctrl_dir (fs_child out "repo");
+       nctrl_dir (fs_child out "manifest");
+       nctrl_dir inputs;
+       let! before := nctrl_receipt out;
+       nctrl_save receipt before;
+       native_prepare_small_fixtures out;
+       nctrl_inputs inputs True;
+       nctrl_assert (andb (eq_nat (length (Pair String String) nctrl_fixtures) 7)
+         (eq_nat (length NativeManifestProbe probes) 7)) "control inventory changed";
+       io_foreach (Pair String String) (nctrl_repo out) nctrl_fixtures;
+       io_foreach NativeManifestProbe (nctrl_manifest out inputs) probes;
+       nctrl_inputs inputs False;
+       let! after := nctrl_receipt out;
+       nctrl_assert (str_eq before after) "candidate changed";
+       nctrl_expect receipt before;
+       println (str_concat "NATIVE_REPO_CONTROLS: PASS rows=14 out=" out)
+
+def main : IO Unit := nman_cli nctrl_tag "ouro-suite-repo-controls" nctrl_suite;

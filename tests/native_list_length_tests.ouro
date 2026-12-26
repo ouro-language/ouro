@@ -1,0 +1,156 @@
+import "native_list_worker_fixtures.ouro", "../compiler/native/mir_live.ouro",
+  "../compiler/native/managed_list_length.ouro", "../compiler/native/managed_terms.ouro",
+  "../compiler/native/mir.ouro", "native_word_checked_fixtures.ouro", "compiler_test_list_equal.ouro",
+  "compiler_startup_test_support.ouro";
+
+-- A zero denotes a call. Descriptor IDs record allocations in block order.
+private def list_length_events (function : MirFunction) : List Nat :=
+    let (MirFunctionDef _ _ _ _ _ _ blocks) := function in
+    concat_map MirBlock Nat (fun (block : MirBlock) =>
+      let (MirBlockDef _ instructions _) := block in
+      foldr MirInstruction (List Nat) (fun (instruction : MirInstruction) (rest : List Nat) =>
+        if let MirManagedAlloc _ _ _ descriptor _ := instruction then Cons Nat descriptor rest
+        else if let MirCall _ _ _ _ := instruction then Cons Nat 0 rest
+        else rest) [] instructions) blocks;
+
+-- Supply the same synthetic allocator and collector as the checked word laws.
+private def list_length_valid (compiler : ManagedCompiler) (id : Nat) (functions : List MirFunction) : Bool :=
+    match functions with
+    | Nil => False
+    | Cons first rest =>
+      let (MirProgramDef support _ libraries _) := checked_word_validation_program first in
+      let data : List MirData := map Nat MirData (fun (kind : Nat) =>
+        MirDataDef (managed_descriptor compiler kind) False (mir_managed_descriptor_bytes kind)) [1, 2, 3, 8] in
+      let program := MirProgramDef (append MirFunction rest support) data libraries (managed_global_symbol compiler id) in
+      if let Right _ := mir_validate mir_default_limits program then True else False
+    end;
+
+private def list_length_lowered (compiler : ManagedCompiler) (fuel id : Nat) (selected : Bool) : Bool :=
+    match managed_global_function compiler fuel id (checked_word_state 0) with
+    | Left _ => False
+    | Right state =>
+      let (ManagedStateOf _ functions _ _ _ _ _) := state in
+      let events := map MirFunction (List Nat) list_length_events functions in
+      let shape : Bool := if selected then
+          compiler_test_list_equal (List Nat) pe_bytes_equal events
+            [map Nat Nat (managed_descriptor compiler) [3], [managed_descriptor compiler 8]]
+        else any (List Nat) (memNat 0) events in
+      shape && list_length_valid compiler id functions
+    end;
+
+private def list_length_checked (source name : String) (expected : Bool) : Bool :=
+    let fuel : Nat := 3000 in
+    if let COk program := compile_checked_source fuel (prim_string_to_char_codes source) then
+    if let Right checked := lower_recheck_program fuel program then
+    if let COk compiler := checked_word_source_compiler fuel checked then
+    if let Just id := compiler_test_name checked name then
+    if let Just annotation := check_environment_type id (managed_compiler_environment compiler) then
+    if let Right body := managed_global_body compiler fuel id then
+      let selected : Bool := match managed_list_length_recognize compiler fuel annotation body with
+        | Nothing => False
+        | Just family => if let Just owner := compiler_test_name checked "List" then eqNat family owner else False end in
+      if let Just _ := managed_list_length_recognize compiler 0 annotation body then False
+      else if let Just _ := managed_list_length_recognize compiler fuel (CSort 0) body then False
+      else if selected then expected && list_length_lowered compiler fuel id True
+      else notb expected && list_length_lowered compiler fuel id False
+    else False else False else False else False else False else False;
+
+-- Ignore loads from the closure environment. The list tail must remain
+-- rooted at every allocation and callback until the cursor is updated.
+private def list_acc_live (function : MirFunction) : Bool :=
+    let (MirFunctionDef _ _ _ _ _ _ blocks) := function in
+    let roots := mir_live_roots function in
+    let tails := concat_map MirBlock Nat (fun (block : MirBlock) =>
+      let (MirBlockDef _ ops _) := block in
+      concat_map MirInstruction Nat (fun (op : MirInstruction) =>
+        if let MirLoad id base offset := op then
+          if let Right bytes := x64_displacement_bytes offset then
+            if notb (checked_word_use 0 base) && pe_bytes_equal bytes [64,0,0,0] then [id] else []
+          else [] else []) ops) blocks in
+    if let Right tail := lower_single Nat tails then
+    if let Right facts := mir_live_facts 64 roots blocks then
+      all MirBlock (fun (block : MirBlock) =>
+        let (MirBlockDef _ ops _) := block in
+        if let Right after := mir_live_after roots facts block then
+          let (MkPair _ sites) := mir_live_instructions roots ops after in
+          all (Pair MirInstruction (List Nat)) (fun (site : Pair MirInstruction (List Nat)) =>
+            let (MkPair op live) := site in
+            if mir_live_safepoint op then memNat tail live else True) sites
+        else False) blocks
+    else False else False;
+
+private def list_acc_check (source name : String) (check : ManagedCompiler -> Nat -> Bool) : Bool :=
+    if let COk program := compile_checked_source 3000 (prim_string_to_char_codes source) then
+    if let Right checked := lower_recheck_program 3000 program then
+    if let COk compiler := checked_word_source_compiler 3000 checked then
+    if let Just id := compiler_test_name checked name then check compiler id
+    else False else False else False else False;
+
+private def list_acc_layout (source name : String) (calls : Nat) (looped : Bool) : Bool :=
+    list_acc_check source name (fun (compiler : ManagedCompiler) (id : Nat) =>
+      if let Right state := managed_global_function compiler 3000 id (checked_word_state 0) then
+        let (ManagedStateOf _ functions _ _ _ _ _) := state in
+        if let Cons inner _ := reverse_lin MirFunction functions then
+          let events := list_length_events inner in
+          let (MirFunctionDef _ _ _ _ _ _ blocks) := inner in
+          let traps := count_if MirBlock (fun (block : MirBlock) =>
+            let (MirBlockDef _ _ term) := block in if let MirTrap := (term : MirTerminator) then True else False) blocks in
+          list_length_valid compiler id functions && eqNat (count_if Nat (eqNat 0) events) calls &&
+            (if looped then eqNat traps (7 + calls) && list_acc_live inner else True)
+        else False
+      else False);
+
+private def list_acc_depth (source : String) (minimum : Nat) : Bool :=
+    list_acc_check source "reversed" (fun (compiler : ManagedCompiler) (id : Nat) =>
+      if let Right body := managed_global_body compiler 3000 id then
+      if let CLam _ function := (body : CoreTerm) then
+        let scope : List (Maybe MirValue) := [Nothing MirValue] in
+        let run (fuel : Nat) : Either NativeLowerError ManagedResult :=
+          managed_expression compiler fuel scope function (checked_word_state 0) in
+        if let Left error := run (minimum - 1) then
+        if let LowerResourceExhausted := (error : NativeLowerError) then
+          if let Right _ := run minimum then True else False
+        else False else False
+      else False else False);
+
+def native_list_length_tests (_ : Unit) : List StartupTest :=
+    let changed := prim_string_replace list_length_source "| Nil => Z" "| Nil => S Z" in
+    let skipped := prim_string_replace list_length_source "S (length rest)" "length rest" in
+    let renamed := prim_string_replace list_length_source "length" "cardinality" in
+    let list_role := "representation List := \"ouro.list\";" in
+    let nat_role := "representation Nat := \"ouro.nat\";" in
+    let change (before after : String) : String := prim_string_replace list_acc_source before after in
+    let other_list := prim_string_replace list_length_source list_role
+      r#"inductive Chain (T : Type) : Type := | Empty : Chain T | More : T -> Chain T -> Chain T;
+         representation Chain := "ouro.list";"# in
+    let other_nat := prim_string_replace list_length_source nat_role
+      r#"inductive Count : Type := | Zero : Count | Next : Count -> Count;
+         representation Count := "ouro.nat";"# in
+      [startup_test_assert "length keeps its unary closure and boxes one Nat without recursive calls"
+         (list_length_checked list_length_source "length" True),
+       startup_test_assert "a renamed checked length selects the same loop"
+         (list_length_checked renamed "cardinality" True),
+       startup_test_assert "a changed Nil result keeps ordinary recursion"
+         (list_length_checked changed "length" False),
+       startup_test_assert "a changed Cons result keeps ordinary recursion"
+         (list_length_checked skipped "length" False),
+       startup_test_assert "an unregistered list family keeps ordinary recursion"
+         (list_length_checked (prim_string_replace list_length_source list_role "") "length" False),
+       startup_test_assert "an unregistered result family keeps ordinary recursion"
+         (list_length_checked (prim_string_replace list_length_source nat_role "") "length" False),
+       startup_test_assert "a distinct registered list does not authorize length"
+         (list_length_checked other_list "length" False),
+       startup_test_assert "a distinct registered Nat does not authorize length"
+         (list_length_checked other_nat "length" False),
+       startup_test_assert "reverse append roots the tail across Cons and keeps the self guard"
+         (list_acc_layout list_acc_source "reversed" 0 True),
+       startup_test_assert "left fold preserves both callback calls with erased outer slots"
+         (list_acc_layout list_acc_source "folded" 2 True),
+       startup_test_assert "a nested recursive update keeps both ordinary recursive calls"
+         (list_acc_layout (change "(Cons A x acc)" "(go rest acc)") "reversed" 4 False),
+       startup_test_assert "an altered base arm retains both unary invocations"
+         (list_acc_layout (change "Nil => acc" "Nil => xs") "reversed" 2 False),
+       startup_test_assert "an unregistered list cannot select an accumulator loop"
+         (list_acc_layout (change list_role "") "reversed" 2 False),
+       startup_test_assert "accumulator lowering preserves both spine and update depth"
+         (list_acc_depth (change "(Cons A x acc)" "acc") 7 && list_acc_depth list_acc_source 9)];

@@ -2,7 +2,7 @@
 
 -- @entry main
 
-import "lint_worker.ouro", "selftest_fs.ouro", "native_path.ouro", "../compiler/base.ouro",
+import "lint_worker.ouro", "lint_changed.ouro", "lint_shard.ouro", "selftest_fs.ouro", "native_path.ouro", "../compiler/base.ouro",
   "../std/collections.ouro", "../std/text.ouro";
 
 -- Native lint already blocks on every emitted finding. --deny makes that
@@ -44,7 +44,8 @@ inductive LintArgError : Type :=
   | LintUnknownFamily : String -> LintArgError
   | LintMissingFamily : LintArgError
   | LintInvalidShard : String -> LintArgError
-  | LintRepeatedShard : LintArgError;
+  | LintRepeatedShard : String -> LintArgError
+  | LintMissingParent : LintArgError;
 
 def lint_arg_error_message (e : LintArgError) : String := match e with
     | LintUnknownOption option => concat "unknown lint option: " option
@@ -54,11 +55,9 @@ def lint_arg_error_message (e : LintArgError) : String := match e with
     | LintMissingFamily => "missing lint family"
     | LintInvalidShard value => concat
         "invalid lint shard (expected INDEX/TOTAL, 1 <= INDEX <= TOTAL <= 128): " value
-    | LintRepeatedShard => "repeated lint option: --shard"
+    | LintRepeatedShard option => str_concat "repeated lint option: " option
+    | LintMissingParent => "--subshard requires --shard"
     end;
-
-inductive LintShard : Type :=
-  | MkLintShard : Nat -> Nat -> LintShard;
 
 def lint_shard_nat (value : String) : Maybe Nat :=
     if andb(leb_nat(str_len value, 3), str_is_digits value) then str_parse_nat value else Nothing Nat;
@@ -80,30 +79,6 @@ def lint_parse_shard (value : String) : Either LintArgError LintShard :=
         end
       end
     else invalid;
-
--- Select after the complete checked inventory; each shard retains file order.
-def lint_shard_paths (shard : LintShard) (files : List String) : List String :=
-    let (MkLintShard index total) := shard in
-    let wanted : Nat := sub index 1 in
-    (fix select (paths : List String) (position : Nat) : List String := match paths with
-      | Nil => Nil String
-      | Cons path rest => let next : Nat := if eq_nat (S position) total then Z else S position in
-        let remaining : List String := select rest next in
-        if position == wanted then Cons String path remaining else remaining
-      end) files Z;
-
-def lint_shard_inventory (shard : Maybe LintShard)
-    (inventory : Either QualityInputError (List String)) : Either QualityInputError (List String) :=
-    match inventory with
-    | Left e => Left QualityInputError (List String) e
-    | Right files => match shard with
-      | Nothing => Right QualityInputError (List String) files
-      | Just selected => match lint_shard_paths selected files with
-        | Nil => Left QualityInputError (List String) QualityNoSources
-        | Cons path rest => Right QualityInputError (List String) (Cons String path rest)
-        end
-      end
-    end;
 
 def lint_local_inventory (parent : Maybe LintShard) (subshard : Maybe String)
     (inventory : Either QualityInputError (List String)) : Either QualityInputError (List String) :=
@@ -132,48 +107,64 @@ def lint_local_subshard : IO (Maybe String) := match! prim_env_get "OURO_CI_LINT
     end;
 
 inductive LintRequest : Type :=
-  | MkLintRequest : String -> List LintFamily -> List String -> Maybe LintShard -> LintRequest;
+  | MkLintRequest : String -> List LintFamily -> List String -> Maybe LintShard -> Maybe LintShard -> LintRequest;
 
-def lint_req_profile (r : LintRequest) : String := let (MkLintRequest p _ _ _) := r in p;
+def lint_req_profile (r : LintRequest) : String := let (MkLintRequest p _ _ _ _) := r in p;
 
-def lint_req_families (r : LintRequest) : List LintFamily := let (MkLintRequest _ fs _ _) := r in fs;
+def lint_req_families (r : LintRequest) : List LintFamily := let (MkLintRequest _ fs _ _ _) := r in fs;
 
-def lint_req_roots (r : LintRequest) : List String := let (MkLintRequest _ _ xs _) := r in xs;
+def lint_req_roots (r : LintRequest) : List String := let (MkLintRequest _ _ xs _ _) := r in xs;
 
-def lint_req_shard (r : LintRequest) : Maybe LintShard := let (MkLintRequest _ _ _ shard) := r in shard;
+def lint_req_shard (r : LintRequest) : Maybe LintShard := let (MkLintRequest _ _ _ shard _) := r in shard;
+
+def lint_req_subshard (r : LintRequest) : Maybe LintShard := let (MkLintRequest _ _ _ _ subshard) := r in subshard;
+
+-- A public subshard is an explicit, nonempty second selection. The hosted
+-- worker split may include empty workers and cannot override either level.
+private def lint_request_inventory (req : LintRequest) (worker : Maybe String)
+    (inventory : Either QualityInputError (List String)) : Either QualityInputError (List String) :=
+    let parent := lint_req_shard req in
+    match lint_req_subshard req with
+    | Nothing => lint_local_inventory parent worker inventory
+    | Just child => match worker with
+      | Just _ => Left QualityInputError (List String)
+          (QualityInvalidInput "cannot combine --subshard with a local lint subshard")
+      | Nothing => lint_shard_inventory (Just LintShard child) (lint_shard_inventory parent inventory)
+      end
+    end;
 
 def lint_finish_parse (profile : String) (explicit : Bool) (families : List LintFamily) (rev : List String)
-    (shard : Maybe LintShard) : Either LintArgError LintRequest :=
-    if explicit then match families with
-      | Nil => Left LintArgError LintRequest LintMissingFamily
-      | Cons _ _ => Right LintArgError LintRequest
-          (MkLintRequest profile families (reverse_lin String rev) shard)
-      end
-    else
-      Right LintArgError LintRequest (MkLintRequest profile lint_all_families (reverse_lin String rev) shard);
+    (shard subshard : Maybe LintShard) : Either LintArgError LintRequest :=
+    let orphan := match subshard with
+      | Nothing => False
+      | Just _ => match shard with | Nothing => True | Just _ => False end
+      end in
+    if orphan then Left LintArgError LintRequest LintMissingParent
+    else if explicit && nullb LintFamily families then Left LintArgError LintRequest LintMissingFamily
+    else Right LintArgError LintRequest
+      (MkLintRequest profile (if explicit then families else lint_all_families) (reverse_lin String rev) shard subshard);
 
-def lint_parse_args : List String -> String -> Bool -> List LintFamily
-    -> List String -> Maybe LintShard -> Either LintArgError LintRequest :=
-  fix go (args : List String) (profile : String) (explicit : Bool) (families : List LintFamily)
-      (rev : List String) (shard : Maybe LintShard) : Either LintArgError LintRequest := match args with
-    | Nil => lint_finish_parse profile explicit families rev shard
+def lint_parse_args (words : List String) : Either LintArgError LintRequest :=
+  (fix go (args : List String) (profile : String) (explicit : Bool) (families : List LintFamily)
+      (rev : List String) (shard subshard : Maybe LintShard) : Either LintArgError LintRequest := match args with
+    | Nil => lint_finish_parse profile explicit families rev shard subshard
     | Cons arg rest =>
         if prim_string_eq arg "--" then
-          match lint_finish_parse profile explicit families rev shard with
+          match lint_finish_parse profile explicit families rev shard subshard with
           | Left e => Left LintArgError LintRequest e
           | Right req => Right LintArgError LintRequest
               (MkLintRequest (lint_req_profile req) (lint_req_families req)
-                (append String (lint_req_roots req) rest) (lint_req_shard req))
+                (append String (lint_req_roots req) rest) (lint_req_shard req) (lint_req_subshard req))
           end
         else
-          if prim_string_eq arg "--deny" then go rest profile explicit families rev shard
+          if prim_string_eq arg "--deny" then go rest profile explicit families rev shard subshard
           else
             if prim_string_eq arg "--profile" then
               match rest with
               | Nil => Left LintArgError LintRequest (LintMissingValue arg)
               | Cons value more => match prim_string_length value with
                   | Z => Left LintArgError LintRequest (LintMissingValue arg)
-                  | S _ => if lint_known_profile value then go more value explicit families rev shard
+                  | S _ => if lint_known_profile value then go more value explicit families rev shard subshard
                     else Left LintArgError LintRequest (LintUnknownProfile value)
                   end
               end
@@ -185,29 +176,33 @@ def lint_parse_args : List String -> String -> Bool -> List LintFamily
                     | Z => Left LintArgError LintRequest LintMissingFamily
                     | S _ => match lint_parse_family value with
                       | Nothing => Left LintArgError LintRequest (LintUnknownFamily value)
-                      | Just fam => go more profile True (lint_add_family families fam) rev shard
+                      | Just fam => go more profile True (lint_add_family families fam) rev shard subshard
                       end
                     end
                 end
               else
-                if prim_string_eq arg "--shard" then
-                  match shard with
-                  | Just _ => Left LintArgError LintRequest LintRepeatedShard
+                if str_eq arg "--shard" || str_eq arg "--subshard" then
+                  let child := str_eq arg "--subshard" in
+                  match (if child then subshard else shard) with
+                  | Just _ => Left LintArgError LintRequest (LintRepeatedShard arg)
                   | Nothing => match rest with
                     | Nil => Left LintArgError LintRequest (LintMissingValue arg)
                     | Cons value more => if str_null value then
                         Left LintArgError LintRequest (LintMissingValue arg)
                       else match lint_parse_shard value with
                         | Left e => Left LintArgError LintRequest e
-                        | Right selected => go more profile explicit families rev (Just LintShard selected)
+                        | Right selected =>
+                            let part := Just LintShard selected in
+                            if child then go more profile explicit families rev shard part
+                            else go more profile explicit families rev part subshard
                         end
                     end
                   end
                 else
                   if prim_string_starts arg "--" then
                     Left LintArgError LintRequest (LintUnknownOption arg)
-                  else go rest profile explicit families (Cons String arg rev) shard
-    end;
+                  else go rest profile explicit families (Cons String arg rev) shard subshard
+    end) words "project" False (Nil LintFamily) (Nil String) (Nothing LintShard) (Nothing LintShard);
 
 def lint_dirname (path : String) : String := native_path_dirname path;
 
@@ -264,6 +259,40 @@ def lint_companion_paths (exe : String) (args_of : String -> List String) (paths
 def lint_style_args (profile path : String) : List String :=
     (["--profile", profile, "--single-file", path] : List String);
 
+-- Keep a hard cap on concurrent file state in the companion and reserve
+-- room for Win32 quoting. UTF-8 byte length bounds UTF-16 code units even
+-- for supplementary characters. A single oversized path keeps its original
+-- invocation and OS error semantics.
+private def lint_style_prefix : Nat -> Nat -> List String -> List String :=
+  fix go (slots : Nat) (budget : Nat) (paths : List String) : List String := match slots with
+    | Z => Nil String
+    | S remaining => match paths with
+      | Nil => Nil String
+      | Cons path rest =>
+          let size := add 4 (prim_string_length path) in
+          if leb_nat size budget then Cons String path (go remaining (sub budget size) rest)
+          else Nil String
+      end
+    end;
+
+private def lint_style_series (exe profile : String) (paths : List String) : IO Nat :=
+    let budget := sub (8 * (32 * 32)) (prim_string_length exe) in
+    (fix go (fuel : Nat) (pending : List String) (status : Nat) : IO Nat := match pending with
+      | Nil => io_pure Nat status
+      | Cons first rest => match fuel with
+        | Z => do let! _e := eprintln "LINT_FAIL: style supervisor made no progress"; io_pure Nat 2
+        | S remaining =>
+            let chunk := lint_style_prefix 16 budget pending in
+            if nullb String (tail String chunk) then
+              do let! next := lint_run_child exe (lint_style_args profile first);
+                 go remaining rest (lint_join_status status next)
+            else
+              let args := append String (["--profile", profile, "--series-files"] : List String) chunk in
+              do let! next := lint_run_child exe args;
+                 go remaining (cg_session_drop (length String chunk) pending) (lint_join_status status next)
+        end
+      end) (length String paths) paths 0;
+
 def lint_semantic_args_many (profile : String) (paths : List String) : List String :=
     append String (["--lint-companion", "--profile", profile] : List String)
       (concat_map String String (fun (path : String) =>
@@ -300,9 +329,15 @@ def lint_family_language (wanted : Bool) (exe : String) (files : List String) : 
     if wanted then lint_paths exe files else io_pure Nat Z;
 
 def lint_family_companion (wanted : Bool) (exe : Maybe String)
-    (args_of : String -> List String) (files : List String) : IO Nat :=
-    if wanted then
-      match exe with | Nothing => io_pure(Nat, S Z) | Just path => lint_companion_paths path args_of files end
+    (profile : String) (files : List String) : IO Nat :=
+    if wanted then match exe with
+      | Nothing => io_pure Nat 1
+      | Just path => match! prim_env_get "OURO_LINT_STYLE_EXE" with
+        -- A hosted override only promises the original single-file ABI.
+        | Just _ => lint_companion_paths path (lint_style_args profile) files
+        | Nothing => lint_style_series path profile files
+        end
+      end
     else io_pure Nat Z;
 
 def lint_family_semantic (wanted : Bool) (exe : Maybe String)
@@ -314,8 +349,7 @@ def lint_family_semantic (wanted : Bool) (exe : Maybe String)
     else io_pure Nat Z;
 
 def start (argv : List String) : IO Unit :=
-    match lint_parse_args (tail String argv) "project" False
-        (Nil LintFamily) (Nil String) (Nothing LintShard) with
+    match lint_parse_args (tail String argv) with
     | Left e =>
         do eprintln (lint_arg_error_message e); exit 2
     | Right req =>
@@ -328,7 +362,7 @@ def start (argv : List String) : IO Unit :=
         let want_semantic : Bool := lint_has_family families LintFamSemantic in
         do let! inventory := gather roots;
             let! local_subshard := lint_local_subshard;
-            match lint_local_inventory (lint_req_shard req) local_subshard inventory with
+            match lint_request_inventory req local_subshard inventory with
            | Left e =>
                do eprintln (quality_input_message e); exit 2
            | Right files => let argv0 : String := nth String "" Z argv in
@@ -344,7 +378,7 @@ def start (argv : List String) : IO Unit :=
                    | Right semantic_exe =>
                        do let! language_status := lint_family_language want_language argv0 files;
                           let! style_status := lint_family_companion
-                            want_style style_exe (lint_style_args profile) files;
+                            want_style style_exe profile files;
                           let! semantic_status := lint_family_semantic
                             want_semantic semantic_exe profile files;
                           exit (lint_join_status language_status
@@ -564,7 +598,7 @@ def lint_selective_transitive_contracts : Bool :=
 
 def lint_parse_ok (args : List String) (profile : String)
     (families : List String) (roots : List String) : Bool :=
-    match lint_parse_args args "project" False (Nil LintFamily) (Nil String) (Nothing LintShard) with
+    match lint_parse_args args with
     | Left _ => False
     | Right req => andb (prim_string_eq(lint_req_profile req, profile))
           (andb (eqNat (length(LintFamily, lint_req_families req)) (length String families))
@@ -575,7 +609,7 @@ def lint_parse_ok (args : List String) (profile : String)
     end;
 
 def lint_parse_err (args : List String) (needle : String) : Bool :=
-    match lint_parse_args args "project" False (Nil LintFamily) (Nil String) (Nothing LintShard) with
+    match lint_parse_args args with
     | Right _ => False
     | Left e => prim_string_contains(lint_arg_error_message e, needle)
     end;
@@ -595,8 +629,7 @@ def lint_parse_contracts : Bool :=
                   "unknown lint family"))))));
 
 def lint_shard_request_ok (value : String) (index total : Nat) : Bool :=
-    match lint_parse_args ["--shard", value, "--deny", "std"] "project" False
-        (Nil LintFamily) (Nil String) (Nothing LintShard) with
+    match lint_parse_args ["--shard", value, "--deny", "std"] with
     | Left _ => False
     | Right req => match lint_req_shard req with
       | Nothing => False
@@ -629,6 +662,43 @@ def lint_shard_input_error_ok (subshard : Maybe String) (inventory : Either Qual
     | Left actual => str_eq(quality_input_message actual, quality_input_message expected)
     end;
 
+private def lint_subshard_contracts (paths : List String) : Bool :=
+    let files := Right QualityInputError (List String) paths in
+    let failure := Left QualityInputError (List String) (QualityInvalidInput "unselected.ouro") in
+    let check (args expected : List String) : Bool :=
+      match lint_parse_args args with
+      | Left _ => False
+      | Right req =>
+          let selected := lint_request_inventory req (Nothing String) in
+          let rejected (result : Either QualityInputError (List String)) (cause : QualityInputError) :=
+            match result with
+            | Left e => str_eq (quality_input_message e) (quality_input_message cause)
+            | Right _ => False
+            end in
+          let matches := if nullb String expected then rejected (selected files) QualityNoSources
+            else match selected files with
+              | Left _ => False
+              | Right actual => list_eq String str_eq actual expected
+              end in
+          matches && list_eq String str_eq (lint_req_roots req) ["std"] &&
+            list_eq LintFamily lint_family_eq (lint_req_families req) lint_all_families &&
+            rejected (selected failure) (QualityInvalidInput "unselected.ouro") &&
+            rejected (lint_request_inventory req (Just String "1/2") files)
+              (QualityInvalidInput "cannot combine --subshard with a local lint subshard")
+      end in
+    all Bool (fun (passed : Bool) => passed)
+      [ check ["--shard", "1/4", "--subshard", "1/2", "--", "std"] ["a", "i"]
+      , check ["std", "--subshard", "2/2", "--deny", "--shard", "1/4"] ["e"]
+      , check ["--shard", "1/4", "--subshard", "4/4", "std"] []
+      , lint_parse_err ["--subshard", "1/2"] "requires --shard"
+      , lint_parse_err ["--shard", "1/2", "--subshard"] "missing value"
+      , lint_parse_err ["--shard", "1/2", "--subshard", "1/129"] "invalid lint shard"
+      , lint_parse_err ["--shard", "1/2", "--subshard", "1/2", "--subshard", "1/2"]
+          "repeated lint option: --subshard"
+      , lint_parse_ok ["--", "--subshard", "1/4"] "project"
+          ["language", "style", "semantic"] ["--subshard", "1/4"]
+      ];
+
 def lint_shard_contracts : Bool :=
     let paths : List String := ["a", "b", "c", "d", "e", "f", "g", "h", "i"] in
     let shards : List (List String) := map Nat (List String)
@@ -636,7 +706,8 @@ def lint_shard_contracts : Bool :=
     let selected : List String := flatten String shards in
     let sizes : List Nat := map (List String) Nat (length String) shards in
     all Bool (fun (passed : Bool) => passed)
-      [ lint_shard_request_ok "1/4" 1 4, lint_shard_request_ok "4/4" 4 4
+      [ lint_subshard_contracts paths
+      , lint_shard_request_ok "1/4" 1 4, lint_shard_request_ok "4/4" 4 4
       , lint_shard_request_ok "128/128" 128 128
       , lint_parse_err ["--shard"] "missing value"
       , lint_parse_err ["--shard", ""] "missing value"
@@ -699,6 +770,15 @@ private def lint_resolution_contracts : Bool :=
            "tools/child.ouro", "next.ouro"]
       ];
 
+private def lint_changed_contracts : Bool :=
+    let production : List String := [ "samples/bench/core_suite.ouro", "samples/examples/demo.ouro",
+      "std/io.ouro", "tools/lsp.ouro", "compiler/driver.ouro" ] in
+    let excluded : List String := [ "samples/bench/synthesis/hole.ouro", "samples/pkg/app/main.ouro",
+      "samples/tutorial/04_holes.ouro", "tools/test/suites.ouro", "compiler/fixtures/case.ouro",
+      "compiler/_build/case.ouro", "tests/case.ouro", "runtime/managed.ouro", "std/notes.md",
+      "samples/examples/bad_undeclared_perform.ouro", "tools/future/demo.ouro" ] in
+    all String lint_changed_candidate production && notb (any String lint_changed_candidate excluded);
+
 def lint_process_contracts : Bool :=
     all Bool (fun (passed : Bool) => passed)
       [ eqNat(lint_child_status (MkProcResult Z "" ""), Z)
@@ -709,10 +789,14 @@ def lint_process_contracts : Bool :=
       , eqNat(lint_join_status(Z, S Z), S Z), eqNat(lint_join_status(S Z, Z), S Z)
       , eqNat(lint_join_status(S Z, 137), 137), eqNat(lint_join_status(137, S Z), 137)
       , eqNat(lint_join_status 137 139, 137)
+      , list_eq String prim_string_eq (lint_style_prefix 2 15 ["b", "a", "c"]) ["b", "a"]
+      , list_eq String prim_string_eq (lint_style_prefix 3 10 ["b", "a", "c"]) ["b", "a"]
+      , list_eq String prim_string_eq (lint_style_prefix 3 5 ["b", "a", "c"]) ["b"]
+      , nullb String (lint_style_prefix 3 4 ["b", "a", "c"])
       , lint_resolution_contracts, lint_cache_contracts
       , lint_selective_contracts, lint_selective_transitive_contracts
       , lint_parse_contracts, lint_shard_contracts
-      , lint_semantic_contracts
+      , lint_semantic_contracts, lint_changed_contracts
       ];
 
 def run_lint_selftest (argv : List String) : IO Unit :=
@@ -739,12 +823,29 @@ def run_lint_selftest (argv : List String) : IO Unit :=
        else
          do eprintln (concat "LINT_SUITE: FAIL cannot create output directory: " out); exit (S Z))
 
+-- Only explicit changed paths can reach this branch. An empty inventory
+-- must never fall back to the ordinary no-arguments production sweep.
+private def lint_changed_start (exe : String) (words : List String) : IO Unit :=
+    let listing := prim_string_eq (head String "" words) "--list" in
+    let args := if listing then tail String words else words in
+    let paths := tail String args in
+    if notb (prim_string_eq (head String "" args) "--") || nullb String paths then
+      do eprintln "usage: lint --changed [--list] -- PATH ..."; exit 2
+    else match! lint_changed_inventory paths with
+      | Left cause => do eprintln (quality_input_message cause); exit 2
+      | Right files =>
+        if listing then io_foreach String println files
+        else if nullb String files then do eprintln (quality_input_message QualityNoSources); exit 2
+        else start (append String [exe, "--deny", "--"] files)
+      end;
+
 def main : IO Unit :=
     do let! argv := prim_argv;
        match tail String argv with
        | Nil => start argv
        | Cons first rest =>
-           if prim_string_eq first "--single-file" then lint_single_file rest
+           if prim_string_eq first "--changed" then lint_changed_start (head String "" argv) rest
+           else if prim_string_eq first "--single-file" then lint_single_file rest
            else
              if prim_string_eq first "--batch-files" then lint_batch_files rest
              else

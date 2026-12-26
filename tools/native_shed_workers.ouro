@@ -1,0 +1,184 @@
+-- Each assigned worker writes two private, fresh files. No worker receives
+-- either public output path. Read and remove both files before checking the
+-- assignment, then publish only after verifying the complete inventory.
+import "native_shed_plan.ouro", "native_build_output.ouro", "native_capture_streams.ouro";
+
+def shed_firewall : String := "ouro-clippy-grade-firewall.exe";
+
+-- Inventory stdout is a private JSON document. Never expose a truncated
+-- document as a file list, even when the child also wrote diagnostics.
+def shed_failure_streams (inventory : Bool) (cause : NativeSiblingError) : Maybe (Pair String String) :=
+    match cause with
+    | NativeSiblingImageError _ | NativeSiblingParentError _ => Nothing (Pair String String)
+    | NativeSiblingProcessError _ failure => match native_capture_streams failure with
+      | Nothing => Nothing (Pair String String)
+      | Just streams => let (MkPair output errors) := streams in
+          Just (Pair String String) (MkPair String String (if inventory then "" else output) errors)
+      end
+    end;
+
+private def shed_write_partial (inventory : Bool) (cause : NativeSiblingError) : IO Unit :=
+    match shed_failure_streams inventory cause with
+    | Nothing => io_unit
+    | Just streams => let (MkPair output errors) := streams in
+        do print output; eprint errors
+    end;
+
+def shed_capture_for (inventory : Bool) (policy : ShedPolicy) (image : String) (words : List String)
+    : IO (Either NativeSiblingError ProcResult) :=
+    match! native_sibling_capture (ShedPolicy_limits policy) image words "" with
+    | Left cause =>
+        do shed_write_partial inventory cause;
+           io_pure (Either NativeSiblingError ProcResult) (Left NativeSiblingError ProcResult cause)
+    | Right result => io_pure (Either NativeSiblingError ProcResult) (Right NativeSiblingError ProcResult result)
+    end;
+
+def shed_capture (policy : ShedPolicy) (image : String) (words : List String)
+    : IO (Either NativeSiblingError ProcResult) := shed_capture_for False policy image words;
+
+inductive ShedWorkerError : Type :=
+  | ShedWorkerReport : ShedReportError -> ShedWorkerError
+  | ShedWorkerFile : FsError -> ShedWorkerError
+  | ShedWorkerProcess : NativeSiblingError -> ShedWorkerError
+  | ShedWorkerExit : Nat -> ShedWorkerError
+  | ShedInvalidJson : ShedWorkerError
+  | ShedInvalidSarif : ShedWorkerError
+  | ShedReserveReport : ShedWorkerError
+  | ShedReserveSarif : ShedWorkerError
+  | ShedIncomplete : ShedWorkerError
+  | ShedInvalidPartition : ShedWorkerError;
+
+def shed_worker_error_message (cause : ShedWorkerError) : String := match cause with
+    | ShedWorkerReport failure => shed_report_error_message failure
+    | ShedWorkerFile failure => fs_error_message failure
+    | ShedWorkerProcess failure => native_sibling_error_message failure
+    | ShedWorkerExit code => str_concat "Shed process exit=" (str_of_nat code)
+    | ShedInvalidJson => "invalid worker JSON"
+    | ShedInvalidSarif => "invalid worker SARIF"
+    | ShedReserveReport => "cannot reserve private JSON report"
+    | ShedReserveSarif => "cannot reserve separate private SARIF"
+    | ShedIncomplete => "incomplete Shed workers"
+    | ShedInvalidPartition => "assignments do not cover the requested inventory"
+    end;
+
+private def shed_error (cause : ShedWorkerError) : IO (Either ShedWorkerError ShedRows) :=
+    io_pure (Either ShedWorkerError ShedRows) (Left ShedWorkerError ShedRows cause);
+
+private def shed_checked_files (part : ShedPlan) (code : Nat) (report sarif : String)
+    : IO (Either ShedWorkerError ShedRows) :=
+    match! fs_read_checked report with
+    | Left cause => shed_error (ShedWorkerFile cause)
+    | Right body => match! fs_read_checked sarif with
+      | Left cause => shed_error (ShedWorkerFile cause)
+      | Right exchange => match shed_decode body with
+        | Nothing => shed_error ShedInvalidJson
+        | Just doc => match shed_decode exchange with
+          | Nothing => shed_error ShedInvalidSarif
+          | Just observed => match shed_part part code doc observed with
+            | Left failure => shed_error (ShedWorkerReport failure)
+            | Right rows => io_pure (Either ShedWorkerError ShedRows) (Right ShedWorkerError ShedRows rows)
+            end
+          end
+        end
+      end
+    end;
+
+private def shed_run_worker (policy : ShedPolicy) (options : List ShedOption)
+    (part : ShedPlan) (report sarif : String) : IO (Either ShedWorkerError ShedRows) :=
+    let args := shed_worker_args options (ShedPlan_scopes part) report sarif in
+    match! shed_capture policy shed_firewall args with
+    | Left error => shed_error (ShedWorkerProcess error)
+    | Right result =>
+        do let! _errors := eprint (proc_stderr result);
+           if leb_nat (proc_code result) 1 then shed_checked_files part (proc_code result) report sarif
+           else do let! _out := print (proc_stdout result);
+                   shed_error (ShedWorkerExit (proc_code result))
+    end;
+
+private def shed_remove (path : String) (result : Either ShedWorkerError ShedRows) : IO (Either ShedWorkerError ShedRows) :=
+    match! fsx_remove_if_exists path with
+    | Left cause => shed_error (ShedWorkerFile cause)
+    | Right _ => io_pure (Either ShedWorkerError ShedRows) result
+    end;
+
+private def shed_worker (policy : ShedPolicy) (options : List ShedOption)
+    (part : ShedPlan) : IO (Either ShedWorkerError ShedRows) :=
+    do let! report := prim_fs_temp_file;
+       if str_null report then shed_error ShedReserveReport else
+         do let! sarif := prim_fs_temp_file;
+            if str_null sarif || str_eq report sarif then
+              shed_remove report (Left ShedWorkerError ShedRows ShedReserveSarif)
+            else
+              do let! result := shed_run_worker policy options part report sarif;
+                 let! cleaned := shed_remove sarif result;
+                 shed_remove report cleaned;
+
+private def shed_collect (policy : ShedPolicy) (options : List ShedOption) (plan : ShedPlan) (single : Bool)
+    : List (List String) -> Nat -> ShedRows -> Bool -> IO (Either ShedWorkerError ShedRows) :=
+    fix run (pending : List (List String)) (index : Nat) (acc : ShedRows) (failed : Bool)
+        : IO (Either ShedWorkerError ShedRows) := match pending with
+      | Nil => if failed then shed_error ShedIncomplete
+        else io_pure (Either ShedWorkerError ShedRows) (Right ShedWorkerError ShedRows
+          (MkShedRows (qr_sort_findings (ShedRows_findings acc)) (ShedRows_issues acc)))
+      | Cons files rest =>
+          let scopes := if single then ShedPlan_scopes plan else files in
+          match! shed_worker policy options (shed_slice plan files scopes) with
+          | Left issue =>
+              do let! _e := eprintln (str_cat4 "CLIPPY_GRADE_FIREWALL: FAIL shard " (str_of_nat index) ": "
+                   (shed_worker_error_message issue));
+                 run rest (S index) acc True
+          | Right rows => run rest (S index) (shed_merge acc rows) failed
+          end
+      end;
+
+def shed_workers (policy : ShedPolicy) (options : List ShedOption) (plan : ShedPlan)
+    : IO (Either ShedWorkerError ShedRows) :=
+    let files := ShedPlan_files plan in
+    let chunks := shed_partition files (ShedPolicy_jobs policy) in
+    if nullb String files || notb (shed_ordered files) || any (List String) (nullb String) chunks
+      || notb (list_eq String str_eq (flatten String chunks) files) then
+      shed_error ShedInvalidPartition
+    else let single := match chunks with | Nil => False | Cons _ rest => nullb (List String) rest end in
+         shed_collect policy options plan single chunks 0 shed_empty_rows False;
+
+private def shed_destination (raw : String) : IO String :=
+    let target := path_from_host raw in
+    let directory := native_build_dirname target in
+    let name := path_basename target in
+    if str_null name || str_ends target "/" || str_ends name "." || str_ends name " " || str_contains name ":" then
+      shed_reject String "" (str_concat "invalid report destination: " raw)
+    else match! fs_mkdir_p_checked directory with
+      | Left cause => shed_reject String "" (fs_error_message cause)
+      | Right _ =>
+          do let! parent := shed_real directory;
+             let! directory_target := fs_is_dir target;
+             if directory_target then shed_reject String "" (str_concat "report path is a directory: " target)
+             else io_pure String (fs_child parent name)
+      end;
+
+def shed_destinations (options : List ShedOption) : IO (Pair String String) :=
+    do let! report := shed_destination (shed_value options "--report" "_build/quality/clippy-grade-firewall.json");
+       let! sarif := shed_destination (shed_value options "--sarif" "_build/quality/clippy-grade-firewall.sarif");
+       let! _different := shed_require (notb (str_eq (str_lower report) (str_lower sarif)))
+         "JSON and SARIF require separate output paths";
+       io_pure (Pair String String) (MkPair String String report sarif);
+
+private def shed_publish_json (path : String) (doc : Json) : IO Unit :=
+    match! native_build_publish_checked path (qr_dumps doc) with
+    | Left cause => shed_fail (fs_error_message cause)
+    | Right _ => io_unit
+    end;
+
+private def shed_summary (plan : ShedPlan) (rows : ShedRows) (display : String) : String :=
+    let status := if shed_passed rows then "PASS" else "FAIL" in
+    str_join "" ["CLIPPY_GRADE_FIREWALL: ", status, " profile=", ShedPlan_profile plan,
+      " files=", str_of_nat (length String (ShedPlan_files plan)), " blocking=", str_of_nat (shed_blocking rows),
+      " rules=", str_of_nat (ShedPlan_rules plan), " report=", display];
+
+def shed_publish (repo : String) (outputs : Pair String String) (plan : ShedPlan) (rows : ShedRows) : IO Unit :=
+    let (MkPair report sarif) := outputs in
+    do qr_print_selected_findings "fix" qr_finding_unmarked (ShedRows_findings rows);
+       shed_publish_json sarif (shed_sarif plan rows);
+       shed_publish_json report (shed_report plan rows);
+       println (shed_summary plan rows (qr_rel repo report));
+       exit (shed_status plan rows);

@@ -1,0 +1,80 @@
+-- Replay the native seed recipe accepted by ourosmith.core.run.read_recipe.
+-- The caller supplies the first 16 hex digits of the generator fingerprint.
+import "native_anvil_kernel_model.ouro", "../../std/jsonx.ouro", "../../std/json.ouro", "../../std/json_types.ouro";
+
+inductive NativeAnvilRecipeError : Type :=
+  | NativeAnvilRecipeInvalid : NativeAnvilRecipeError
+  | NativeAnvilRecipeProfile : NativeAnvilRecipeError
+  | NativeAnvilRecipeInteger : NativeAnvilRecipeError
+  | NativeAnvilRecipeRange : NativeAnvilRecipeError
+  | NativeAnvilRecipeIdentity : NativeAnvilRecipeError;
+
+def native_anvil_recipe_message (cause : NativeAnvilRecipeError) : String :=
+    match cause with
+    | NativeAnvilRecipeInvalid =>
+        "kernel replay requires a native seed recipe; legacy JSON Core artifacts are retired"
+    | NativeAnvilRecipeProfile => native_anvil_plan_message NativeAnvilInvalidProfile
+    | NativeAnvilRecipeInteger => "native recipe seed and bounds must be integers"
+    | NativeAnvilRecipeRange => "native recipe seed or bounds are outside the supported range"
+    | NativeAnvilRecipeIdentity =>
+        "cannot replay native recipe: generator hash differs; recover its exact generator sources"
+    end;
+
+private def navr_limits : JsonCodecLimits :=
+    let bytes := pow_nat 2 16 in
+    MkJsonCodecLimits bytes 8 64 bytes bytes 32 (mul 2 bytes);
+
+private def navr_shape (doc : Json) : Bool :=
+    let keys : List String := ["kind", "profile", "seed", "depth", "max_defs", "generator_hash"] in
+    if let JObj fields := doc then
+      eq_nat (length (Pair String Json) fields) (length String keys) &&
+        all String (fun (key : String) => if let Just _ := json_lookup doc key then True else False) keys &&
+        str_eq (fromMaybe String "" (jsonx_get_string doc "kind")) "ouro.smith-native-recipe.v1"
+    else False;
+
+-- The checked decoder preserves number spelling. Decimal points and
+-- exponents denote floats even when their mathematical value is integral.
+private def navr_integer (doc : Json) (key : String) : String :=
+    if let JNum token := fromMaybe Json JNull (json_lookup doc key) then
+      if str_contains token "." || str_contains token "e" || str_contains token "E" then "" else token
+    else "";
+
+-- Bound conversion of all three integers before checking their individual
+-- ranges in native_anvil_kernel_valid. Python reads the integer -0 as 0.
+private def navr_nat (token : String) : Maybe Nat :=
+    if str_eq token "-0" then Just Nat 0 else json_number_to_nat (sub (pow_nat 2 32) 1) token;
+
+private def navr_identity (digest : String) (doc : Json) : Bool :=
+    eq_nat (str_len digest) 16 && str_char_all (fun (c : Nat) => is_hex c && notb (is_upper c)) digest &&
+      str_eq digest (fromMaybe String "" (jsonx_get_string doc "generator_hash"));
+
+private def navr_bounds (digest : String) (doc : Json) (profile : String) :
+    Either NativeAnvilRecipeError NativeAnvilCase :=
+    let s := navr_integer doc "seed" in
+    let d := navr_integer doc "depth" in
+    let m := navr_integer doc "max_defs" in
+    let outside := Left NativeAnvilRecipeError NativeAnvilCase NativeAnvilRecipeRange in
+    if str_null s || str_null d || str_null m then
+      Left NativeAnvilRecipeError NativeAnvilCase NativeAnvilRecipeInteger
+    else if let Just seed := navr_nat s then
+      if let Just depth := navr_nat d then
+        if let Just maximum := navr_nat m then
+          let item := MkNativeAnvilCase profile seed depth maximum in
+          if notb (native_anvil_kernel_valid item) then outside
+          else if navr_identity digest doc then Right NativeAnvilRecipeError NativeAnvilCase item
+          else Left NativeAnvilRecipeError NativeAnvilCase NativeAnvilRecipeIdentity
+        else outside
+      else outside
+    else outside;
+
+def native_anvil_recipe (digest text : String) : Either NativeAnvilRecipeError NativeAnvilCase :=
+    let invalid := Left NativeAnvilRecipeError NativeAnvilCase NativeAnvilRecipeInvalid in
+    match parse_json_checked navr_limits text with
+    | Left _ => invalid
+    | Right doc =>
+        if notb (navr_shape doc) then invalid else
+        let profile := fromMaybe String "" (jsonx_get_string doc "profile") in
+        -- Check the profile first with otherwise valid bounds to preserve error order.
+        if native_anvil_kernel_valid (MkNativeAnvilCase profile 0 0 1) then navr_bounds digest doc profile
+        else Left NativeAnvilRecipeError NativeAnvilCase NativeAnvilRecipeProfile
+    end;

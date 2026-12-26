@@ -5,8 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from lab_syntax import declaration_start
-from structural_quality import IDENT, lex, pairs
+from lab_syntax import declaration_start, read_source
+from structural_quality import IDENT, pairs
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -86,11 +86,7 @@ def _signature(header: list[str]) -> _Signature | None:
 
 
 def _declarations(path: Path, kind: str):
-    try:
-        tokens, _ = lex(path.read_bytes().decode("utf-8"), "ouro", collect_comments=False)
-    except (OSError, ValueError) as error:
-        raise ValueError(f"{path}: cannot read source: {error}") from error
-    words = [token.value for token in tokens]
+    tokens, words = read_source(path)
     for pos, word in enumerate(words):
         if word == "import":
             end = pos + 1

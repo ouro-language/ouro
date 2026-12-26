@@ -1,0 +1,85 @@
+-- Replay the job inventory checks on the complete, externally observed
+-- response to the selected run's attempts/<attempt>/jobs request.
+import "native_release_admission_time.ouro", "quality/json_report.ouro",
+  "quality/order.ouro", "../std/text.ouro", "../std/json.ouro", "../std/collections.ouro";
+
+inductive AdmissionJobError : Type :=
+  | AdmissionUnverifiedJobs : AdmissionJobError
+  | AdmissionMissingKernelJob : AdmissionJobError
+  | AdmissionIncompleteJobs : AdmissionJobError
+  | AdmissionInvalidJobId : AdmissionJobError
+  | AdmissionInvalidJob : AdmissionJobError;
+
+def admission_job_error_message (cause : AdmissionJobError) : String := match cause with
+    | AdmissionUnverifiedJobs => "Kernel did not verify every selected CI job"
+    | AdmissionMissingKernelJob => "missing successful Kernel job for snapshot CI"
+    | AdmissionIncompleteJobs => "incomplete job inventory"
+    | AdmissionInvalidJobId => "invalid or duplicate job ID"
+    | AdmissionInvalidJob => "invalid job, step or attempt"
+    end;
+
+-- Run and job identifiers are opaque integer lexemes. Never cast them
+-- through a floating-point JSON representation or a machine-sized Nat.
+def admission_id (row : Json) (name : String) : String :=
+    if let JNum digits := qr_get_or row name JNull then
+      if andb (str_is_digits digits) (notb (str_starts digits "0")) then digits else ""
+    else "";
+
+def admission_success (row : Json) : Bool :=
+    andb (str_eq (qr_str_or row "status" "") "completed") (str_eq (qr_str_or row "conclusion" "") "success");
+
+private def admission_distinct (items : List String) : Bool :=
+    (fix scan (pending : List String) (previous : String) : Bool := match pending with
+      | Nil => True
+      | Cons value rest => if str_eq previous value then False else scan rest value
+      end) (quality_sort String prim_string_le items) "";
+
+private def admission_labels (job : Json) : Bool :=
+    let values := qr_get_or job "labels" JNull in
+    if let JNull := values then True
+    else if let JArr rows := values then
+      admission_distinct (map Json String (fun (item : Json) => if let JStr value := item then value else "") rows)
+    else False;
+
+private def admission_job (run : Json) (job : Json) : Bool :=
+    let steps := qr_get_or job "steps" JNull in
+    let group := qr_get_or job "runner_group_id" JNull in
+    let valid_steps := if let JNull := steps then True
+      else if let JArr rows := steps then all Json (admission_timed_row False) rows else False in
+    let valid_group := if let JNull := group then True
+      else if let JNum n := group then str_is_digits n else False in
+    all Bool (fun (ok : Bool) => ok)
+      [ str_eq (admission_id job "run_id") (admission_id run "id")
+      , str_eq (admission_id job "run_attempt") (admission_id run "run_attempt")
+      , str_eq (qr_str_or job "head_sha" "") (qr_str_or run "head_sha" "")
+      , admission_timed_row True job, admission_labels job, valid_group, valid_steps ];
+
+private def admission_named (name : String) (row : Json) : Bool :=
+    str_eq (qr_str_or row "name" "") name;
+
+def admission_single (rows : List Json) : Bool := match rows with
+    | Nil => False
+    | Cons _ rest => nullb Json rest
+    end;
+
+private def admission_kernel (jobs : List Json) : Either AdmissionJobError String :=
+    let kernels := filter Json (admission_named "Kernel") jobs in
+    let selected_job := head Json JNull kernels in
+    if andb (admission_single kernels) (admission_success selected_job) then
+      let proof := filter Json (admission_named "Require every selected validation job") (qr_arr selected_job "steps") in
+      if andb (admission_single proof) (admission_success (head Json JNull proof)) then
+        Right AdmissionJobError String (admission_id selected_job "id")
+      else Left AdmissionJobError String AdmissionUnverifiedJobs
+    else Left AdmissionJobError String AdmissionMissingKernelJob;
+
+def admission_job_inventory (run pages : Json) : Either AdmissionJobError String :=
+    let groups := if let JArr rows := pages then rows else [pages] in
+    let jobs := concat_map Json Json (fun (page : Json) => qr_arr page "jobs") groups in
+    let total := str_of_nat (length Json jobs) in
+    let complete (page : Json) := if let JArr _ := qr_get_or page "jobs" JNull then
+      str_eq (admission_id page "total_count") total else False in
+    if orb (nullb Json jobs) (notb (all Json complete groups)) then Left AdmissionJobError String AdmissionIncompleteJobs
+    else if notb (admission_distinct (map Json String (fun (item : Json) => admission_id item "id") jobs)) then
+      Left AdmissionJobError String AdmissionInvalidJobId
+    else if all Json (admission_job run) jobs then admission_kernel jobs
+    else Left AdmissionJobError String AdmissionInvalidJob;

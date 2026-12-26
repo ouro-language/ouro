@@ -1,0 +1,105 @@
+-- Parse complete files, including the indentation that binds clauses.
+import "native_structural_python_fixtures.ouro", "../tools/structural/python_module_parse.ouro", "../tools/structural/python_ast.ouro",
+  "../tools/structural/python_module.ouro", "../tools/structural/python_convergence.ouro",
+  "../tools/structural/symbols.ouro", "../std/collections.ouro", "../std/stringx.ouro";
+
+private def spsu_parse (source : String) : STPythonValue :=
+    if let Right tree := st_python_parse_module source then tree else STPyMissing;
+
+private def spsu_first (tree : STPythonValue) (key : String) : STPythonValue :=
+    head STPythonValue STPyMissing (stpa_list tree key);
+
+private def spsu_lines (tree : STPythonValue) (start stop : Nat) : Bool :=
+    if let STPyLocated first final _ _ := tree then eq_nat first start && eq_nat final stop else False;
+
+private def spsu_branch : Bool :=
+    let tree := spsu_parse "if a:\n  if b: y()\n  else: p()\nelif c: q()\nelse:\n  z()\nr()" in
+    let outer := spsu_first tree "body" in
+    let inner := spsu_first outer "body" in
+    let other := spsu_first outer "orelse" in
+    st_fixture_tags tree "body" ["If","Expr"] && spsu_lines outer 1 6 &&
+      stpa_is inner "If" && spsu_lines inner 2 3 && st_fixture_tags inner "orelse" ["Expr"] &&
+      stpa_is other "If" && spsu_lines other 4 6 && st_fixture_tags other "orelse" ["Expr"] &&
+      str_eq (stpa_string (stpa_field other "test") "id") "c";
+
+private def spsu_loop : Bool :=
+    let tree := spsu_parse "for head, *rest in pairs:\n  while head: head -= 1; continue\n  break\nelse: pass" in
+    let loop := spsu_first tree "body" in
+    let inner := spsu_first loop "body" in
+    let target := stpa_field loop "target" in
+    stpa_is loop "For" && stpa_is target "Tuple" && stpa_is (stpa_field target "ctx") "Store" &&
+      stpa_is (stpa_field (stpa_field loop "iter") "ctx") "Load" &&
+      st_fixture_tags loop "body" ["While","Break"] && st_fixture_tags inner "body" ["AugAssign","Continue"] &&
+      st_fixture_tags loop "orelse" ["Pass"] && spsu_lines loop 1 4;
+
+private def spsu_project : Bool :=
+    let source := "_MODE_flag = True\r\n_config = True\r_other = True\nload(value)\n" in
+    if let Right rows := st_python_module_declarations "p.py" source (spsu_parse source) then
+      let symbols := map STPythonDeclaration STSymbol STPythonDeclaration_symbol rows in
+      list_eq String str_eq (map STSymbol String STSymbol_kind symbols) ["mode","config","module"] &&
+        list_eq Nat eq_nat (map STSymbol Nat STSymbol_last_line symbols) [1,2,4] &&
+        list_eq String str_eq (concat_map STSymbol String STSymbol_refs symbols) ["load","value"] &&
+        list_eq String str_eq (concat_map STSymbol String STSymbol_calls symbols) ["load"]
+    else False;
+
+private def spsu_with : Bool :=
+    let tree := spsu_first (spsu_parse "async with (\n  f(a,b) as obj.x,\n  lock,\n):\n  pass") "body" in
+    let first := spsu_first tree "items" in
+    let stored := stpa_field first "optional_vars" in
+    stpa_is tree "AsyncWith" && spsu_lines tree 1 5 &&
+      st_fixture_tags tree "items" ["withitem","withitem"] &&
+      stpa_is (stpa_field first "context_expr") "Call" && stpa_is stored "Attribute" &&
+      stpa_is (stpa_field stored "ctx") "Store" && stpa_is (stpa_field (stpa_field stored "value") "ctx") "Load";
+
+private def spsu_with_tuple : Bool :=
+    let tree := spsu_first (spsu_parse "with (a, b) as (x, y): pass") "body" in
+    let item := spsu_first tree "items" in
+    st_fixture_tags tree "items" ["withitem"] && stpa_is (stpa_field item "context_expr") "Tuple" &&
+      stpa_is (stpa_field (stpa_field item "optional_vars") "ctx") "Store";
+
+private def spsu_try : Bool :=
+    let first := "try:\n  run()\nexcept (E,F) as e:\n  report(e)\nexcept: raise\n" in
+    let tree := spsu_first (spsu_parse (str_concat first "else: success()\nfinally:\n  clean()\nnext()")) "body" in
+    let handler := spsu_first tree "handlers" in
+    stpa_is tree "Try" && spsu_lines tree 1 8 && st_fixture_tags tree "handlers" ["ExceptHandler","ExceptHandler"] &&
+      spsu_lines handler 3 4 && stpa_is (stpa_field handler "type") "Tuple" && str_eq (stpa_string handler "name") "e" &&
+      st_fixture_tags tree "orelse" ["Expr"] && st_fixture_tags tree "finalbody" ["Expr"];
+
+private def spsu_cleanup : Bool :=
+    let text := "try: pass\nfinally:\n  try: raise\n  except* Group as err: log(err)" in
+    let tree := spsu_first (spsu_parse text) "body" in
+    let inner := spsu_first tree "finalbody" in
+    spsu_lines tree 1 4 && st_fixture_tags tree "handlers" [] && st_fixture_tags tree "orelse" [] &&
+      stpa_is inner "TryStar" && spsu_lines inner 3 4 && st_fixture_tags inner "handlers" ["ExceptHandler"];
+
+private def spsu_reject (items : List String) : Bool :=
+    all String (fun raw => if let STPyMissing := spsu_parse raw then True else False) items;
+
+def st_python_suite_laws : List (Pair String Bool) :=
+    let law (label : String) := MkPair String Bool (str_concat "structural/python-suite-" label) in
+    [ law "empty" (stpa_is (spsu_parse "# empty\n") "Module" && st_fixture_tags (spsu_parse "") "body" [])
+    , law "flat" (st_fixture_tags (spsu_parse "a = ';'; b = ':'; p(); # comment\nx = 3") "body"
+        ["Assign","Assign","Expr","Assign"])
+    , law "branch" spsu_branch
+    , law "loop" spsu_loop
+    , law "async" (st_fixture_tags (spsu_parse "async for x in a:\n\tpass\nelse: break") "body" ["AsyncFor"])
+    , law "delimiters" (st_fixture_tags (spsu_parse "if d[a:b]: p({'k':v})\nx = (1,), {1:2}") "body" ["If","Assign"])
+    , law "import" (st_fixture_tags (spsu_parse "import a.b as x; from ..p import (k, q as r,)\nif x: import foo")
+        "body" ["Import","ImportFrom","If"] && spsu_reject ["import k; from . import","if x: import x..y"])
+    , law "project" spsu_project
+    , law "with" spsu_with
+    , law "with-tuple" spsu_with_tuple
+    , law "with-refused" (spsu_reject ["with: pass","with x,: pass","with x as f(): pass",
+        "with (x as y,,): pass","with x: pass\nelse: pass","async with x as: pass"])
+    , law "try" spsu_try
+    , law "try-cleanup" spsu_cleanup
+    , law "try-handlers" (spsu_reject ["except: pass","try: pass","try x: pass\nexcept: pass",
+        "try: pass\nexcept*: pass","try: pass\nexcept E as f.x: pass","try: pass\nexcept* E: pass\nexcept F: pass"])
+    , law "try-order" (spsu_reject ["try: pass\nelse: pass\nfinally: pass","try: pass\nfinally: pass\nexcept: pass",
+        "try: pass\nfinally: pass\nfinally: pass","try: pass\nexcept E: pass\nelse: pass\nexcept: pass",
+        "if x: pass\nexcept: pass","try: pass\n  except: pass"])
+    , law "bad-clause" (spsu_reject ["elif x: pass","else: pass","if x: pass\np()\nelse: pass",
+        "if x: pass\nelse: pass\nelse: pass","while a: pass\nelif x: pass","if x: pass\nelse y: pass"])
+    , law "bad-body" (spsu_reject ["if x:","while : pass","for x: pass","for f() in a: pass",
+        "if x: if y: pass","if x:\n  pass\n x","if y: ;pass",";x","x;;","a; for x in y: pass"])
+    ];

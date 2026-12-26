@@ -267,8 +267,40 @@ until their precision and consolidation contract justify promotion.
 `tools/structural/lex.ouro` has a native stdin JSON driver
 (`tools/structural/lex_driver.ouro`) compared with
 `structural_quality_legacy.lex` by `python3 scripts/structural_lex_parity.py`
-on `quality/fixtures/structural_lex/`. Python still owns symbols, findings,
-and reports. The driver does not replace `structural_quality.py`.
+on `quality/fixtures/structural_lex/`. The
+[native extractor](../tools/structural/symbols.ouro) recognizes declarations
+in Ouro, C, shell and ML sources. It records binders, normalized tokens,
+references, calls, source spans and classifications. The
+[reference pass](../tools/structural/references.ouro) also recognizes encoded
+names, literal references and top-level dispatch tables. The Windows
+[report verifier](../tools/structural/report_check.ouro) checks declaration
+counts and rejection of negative files in that corpus. It also checks
+each reported exception against the source declaration carrying the
+[local classification](../tools/structural/classify.ouro). The verifier
+uses the checked Git inventory to locate these files and rereads them
+before accepting a report. A change to the reason, member set or owner
+invalidates the exception. For Python work findings, the
+[source checks](../tools/structural/python_work.ouro) verify identity,
+the UTF-8 byte range, the exact expression and the evidence fields
+against a second reading of the source. Python still decides whether
+an expression qualifies and whether a suggested rewrite preserves
+its meaning.
+
+The [native comparison rules](../tools/structural/metrics.ouro)
+group identical implementations, semantic matches and near duplicates
+using resolved imports. The [import scanner](../tools/structural/imports.ouro)
+preserves source order and repeated targets. Native rules also cover
+[wrappers](../tools/structural/wrappers.ouro),
+[unreachable declarations and orphan files](../tools/structural/reach.ouro),
+[fallbacks](../tools/structural/fallback.ouro) and
+[public declarations](../tools/structural/surface.ouro).
+The [result collector](../tools/structural/results.ouro) groups the evidence
+for each finding before classification and sorting. The
+[native analyzer](../tools/structural/analyze.ouro) runs these checks
+on supplied text projects in path order. It rejects duplicate paths,
+invalid UTF-8, malformed lexical inputs and Python files that require
+AST analysis. Python drives repository analysis, AST checks and
+report generation.
 Token positions use Unicode character indices, matching the Python oracle.
 Native region scanners keep byte offsets internally and convert the ordered
 token stream once, including here-document bodies.
@@ -527,10 +559,74 @@ Ouro-native repository reports keep a stable `repo-gate.json` shape. The
 Ouro-native CI runner writes `ci-summary.json`, per-gate JSON files, and
 `host-bound.json` for the host dependency inventory.
 
-For the evidence behind earlier rule changes, see the historical
-[precision report](../quality/quality_precision_pass.md) and
-[semantic proof report](../quality/semantic_proof_pass.md). Each records
-the compiler stage used and the checks that could not finish.
+### Historical validation
+
+These provisional P1 runs record the evidence for earlier rule changes and
+the checks that remained incomplete.
+
+#### Quality precision validation on 2026-09-17
+
+The [Linux validation record](../quality/quality_precision_validation.json) covers a
+provisional P1 compiler. It identifies the source snapshot, commands and
+resource limits. The [rule audit](../quality/clippy_rule_audit.json) explains why the
+snapshot retired line, name and size heuristics. It also changed semantic
+indexing and clone comparison and restricted result and repeated-work facts
+to registered contracts.
+
+##### Semantic source cases
+
+| Outcome | Cases out of 33 |
+| --- | ---: |
+| Passed in the full run | 18 |
+| Passed after correcting the missing-import expectation and rerunning that case | 1 |
+| Blocked by resource limits | 14 |
+
+P1 also completed the native fact, fix, analyzer-style, protocol and selected
+public CLI checks.
+
+##### Incomplete validation
+
+P2 failed during frontend Core emission. The public fixer build timed out
+before producing `ouro-fix-check`. Production Clippy and lint scans timed
+out. The whole-tree fix, format and analyzer checks and the repository
+gate did not run.
+
+Release readiness, clean production diagnostics, and whole-tree fix and format
+convergence remained unverified. See the [CI profiles](ci.md#local-profiles),
+[active rule contracts](clippy_grade_firewall.md#active-rules), and
+[rewrite policy](#precision-and-safe-rewrites).
+
+#### Semantic proof validation on 2026-09-18
+
+The [Linux x86-64 validation record](../quality/semantic_proof_validation.json)
+covers a provisional P1 build with typed proof kinds, bounded per-snapshot
+contract summaries and syntax repair certificates. The [rule audit](../quality/semantic_proof_rule_audit.json)
+records ownership and applicability. Compiler checking still determines
+program acceptance. See the [semantic boundary](clippy_grade_firewall.md#semantic-boundary)
+and [rewrite policy](#precision-and-safe-rewrites).
+
+##### Results by check
+
+| Check | Observed result |
+| --- | --- |
+| Native proof, contract, resource, precision, fix and lifetime checks | 122 passed on P1 |
+| Final source mutation matrix | All 48 cases passed |
+| Full bootstrap | Exceeded the validation limit. P2 acceptance remained incomplete. |
+| Strict and release Clippy scans and production `lint --deny` | Timed out |
+| Provisional analyzer | Exited with status 1 |
+| Two fix and two format runs on 450 staged production files each | All four exhausted memory and exited with status 1 |
+
+Fix also reported a missing `ouro-fix-check` worker. No staged files changed
+or were promoted.
+
+##### Measurement limits
+
+The parser lifetime probe measured approximately 44.1 MB of retained runtime
+heap after a checked-read chain. Peak process memory cannot be inferred
+from this value. Some experiments shared a 4 GiB memory limit and overlapped,
+so the record cannot attribute each termination to one worker. The release
+seal, production convergence and repository gates remained unverified.
+See the [current CI profiles](ci.md#local-profiles).
 
 ## Project style
 

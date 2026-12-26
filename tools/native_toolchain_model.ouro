@@ -1,5 +1,5 @@
 -- Native successor-stage policy and exact command/result predicates.
-import "native_sibling_model.ouro", "native_build_args.ouro", "../std/collections.ouro",
+import "native_sibling_model.ouro", "native_build_args.ouro", "native_capture_streams.ouro", "../std/collections.ouro",
   "../std/fs.ouro", "../std/fs_bounded_model.ouro", "../std/fs_create_model.ouro",
   "../std/pathx.ouro", "../std/process.ouro", "test/native_pe_inspect.ouro";
 
@@ -18,6 +18,16 @@ def native_toolchain_policy : NativeToolchainPolicy :=
       (native_toolchain_image_limit_mib * native_toolchain_mib)
       (native_sibling_limits ((9 * 100) * (10 * 100)));
 
+-- P7 measured up to 16,122 seconds and 9,439,133,696 committed bytes per
+-- compiler. This opt-in profile leaves the normal sibling policy intact.
+private def native_toolchain_ms_per_second : Nat := 1000;
+
+def native_toolchain_selfhost_policy : NativeToolchainPolicy :=
+    let (NativeToolchainPolicyOf source image _) := native_toolchain_policy in
+    NativeToolchainPolicyOf source image
+      (ProcessCaptureLimitsOf ((6 * 60) * (60 * native_toolchain_ms_per_second)) (12 * (32 * 32)) 1
+        native_sibling_capture_bytes native_sibling_capture_bytes);
+
 def native_toolchain_source_cap (policy : NativeToolchainPolicy) : Nat :=
     match policy with | NativeToolchainPolicyOf source _ _ => source end;
 def native_toolchain_image_cap (policy : NativeToolchainPolicy) : Nat :=
@@ -28,7 +38,7 @@ def native_toolchain_child_limits (policy : NativeToolchainPolicy) : ProcessCapt
 def native_toolchain_root : String := "tools/native_build.ouro";
 def native_toolchain_seed : String := "ouro-native-build.exe";
 def native_toolchain_usage : String :=
-    "usage: ouro-toolchain rebuild --source DIR --out NEW_DIR --stages 3 --no-cache";
+    "usage: ouro-toolchain rebuild [--selfhost] --source DIR --out NEW_DIR --stages 3 --no-cache";
 
 inductive NativeToolchainError : Type :=
   | ToolchainArgumentError : String -> NativeToolchainError
@@ -65,7 +75,7 @@ inductive NativeToolchainOptions : Type :=
 def native_toolchain_directory_spelling (path : String) : Bool :=
     let drive_relative : Bool := andb (path_has_drive path)
       (notb (andb (leb_nat 3 (str_len path)) (elem Nat eq_nat (prim_string_byte_at path 2) [47, 92]))) in
-    andb (notb (str_null path)) (andb (notb (elem Nat eq_nat 0 (str_codes path))) (notb drive_relative));
+    andb (notb (str_null path)) (andb (notb (str_contains path "\u{0}")) (notb drive_relative));
 
 def native_toolchain_request_checked (source : String) (output : String)
     : Either NativeToolchainError NativeToolchainRequest :=
@@ -146,9 +156,25 @@ def native_toolchain_parse (words : List String) : Either NativeToolchainError N
       end
     end;
 
+-- Permit the larger budget only as an explicit rebuild prefix. The ordinary
+-- parser still enforces the full source/output, stages and no-cache contract.
+def native_toolchain_profile (words : List String) : Pair NativeToolchainPolicy (List String) :=
+    let normal := MkPair NativeToolchainPolicy (List String) native_toolchain_policy words in
+    match words with
+    | Nil => normal
+    | Cons command rest => match rest with
+      | Nil => normal
+      | Cons option arguments =>
+        if andb (str_eq command "rebuild") (str_eq option "--selfhost") then
+          MkPair NativeToolchainPolicy (List String) native_toolchain_selfhost_policy
+            (Cons String command arguments)
+        else normal
+      end
+    end;
+
 def native_toolchain_relative_unit (path : String) : Bool :=
     andb (notb (str_null path)) (andb (notb (path_is_abs path))
-      (andb (notb (str_contains path ":")) (andb (notb (elem Nat eq_nat 0 (str_codes path)))
+      (andb (notb (str_contains path ":")) (andb (notb (str_contains path "\u{0}"))
         (andb (str_eq(path, path_normalize path)) (notb (elem String str_eq ".." (path_split path)))))));
 
 def native_toolchain_parent_inside (directory : String) (parent : String) : Bool :=
@@ -162,8 +188,11 @@ def native_toolchain_inventory (units : List String) : Bool :=
              (andb (notb (elem String str_eq unit seen)) (check tail (Cons String unit seen)))
          end) units (Nil String));
 
+def native_toolchain_stage_args_for (root : String) (output : String) (units : List String) : List String :=
+    [root, output, ..units];
+
 def native_toolchain_stage_args (output : String) (units : List String) : List String :=
-    [native_toolchain_root, output, ..units];
+    native_toolchain_stage_args_for native_toolchain_root output units;
 
 def native_toolchain_stage_result (stage : String) (output : String) (result : ProcResult)
     : Either NativeToolchainError Unit := match proc_ok result with
@@ -175,7 +204,8 @@ def native_toolchain_stage_result (stage : String) (output : String) (result : P
       end
     end;
 
-def native_toolchain_unsigned_image (image : String) : Bool := match native_pe_inspect_headers image with
+private def native_toolchain_unsigned_from_headers (image : String)
+    (headers : Either NativePeInspectError NativePeInspectHeaders) : Bool := match headers with
     | Left _ => False
     | Right _ => let optional : Nat := add(native_pe_inspect_u32 image 60, 24) in
       match leb_nat 5 (native_pe_inspect_u32(image, add optional 108)) with
@@ -185,13 +215,25 @@ def native_toolchain_unsigned_image (image : String) : Bool := match native_pe_i
       end
     end;
 
-def native_toolchain_os_imports (image : String) : Bool := match native_pe_inspect_imports image with
+private def native_toolchain_allowed_imports
+    (imports : Either NativePeInspectError (List NativePeImportLibrary)) : Bool := match imports with
     | Left _ => False
     | Right libraries => all NativePeImportLibrary
         (fun (library : NativePeImportLibrary) =>
           elem String str_eq (str_lower (native_pe_import_library_name library)) ["kernel32.dll", "shell32.dll", "advapi32.dll", "bcrypt.dll", "winhttp.dll"])
         libraries
     end;
+
+def native_toolchain_unsigned_image (image : String) : Bool :=
+    native_toolchain_unsigned_from_headers image (native_pe_inspect_headers image);
+
+def native_toolchain_os_imports (image : String) : Bool :=
+    native_toolchain_allowed_imports (native_pe_inspect_imports image);
+
+def native_toolchain_supported_image (image : String) : Bool :=
+    let headers := native_pe_inspect_headers image in
+    andb (native_toolchain_unsigned_from_headers image headers)
+      (native_toolchain_allowed_imports (native_pe_inspect_imports_from_headers image headers));
 
 def native_toolchain_compare (left : String) (right : String) : Bool :=
     andb (notb (str_null left)) (prim_string_eq left right);
@@ -201,10 +243,5 @@ def native_toolchain_paths_equal : List String -> List String -> Bool := list_eq
 def native_toolchain_process_streams (error : ProcessDirectoryError) : Maybe (Pair String String) :=
     match error with
     | ProcessInvalidDirectory _ => Nothing (Pair String String)
-    | ProcessDirectoryCapture cause => match cause with
-      | ProcessCaptureTimedOut _ output errors => Just (Pair String String) (MkPair String String output errors)
-      | ProcessCaptureResourceLimit _ _ output errors => Just (Pair String String) (MkPair String String output errors)
-      | ProcessCaptureInvalidLimits _ | ProcessCaptureOsError _ | ProcessCaptureCleanupFailed _
-      | ProcessCaptureOutputLimit _ _ _ | ProcessCaptureProtocolError _ => Nothing (Pair String String)
-      end
+    | ProcessDirectoryCapture cause => native_capture_streams cause
     end;

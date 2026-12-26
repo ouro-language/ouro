@@ -1,0 +1,157 @@
+-- Cross-tool checks on the two standalone single-file scopes of fix_suite.
+-- The firewall must enumerate the assigned file, agree with its own findings
+-- and publish matching JSON and SARIF. No hosted shard merger is needed.
+import "native_fix_suite_support.ouro", "../std/jsonx.ouro", "../std/json_types.ouro";
+
+def nfix_parse (label : String) (input : String) : IO Json :=
+    match parse_json input with
+    | Nothing => do nfix_fail (str_concat "invalid JSON: " label); io_pure Json JNull
+    | Just doc => io_pure Json doc
+    end;
+
+def nfix_unique (doc : Json) : Bool :=
+    let fields : List String := jsonx_object_keys doc in
+    andb (notb (nullb String fields)) (eq_nat (length String fields) (length String (str_sort_uniq fields)));
+
+def nfix_field (doc : Json) (name : String) (expected : Json) : Bool :=
+    match jsonx_get doc name with
+    | Just value => str_eq (json_print value) (json_print expected)
+    | Nothing => False
+    end;
+
+def nfix_string (doc : Json) (key : String) : String := jsonx_get_string doc key ?? "";
+
+def nfix_nat_field (doc : Json) (key : String) : Nat := jsonx_get_nat doc key ?? 0;
+
+def nfix_positive (doc : Json) (key : String) : Bool :=
+    let value : Nat := nfix_nat_field doc key in
+    andb (ltb_nat 0 value) (nfix_field doc key (jsonx_num_nat value));
+
+def nfix_assigned (doc : Json) (kind : String) (root : String) (scope : String) (path : String) : Bool :=
+    let field : String -> Json -> Bool := nfix_field doc in
+    all Bool (fun (ok : Bool) => ok)
+      [ nfix_unique doc
+      , field "kind" (JStr kind)
+      , field "profile" (JStr "strict")
+      , field "source_root" (JStr root)
+      , field "scopes" (JArr [JStr scope])
+      , field "files" (JArr [JStr path])
+      , field "warn_only" (JBool False)
+      , nfix_positive doc "family_count"
+      , nfix_positive doc "rule_count"
+      ];
+
+def nfix_finding (path : String) (item : Json) : Bool :=
+    let string (key : String) : Bool := if let Just _ := jsonx_get_string item key then True else False in
+    all Bool (fun (ok : Bool) => ok)
+      [ nfix_unique item
+      , nfix_field item "path" (JStr path)
+      , nfix_field item "suppressed_by" JNull
+      , nfix_positive item "column"
+      , nfix_positive item "line"
+      , elem String str_eq (nfix_string item "severity") ["allow", "info", "warn", "deny", "fatal"]
+      , all String string ["rule_id", "title", "family", "fix", "message", "witness"]
+      ];
+
+def nfix_blocks (item : Json) : Bool := elem String str_eq (nfix_string item "severity") ["deny", "fatal"];
+
+def nfix_redundant : String := "OURO-CLIPPY-REDUNDANT-001";
+
+def nfix_expected_review (item : Json) : Bool :=
+    andb (nfix_blocks item) (nfix_field item "rule_id" (JStr nfix_redundant));
+
+def nfix_prop : String -> Json -> Pair String Json := MkPair String Json;
+
+def nfix_result (item : Json) : Json :=
+    let level : String := if nfix_blocks item then "error" else "warning" in
+    let message : String := str_cat3 (nfix_string item "message") " Fix: " (nfix_string item "fix") in
+    let location : Json := JObj [nfix_prop "uri" (JStr (nfix_string item "path"))] in
+    let region : Json := JObj [nfix_prop "startColumn" (jsonx_num_nat (nfix_nat_field item "column")),
+      nfix_prop "startLine" (jsonx_num_nat (nfix_nat_field item "line"))] in
+    let place : Json := JObj [nfix_prop "artifactLocation" location, nfix_prop "region" region] in
+    JObj [ nfix_prop "level" (JStr level)
+         , nfix_prop "locations" (JArr [JObj [nfix_prop "physicalLocation" place]])
+         , nfix_prop "message" (JObj [nfix_prop "text" (JStr message)])
+         , nfix_prop "ruleId" (JStr (nfix_string item "rule_id"))
+         ];
+
+def nfix_sarif (root : String) (findings : List Json) : Json :=
+    let driver : Json := JObj [nfix_prop "name" (JStr "ouro-clippy-grade-firewall")] in
+    let run : Json := JObj
+        [ nfix_prop "properties" (JObj [nfix_prop "sourceRoot" (JStr root)])
+        , nfix_prop "results" (JArr (map Json Json nfix_result findings))
+        , nfix_prop "tool" (JObj [nfix_prop "driver" driver])
+        ] in
+    JObj [nfix_prop "runs" (JArr [run]), nfix_prop "version" (JStr "2.1.0")];
+
+def nfix_reports (inventory : Json) (doc : Json) (sarif : Json)
+    (root : String) (scope : String) (path : String) (pass_expected : Bool) : Bool :=
+    match jsonx_get_array doc "findings" with
+    | Nothing => False
+    | Just findings =>
+        let blocking : Nat := count_if Json nfix_blocks findings in
+        let count (key : String) (value : Nat) : Bool := nfix_field doc key (jsonx_num_nat value) in
+        all Bool (fun (ok : Bool) => ok)
+          [ nfix_assigned inventory "ouro.shed-inputs.v1" root scope path
+          , nfix_assigned doc "ouro.clippy-grade-firewall-report.v1" root scope path
+          , count "family_count" (nfix_nat_field inventory "family_count")
+          , count "rule_count" (nfix_nat_field inventory "rule_count")
+          , count "files_scanned" 1
+          , count "diagnostics_total" (length Json findings)
+          , count "diagnostics_blocking" blocking
+          , nfix_field doc "pass" (JBool pass_expected)
+          , nfix_field doc "validation_issues" (JArr [])
+          , all Json (nfix_finding path) findings
+          , if pass_expected then eq_nat blocking 0 else any Json nfix_expected_review findings
+          , str_eq (json_print sarif) (json_print (nfix_sarif root findings))
+          ]
+    end;
+
+def nfix_firewall (out : String) (name : String) (scope : String) (pass_expected : Bool) : IO Unit :=
+    let image : String := "ouro-clippy-grade-firewall.exe" in
+    let options : List String := ["--profile", "strict", "--include-fixtures", "--scope", scope] in
+    let report : String := fs_child out (str_concat name ".json") in
+    let sarif : String := fs_child out (str_concat name ".sarif") in
+    let args : List String := append String options ["--report", report, "--sarif", sarif] in
+    let code : Nat := if pass_expected then 0 else 1 in
+    let status : String := if pass_expected then "PASS" else "FAIL" in
+    do let! repo := prim_fs_realpath ".";
+       let! source := prim_fs_realpath scope;
+       let! before := nfix_read scope;
+       let! plan := nfix_capture out (str_concat name "-inventory") image (Cons String "--inventory-files" options) "" 0;
+       nfix_assert (str_null (proc_stderr plan)) (str_concat name " inventory diagnostic");
+       let! inventory := nfix_parse name (proc_stdout plan);
+       let! run := nfix_capture out name image args "" code;
+       let! body := nfix_read report;
+       let! doc := nfix_parse report body;
+       let! interchange := nfix_read sarif;
+       let! observed := nfix_parse sarif interchange;
+       let root : String := str_replace repo "\\" "/" in
+       let file : String := str_replace source "\\" "/" in
+       let path : String := str_strip_prefix file (str_concat root "/") ?? "" in
+       let summary : String := str_cat3 "CLIPPY_GRADE_FIREWALL: " status " profile=strict files=1 " in
+       let output : String := proc_stdout run in
+       do nfix_assert (andb (notb (str_null path)) (nfix_reports inventory doc observed root scope path pass_expected))
+            (str_concat "incomplete or inconsistent reports: " name);
+          nfix_assert (andb (str_null (proc_stderr run)) (andb (str_contains output summary)
+            (orb pass_expected (str_contains output nfix_redundant)))) (str_concat name " firewall output");
+          nfix_expect scope before
+
+def nfix_quality_before (out : String) (path : String) : IO Unit :=
+    do let! lint := nfix_capture out "quality-before" "coil.exe" ["lint", "--deny", "--family", "style", path] "" 1;
+       nfix_assert (str_contains (proc_stdout lint) "OURO-LINT042") "missing separator warning"
+
+def nfix_quality_after (out : String) (path : String) : IO Unit :=
+    let silent (label : String) (args : List String) : IO Unit :=
+      do let! result := nfix_capture out label "coil.exe" args "" 0;
+         nfix_assert (andb (str_null (proc_stdout result)) (str_null (proc_stderr result))) label in
+    do silent "quality-fmt" ["fmt", "--check", path];
+       silent "quality-lint" ["lint", "--deny", path];
+       nfix_firewall out "quality-after" path True;
+       let! result := nfix_capture out "quality-analyze" "coil.exe"
+          ["analyze", "--strict", "--include-fixtures", "--enable-simplify", "--enable-dataflow", "--scope", path] "" 0;
+       let output : String := proc_stdout result in
+       nfix_assert (andb (str_null (proc_stderr result))
+         (andb (str_starts output "ANALYZE_OK profile=strict files=1 ")
+           (str_contains output "ANALYZE_DRIVE files=1 findings=0 rejected=0 families=dataflow,simplify\n")))
+         "strict analyzer output"

@@ -1,0 +1,117 @@
+import "native_list_worker_fixtures.ouro",
+  "../compiler/native/managed_list_member.ouro", "../compiler/native/managed_terms.ouro",
+  "../compiler/native/mir_managed.ouro", "native_fast_nat_fixtures.ouro",
+  "native_word_checked_fixtures.ouro", "compiler_startup_test_support.ouro";
+
+-- A zero denotes a direct helper call, a one denotes an indirect call.
+-- Other entries are allocation descriptor symbols from the fixture.
+private def member_events (functions : List MirFunction) : List Nat :=
+    let ops := mir_program_instructions (MirProgramDef functions [] [] 0) in
+    concat_map MirInstruction Nat (fun (op : MirInstruction) =>
+      if let MirManagedAlloc _ _ _ descriptor _ := op then [descriptor]
+      else if let MirCall _ _ target _ := op then
+        if let MirDirect _ := (target : MirCallTarget) then [0] else [1]
+      else []) ops;
+
+private def member_capture (outer : MirFunction) : Bool :=
+    let code := mir_program_instructions (MirProgramDef [outer] [] [] 0) in
+    any MirInstruction (fun (op : MirInstruction) =>
+      if let MirStore _ offset value := op then
+        if let Right bytes := x64_displacement_bytes offset then
+          checked_word_use 1 value && pe_bytes_equal bytes (pe_le32 40)
+        else False
+      else False) code;
+
+-- The first local after the two managed parameters is the cursor.
+-- Every field access follows the six checks in managed_string_list_tag.
+private def member_cursor (search : MirFunction) : Bool :=
+    let (MirFunctionDef _ _ _ _ _ _ blocks) := search in
+    let code := mir_program_instructions (MirProgramDef [search] [] [] 0) in
+    let reads := concat_map MirInstruction Nat (fun (op : MirInstruction) =>
+      if let MirLoad _ base offset := op then
+        if checked_word_use 2 base then
+          if let Right bytes := x64_displacement_bytes offset then bytes else [255]
+        else []
+      else []) code in
+    let guards := count_if MirBlock (fun (block : MirBlock) =>
+      let (MirBlockDef _ _ term) := block in if let MirTrap := (term : MirTerminator) then True else False) blocks in
+    eqNat guards 6 && pe_bytes_equal reads (concat_map Nat Nat pe_le32 [0, 8, 32, 40, 48, 56, 64]);
+
+private def member_valid (compiler : ManagedCompiler) (source : Nat) (functions : List MirFunction) : Bool :=
+    if let Cons getter rest := functions then
+    if let Just outer := compiler_nth MirFunction rest 0 then
+    if let Just search := compiler_nth MirFunction rest 1 then
+      let (MirProgramDef support data libraries _) := checked_word_validation_program getter in
+      let objects := map Nat MirData (fun (kind : Nat) =>
+        MirDataDef (managed_descriptor compiler kind) False (mir_managed_descriptor_bytes kind)) [3, 8] in
+      let program := MirProgramDef (append MirFunction support rest) (append MirData data objects)
+        libraries (managed_global_symbol compiler source) in
+      if let Right annotated := mir_annotate_calls mir_default_limits program then
+      if let Right _ := mir_validate mir_default_limits annotated then
+        member_capture outer && member_cursor search
+      else False else False
+    else False else False else False;
+
+private def member_lowered (compiler : ManagedCompiler) (fuel source equality : Nat) (selected : Bool) : Bool :=
+    if let Right state := managed_global_function compiler fuel source (checked_word_state 0) then
+      let (ManagedStateOf _ functions _ pending known _ _) := (state : ManagedState) in
+      let events := member_events functions in
+      if selected then
+        let closure := managed_descriptor compiler 3 in
+        pe_bytes_equal pending [equality] && pe_bytes_equal known [equality] &&
+        pe_bytes_equal events [closure, closure, 0, 0, managed_descriptor compiler 1] &&
+        member_valid compiler source functions
+      else memNat 1 events
+    else False;
+
+private def member_reserved (compiler : ManagedCompiler) (fuel equality : Nat) (typ body : CoreTerm) : Bool :=
+    let word := LowerTypeOf (CSort 0) (Just MirType MirU32) False in
+    let occupied := managed_compiler_with_raw compiler
+      [LowerContractOf equality (CSort 0) [] word (Nothing PrimitiveBinding)] in
+    if let Just _ := managed_list_member_recognize occupied fuel typ body then False else True;
+
+private def member_checked (source name test : String) (expected : Bool) : Bool :=
+    let fuel : Nat := 5000 in
+    if let COk program := compile_checked_source fuel (prim_string_to_char_codes source) then
+    if let Right checked := lower_recheck_program fuel program then
+    if let COk compiler := checked_word_source_compiler fuel checked then
+    if let Just id := compiler_test_name checked name then
+    if let Just equality := compiler_test_name checked test then
+    if let Just list := compiler_test_name checked "List" then
+    if let Just typ := check_environment_type id (managed_compiler_environment compiler) then
+    if let Right body := managed_global_body compiler fuel id then
+      if let Just _ := managed_list_member_recognize compiler 0 typ body then False
+      else if let Just _ := managed_list_member_recognize compiler fuel (CSort 0) body then False
+      else if let Just pair := managed_list_member_recognize compiler fuel typ body then
+        let (MkPair family dependency) := (pair : Pair Nat Nat) in
+        expected && eqNat family list && eqNat dependency equality &&
+        member_reserved compiler fuel equality typ body && member_lowered compiler fuel id equality True
+      else notb expected && member_lowered compiler fuel id equality False
+    else False else False else False else False else False else False else False else False;
+
+def native_list_member_tests (_ : Unit) : List StartupTest :=
+    let source := member_source fast_nat_fixture_canonical in
+    let replace (before after : String) : String := prim_string_replace source before after in
+    let rejected (text : String) : Bool := member_checked text "memNat" "eqNat" False in
+    let renamed := prim_string_replace (replace "memNat" "contains") "eqNat" "same" in
+    let role := "representation List := \"ouro.list\";" in
+    let other := replace role
+      r#"inductive Chain (T : Type) : Type := | End : Chain T | More : T -> Chain T -> Chain T;
+         representation Chain := "ouro.list";"# in
+    [startup_test_assert "checked membership keeps partial application and boxes one Bool"
+       (member_checked source "memNat" "eqNat" True),
+     startup_test_assert "renaming both membership and equality preserves selection"
+       (member_checked renamed "contains" "same" True),
+     startup_test_assert "changed membership results keep ordinary calls"
+       (rejected (replace "Nil => False" "Nil => True") &&
+        rejected (replace "True => True" "True => False")),
+     startup_test_assert "a changed equality operand keeps ordinary calls"
+       (rejected (replace "eqNat x y" "eqNat y y")),
+     startup_test_assert "same-name constant and inverted equality keep ordinary calls"
+       (rejected (member_source fast_nat_fixture_constant_eq) &&
+        rejected (member_source fast_nat_fixture_inverted_eq)),
+     startup_test_assert "missing registered Nat or Bool prevents membership specialization"
+       (rejected (member_source fast_nat_fixture_missing_nat) &&
+        rejected (member_source fast_nat_fixture_missing_bool)),
+     startup_test_assert "missing or different registered List prevents membership specialization"
+       (rejected (replace role "") && rejected other)];

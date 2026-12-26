@@ -2,6 +2,7 @@
 -- --image NAME prints the PE bytes as decimal numbers for loader tests.
 
 import "native_pe_fixtures.ouro",
+  "../std/io.ouro",
   "../std/test.ouro";
 
 def pe_test_error_code (err : PeError) : Nat :=
@@ -229,6 +230,22 @@ def pe_test_cursor_checks : List Test :=
        pe_test_bytes "PE fixup cursor skips the first writable prefix"
         (pe_apply_section_patches PeWritable data_bytes patches)
         (append(Nat, pe_zeros 8, address)),
+       pe_test_bytes "PE fixups preserve bytes between and after adjacent fields"
+        (pe_apply_section_patches PeText
+          (pe_join [[1,2,3,4], pe_zeros 8, [5,6,7,8], pe_zeros 8, pe_zeros 8, [9,10]]) patches)
+        (pe_join [[1,2,3,4], rva, rva, [5,6,7,8], pe_zeros 8, address, [9,10]]),
+       pe_test_bytes "PE fixups leave an empty unrelated section empty"
+        (pe_apply_section_patches PeImports [] patches) [],
+       pe_test_bytes "PE binary section keeps NUL and high bytes around patches"
+        (pe_apply_section_patches PeText [0,255,128,0,9,0,0,219] [PePatchAt PeText 4 [7] False, PePatchAt PeText 7 [250] False])
+        [0,255,128,0,7,0,0,250],
+       pe_test_bytes "PE patch helper preserves non-byte Nats"
+        (pe_apply_section_patches PeText [256,42,0,511,14] [PePatchAt PeText 2 [300] False, PePatchAt PeText 4 [3] False])
+        [256,42,300,511,3],
+       pe_test_bytes "PE patch helper tracks actual consumption on overlapping fields"
+        (pe_apply_section_patches PeText [0,1,2,3,4,5,6,7,8]
+          [PePatchAt PeText 2 [11,12] False, PePatchAt PeText 1 [13] False, PePatchAt PeText 4 [14] False])
+        [0,1,11,12,13,5,6,14,8],
        pe_test_error (List PePatch) "PE forward fixup checks bytes after a gap" (PeNonzeroFixup 20)
         (pe_plan_fixups
           ([PeSectionAt PeText pe_section_alignment 0 32 (append(Nat, pe_zeros 20, Cons Nat 1 (pe_zeros 11)))] : List PePlacedSection)
@@ -385,7 +402,8 @@ def pe_test_reject_byte_work (_ : Unit -> Either PeError (List Nat)) : Either Pe
 def pe_test_byte_step_checks : List Test :=
     let chunk : Nat := mul 4 256 in
     let suffix : List Nat := [255, 0, 128, 1] in
-    let bytes : List Nat := append Nat (pe_zeros chunk) suffix in
+    let prefix : List Nat := pe_zeros chunk in
+    let bytes : List Nat := append Nat prefix suffix in
     let wide : Nat := pow_nat 2 64 in
     [ pe_test_byte_check_result "PE byte step accepts empty input"
         (pe_check_byte_step 3 [] MkUnit) []
@@ -407,6 +425,18 @@ def pe_test_byte_step_checks : List Test :=
         (pe_check_bytes_with pe_test_reject_byte_work [0])
     , pe_test_byte_check_result "PE empty input does not invoke the byte runner"
         (pe_check_bytes_with pe_test_reject_byte_work []) []
+    , assert_true "PE byte count includes the complete trailing chunk"
+        (match pe_measure_bytes_with pe_run_byte_check bytes with
+         | Left _ => False | Right size => eq_nat size (add chunk 4) end)
+    , pe_test_error Nat "PE byte count propagates the scoped runner error" (PeInvalidByte 511)
+        (pe_measure_bytes_with pe_test_reject_byte_work [0])
+    , pe_test_error Nat "PE byte count rejects a stalled chunk runner" PeImageTooLarge
+        (pe_measure_bytes_with (fun (_ : Unit -> Either PeError (List Nat)) => Right PeError (List Nat) [0]) [0])
+    , assert_true "PE measured buffer keeps all octets across the chunk boundary"
+        (match pe_checked_buffer bytes with | Left _ => False
+         | Right packed => pe_bytes_equal (prim_string_to_char_codes packed) bytes end)
+    , pe_test_error String "PE measured buffer reports the first invalid byte in the next chunk"
+        (PeInvalidByte 257) (pe_checked_buffer (append Nat prefix [257, 256]))
     , assert_true "PE byte equality accepts two empty lists"
         (pe_bytes_equal [] [])
     , assert_true "PE byte equality rejects a shorter left list with the same prefix"
@@ -421,6 +451,19 @@ def pe_test_byte_step_checks : List Test :=
         (notb (pe_bytes_equal [7, S wide] [7, 1]))
     ];
 
+private def pe_test_digit (value place expected rest : Nat) : Bool :=
+    let (MkPair digit remainder) := pe_digit value place in
+    andb (eq_nat digit expected) (eq_nat remainder rest);
+
+private def pe_test_byte_values : Bool :=
+    (fix check (count : Nat) : Bool := match count with
+      | Z => True
+      | S next => let high := sub 255 next in
+        let input := add (mul 256 next) high in
+        andb (pe_test_digit input 256 next high)
+          (andb (pe_bytes_equal (pe_le32 next) [next, 0, 0, 0]) (check next))
+      end) 256;
+
 def pe_test_table_checks : List Test :=
     [ match pe_check_bytes pe_test_large_bytes with
       | Left error => test_fail("PE validates a full section with bounded byte recursion", pe_test_error_text error)
@@ -431,6 +474,17 @@ def pe_test_table_checks : List Test :=
         (pe_check_bytes (append(Nat, pe_zeros (mul 4 256), [300, 301] : List Nat)))
     , pe_test_error (List Nat) "PE checks the final partial byte chunk" (PeInvalidByte 511)
         (pe_check_bytes (append(Nat, pe_zeros (add(mul 8 256, 7)), [511] : List Nat)))
+    , assert_true "PE selects all 256 digit values and serializes every low byte" pe_test_byte_values
+    , assert_true "PE digit extraction retains the excess after saturation"
+        (pe_test_digit 65550 256 255 270)
+    , assert_true "PE digit extraction remains bounded at place zero" (pe_test_digit 7 0 255 7)
+    , assert_true "PE zero value at zero place still saturates" (pe_test_digit 0 0 255 0)
+    , assert_true "PE digit just below saturation keeps its remainder" (pe_test_digit 4334 17 254 16)
+    , assert_true "PE digit at exactly 255 places has no remainder" (pe_test_digit 4335 17 255 0)
+    , assert_true "PE digit leaves the complete 256th place in the remainder" (pe_test_digit 4352 17 255 17)
+    , assert_true "PE digit preserves excess spanning several places" (pe_test_digit 4401 17 255 66)
+    , pe_test_bytes "PE preserves an oversized word for byte validation"
+        (pe_le32 (mul 256 pe_byte3_place)) [256, 255, 255, 255]
     , pe_test_bytes("largest PE RVA serialization", pe_le32 pe_max_rva, [255, 255, 255, 127] : List Nat)
     , pe_test_bytes("RVA to preferred VA", pe_va64 pe_section_alignment, [0, 16, 0, 64, 1, 0, 0, 0] : List Nat)
     , assert_true("file alignment boundary", eq_nat(pe_align pe_file_alignment pe_file_alignment, pe_file_alignment))
@@ -464,12 +518,32 @@ def pe_test_table_checks : List Test :=
     , pe_test_bytes("empty relocation table", pe_encode_relocations ([] : List Nat), [] : List Nat)
     ];
 
+private def pe_test_import_layout : List Test :=
+    let libraries : List PeLibrary :=
+      [PeImportLibrary [65] [PeNamedImport 7 [68], PeNamedImport 8 [69,70]],
+       PeImportLibrary [66,67] [PeNamedImport 9 [71]]] in
+    match pe_build_imports 0 libraries with
+    | Left err => [test_fail "PE import layout" (pe_test_error_text err)]
+    | Right table =>
+      let (PeImportTableData bytes targets iat size directory) := table in
+      let thunks : List Nat := concat_map Nat Nat pe_le64_rva [146,150,0,160,0] in
+      [pe_test_bytes "PE two DLLs keep aligned names and separate terminated thunk tables" bytes
+         (pe_join [pe_le32 64, pe_zeros 8, pe_le32 144, pe_le32 104,
+                   pe_le32 88, pe_zeros 8, pe_le32 156, pe_le32 128,
+                   pe_zeros 24, thunks, thunks, [65,0, 0,0,68,0, 0,0,69,70,0,0, 66,67,0,0, 0,0,71,0]]),
+       pe_test_bytes "PE import directory and IAT extents" [iat,size,directory] [104,40,60],
+       pe_test_bytes "PE import targets skip the DLL terminator"
+         (concat_map (Pair Nat Nat) Nat (fun (item : Pair Nat Nat) =>
+           let (MkPair id rva) := item in [id,rva]) targets) [7,104,8,112,9,128]]
+    end;
+
 def pe_test_import_checks : List Test :=
     let exit_imports : List PeImport := [pe_test_exit_import] in
     let other_import : PeImport := PeNamedImport(2, str_codes "Other") in
     let distinct : List PeImport := (fix build (count : Nat) : List PeImport :=
       match count with | Z => []
       | S rest => Cons PeImport (PeNamedImport count [65, add 32 count]) (build rest) end) 94 in
+    append Test pe_test_import_layout
     [ pe_test_error PeImportTable "empty DLL name" PeInvalidName
         (pe_build_imports(pe_section_alignment, [PeImportLibrary([] : List Nat, exit_imports)] : List PeLibrary))
     , pe_test_error PeImportTable "NUL in imported symbol" PeInvalidName
@@ -587,6 +661,63 @@ def pe_test_program_rejections (program : PeProgram) : List PeTestRejection :=
 
 def pe_test_rejection (test : PeTestRejection) : Test :=
     match test with | PeRejectedProgram name expected program => pe_test_error PeImage name expected (pe_write_image program) end;
+
+private def pe_test_segmented (program : PeProgram) : Either PeError String :=
+    let (PeProgramParts text ro data symbols libraries fixups functions entry) := program in
+    let start := PeProgramParts (take Nat 1 text) ro data symbols libraries fixups functions entry in
+    let rest : List Nat := drop Nat 1 text in
+    pe_write_segments start [str_of_codes (take Nat 15 rest), "", str_of_codes (drop Nat 15 rest)];
+
+private def pe_test_segment_rejection (test : PeTestRejection) : Test :=
+    let (PeRejectedProgram name expected program) := test in
+    pe_test_error String (str_concat "segmented " name) expected (pe_test_segmented program);
+
+private def pe_test_segment_fixture (name : String) : Test :=
+    let title : String := str_concat "segmented PE parity " name in
+    match pe_test_fixture name with
+    | Nothing => test_fail title "missing fixture"
+    | Just candidate => match candidate with
+      | Left error => test_fail title (pe_test_error_text error)
+      | Right program => match pe_write_image program with
+        | Left error => test_fail title (pe_test_error_text error)
+        | Right image => let (PeImageFile bytes _) := image in
+          match pe_test_segmented program with
+          | Left error => test_fail title (pe_test_error_text error)
+          | Right result => assert_true title (pe_bytes_equal bytes (str_codes result))
+          end
+        end
+      end
+    end;
+
+private def pe_test_patch_batches : List Test :=
+    let target := PeSymbolTarget 1 in
+    let program (last : PeFixup) :=
+      let patches := (fix build (count : Nat) (tail : List PeFixup) : List PeFixup :=
+        match count with
+        | Z => tail
+        | S next => build next (Cons PeFixup (PeRva32 PeText (add 1 (mul 4 next)) target) tail)
+        end) 1024 [last, PeRva32 PeReadOnly 0 target] in
+      PeProgramParts (Cons Nat 195 (pe_zeros 4104)) (pe_zeros 4) [] [PeNamedSymbol 1 PeText 0] []
+        patches [PeCodeFunction 1 1 b"entry" PeLeaf] 1 in
+    let image := program (PeVa64 PeText 4097 target) in
+    let title := "segmented PE keeps all bytes and relocations across a fixup batch" in
+    [match pe_write_image image with
+     | Left error => test_fail title (pe_test_error_text error)
+     | Right original => let (PeImageFile bytes _) := original in
+       match pe_test_segmented image with
+       | Left error => test_fail title (pe_test_error_text error)
+       | Right result => assert_true title (pe_bytes_equal bytes (str_codes result))
+       end
+     end,
+     pe_test_error String "segmented PE detects overlap across a fixup batch"
+       (PeUnorderedFixup 4093) (pe_test_segmented (program (PeRva32 PeText 4093 target))),
+     pe_test_error String "segmented PE checks a backwards slot before ordering across a batch"
+       (PeNonzeroFixup 0) (pe_test_segmented (program (PeRva32 PeText 0 target)))];
+
+private def pe_test_segments (program : PeProgram) : List Test :=
+    append Test pe_test_patch_batches (append Test (map String Test pe_test_segment_fixture
+      ["exit42", "branch_taken", "aslr", "stdout", "unwind_lookup", "saved_frame", "large_frame"])
+      (map PeTestRejection Test pe_test_segment_rejection (pe_test_program_rejections program)));
 
 def pe_test_address_map (addresses : List PeFunctionAddress) : Bool :=
     match addresses with
@@ -1001,7 +1132,7 @@ def pe_test_run : IO Unit :=
       | Right image =>
         let (PeImageFile bytes addresses) := image in
         test_run (append Test (append(Test, append(Test, append Test (append Test pe_test_recovery_checks (append Test pe_test_byte_step_checks pe_test_fixup_step_checks)) pe_test_symbol_index_checks, append Test pe_test_size_cache_checks (append Test pe_test_input_phase_checks pe_test_serialization_checks)), append Test (pe_test_kernel_checks program) (pe_test_header_checks bytes)))
-          (append Test (append Test pe_test_prefix_checks pe_test_cursor_checks)
+          (append Test (append Test (pe_test_segments program) (append Test pe_test_prefix_checks pe_test_cursor_checks))
             (append Test (append Test pe_test_function_cursor_checks pe_test_long_function_cursor_checks)
               (Cons Test pe_test_function_cursor_scale (append Test pe_test_shared_unwind (append Test pe_test_table_checks (append Test pe_test_import_checks
             (Cons Test (assert_true("returned function-address map", pe_test_address_map addresses))

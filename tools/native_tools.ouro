@@ -1,0 +1,171 @@
+-- Provision a fresh Windows tool directory using a fixed native compiler.
+-- Failed directories are retained for diagnosis and never reused.
+import "collect_core.ouro", "native_tools_model.ouro", "native_cli_args.ouro", "native_build_output.ouro",
+  "enum_list/snapshot.ouro", "../std/fs_create.ouro", "../std/executable.ouro";
+import "native_windows_paths.ouro" as Paths exposing (native_release_path_valid);
+import "native_toolchain_actions.ouro" as Stage exposing
+  (native_toolchain_ok, native_toolchain_fail, native_toolchain_join, native_toolchain_root_read,
+   native_toolchain_write, native_toolchain_copy, native_toolchain_image, native_toolchain_stage_for,
+   native_toolchain_die);
+
+def native_tools_create (path : String) : IO (Either NativeToolchainError Unit) :=
+    match! fs_create_dir_exclusive_checked path with
+    | Left cause => native_toolchain_fail Unit (ToolchainCreateError path cause)
+    | Right _ => native_toolchain_ok Unit MkUnit
+    end;
+
+private def native_tools_read (source : String) (cap : Nat) (path : String)
+    : IO (Either String String) :=
+    if andb (Paths.native_release_path_valid path) (path_ends_ouro path) then
+      match! native_toolchain_root_read source cap path with
+      | Left cause => io_pure (Either String String) (Left String String (native_toolchain_error_message cause))
+      | Right bytes => io_pure (Either String String) (Right String String bytes)
+      end
+    else io_pure (Either String String) (Left String String (str_concat "invalid tool source: " path));
+
+-- The shared collector charges each read before traversal and stores postorder.
+-- Only this captured graph is copied. The seed checks every declaration again.
+def native_tools_capture (source : String) (root : String)
+    : IO (Either NativeToolchainError (List (Pair String String))) :=
+    let budget : Nat := native_toolchain_source_cap native_toolchain_selfhost_policy in
+    match! native_toolchain_root_read source budget "Ouro.seal" with
+    | Left cause => native_toolchain_fail (List (Pair String String)) cause
+    | Right seal => match! enum_list_capture_with (native_tools_read source) enum_list_file_limit
+        (budget - str_len seal) root with
+      | Left message => native_toolchain_fail (List (Pair String String)) (ToolchainInputError message)
+      | Right files => native_toolchain_ok (List (Pair String String))
+          (Cons (Pair String String) (MkPair String String "Ouro.seal" seal) files)
+      end
+    end;
+
+private def native_tools_record (base : String) (seed : String) (root : String)
+    (image : String) (units : List String) : IO (Either NativeToolchainError Unit) :=
+    let arguments : List String := native_toolchain_stage_args_for root image units in
+    match! native_toolchain_write (str_concat base ".sources") (str_unlines units) with
+    | Left cause => native_toolchain_fail Unit cause
+    | Right _ => native_toolchain_write (str_concat base ".argv")
+        (str_join "\u{0}" (Cons String seed arguments))
+    end;
+
+inductive NativeToolsBuild : Type :=
+  | NativeToolsBuildOf : String -> String -> String -> String -> String -> NativeToolsBuild;
+
+def native_tools_build_one (build : NativeToolsBuild) (tool : NativeTool)
+    : IO (Either NativeToolchainError Unit) :=
+    let (NativeToolsBuildOf source output work seed seed_image) := build in
+    let (NativeToolOf name root) := tool in
+    let snapshot : String := native_toolchain_join work name in
+    let image : String := native_toolchain_join output (native_tool_image_name tool) in
+    match! native_tools_capture source root with
+    | Left cause => native_toolchain_fail Unit cause
+    | Right files =>
+        let units : List String := map (Pair String String) String (fst String String)
+          (tail (Pair String String) files) in
+        match! native_tools_create snapshot with
+        | Left cause => native_toolchain_fail Unit cause
+        | Right _ => match! native_toolchain_copy snapshot files with
+          | Left cause => native_toolchain_fail Unit cause
+          | Right _ => match! native_tools_record snapshot seed root image units with
+            | Left cause => native_toolchain_fail Unit cause
+            | Right _ => match! native_toolchain_stage_for native_toolchain_selfhost_policy name work
+                source snapshot files units seed seed_image root image with
+              | Left cause => native_toolchain_fail Unit cause
+              | Right _ => native_toolchain_ok Unit MkUnit
+              end
+            end
+          end
+        end
+    end;
+
+private def native_tools_copy_seed (directory : String) (image : String)
+    : IO (Either NativeToolchainError Unit) :=
+    let path : String := native_toolchain_join directory native_toolchain_seed in
+    match! native_toolchain_write path image with
+    | Left cause => native_toolchain_fail Unit cause
+    | Right _ => match! native_toolchain_image native_toolchain_selfhost_policy path with
+      | Left cause => native_toolchain_fail Unit cause
+      | Right actual => if native_toolchain_compare image actual then native_toolchain_ok Unit MkUnit
+          else native_toolchain_fail Unit (ToolchainInputError "copied compiler bytes changed")
+      end
+    end;
+
+private def native_tools_build_all (build : NativeToolsBuild) : List NativeTool ->
+    IO (Either NativeToolchainError Unit) :=
+  fix run (tools : List NativeTool) : IO (Either NativeToolchainError Unit) := match tools with
+    | Nil => let (NativeToolsBuildOf _ output _ _ seed_image) := build in
+        native_tools_copy_seed output seed_image
+    | Cons tool rest => match! native_tools_build_one build tool with
+      | Left cause => native_toolchain_fail Unit cause
+      | Right _ => run rest
+      end
+    end;
+
+def native_tools_provision (request : NativeToolsRequest) (seed : String)
+    : IO (Either NativeToolchainError Unit) :=
+    let (NativeToolsRequestOf directory destination selection) := request in
+    do let! source := prim_fs_realpath directory;
+       let! parent := prim_fs_realpath (native_build_dirname destination);
+       if orb (str_null source) (str_null parent) then
+         native_toolchain_fail Unit (ToolchainInputError "cannot resolve source or output parent")
+       else let output : String := native_toolchain_join parent (path_basename destination) in
+         let work : String := native_toolchain_join output "_work" in
+         -- A quick rejection avoids reading a large seed on a stale destination.
+         -- Only the exclusive create below can authorize a fresh directory.
+         match! fs_exists output with
+         | True => native_toolchain_fail Unit (ToolchainInputError (str_concat "output exists: " output))
+         | False =>
+           match! native_toolchain_image native_toolchain_selfhost_policy seed with
+           | Left cause => native_toolchain_fail Unit cause
+           | Right image => match! native_tools_create output with
+             | Left cause => native_toolchain_fail Unit cause
+             | Right _ => match! native_tools_create work with
+               | Left cause => native_toolchain_fail Unit cause
+               | Right _ => let build := NativeToolsBuildOf source output work seed image in
+                 match selection with
+                 | NativeToolsDefault => native_tools_build_all build native_tools_catalog
+                 | NativeToolsWithTests => native_tools_build_all build native_tools_all
+                 | NativeToolsOnly tool => native_tools_build_one build tool
+                 end
+               end
+             end
+           end
+         end;
+
+-- Print only after the shared collector has traversed every dependency.
+-- collect_host_entry checks both the source and its parent on normalization.
+private def native_tools_collect (words : List String) : IO Unit :=
+    let path := head String "" words in
+    if notb (native_tools_single words) || str_null path || str_starts path "-" then
+      do eprintln "usage: coil collect FILE.ouro"; exit 2
+    else match! native_cli_read_test_hosted_override with
+      | Just name => native_toolchain_die 1 (ToolchainInputError (str_concat "hosted override refused: " name))
+      | Nothing => match! collect_walk collect_fuel [] [] path with
+        | ColErr message => do eprintln message; exit 1
+        | ColOk units => match reverse_lin String units with
+          | Nil => do eprintln "CHECK_FAIL: empty source closure"; exit 1
+          | Cons root _ => if prim_string_eq root (collect_path_normalize path) then io_foreach String println units
+              else do eprintln (str_cat4 "collect_units: requested " path " but collector returned " root); exit 1
+          end
+        end
+      end
+
+-- @entry main
+def main : IO Unit :=
+    do let! arguments := argv;
+       let words := tail String arguments in
+       if str_eq (head String "" words) "--collect" then native_tools_collect (tail String words) else
+       match native_tools_parse words with
+       | Left error => do eprintln (native_toolchain_error_message error); exit 2
+       | Right request => match! native_cli_read_test_hosted_override with
+         | Just name => native_toolchain_die 1
+             (ToolchainInputError (str_concat "hosted override refused: " name))
+         | Nothing => do let! located := executable_path_checked;
+             match native_sibling_command_checked located native_toolchain_seed [] with
+             | Left cause => native_toolchain_die 1 (ToolchainImagePathError cause)
+             | Right command => match! native_tools_provision request (command_program command) with
+               | Left error => native_toolchain_die 1 error
+               | Right _ => println "NATIVE_TOOLS_OK"
+               end
+             end
+         end
+       end;

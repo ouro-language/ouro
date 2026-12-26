@@ -1,0 +1,121 @@
+-- Exercise the existing kernel entry points in separate bounded processes.
+-- Callers keep the checkout and all ancestor directories immutable and
+-- provide the digest from the independent producer receipt.
+import "native_kernel_probes_tests.ouro", "analyze/precision/assertions.ouro",
+  "../tools/ci_gate/native_kernel_probes.ouro", "../tools/native_sibling_model.ouro",
+  "../tools/native_release_hash_windows.ouro", "../tools/native_release_model.ouro",
+  "../std/executable.ouro", "../std/process.ouro", "../std/report.ouro",
+  "../std/stringx.ouro", "../std/args.ouro";
+
+private def nks_error (reason : String) : IO (Either String Unit) :=
+    io_pure (Either String Unit) (Left String Unit reason);
+
+private def nks_ok : IO (Either String Unit) :=
+    io_pure (Either String Unit) (Right String Unit MkUnit);
+
+private def nks_limits_ok (row : NativeKernelProbe) (start stop peak : Nat) : Bool :=
+    let timeout := native_kernel_probe_timeout_s row in
+    let budget := fromMaybe Nat timeout (native_kernel_probe_budget_s row) in
+    leb_nat start stop && leb_nat (stop - start) (mul 1000 budget) &&
+      leb_nat peak (mul 3072 (pow_nat 2 20));
+
+private def nks_limit_laws : List (Pair String Bool) :=
+    let test := MkPair String Bool in
+    let scale := nks_limits_ok (NativeKernelProbeOf "scale" "full" "let-chain" (mul 20 1000)) 53 in
+    let depth := nks_limits_ok (NativeKernelProbeOf "depth" "contracts" "check-lam" 2) 53 in
+    let cap := mul 3072 (pow_nat 2 20) in
+    let bound := mul 10 1000 + 53 in
+    let limit := mul 30 1000 + 53 in
+    [ test "kernel-probe/exact-budget" (scale bound cap)
+    , test "kernel-probe/scale-too-slow" (notb (scale (S bound) cap))
+    , test "kernel-probe/depth-timeout" (depth limit cap && notb (depth (S limit) cap))
+    , test "kernel-probe/job-memory" (notb (scale bound (S cap)))
+    , test "kernel-probe/clock-reversed" (notb (scale 52 cap))
+    ];
+
+private def nks_record (row : NativeKernelProbe) (flags : List String) (start stop : Nat)
+    (capture : ProcessCaptureResult) : IO (Either String Unit) :=
+    let elapsed := stop - start in
+    let peak := process_capture_peak_bytes capture in
+    let label := native_kernel_probe_label row in
+    let fail (phase : String) := nks_error (str_cat3 label ": " phase) in
+    if notb (nks_limits_ok row start stop peak) then fail "invalid clock or exceeded budget" else
+    let child := process_capture_proc_result capture in
+    if notb (native_kernel_probe_ok row flags child) then
+      fail (str_concat "unexpected process response, exit=" (str_of_nat (proc_code child)))
+    else do println (str_join "" ["KERNEL_NATIVE_OK ", label, " elapsed_ms=", str_of_nat elapsed,
+                      " peak_bytes=", str_of_nat peak, " exit=", str_of_nat (proc_code child)]);
+            nks_ok
+
+private def nks_probe (image : String) (row : NativeKernelProbe) : IO (Either String Unit) :=
+    let flags := native_kernel_probe_args row in
+    let timeout := mul 1000 (native_kernel_probe_timeout_s row) in
+    let limits := ProcessCaptureLimitsOf timeout 3072 1 (pow_nat 2 21) (pow_nat 2 16) in
+    match! time_now_nat with
+    | Nothing => nks_error "invalid start time"
+    | Just start => match! process_run_captured_bounded limits image flags with
+      | Left cause => nks_error (str_cat3 (native_kernel_probe_label row) ": " (process_capture_error_message cause))
+      | Right capture => match! time_now_nat with
+        | Nothing => nks_error "invalid finish time"
+        | Just stop => nks_record row flags start stop capture
+        end
+      end
+    end;
+
+private def nks_run (image : String) : List NativeKernelProbe -> IO (Either String Unit) :=
+    fix run (rows : List NativeKernelProbe) : IO (Either String Unit) :=
+      match rows with
+      | Nil => nks_ok
+      | Cons row rest => match! nks_probe image row with
+        | Left cause => nks_error cause
+        | Right _ => run rest
+        end
+      end;
+
+-- Hash again after acquiring the outer no-follow lock. The outer handle
+-- denies writes and deletion throughout all child invocations.
+private def nks_locked (image digest : String) (rows : List NativeKernelProbe) : IO (Either String Unit) :=
+    let cap := pow_nat 2 27 in
+    let enter (length : Nat) :=
+      match! native_release_hash_file_windows image cap
+        (fun size => if eq_nat length size then nks_ok else nks_error "image length changed") with
+      | Left cause => nks_error cause
+      | Right observed => if str_eq observed digest then nks_run image rows else nks_error "wrong probe digest"
+      end in
+    match! native_release_hash_file_windows image cap enter with
+    | Left cause => nks_error cause
+    | Right before => if str_eq before digest then nks_ok else nks_error "probe changed"
+    end;
+
+private def nks_fail (code : Nat) (reason : String) : IO Unit :=
+    do eprintln (str_concat "KERNEL_NATIVE: FAIL " reason); exit code
+
+private def nks_suite (profile scope digest : String) : IO Unit :=
+    match native_kernel_plan profile scope with
+    | Left cause => nks_fail 2 (native_kernel_plan_error_message cause)
+    | Right rows =>
+      let name := str_cat3 "compiler_" profile ".exe" in
+      match! executable_path_checked with
+      | Left cause => nks_fail 1 (executable_path_error_message cause)
+      | Right self => match native_sibling_path self name with
+        | Nothing => nks_fail 1 "no parent directory"
+        | Just image => match! nks_locked image digest rows with
+          | Left cause => nks_fail 1 cause
+          | Right _ => println (str_join "" ["KERNEL_NATIVE: PASS ", profile, " ", scope,
+                             " rows=", str_of_nat (length NativeKernelProbe rows)])
+          end
+        end
+      end
+    end;
+
+def main : IO Unit :=
+    do let! raw := argv;
+       let args := tail String raw in
+       let digest := nth String "" 5 args in
+       if precision_strings args ["--self-test"] then precision_run "kernel-probe"
+         (append (Pair String Bool) native_kernel_probe_laws nks_limit_laws)
+       else if eq_nat (length String args) 6 && str_eq (nth String "" 0 args) "--profile" &&
+           str_eq (nth String "" 2 args) "--scope" && str_eq (nth String "" 4 args) "--sha256" &&
+           native_release_digest_valid digest then
+         nks_suite (nth String "" 1 args) (nth String "" 3 args) digest
+       else nks_fail 2 "usage: --profile scale|depth --scope contracts|full --sha256 DIGEST"

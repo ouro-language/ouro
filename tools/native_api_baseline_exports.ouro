@@ -1,0 +1,203 @@
+-- Public signatures share the structural gate's token stream. Byte offsets
+-- suffice because only adjacency matters, including both sides of Module@name.
+import "structural/binders.ouro", "structural/lex.ouro", "quality/text.ouro", "../std/stringx.ouro";
+
+record BaselineExport : Type where
+    path : String;
+    name : String;
+    signature : String;
+end;
+
+inductive BaselineHeaderError : Type :=
+  | BaselineUnterminatedSignature : BaselineHeaderError
+  | BaselineMalformedSignature : BaselineHeaderError
+  | BaselineMalformedRecord : BaselineHeaderError
+  | BaselineMissingDefinitionName : BaselineHeaderError;
+
+inductive BaselineExportError : Type :=
+  | BaselineHeaderFailure : String -> Nat -> BaselineHeaderError -> BaselineExportError
+  | BaselineLexFailure : String -> StLexError -> BaselineExportError;
+
+private def baseline_header_error_message (error : BaselineHeaderError) : String :=
+    match error with
+    | BaselineUnterminatedSignature => "unterminated API signature"
+    | BaselineMalformedSignature => "malformed API signature"
+    | BaselineMalformedRecord => "malformed API record"
+    | BaselineMissingDefinitionName => "missing API definition name"
+    end;
+
+def baseline_export_error_message (error : BaselineExportError) : String :=
+    match error with
+    | BaselineHeaderFailure path line cause =>
+        str_concat (str_cat4 path ":" (str_of_nat line) ": ") (baseline_header_error_message cause)
+    | BaselineLexFailure path cause => str_cat3 path ": " (st_lex_error_message cause)
+    end;
+
+private def baseline_open (word : String) : String :=
+    if str_eq word "(" then ")" else if str_eq word "{" then "}" else if str_eq word "[" then "]" else "";
+
+private def baseline_declarations : List String :=
+    ["private", "def", "axiom", "inductive", "record", "effect", "import", "intrinsic", "representation"];
+
+private def baseline_another (word : String) : Bool := elem String str_eq word baseline_declarations;
+
+-- Prefix and field types can contain nested assignments. A new declaration
+-- cannot complete an unterminated header, even inside unclosed brackets.
+private def baseline_segment (field : Bool) (input : List STTok)
+    : Either BaselineHeaderError (Pair (List STTok) (List STTok)) :=
+    let stop := if field then ";" else ":=" in
+    let unfinished := Left(BaselineHeaderError, Pair (List STTok) (List STTok), BaselineUnterminatedSignature) in
+    (fix scan (pending : List STTok) (stack : List String) (rev : List STTok)
+        : Either BaselineHeaderError (Pair (List STTok) (List STTok)) := match pending with
+      | Nil => unfinished
+      | Cons token rest =>
+          let word := st_tok_value token in
+          let close := baseline_open word in
+          let next := Cons STTok token rev in
+          if nullb String stack && str_eq word stop then
+            Right BaselineHeaderError (Pair (List STTok) (List STTok))
+              (MkPair (List STTok) (List STTok) (reverse_lin STTok rev) rest)
+          else if notb field && (baseline_another word || (nullb String stack && str_eq word ";")) then unfinished
+          else if notb (str_null close) then scan rest (Cons String close stack) next
+          else if elem String str_eq word [")", "}", "]"] then
+            if str_eq word (head String "" stack) then scan rest (tail String stack) next
+            else Left(BaselineHeaderError, Pair (List STTok) (List STTok), BaselineMalformedSignature)
+          else scan rest stack next
+      end) input [] [];
+
+-- Collapse whitespace inside quoted tokens as well as trivia between tokens.
+private def baseline_collapse (text : String) : String :=
+    let rev := (fix go (bytes : List Nat) (space : Bool) (acc : List Nat) : List Nat := match bytes with
+      | Nil => acc
+      | Cons byte rest => if byte_is_space byte then go rest True acc
+          else go rest False (Cons Nat byte (if space then Cons Nat 32 acc else acc))
+      end) (str_codes text) False [] in
+    str_of_codes (reverse_lin Nat rev);
+
+private def baseline_header (tokens : List STTok) : String :=
+    let pieces := (fix go (pending : List STTok) (last_end : Nat) : List String := match pending with
+      | Nil => []
+      | Cons token rest =>
+          let (MkSTTok value start stop _) := token in
+          let text := if eq_nat start last_end then value else str_concat " " value in
+          Cons String text (go rest stop)
+      end) tokens (st_tok_start (head STTok (MkSTTok "" 0 0 0) tokens)) in
+    baseline_collapse (str_join "" pieces);
+
+private def baseline_adjacent (left right : STTok) : Bool :=
+    str_eq (st_tok_value right) "@" && eq_nat (st_tok_end left) (st_tok_start right);
+
+private def baseline_bare (tokens : List STTok) : List String :=
+    let none := MkSTTok "" 0 0 0 in
+    (fix go (pending : List STTok) (before previous : STTok) (names : List String) : List String :=
+      match pending with
+      | Nil => names
+      | Cons token rest =>
+          let word := st_tok_value token in
+          let qualified := baseline_adjacent token (head STTok none rest) ||
+            (baseline_adjacent before previous && eq_nat (st_tok_end previous) (st_tok_start token) &&
+             st_ident (st_tok_value before)) in
+          let found := if st_ident word && notb qualified then Cons String word names else names in
+          go rest previous token found
+      end) tokens none none [];
+
+private def baseline_binder (ctor : String) (names : List String) : String :=
+    (fix pick (fuel : Nat) (candidate : String) : String := match fuel with
+      | Z => candidate
+      | S next => if str_eq candidate ctor || elem String str_eq candidate names
+          then pick next (str_concat "_" candidate) else candidate
+      end) (S (length String names)) "p";
+
+private def baseline_projection (path record_name ctor : String) (field : Pair String (List STTok))
+    : BaselineExport :=
+    let (MkPair label tokens) := field in
+    let name := str_cat3 record_name "_" label in
+    let binder := baseline_binder ctor (baseline_bare tokens) in
+    let prefix := str_cat4 "def " name " (" binder in
+    MkBaselineExport path name (str_concat prefix (str_cat4 " : " record_name ") : " (baseline_header tokens)));
+
+private def baseline_first (tokens : List STTok) : String :=
+    st_tok_value (head STTok (MkSTTok "" 0 0 0) tokens);
+
+private def baseline_fields (path name : String) (tokens : List STTok) : Either BaselineHeaderError (List BaselineExport) :=
+    let invalid := Left(BaselineHeaderError, List BaselineExport, BaselineMalformedRecord) in
+    (fix go (fuel : Nat) (pending : List STTok) (ctor : String) (rev : List (Pair String (List STTok)))
+        : Either BaselineHeaderError (List BaselineExport) := match fuel with
+      | Z => invalid
+      | S next =>
+          let label := baseline_first pending in
+          let after := tail STTok pending in
+          let following := baseline_first after in
+          let body := tail STTok after in
+          if str_eq label "end" then
+            Right BaselineHeaderError (List BaselineExport) (map (Pair String (List STTok)) BaselineExport
+              (baseline_projection path name ctor) (reverse_lin (Pair String (List STTok)) rev))
+          else if str_eq label "constructor" && st_ident following && str_eq (baseline_first body) ";"
+            then go next (tail STTok body) following rev
+          else if st_ident label && str_eq following ":" then match baseline_segment True body with
+            | Left _ => invalid
+            | Right pieces =>
+                let (MkPair field_type rest) := pieces in
+                if nullb STTok field_type then invalid else
+                  go next rest ctor (Cons (Pair String (List STTok)) (MkPair String (List STTok) label field_type) rev)
+            end
+          else invalid
+      end) (length STTok tokens) tokens (str_concat "Mk" name) [];
+
+private def baseline_record (path : String) (tokens : List STTok) : Either BaselineHeaderError (List BaselineExport) :=
+    let name := baseline_first tokens in
+    let after := tail STTok tokens in
+    let boundary := drop_while STTok (fun (t : STTok) =>
+      notb (elem String str_eq (st_tok_value t) ["where", ";", "def", "record"])) (tail STTok after) in
+    if st_ident name && str_eq (baseline_first after) ":" && str_eq (baseline_first boundary) "where"
+    then baseline_fields path name (tail STTok boundary)
+    else Left(BaselineHeaderError, List BaselineExport, BaselineMalformedRecord);
+
+private def baseline_def (path : String) (prefix tokens : List STTok) : Either BaselineHeaderError (List BaselineExport) :=
+    let name := baseline_first tokens in
+    if notb (st_ident name) then Left(BaselineHeaderError, List BaselineExport, BaselineMissingDefinitionName)
+    else match baseline_segment False tokens with
+      | Left cause => Left BaselineHeaderError (List BaselineExport) cause
+      | Right parts => let (MkPair body _) := parts in
+          Right BaselineHeaderError (List BaselineExport) [MkBaselineExport path name (baseline_header (append STTok prefix body))]
+      end;
+
+-- Without a semicolon, static may be the previous definition's final operand.
+private def baseline_collect (path : String) (tokens : List STTok) : Either BaselineExportError (List BaselineExport) :=
+    (fix go (pending : List STTok) (before : String) (previous : STTok) (rev : List BaselineExport)
+        : Either BaselineExportError (List BaselineExport) := match pending with
+      | Nil => Right BaselineExportError (List BaselineExport) (reverse_lin BaselineExport rev)
+      | Cons token rest =>
+          let word := st_tok_value token in
+          let last_word := st_tok_value previous in
+          if str_eq word "def" || str_eq word "record" then
+            let modifier := str_eq word "def" && str_eq last_word "static" &&
+              elem String str_eq before ["", ";", "private"] in
+            if str_eq (if modifier then before else last_word) "private" then go rest last_word token rev
+            else
+              let start := if modifier then previous else token in
+              let prefix : List STTok := if modifier then [previous, token] else [token] in
+              let entries := if str_eq word "record" then baseline_record path rest else baseline_def path prefix rest in
+              match entries with
+              | Left cause => Left BaselineExportError (List BaselineExport)
+                  (BaselineHeaderFailure path (st_tok_line start) cause)
+              | Right rows => go rest last_word token (rev_append BaselineExport rows rev)
+              end
+          else go rest last_word token rev
+      end) tokens "" (MkSTTok "" 0 0 0) [];
+
+-- The structural lexer handles ASCII whitespace. Normalize the other
+-- Unicode separators recognized by str.split before tokenizing identifiers.
+private def baseline_spaces (source : String) : String :=
+    let separators : List String :=
+      ["\u{85}", "\u{A0}", "\u{1680}", "\u{2000}", "\u{2001}", "\u{2002}", "\u{2003}", "\u{2004}",
+       "\u{2005}", "\u{2006}", "\u{2007}", "\u{2008}", "\u{2009}", "\u{200A}", "\u{2028}", "\u{2029}",
+       "\u{202F}", "\u{205F}", "\u{3000}"] in
+    foldl String String (fun (text separator : String) =>
+      if str_contains text separator then str_replace text separator " " else text) source separators;
+
+def baseline_exports (path source : String) : Either BaselineExportError (List BaselineExport) :=
+    match st_lex_byte_offsets (baseline_spaces source) "ouro" with
+    | Left error => Left BaselineExportError (List BaselineExport) (BaselineLexFailure path error)
+    | Right lexed => let (MkPair tokens _) := lexed in baseline_collect path tokens
+    end;

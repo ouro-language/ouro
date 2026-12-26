@@ -1,0 +1,157 @@
+-- Advisory surfaces retain ordered evidence, caller provenance and exact
+-- identities. Missing Python AST records are failures, never empty scans.
+import "../tools/structural/python_source.ouro", "../tools/structural/python_references.ouro",
+  "../tools/structural/references.ouro", "../tools/structural/surface.ouro", "../tools/structural/symbols.ouro",
+  "../tools/structural/reach_index.ouro", "../tools/quality/json_report.ouro",
+  "../std/collections.ouro", "../std/text.ouro", "../std/json.ouro";
+
+private def sft_run (path source : String) (files : List (Pair String (List String)))
+    (verify : List Json -> Bool) : Bool :=
+    if let Right lexical := st_lexical_symbols path source then
+      if let Right rows := st_surface_findings (STLexicalSymbols_symbols lexical) (st_source_ref_index files) then
+        verify rows else False
+    else False;
+
+private def sft_row (item : Json) (rule identity : String) : Bool :=
+    let field (name value : String) := str_eq (qr_str_or item name "") value in
+    field "rule_id" rule && field "id" identity && field "severity" "info" && field "confidence" "candidate";
+
+private def sft_one (rule identity : String) (verify : Json -> Bool) (rows : List Json) : Bool :=
+    if let Cons row rest := rows then nullb Json rest && sft_row row rule identity && verify (qr_obj row "evidence")
+    else False;
+
+private def sft_items (doc : Json) (name : String) (items : List String) : Bool :=
+    str_eq (json_print (qr_get_or doc name JNull)) (json_print (JArr (qr_str_items items)));
+
+private def sft_std : Bool :=
+    let path := "std/api.ouro" in
+    let body := "def legacy_api (x : Nat) := work x;\ndef current_api (x : Nat) := work x;" in
+    let mentions (file : String) := MkPair String (List String) file ["legacy_api"] in
+    sft_run path body [mentions path, mentions "z.md", mentions "a.md", mentions "z.md"] (fun (rows : List Json) =>
+      if let Cons first more := rows then
+        if let Cons second tail := more then
+          sft_row first "STRUCT_COMPAT_RESIDUE" "fedf1b290e55070e3997" &&
+          sft_items (qr_obj first "evidence") "callers" ["a.md", "z.md"] &&
+          sft_row second "STRUCT_STDLIB_ALIAS" "82a006887895a1c38d0a" &&
+          qr_bool_or (qr_obj second "evidence") "external_api" False &&
+          sft_one "STRUCT_STDLIB_ALIAS" "bbc17568c166f40ebe30"
+            (fun (doc : Json) => str_eq (qr_str_or doc "target" "") "work") tail
+        else False
+      else False);
+
+private def sft_unused : Bool :=
+    let path := "std/runtime.ouro" in
+    sft_run path "axiom prim_unused : Nat -> Nat;" [MkPair String (List String) path ["prim_unused"]]
+      (sft_one "STRUCT_UNUSED_RUNTIME_PRIMITIVE" "41588a280ea90a305f26"
+        (fun (doc : Json) => qr_bool_or doc "external_api" False && sft_items doc "incoming_files" []));
+
+private def sft_dispatch (same : Bool) : Bool :=
+    let text := str_concat "void *dispatch(char *name) { if (strcmp(name, \"old\") == 0) v = ouro_clos(f, 0); "
+      "else if (strcmp(name, \"new\") == 0) v = ouro_clos(g, 0); return v; }" in
+    let source := if same then str_replace text "clos(g" "clos(f" else text in
+    let valid (doc : Json) := sft_items (qr_obj doc "dispatch_aliases") "f" ["\"old\"", "\"new\""] in
+    sft_run "runtime/runtime.c" source [] (if same then
+      sft_one "STRUCT_REDUNDANT_RUNTIME_PRIMITIVE" "8f7c9b9eac1c93dcddac" valid else nullb Json);
+
+private def sft_policy : Bool :=
+    let body := "void *read_manifest(void) { f(\"Ouro.seal\"); return parse(\"Ouro.seal\"); }" in
+    sft_run "runtime/p.c" body [] (sft_one "STRUCT_POLICY_IN_RUNTIME" "40f3aaed856a57c5b468"
+      (fun (doc : Json) => sft_items doc "project_policy_literals" ["\"Ouro.seal\""])) &&
+    sft_run "tools/p.c" body [] (nullb Json) && sft_run "runtime/p.h" body [] (nullb Json);
+
+private def sft_shell : Bool :=
+    let source := "a=\"${PRIMARY:-${OLD:-z}}\"" in
+    sft_run "scripts/run.sh" source [] (sft_one "STRUCT_CONFIG_ALIAS_CHAIN" "072137de04f024d8e02f"
+      (fun (doc : Json) => sft_items doc "knobs" ["PRIMARY", "OLD"]));
+
+private def sft_python : STSymbol :=
+    MkSTSymbol "a.py" "config" 1 2 "py" "def" [] [] [] [] True "" [] [] [] [] False;
+
+private def sft_env (name nested : String) (line : Nat) : STSurfaceCall :=
+    let call := MkPair String (Maybe String) nested (Just String "OLD_DIR") in
+    MkSTSurfaceCall line name (Just String "BUILD_DIR") (Just (Pair String (Maybe String)) call);
+
+private def sft_fact (calls : List STSurfaceCall) : STPythonSurface :=
+    MkSTPythonSurface "a.py#config" 1 calls;
+
+private def sft_ast : Bool :=
+    let calls : List STSurfaceCall := [sft_env "getenv" "os.getenv" 2, sft_env "os.environ.get" "os.getenv" 2,
+      sft_env "os.getenv" "os.getenv.extra" 2] in
+    if let Right rows := st_surface_with_python [sft_python] (st_source_ref_index []) [sft_fact calls] then
+      sft_one "STRUCT_CONFIG_ALIAS_CHAIN" "b43d6d3bc658c80f3ea1" (fun (doc : Json) =>
+        str_eq (json_print (qr_get_or doc "line" JNull)) "2" && sft_items doc "knobs" ["BUILD_DIR", "OLD_DIR"]) rows
+    else False;
+
+private def sft_source (source : String) (verify : List Json -> Bool) : Bool :=
+    if let Right file := st_python_source_file "a.py" source then
+      let info := STPythonSourceFile_analysis file in
+      let symbols := STSourceReferences_declarations (STPythonSourceAnalysis_refs info) in
+      if let Right rows := st_surface_with_python symbols (st_source_ref_index []) (STPythonSourceFile_surface file) then
+        nullb String (STPythonSourceAnalysis_issues info) && verify rows
+      else False
+    else False;
+
+private def sft_owners : Bool :=
+    let text := "MODE = 1\nclass Box:\n    async def get(self): return cat(a(), b())\ndef f(): return run()\nx = top()" in
+    if let Right file := st_python_source_file "a.py" text then
+      let owners := STPythonSourceFile_surface file in
+      let labels := map STPythonSurface String STPythonSurface_key owners in
+      let lines := map STPythonSurface Nat STPythonSurface_line owners in
+      let calls := concat_map STPythonSurface STSurfaceCall STPythonSurface_calls owners in
+      list_eq String str_eq labels ["a.py#f","a.py#Box.get","a.py#<module>"] &&
+        list_eq Nat eq_nat lines [4,3,1] &&
+        list_eq String str_eq (map STSurfaceCall String STSurfaceCall_callee calls) ["run","cat","a","b","top"]
+    else False;
+
+private def sft_repeated : Bool :=
+    let text := "def f(): return os.getenv('X',os.getenv('Y')), os.environ.get('X',os.getenv('Y'))" in
+    sft_source text (fun rows => eq_nat (length Json rows) 2 &&
+      all Json (fun item => sft_row item "STRUCT_CONFIG_ALIAS_CHAIN" "fd661811cebeb6d423d5") rows);
+
+private def sft_source_error (path text : String) : String :=
+    match st_python_source_file path text with
+    | Right _ => ""
+    | Left reason => match reason with
+      | STPySourceParse _ => "parse"
+      | STPySourceReference _ => "reference"
+      | STPySourceCall key => key
+      | STPySourceOwners => "owners"
+      end
+    end;
+
+private def sft_refusal : Bool :=
+    let bad := "def f(): return os.getenv('\\ud800',os.getenv('F'))" in
+    str_eq (sft_source_error "a.py" "def f(: pass") "parse" &&
+      str_eq (sft_source_error "../a.py" "pass") "reference" && str_eq (sft_source_error "a.py" bad) "a.py#f";
+
+private def sft_reject (facts : List STPythonSurface) (reason : String) : Bool :=
+    if let Left why := st_surface_with_python [sft_python] (st_source_ref_index []) facts then
+      str_eq (st_error_message why) reason else False;
+
+def st_surface_laws : List (Pair String Bool) :=
+    let law (label : String) := MkPair String Bool (str_concat "structural/surface-" label) in
+    let missing := "missing Python surface AST evidence for a.py#config" in
+    [ law "stdlib" sft_std
+    , law "primitive" sft_unused
+    , law "consumer" (sft_run "std/runtime.ouro" "axiom prim_used : Nat -> Nat;"
+        [MkPair String (List String) "tool.ouro" ["prim_used"]] (nullb Json))
+    , law "dispatch" (sft_dispatch True)
+    , law "different-targets" (sft_dispatch False)
+    , law "runtime-policy" sft_policy
+    , law "shell" sft_shell
+    , law "shell-identifier" (sft_run "scripts/run.sh" "a=\"${1BAD:-${OLD}} ${X:=${Y}}\"" [] (nullb Json))
+    , law "ast" sft_ast
+    , law "source" (sft_source "def config():\n    return os.environ.get('BUILD_DIR',os.getenv('OLD_DIR'))"
+        (sft_one "STRUCT_CONFIG_ALIAS_CHAIN" "b43d6d3bc658c80f3ea1" (fun doc =>
+          str_eq (json_print (qr_get_or doc "line" JNull)) "2" && sft_items doc "knobs" ["BUILD_DIR","OLD_DIR"])))
+    , law "source-owners" sft_owners
+    , law "source-repetition" sft_repeated
+    , law "source-arguments" (sft_source "os.getenv('A',default=os.getenv('B'))\nos.getenv(v,os.getenv('B'))"
+        (nullb Json))
+    , law "source-refusal" sft_refusal
+    , law "no-ast" (sft_reject [] missing)
+    , law "wrong-ast" (sft_reject [MkSTPythonSurface "a.py#other" 1 []] missing)
+    , law "extra-ast" (sft_reject [sft_fact [], sft_fact []] "unexpected Python surface AST evidence")
+    , law "call-line" (sft_reject [sft_fact [sft_env "os.getenv" "os.getenv" 0]]
+        "invalid Python call location for a.py#config")
+    ];

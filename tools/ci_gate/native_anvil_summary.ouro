@@ -1,0 +1,90 @@
+-- Ordered CoreRunner kernel coverage only. No timing, receipts, retained
+-- corpus or surface results are inferred from the kernel counters.
+import "../../std/json_types.ouro",
+  "native_anvil_kernel.ouro", "../quality/json_report.ouro";
+
+record NativeAnvilProgress : Type where
+    pending : List NativeAnvilCase;
+    accepted : Nat;
+    findings : Nat;
+    definitions : Nat;
+    nonfirst : Nat;
+    earlier : Nat;
+    with_references : Nat;
+    form_counts : List Nat;
+end;
+
+def native_anvil_kernel_open (profile : String) : Either NativeAnvilPlanError NativeAnvilProgress :=
+    match native_anvil_kernel_plan profile with
+    | Left reason => Left NativeAnvilPlanError NativeAnvilProgress reason
+    | Right items => Right NativeAnvilPlanError NativeAnvilProgress (MkNativeAnvilProgress items 0 0 0 0 0 0 (replicate Nat 0 8))
+    end;
+
+private def nas_record (pending : List NativeAnvilCase) (progress : NativeAnvilProgress)
+    (result : NativeAnvilResult) : NativeAnvilProgress :=
+    let (MkNativeAnvilProgress _ passed failed defs rel earlier has_refs counts) := progress in
+    match result with
+    | Left _ => MkNativeAnvilProgress pending passed (S failed) defs rel earlier has_refs counts
+    | Right info =>
+        let (MkNativeAnvilCoverage count _families refs forms target) := info in
+        let update (i n : Nat) := add n (count_if Nat (eq_nat i) forms) in
+        MkNativeAnvilProgress pending (S passed) failed (add defs count) (if eq_nat target 0 then rel else S rel)
+          (add earlier (length Nat refs)) (if nullb Nat refs then has_refs else S has_refs)
+          (map_indexed Nat Nat update counts)
+    end;
+
+-- Consume each case exactly once. Keep findings sticky while later seeds run.
+def native_anvil_kernel_record (progress : NativeAnvilProgress) (item : NativeAnvilCase)
+    (process : NativeAnvilProcess) : Either NativeAnvilPlanError (Pair NativeAnvilProgress NativeAnvilResult) :=
+    let bad := Left NativeAnvilPlanError (Pair NativeAnvilProgress NativeAnvilResult) in
+    match NativeAnvilProgress_pending progress with
+    | Nil => bad NativeAnvilExtraObservation
+    | Cons expected rest =>
+        if notb (list_eq String str_eq (native_anvil_kernel_arguments item) (native_anvil_kernel_arguments expected))
+        then bad NativeAnvilWrongOrder else
+        let result := native_anvil_kernel_inspect item process in
+        Right NativeAnvilPlanError (Pair NativeAnvilProgress NativeAnvilResult)
+          (MkPair NativeAnvilProgress NativeAnvilResult (nas_record rest progress result) result)
+    end;
+
+private def nas_forms : List String :=
+    ["beta", "let", "polymorphic-id", "polymorphic-const", "nat-case", "structural-fold",
+      "extra-argument-fold", "higher-order"];
+
+private def nas_present (name : String) (value : Nat) : List (Pair String Json) :=
+    if eq_nat value 0 then [] else [qr_jnum name value];
+
+private def nas_coverage (progress : NativeAnvilProgress) : Pair String Json :=
+    let (MkNativeAnvilProgress _ passed _ defs rel earlier has_refs counts) := progress in
+    let group (names : List String) (value : Nat) := concat_map String (Pair String Json)
+      (fun (name : String) => nas_present name value) names in
+    let domains := map_indexed Nat String (fun (i _value : Nat) => str_of_nat i) (replicate Nat 0 18) in
+    let form_rows := zip_with String Nat (List (Pair String Json)) nas_present nas_forms counts in
+    let forms := flatten (Pair String Json) form_rows in
+    let prefix (label : String) := map (Pair String Json) (Pair String Json) (fun (row : Pair String Json) =>
+      let (MkPair key value) := row in MkPair String Json (str_concat label key) value) in
+    let domain_rows := group domains passed in
+    let features := flatten (Pair String Json)
+      [prefix "domain:" domain_rows, prefix "form:" forms, nas_present "mutation:nonfirst-rel" rel,
+        nas_present "definition:earlier-reference" has_refs] in
+    let properties := append (Pair String Json) (group native_anvil_kernel_properties passed)
+      (group ["generated-independent", "delta-independent", "cold-independent"] defs) in
+    let negatives := group (snoc String native_anvil_kernel_negatives "rel-out-of-scope") passed in
+    qr_jobj "coverage" [qr_jobj "features" features, qr_jobj "negative_kinds" negatives,
+      qr_jobj "properties" properties, qr_jobj "domains" domain_rows, qr_jobj "forms" forms,
+      qr_jnum "nonfirst_rel" rel, qr_jnum "earlier_references" earlier, qr_jnum "definitions" defs];
+
+-- This yields the kernel LayerSummary, including failure counts. It is not
+-- a verification of the enclosing report or its provenance.
+def native_anvil_kernel_finish (progress : NativeAnvilProgress) : Either NativeAnvilPlanError Json :=
+    let (MkNativeAnvilProgress pending passed failed defs _ _ _ _) := progress in
+    if notb (nullb NativeAnvilCase pending) then Left NativeAnvilPlanError Json NativeAnvilIncomplete
+    else Right NativeAnvilPlanError Json (JObj [qr_jstr "layer" "kernel", qr_jnum "cases" (add passed failed),
+      qr_jnum "positive_checks" (add (mul 48 passed) defs), qr_jnum "negative_checks" (mul 32 passed),
+      qr_jnum "property_checks" (add (mul 92 passed) (mul 3 defs)), qr_jobj "abstentions" [],
+      qr_jnum "findings" failed, nas_coverage progress, qr_jarr "notes" []]);
+
+def native_anvil_kernel_complete (progress : NativeAnvilProgress) : Bool :=
+    let (MkNativeAnvilProgress pending passed failed defs rel earlier _ counts) := progress in
+    nullb NativeAnvilCase pending && eq_nat failed 0 && ltb_nat 0 passed && ltb_nat 0 defs &&
+      ltb_nat 0 rel && ltb_nat 0 earlier && eq_nat (length Nat counts) 8 && all Nat (ltb_nat 0) counts;

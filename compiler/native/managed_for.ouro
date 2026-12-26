@@ -1,4 +1,5 @@
 import "managed_model.ouro", "managed_nat_arithmetic.ouro", "managed_nat.ouro", "managed_for_align.ouro",
+  "managed_closures.ouro", "managed_string_lists.ouro", "../file_check_model.ouro",
   "lower_model.ouro", "lower_types.ouro", "lower_ops.ouro", "lower_raw.ouro", "lower_case.ouro",
   "lower_loop.ouro", "mir_model.ouro", "../core.ouro", "../erasure.ouro",
   "../file_elab_core.ouro", "../primitive_model.ouro", "../../std/listx.ouro";
@@ -127,3 +128,88 @@ def managed_for_application (compiler : ManagedCompiler) (step : ManagedStep) (s
         else ordinary MkUnit
       else ordinary MkUnit
     else ordinary MkUnit;
+
+-- In the Cons arm of a two-argument fixpoint the original scope is
+-- tail, head, accumulator, current list, self, then all outer slots.
+private def managed_for_list_scope (captured : ManagedScope) (tail head acc items : MirValue) : ManagedScope :=
+    append (Maybe MirValue) [Just MirValue tail, Just MirValue head, Just MirValue acc, Just MirValue items] captured;
+
+private def managed_for_list_tail (compiler : ManagedCompiler) (captured : ManagedScope)
+    (fuel family : Nat) (branch : CoreTerm) : Maybe (Pair Nat CoreTerm) :=
+    let miss := Nothing (Pair Nat CoreTerm) in
+    if let CLam x rest := branch then
+    if let CLam xs call := (rest : CoreTerm) then
+    if let CApp partial update := (call : CoreTerm) then
+      if is_sort_ann x || is_sort_ann xs then miss else
+      if eqTerm fuel partial (CApp (CRel 4) (CRel 0)) then
+        let live := MirUse 0 in
+        let bindings := managed_for_list_scope captured live live live live in
+        if managed_erased_argument compiler bindings update then miss
+        else if managed_for_independent (minNat fuel 64) 4 update then
+          Just (Pair Nat CoreTerm) (MkPair Nat CoreTerm family update) else miss
+      else miss
+    else miss else miss else miss;
+
+private def managed_for_list_case (compiler : ManagedCompiler) (roles : List Entry)
+    (captured : ManagedScope) (fuel : Nat) (items cases : CoreTerm) : Maybe (Pair Nat CoreTerm) :=
+    let miss := Nothing (Pair Nat CoreTerm) in
+    if let CApp owner _ := items then
+    if let CCase info _ subject branches := cases then
+      let (MkCaseInfo family _ _) := info in
+      if let Right _ := lower_case_shape info 1 0 2 then
+      if let Right pair := lower_pair CoreTerm branches then
+        let (MkPair empty cons) := pair in
+        if eqTerm fuel owner (CInd family) && lower_is_role roles owner PrimitiveListRole &&
+           eqTerm fuel subject (CRel 1) && eqTerm fuel empty (CRel 0) then
+          managed_for_list_tail compiler captured fuel family cons
+        else miss
+      else miss else miss
+    else miss else miss;
+
+-- managed_string_list_tag verified both fields. The tail has its own local,
+-- so committing the update first also covers an update returning the old list.
+private def managed_for_list_cons (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
+    (update : CoreTerm) (cursor acc header finish : Nat) (state : ManagedState)
+    : Either NativeLowerError ManagedResult :=
+    managed_then (managed_load MirManagedPtr (MirUse cursor) 56 state) (fun head first =>
+      managed_then (managed_load MirManagedPtr (MirUse cursor) 64 first) (fun tail second =>
+        let bindings := managed_for_list_scope (drop (Maybe MirValue) 2 scope) tail head (MirUse acc) (MirUse cursor) in
+        managed_then (step bindings (CRel 4) second) (fun self after =>
+          lower_bind ManagedState ManagedResult (managed_expect_descriptor compiler 3 self after)
+            (fun (checked : ManagedState) => managed_then (step bindings update checked) (fun value ready =>
+              let moved := managed_emit_all [MirMove acc value, MirMove cursor tail] ready in
+              Right NativeLowerError ManagedResult
+                (ManagedResultOf (MirUse acc) (managed_switch_block finish (MirJump header) moved)))))));
+
+private def managed_for_list_loop (compiler : ManagedCompiler) (step : ManagedStep) (family : Nat)
+    (scope : ManagedScope) (update : CoreTerm) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    managed_for_argument step scope (CRel 1) state (fun cursor first =>
+      managed_for_argument step scope (CRel 0) first (fun acc ready =>
+        lower_bind LowerLoopBlocks ManagedResult (lower_loop_blocks (managed_flow ready)) (fun (labels : LowerLoopBlocks) =>
+          let (LowerLoopAt header body finish flow) := labels in
+          let start := managed_with_flow ready (lower_switch_block header (MirJump header) flow) in
+          managed_then (managed_string_list_tag compiler family (MirUse cursor) start) (fun running checked =>
+            managed_for_list_cons compiler step scope update cursor acc header finish
+              (managed_switch_block body (MirBranch running body finish) checked)))));
+
+-- Retain both ordinary unary closures and the self edge, even for an escaping
+-- partial application. Only the second function loops. The original two-arg
+-- spine needs three steps, which also covers both arm binders and inner spine.
+def managed_for_list_fix (compiler : ManagedCompiler) (roles : List Entry) (captured : ManagedScope)
+    (fuel : Nat) (term : CoreTerm) (step : ManagedStep)
+    (ordinary : ManagedState -> Either NativeLowerError ManagedResult) (state : ManagedState)
+    : Either NativeLowerError ManagedResult :=
+    if let CFix _ decreasing arity _ function := term then
+    if eqNat arity 2 && eqNat decreasing 0 && leb_nat 3 fuel then
+    if let CLam items second := (function : CoreTerm) then
+    if let CLam accumulator cases := (second : CoreTerm) then
+      if is_sort_ann items || is_sort_ann accumulator then ordinary state else
+      match managed_for_list_case compiler roles captured fuel items cases with
+      | Nothing => ordinary state
+      | Just selected =>
+          let (MkPair family update) := selected in
+          managed_compile_closure compiler (fun (bindings : ManagedScope) (operand : CoreTerm) (ready : ManagedState) =>
+            managed_compile_closure compiler (managed_for_list_loop compiler step family)
+              bindings operand False ready) captured update True state
+      end
+    else ordinary state else ordinary state else ordinary state else ordinary state;

@@ -1,0 +1,58 @@
+-- Partition only the println actions. All observedN definitions and their
+-- cross-references remain in the one checked PE. No arguments run all rows.
+import "../tools/test/runtime_slices.ouro", "native_user_suite_candidates.ouro",
+  "../std/collections.ouro", "../std/stringx.ouro";
+
+private def runtime_slice_actions (actions : List String) (index width : Nat) : List String :=
+    let offset := foldl Nat Nat add 0 (take Nat index runtime_slice_widths) in
+    take String width (drop String offset actions);
+
+-- Both entry paths use the same table of delayed actions. Match the exact
+-- selector spelling so malformed words cannot select a slice.
+def runtime_partition_source (actions : List String) : String :=
+    let label (index : Nat) := str_concat "crypto_slice_" (str_of_nat index) in
+    let procedure (index width : Nat) := str_join ""
+      ["\ndef ",label index," (_ : Unit) : IO Unit :=\n  do\n",
+       str_join "" (runtime_slice_actions actions index width),"     io_unit\n"] in
+    let labels := map_indexed Nat String (fun (i : Nat) (_ : Nat) => label i) runtime_slice_widths in
+    str_join ""
+      [ str_join "" (map_indexed Nat String procedure runtime_slice_widths)
+      , "\ndef crypto_table : List (Unit -> IO Unit) :=\n    [",str_join ",\n     " labels,"];\n\n"
+      , r#"def crypto_select (word : String) : List (Unit -> IO Unit) -> Nat -> IO Unit :=
+  fix go (rest : List (Unit -> IO Unit)) (index : Nat) : IO Unit :=
+    match rest with
+    | Nil => exit 64
+    | Cons action more =>
+      if str_eq word (str_concat "--slice=" (str_of_nat index)) then action MkUnit
+      else go more (S index)
+    end;
+
+def crypto_all : IO Unit :=
+  do io_foreach (Unit -> IO Unit) (fun (action : Unit -> IO Unit) => action MkUnit) crypto_table;
+     exit 0
+
+"#
+      , r#"-- @entry main
+def main : IO Unit :=
+  do let! raw := argv;
+     let args := tail String raw in
+     if nullb String args then crypto_all
+     else if notb (eq_nat (length String args) 1) then exit 64
+     else crypto_select (head String "" args) crypto_table 0
+"# ];
+
+def runtime_partition_check (out fixtures : String) : IO Unit :=
+    do let! golden := selftest_fs_read nuser_failure (fs_child fixtures "crypto.golden");
+       let answers := str_lines (str_take golden (pred (str_len golden))) in
+       do nuser_require (andb runtime_slice_plan_valid (eq_nat (length String answers) 159)) "runtime-io slice plan";
+          io_foreach (Pair Nat Nat) (fun (item : Pair Nat Nat) =>
+            let (MkPair index width) := item in
+            let prefix := runtime_slice_prefix out index in
+            let expected := str_concat (str_unlines (runtime_slice_actions answers index width)) "\n" in
+            let read (suffix : String) := selftest_fs_read nuser_failure (str_concat prefix suffix) in
+            do let! stdout := read ".out";
+               let! stderr := read ".err";
+               let! status := read ".exit";
+               nuser_require (andb (prim_string_eq stdout expected)
+                 (andb (str_null stderr) (str_eq status "0\n"))) (str_concat "runtime-io slice " (str_of_nat index)))
+            (indexed Nat runtime_slice_widths)

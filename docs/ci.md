@@ -596,7 +596,7 @@ order.
 `--list` displays the selected fixtures. A numbered `--shard` runs one
 shard.
 
-Samples use two shards with separate output directories. The native selector
+The standard sample suite uses two shards with separate output directories. The native selector
 alternates native builds and check-only cases independently, preserving all
 positive and negative cases. Each invocation checks that the shards cover the
 full inventory exactly once, balance both kinds of case, and reject invalid
@@ -610,6 +610,1240 @@ sh scripts/samples_suite.sh --shard=2/2
 
 ### Native tool acceptance
 
+Use `[p8-dev]` in the head commit on `native-selfhost` for changes to
+the compiler or tools. A standard GitHub Linux runner verifies the C
+bootstrap and builds P. Linux jobs use the same producer digest and
+ordered source closures to emit Windows PE programs in parallel. Standard
+GitHub `windows-2025` runners recheck the transferred files and run the CLI,
+repository, formatter, release and loopback tests. The loopback probes use
+only `127.0.0.1` and verify the application's Winsock imports separately.
+The same producer emits the small Nat and wide multiplication programs.
+Windows compares the exit status and exact output for all nine small Nat
+selectors, nine dynamic products up to 321 bits and malformed arguments.
+The product cases cover both operand orders and partially applied functions.
+This development route makes no claim about native stage equality.
+
+Each Linux development shard schedules one producer process per output
+with the [local scheduler](../scripts/local_scheduler.py). Each process
+uses one CPU slot and reserves 4096 MiB in the schedule. The shard runs
+serially when memory capacity is unknown. It rejects duplicate Windows
+names before launch, then rechecks the producer, complete image inventory,
+input graphs and output hashes after all workers and negative cases finish.
+
+Each Linux job transfers its assigned names and entry points with the
+images and producer records. Windows checks that each name has exactly
+one record and one executable. It compares the producer command with the
+ordered source graph and checks each source digest against the checkout.
+The assembled tools and separate test binaries must match the expected
+paths and hashes before transfer. Windows test jobs verify the images
+before and after execution and save the receipt as `results/tool-images.json`.
+
+The development formatting job runs `coil toolchain tools --only fmt`
+with the assembled Windows compiler and an empty PATH. It compares the
+complete unsigned formatter image with the Linux producer's SHA-256,
+retains the snapshot and exercises the same refusals as the native build.
+The full native workflow uses the compiler pinned by the P7 report.
+
+The [native HTTP test](../tests/native_http_suite.ouro) runs beside
+`validate_http.exe` with an empty `PATH`. Both images stay open for reading
+and their hashes must match the transfer record before and after the test.
+The client starts the server on an ephemeral port, checks seven requests
+including an incomplete request and verifies that the port refuses a new
+connection after shutdown. The development job also runs the
+[Python test](../scripts/http_loopback_suite.py) as an independent comparison.
+
+The Windows [build collection suite](../tests/native_build_collection_tests.ouro)
+compares the complete images produced with automatic import collection,
+normalized paths and explicitly ordered units. It checks that a missing
+dependency, a cycle and a type error in an imported body each preserve
+the previous output. Both Windows builds require all 70 results.
+
+The [Windows tool workflow](../.github/workflows/ouro-native-tools.yml)
+also accepts a push to `native-selfhost` with `[p8-smoke]` for a formatter build,
+`[p8-probes]` for the platform and tool tests alone, or `[p8]` for the
+whole tool matrix. It retrieves N3 and its accepted
+report from the same P7 run. A GitHub Linux runner verifies the pinned
+report and executable hashes and checks the PE and the complete ordered
+compiler inputs against the checkout. It requires the accepted stage
+chain and six behavior results. The [seed check](../scripts/native_selfhost.py)
+compares the N3 stage, parent image record and input list with the pinned
+report. It rechecks the hashes of both observations, the Windows Job record,
+the command and both streams. The run ID and source revision must match.
+See the [P7 measurements](build.md#verify-native-self-hosting-on-windows-x64).
+
+If the artifacts expire or the compiler changes, update `P7_RUN_ID`,
+`P7_REVISION`, `P7_REPORT_SHA256` and `P7_COMPILER_SHA256` together from
+a new accepted P7 run. This does not promote a seed.
+
+On Windows, N3 builds `coil.exe` and `ouro-tools.exe` using its internal
+source collector. Seven [tool groups](../.github/scripts/native-groups.ps1)
+run `coil toolchain tools`. Twenty client groups run `ouro-tools --only`.
+Each [group](../.github/scripts/native-snapshots.ps1) launches four drivers
+with an empty PATH, distinct processor masks and fresh destinations. Each
+driver passes its mask to its bounded compiler child. The formatter smoke
+run builds only the formatter after the two drivers.
+
+The workflow checks the compiler, drivers, ordered arguments, source
+snapshots and entry points. It checks the source list and NUL-separated
+arguments byte for byte. The compiler must write the output path followed
+by one LF to stdout and leave stderr empty. The formatter job checks that
+changing any one of these four records causes rejection.
+The workflow retains the inputs and child streams, checks
+refusal of unknown tools and occupied output directories and exercises
+accepted and rejected formatting. [Assembly](../.github/scripts/native-transfers.ps1)
+checks the assignments, image hashes, revisions and compiler identities
+of all 28 tools and 80 clients. It assembles the compiler and thirty tools
+in a clean directory, compares the native manifest with independently
+computed SHA-256 digests and rejects a mutated manifest before placing
+the clients beside the verified tools.
+
+In parallel with tool provisioning, N3 [compiles 27 more test programs](../.github/scripts/native-companions.ps1)
+in seven groups. Each group uses the compiler's built-in source collector,
+clears PATH and checks the exact output path, final LF and empty stderr.
+The transfer check verifies the revision, compiler, entry point and
+image digest against the expected assignment. The reader rejects duplicate
+keys, a top-level array, extra or misspelled fields and non-string values.
+The assembled test directory keeps the precision, Clippy, loopback and compiler probes outside the release
+manifest. Both producers run the same 27 programs. The seven tool policy
+tests run as separate N3 jobs or from the development test directory.
+
+The final job requires the native probes, tools, clients and all seven
+additional groups on the N3 route. The development route requires its
+platform probes, runtime images and Anvil seed cases. Both require the
+acceptance matrix and the Clippy summary.
+The native clients exercise
+the public CLI, formatter, package manager, 25 framed LSP sessions,
+repository checks and one compiler test shard. Repository inventory checks
+receive the absolute path of Git through `OURO_REPO_GIT`. The Windows
+job clears PATH before running these checks.
+
+The [release preflight verifier](../tests/native_release_preflight.ouro)
+checks the source manifest and report against the checkout revision and
+extension version. It reads the three output files and both captured
+streams, recomputes the digests and rejects extra files or stale results.
+The [source replay](../.github/scripts/native-release-replay.ps1) runs
+`coil toolchain release-check --verify-source` with the workflow revision.
+It requires the complete inventory from Git. It also checks refusal of a
+wrong revision and a replacement file name with the original file count
+and fresh checksums.
+The [package fixture](../tests/native_release_package_cli_tests.ouro)
+verifies the first archive, rejects the partial update and requires a new
+checksum digest after the report and archive have both changed.
+
+For the [editor suite](../tests/native_lsp_suite.ouro), pass a fresh
+directory to `--out` and set `OURO_ROOT` to its absolute `workspace` child.
+The client creates the workspace, checks unsaved documents, formatting,
+paths, completion limits and protocol errors, and records the raw streams.
+The navigation session replaces a document with an edit of equal length,
+rejects a stale edit and checks completion, hover and definition results.
+It also opens an imported file with a different declaration line. Workspace
+symbols must use the buffer for that file as a root and its on-disk bytes
+when reached through an import.
+The diagnostics sessions check that an oversized open dependency blocks
+its importer, older or equal document versions cannot restore it, and
+a newer edit restores diagnostics. A file watcher event must preserve an
+unsaved error even when the file on disk is valid.
+
+The [package suite](../tests/native_pkg_suite.ouro) takes `--out` with
+a fresh directory under the checkout. It tests an offline registry,
+lock migration, invalid dependencies, binary data and digest failures.
+Each parent directory must already exist.
+
+The [documentation suite](../tests/native_doc_suite.ouro) creates both
+the annotated input and its independent expected pages before checking
+the standard library. The [rename tests](../tests/native_platform_suite.ouro)
+exercise action reuse, refusal to replace a directory and conversion
+failures. A separate [Windows observer](../.github/scripts/native-rename-lock.ps1)
+holds the destination open for shared reading. It checks that both files
+survive the failed rename, releases the handle and requires the same
+saved action to publish the source bytes. The observer checks exact
+streams, the final directory contents and the executable hash.
+The [user suite](../tests/native_user_suite.ouro) verifies all three
+candidate images before and after the tests, recreates the seed-one
+fixtures, exercises four CLI cases and checks every result in order.
+These three clients use `--out` with a fresh directory below the repository
+root. The [fix suite](../tests/native_fix_suite.ouro) checks the
+47 generated examples, compiler refusals and repeated edits. The workflow
+binds all the executable hashes before the Windows matrix starts. Separate
+jobs exercise clients, quality checks, repository checks, user tests,
+imports, language ergonomics, formatting, lint, syntax, samples and the
+strict release firewall. The acceptance job requires successful assembly
+through the selected producer. For a full or development run, the final
+job fails if assembly or acceptance failed or was skipped.
+The [runtime IO client](../tests/native_runtime_suite.ouro) first checks
+[4,840 binary string pairs](../tests/native_runtime_search.ouro) in both
+execution modes. A byte-list search supplies the expected presence and
+first offset for every input and pattern, including empty strings, NUL
+and byte 255. It checks [byte-list reversal and concatenation](../tests/native_runtime_codes.ouro)
+on short inputs and 320 two-byte chunks. It also checks the runtime JSON
+decoder on a 600,000-byte string and verifies the error offset of a
+Unicode escape that this single-byte decoder rejects. The client then
+checks four programs and all 255 lines against the independent seed-one
+expected outputs. The IO program starts
+its own image to exercise child processes
+with an empty search path. The Windows job runs the 159 interoperability
+checks in 54 consecutive groups using one compiled program. Each process
+has the standard runtime limits. The client checks every group's status,
+stdout and stderr before accepting the complete, ordered output.
+Running the generated program with no selector invokes the same 54
+groups in order.
+
+The sample job runs four shards concurrently with separate output paths.
+Each checks 15 or 16 programs and builds six or seven of them. The Windows
+launcher verifies the processor mask each worker inherits. Each mask
+selects a different processor so that bounded child processes can run
+concurrently even when they use the lowest allowed processor. The worker
+tests valid and invalid selectors for both the original two-way split and
+the four-way split. The [shard verifier](../tools/ci_gate/native_shard_summary.ouro)
+checks all 61 results in their original inventory order. The job also requires
+rejection of a changed image manifest and rechecks the restored inputs.
+Native negative cases require exit 1, empty stdout, the expected source
+code and phase, the matching file and declaration excerpt on stderr.
+For three examples that invoke external commands, the job
+[stages](../.github/scripts/native-sample-commands.ps1) the installed
+MSYS2 `echo`, `sh`, supporting libraries and the tracked fixture script
+in a separate MSYS2 tree. It runs the shell in `sample-commands/usr/bin`
+with an empty PATH and requires the expected fixture output before
+starting any shard. It records SHA-256 digests and checks
+the originals and copies after execution. The search path stays empty.
+
+The Windows API job checks all exported members and verifies the full
+report digest against the reviewed inventory. To review a baseline change,
+run `python3 -B scripts/api_baseline_regen.py --check --report _build/api.json`
+on Linux and compare that report with the output of the native
+`coil toolchain api --check --report _build/native-api.json` command.
+The report includes the fragment paths and the added, changed and removed
+member lists. The public check leaves all source inputs intact.
+
+The Windows repository job checks the 13 build settings through
+`coil config show`. It applies environment and command-line overrides, gives
+the compiler a nonexistent name, and requires rejection of zero jobs and
+the retired Dune option.
+
+The [import suite](../tests/native_imports_suite.ouro) checks all 37 Anvil
+cases and preserves the hosted expectations separately. The six cases with
+a different native diagnostic format check the corresponding source code,
+position and metadata. The [checker suite](../tests/native_check_manifest.ouro)
+requires failure for all 59 negative cases. It checks 52 source diagnostics,
+six metadata errors and one malformed import caught during source collection.
+Both suites write the seed 1 inputs, the hosted and native manifests and the
+per-batch reports. They select up to 29 cases per batch, check the selected
+IDs, logs and exit codes, then recheck the inputs and executable hashes.
+Each batch has one CPU slot, 3072 MiB and 300 seconds.
+
+The [analyzer input client](../tests/native_analyze_inputs.ouro) checks
+seven file read outcomes and runs both analyzers directly. It compares
+28 drive cases and 22 base cases, including invalid arguments, Unicode
+paths, overlapping scopes and selection of explicit inputs.
+Another 18 checks exercise the public analyzer, the fixer and the
+formatter. A finding that needs review must survive `fix --write`
+without changing the original bytes. After the explicit edit, the
+formatter and fixer must leave the file unchanged on a second pass
+and the analyzer must report a clean result. The client verifies
+the same six executable images before and after the checks.
+
+The [provider client](../tests/native_analyze_provider.ouro) runs
+the [report provider](../tools/analyze/bounded_report_main.ouro) with a
+30-second limit, one CPU and 3072 MiB per child. It checks eleven invalid
+requests, three stdin length mismatches and one report with 1002 findings.
+The report draws its paths from the default analyzer selection. Development
+builds compare that list with the hosted selector. The client records the
+input bytes, both streams and one observation per case in
+`_build/analyze_provider/`.
+
+The [analyzer contracts client](../tests/native_analyze_contracts.ouro)
+checks 52 golden outputs and 11 additional cases. Its 63 observations
+cover the `contracts` profile with all families selected. It writes
+`quality-shadow.json` with each case’s status, elapsed time and expected
+and observed exit codes. The Windows job requires the current commit,
+31 acceptances and 32 rejections. Core suites run separately.
+
+The [Windows precision runner](../tests/native_precision_cores.ouro) launches
+each of the eleven core executables with its original entry point. The
+[ordered inventory](../tests/native_precision_core_model.ouro) binds 602
+assertions to their positions and suite names. It includes both occurrences
+of the trailing-comma formatting check. Keep these lists in sync when a
+suite changes. Each Windows job verifies all twelve images against the
+assembly receipt, requires an empty error stream and checks all digests
+again after execution. Each child runs with one CPU, a 3072 MiB job limit
+and a 300-second timeout. The hosted precision gate remains required.
+
+The [Anvil kernel client](../tests/native_anvil_kernel_tests.ouro)
+runs the 40 PR seeds separately on Windows. The
+[acceptance job](../.github/scripts/native-anvil-kernel.ps1) locks all three
+images, the receipt and the [seed plan](../quality/smith/seeds.json).
+It checks the argument order, process results and coverage totals.
+The [kernel inventory](../tests/native_anvil_kernel_inventory.ouro)
+compares seven constructor groups, negative cases and the declared
+external owners with the [strategy registry](../quality/smith/strategies.json).
+The native client checks the observed features, negative kinds and
+properties before a successful profile exits.
+Each child has one CPU, a 20-second timeout, a 2048 MiB Windows job
+limit and a 16 MiB cap per stream. The job fails on incomplete captures,
+missing observations or findings. A separate [corpus check](../tools/ci_gate/native_anvil_corpus.ouro)
+runs all 55 retained laws under the Anvil limits. It requires the complete
+ordered output and rejects saved native recipes until their replay is
+available. After reporting a failure the [native reducer](../tools/ci_gate/native_anvil_kernel_shrink.ouro)
+tries smaller definition counts and depths, preserving the seed and
+failure identity. The PR, kernel and nightly profiles allow 40, 60 and
+200 trials respectively. The installed client writes each attempt and
+the minimum under a fresh `_build/results/anvil-kernel-shrink-*` directory.
+[Reducer tests](../tests/native_anvil_kernel_shrink_tests.ouro) cover
+budget exhaustion, unrelated failures and missing captures. These
+diagnostics do not replace the generator-bound replay recipe. Hosted
+Anvil still produces the complete report.
+
+To obtain the generator identity or replay a single
+[kernel recipe](../tools/ci_gate/native_anvil_recipe.ouro), run the
+client from an immutable checkout with a verified sibling
+`ouro-compiler-smith.exe` and an empty `PATH`. Use a repository-relative
+JSON file up to 64 KiB and a fresh output directory under `_build` with
+existing parents.
+
+```powershell
+.\_build\bin\ouro-suite-anvil-kernel.exe --generator-hash --out _build/generator
+.\_build\bin\ouro-suite-anvil-kernel.exe --replay-recipe _build/recipe.json --out _build/replay
+```
+
+The [generator fingerprint](../tools/ci_gate/native_anvil_generator.ouro)
+includes the two complete native source closures, the Anvil Python
+sources and the seed plan. The client reads these files as data.
+It normalizes CRLF to LF and writes the ordered, NUL-delimited paths
+and bytes to `generator.bin`. The first command prints the first 16
+hexadecimal digits of SHA-256. The second checks that identity against
+the recipe before starting the worker. Both Windows builds compare the
+first PR seed with the original capture, check the full file hashes and
+require rejection of a stale recipe. The development job also compares
+the identity with the Python producer. The automatic corpus check still
+rejects an unexpected saved recipe.
+
+The [Anvil surface client](../tests/native_anvil_surface_tests.ouro)
+prints the ordered PR cases with `--plan` and extracts eight groups of
+source items with `--inventory`. Each item must have a strategy or a
+documented exception, even before execution. Development builds compare
+both outputs with the hosted reference. Run
+`ouro-suite-anvil-surface.exe --report _build/ci/smith-pr/report.json`
+from the repository root to check the recorded surface coverage against
+the PR seed sequence, cases, declared strategies and exceptions.
+
+The [recorded verdict](../tests/native_anvil_report.ouro) checks that the
+layer counts, finding counts and pass flag agree with the recorded run.
+Use `ouro-suite-anvil-surface.exe --verdict FILE` to print the same summary
+line as Anvil. A consistent failed run prints a failure summary and exits
+with status 1. A malformed or contradictory report exits with status 1
+and writes a diagnostic to stderr. Focused runs may pass with advisory
+gaps. Skips, abstentions, blocking gaps, findings and empty runs prevent
+a pass. The PR `--report` command also checks this verdict.
+
+Use `ouro-suite-anvil-surface.exe --profile-counts PROFILE FILE` for the
+[recorded counts](../tests/native_anvil_profile_counts.ouro) of a full
+`pr`, `kernel` or `nightly` report. The check requires a passing verdict
+without gaps, the profile seeds and bounds, strategy completeness and
+the expected kernel and retained law counts. It checks every surface
+seed case for PR and nightly. It rejects saved native recipes until
+their counts have a generator-bound replay. A pass covers these recorded
+counts only. The validation and migration commands still verify source
+and binary provenance, fingerprints, stage proofs and current fixtures.
+
+For a prepared worker, `--bundle GATE SHA256 FILE` accepts `ouro-smith`
+or `ouro-smith-nightly` and the selected tool archive digest. The
+[bundle check](../tests/native_anvil_bundle.ouro) requires a passing
+report, the complete ordered seed sequence and exactly one occurrence
+of every expected surface seed ID. It emits the archive and case
+digests used by the CI result. These commands inspect recorded data.
+The producer and observer still own freshness, provenance, execution
+of the individual checks and verification of the full fingerprint.
+
+The [negative input generator](../tests/native_anvil_surface_negative.ouro)
+prints 216 cases with `--negative-inputs`. It checks the full surface
+layer of the [strategy registry](../quality/smith/strategies.json) against
+the [native policy](../tests/native_anvil_surface_policy.ouro) and the
+[diagnostic owners](../tests/native_anvil_surface_strategies.ouro).
+The native templates must also match the
+[diagnostic contract](../quality/smith/diagnostic_contract.json).
+Development builds compare each
+program, dependency list, target tool, fuel and diagnostic list with the
+hosted PR generator. The [native runner](../tests/native_anvil_surface_run.ouro)
+executes the 170 compiler cases with the [checker](../tests/native_anvil_surface_check.ouro)
+and the 46 lint cases with the public lint command. Each child has its
+own directory, one CPU, 20 seconds, 2048 MiB and 16 MiB per output stream.
+A rejection requires exit code 1, an expected diagnostic and no checked
+output. A missing lint companion fails the run. The two Windows jobs keep
+the inputs, raw streams and per-case observations in `_build/anvil_check/`
+and `_build/anvil_lint/`. The [observer](../.github/scripts/native-anvil-run.ps1)
+checks each source and dependency byte for byte, the working directory,
+fuel, ordered arguments, raw output and diagnostic against the case.
+It also checks the nine saved compiler rejections. The hosted gate
+still verifies provenance and strategy freshness independently and
+determines the overall verdict.
+
+In the development workflow the [seed report](../tests/native_anvil_seed_cases.ouro)
+joins the check, lint and surface archives from the same run. Its
+[observer](../.github/scripts/native-anvil-seed-cases.ps1) checks the
+checkout, assembly receipt, 40 runtime builds and input hashes. With
+an empty `PATH`, the native client checks 400 frontend calls, 160 checked
+programs, 40 executions and all 216 rejections. It reconstructs the
+256 ordered entries of `seed_cases` from the 40 seeds and their mutations.
+The client treats recorded paths as data. It opens only local files at
+the expected locations. The companion [coverage report](../tests/native_anvil_seed_coverage.ouro)
+counts the features, mutation kinds and properties exercised by those
+same seeds. The development job compares both reports with the PR
+generator. Neither report counts saved cases or other recipes.
+
+The separate [replay report](../tests/native_anvil_replay.ouro) checks
+232 observations and 88 checked programs for 41 forms and 13 saved
+regressions. The observer verifies the inputs and build records for
+45 images. The native runner reads the captured results without executing
+the archived programs. Its [coverage counts](../tests/native_anvil_replay_model.ouro)
+include only the tested syntax and properties. For example, the saved
+analyzer case covers `AVar`. It cannot establish coverage for the rest
+of the analyzer expression generator. The [coverage merger](../tests/native_anvil_totals.ouro)
+checks the owner and count of each analyzer feature and property before
+combining sections. The observer compares the report with a separate
+calculation from the form generator and regression files.
+These reports exclude C emission and native compilation. The full Anvil
+verdict stays separate.
+
+Two [recipe reports](../tests/native_anvil_recipe_coverage.ouro) verify
+the nine library and three frontend programs against the same Windows
+archive. Each checks the source, runtime output and observation for every
+program in the requested group. The observer checks the build records
+and compares each report with the generator's counts. These groups add
+runtime properties without increasing the seed or typed-check counts.
+
+The [typed client](../tests/native_anvil_typed.ouro) checks the nine
+library programs on one Windows runner and the three frontend programs
+plus two saved recipes on another. It invokes `coil check` with fuel
+999999 and an empty `PATH`. Each child gets one CPU, 2048 MiB and
+900 seconds. The [live observer](../.github/scripts/native-anvil-typed.ps1)
+locks the sources and checks all 14 command lines and raw outputs.
+The [replay observer](../.github/scripts/native-anvil-typed-replay.ps1)
+requires both archives from the same run and the exact sources used
+for the runtime images. Only these separate invocations can add the
+14 `accepts-typed-source` checks. Hosted C emission and compilation
+remain independent.
+
+The [runtime IO report](../tests/native_anvil_io_coverage.ouro) checks
+both the typed check and the IO program. It verifies the source files,
+arguments, limits, stdin bytes, clock window, 66 protocol values and
+final files. The observer binds both images and the helper copy to
+their build records. If the junction check leaves an empty directory,
+the live observer records that result before artifact upload. Replay
+requires this record even when the archive omits the directory. The
+report credits 14 features and 71 properties. It excludes C emission,
+native compilation, C helper compilation and junction creation.
+
+The [editor report](../tests/native_anvil_editor_coverage.ouro) verifies
+70 process records for 51 text tool cases and seven clean lint cases.
+Replay checks the captured streams, inputs and final files. Only live
+execution can inspect intermediate files before the formatter replaces
+them. The observer compares the report with the counts from both recipes.
+
+The [contract report](../tests/native_anvil_contract_coverage.ouro)
+checks 16 manifest runs, the frontend depth check and the depth program's
+execution. Ten manifest runs must produce ordered reports and six must
+leave no output directory. The observer verifies the copied status tools
+and the depth program's build record. These 18 observations contribute
+30 properties and two features without adding any seed cases.
+
+The [user test report](../tests/native_anvil_user_coverage.ouro)
+requires all ten observations from the four user test phases. It checks
+the two successful native builds and their exact program output before
+crediting the direct runner, discovery, empty selection, literal path
+and golden checks. The observer records the empty directory before
+upload and checks hashes of all six final images. A timeout, missing
+build or nested failure cannot earn partial credit. The report counts
+two native builds and excludes the hosted shell entry points.
+
+The [module report](../tests/native_anvil_module_coverage.ouro)
+checks ten suffix commands, four cache phases and the two complete
+checked programs from before and after the edit. The observer verifies
+the two emitted C streams, reconstructs all four cache reports and
+checks the seven cache artifacts. The 16 process records contribute
+28 properties. Replay does not claim C compilation or execution of the
+Python reference tool.
+
+The [import report](../tests/native_anvil_import_coverage.ouro) checks
+the two dependency lists and three checked programs from the import
+recipe. It verifies both job counts for each command. The direct and
+dotted paths must produce identical output, with the dependency first.
+The local open and the alias must produce the same checked program
+across one and four jobs. These five observations cover 13 properties.
+
+After all thirteen reports match their expected hashes, the observer locks
+their files and runs `ouro-suite-anvil-surface.exe --coverage`. The
+[coverage check](../tests/native_anvil_totals.ouro) combines the counters
+and checks the 256 seed IDs, the negative strategies, generator features
+and source inventory against the PR registry. It rejects missing reports,
+duplicate JSON keys and inconsistent counts. The hosted Anvil verdict
+still owns checks that require independent compilers, the kernel run
+and the report fingerprint.
+
+The [saved checker regressions](../tests/native_anvil_regressions.ouro)
+run separately with `ouro-suite-anvil-run.exe --regressions-check`.
+The client checks the inventory of 13 saved recipes and replays the
+nine compiler rejections in filename order. It reads each saved source,
+checks the diagnostics and compiler settings against the corresponding
+seed and runs the checker again in a fresh directory. It preserves all
+nine observations under `_build/anvil_regressions_check/`. The development
+runtime job covers the four saved programs that should succeed.
+
+The [parity client](../tests/native_anvil_parity.ouro) checks 19 programs
+from the first seed. Sixteen must produce a checked program and three must
+fail without one. The client also runs 42 `coil eval` commands, including
+two that must overlap. Each supervisor creates its own results directory
+and [waits for its peer](../tests/native_directory_signal.ouro) before
+starting its capture clock. The wait ends after 3000 polls, 10 ms apart.
+Both commands keep their 60-second limit. The
+[observer](../.github/scripts/native-anvil-parity.ps1) checks the arguments,
+diagnostics and overlap of the two measured intervals.
+The job retains the 61 process records under `_build/anvil_parity/`.
+The [runtime comparison](../tests/native_anvil_parity_runtime.ouro)
+also executes the 16 accepted cases as Windows programs. For the eight
+import cases, the harness keeps the entry and intermediate files intact
+and binds the leaf prelude to the shared runtime types. The observer
+checks the order and bytes of these dependencies and compares the output
+with the first seed's expected values. The job saves the inputs, images
+and process records under `_build/anvil_parity_runtime/`. The hosted gate
+still compares the wrapper and independent compiler stages.
+
+The [parity report](../tests/native_anvil_parity_coverage.ouro) checks
+these 77 observations against the first seed, including both eval
+intervals and all 16 runtime builds. The two overlapping evaluations
+count as one property. Only the live observer can inspect the initial
+constructor source before the homonym test overwrites it. Replay credits
+108 checks and 16 features. It counts only direct rejections and excludes
+wrapper comparisons, stage checks, C emission and compilation.
+
+The [documentation test](../tests/native_anvil_documentation.ouro) runs
+the first PR seed through three separate calls to `ouro-doc.exe`. The
+first call writes a page with 14 declarations and an index. The second
+checks both files without changing them. After the test adds a declaration,
+the third call must reject both stale files. Development builds compare
+the source, Markdown, prose and signature to the independent
+[reference generator](../scripts/ourosmith/surface/doc_contract.py).
+The [Windows observer](../.github/scripts/native-anvil-documentation.ps1)
+checks each argument, stream and memory reading. The workflow retains
+the evidence under `_build/anvil_documentation/`.
+
+The [clean lint cases](../tests/native_anvil_clean.ouro) run seven
+independent lint commands with the seed-one inputs from the lint suite.
+The client starts each command in its own directory with the main file
+as the sole argument. Two cases need a local module. The development
+workflow compares all nine source files with the Anvil generator.
+The job keeps inputs and process observations in `_build/anvil_lint_clean/`.
+
+The [import test](../tests/native_anvil_imports.ouro) checks the source
+order for the entry file and its spelling with a dot component. It runs
+the checker with both job settings at one and then at four. The two
+runs and the example with a local open must produce identical checked
+programs. The observer retains all five commands,
+inputs and snapshots under `_build/anvil_import_modules/`.
+
+The [module cache test](../tests/native_anvil_cache_run.ouro) checks a
+two-module project with an empty cache, a warm cache, caching disabled
+and a changed dependency. The [worker](../tests/native_anvil_cache_main.ouro)
+uses the bytes of the reference cache script in the tool digest without
+executing the script. The [observer](../.github/scripts/native-anvil-cache.ps1)
+checks the keys, reports and checked programs across the four runs.
+The job retains the results under `_build/anvil_module_cache/`.
+
+The [manifest client](../tests/native_anvil_manifest.ouro) runs 16 cases
+through the test driver and checks ten reports. Three cases place the
+same driver beside a [status fixture](../tests/native_anvil_manifest_status.ouro)
+to check how the driver handles unexpected exit codes. The
+[observer](../.github/scripts/native-anvil-manifest.ps1) verifies those
+copies and keeps them separate from the installed checker.
+
+The [suffix client](../tests/native_anvil_module_run.ouro) checks ten
+module suffixes against a [native worker](../tests/native_anvil_module_main.ouro).
+It inspects the emitted C text and diagnostics without compiling or
+running the C program. The [observer](../.github/scripts/native-anvil-suffixes.ps1)
+keeps the input and process records in `_build/anvil_module_suffixes/`.
+
+The [user test client](../tests/native_anvil_user_runner.ouro) builds
+a passing and a failing program. It checks both outputs, runs the test
+driver, and verifies discovery, an empty directory, a literal Unicode
+file name and golden file failures. It keeps the original per-command
+limits of 20, 120 or 180 seconds and records all ten observations under
+`_build/anvil_user_runner/`.
+
+The [text tools client](../tests/native_anvil_text.ouro) runs the
+47 fixer cases in separate processes, including the five that need a
+second module. For four formatter cases it compares the preview, the
+original check, a second preview and the check after writing the first
+preview. The [observer](../.github/scripts/native-anvil-text.ps1) checks
+the 51 inputs and all 63 results under `_build/anvil_text/`.
+
+The [missing golden test](../tests/native_anvil_missing_golden.ouro)
+runs the formatter, fixer and documentation self-tests in separate
+directories. Each has a readable source and no golden file. Each worker
+must exit with code 1, name the missing file, report a path error and
+print its failure marker without a success marker. The job preserves
+the fixtures and raw streams under `_build/anvil_missing_golden/`.
+
+The [language server case](../tests/native_anvil_lsp.ouro) sends eight
+framed messages to `ouro-lsp.exe` for the first PR seed. The test checks
+the handshake, empty diagnostics, hover text, definition location,
+document symbols and shutdown. The [observer](../.github/scripts/native-anvil-lsp.ps1)
+holds the server and its native snapshot checker open and checks both
+wire streams. The job keeps the source, inputs, request and response
+bytes and process record under `_build/anvil_lsp/`.
+
+The [positive client](../tests/native_anvil_positive.ouro) generates all
+40 PR programs, including their formatting and naming variants. Development
+builds compare the complete inputs to the reference generator. Each case
+uses four checker calls, five formatter calls and a clean lint run. The
+client compares the checked programs byte for byte and keeps all 400
+process observations under `_build/anvil_positive/`.
+
+For development builds the [runtime client](../tests/native_anvil_runtime.ouro)
+also renders those 40 expressions as executable Ouro programs. On Linux
+the C-hosted producer compiles an independent rendering of each expression
+with the standard runtime and a printer for `Nat`. Each build has one CPU,
+20 seconds and 2048 MiB. On Windows the client regenerates the sources
+with an empty PATH. The workflow compares the source bytes and ordered
+arguments with the build records and holds the verified executables open.
+The client starts each program in a fresh directory under the same time,
+memory and CPU limits. Both observers require exact output including the
+final LF, empty stderr and exit code zero. The job preserves the build
+records and `_build/anvil_runtime/`. This exercises the native runtime
+with a hosted producer. The existing hosted reference and the native
+toolchain checks remain separate.
+
+The development run also replays the four saved programs outside the
+nine negative checker cases. The positive client generates the saved
+inputs with `--saved-inputs` and runs them with `--saved`. The surface
+runner uses `--recipe-inputs` and `--recipes` for the library programs.
+The [saved expressions](../tests/native_anvil_saved.ouro)
+cover an applied lambda with a match and a binding in a do expression.
+The positive client runs ten frontend checks on the lambda and four
+on the binding. Both programs must print the expected natural number.
+The [two library programs](../tests/native_anvil_recipes.ouro) measure
+an analyzer expression and reject a trailing comma in a JSON array.
+Their builds use the 900-second library compilation limit. All four
+executions keep the 20 second, 2048 MiB and one CPU limits. The
+[observer](../.github/scripts/native-anvil-runtime.ps1) verifies the
+ordered input graphs, build records and raw outputs under a single
+receipt digest. The job retains `_build/anvil_saved/`,
+`_build/anvil_saved_frontend/` and `_build/anvil_recipes/`.
+
+The [standard library client](../tests/native_anvil_library.ouro)
+generates nine programs for the first PR seed with `--library-inputs`.
+Together they check 459 expressions for strings, paths, data structures,
+cryptography, protocols, tables, helpers, workflows and the application
+library. The cryptography program shares its [159 expected results](../tests/native_runtime_suite_crypto.ouro)
+with the runtime suite. Each program builds under the 900 second library
+limit. The client runs each complete binary with `--library` under the
+same 20 second, 2048 MiB and one CPU limits. The development job keeps
+the manifests, sources, executables and observations under
+`_build/anvil_library/`.
+
+The [frontend client](../tests/native_anvil_frontend.ouro) checks the
+PR analyzer trees, line splitting and parser contract. It compares
+183 analyzer tree results, 10 line cases and 40 parser results with the
+outputs from three separate programs. The build records, source inputs
+and process results cover each program separately.
+
+The [backend depth test](../tests/native_anvil_depth.ouro) checks a
+standalone program and runs its native counterpart. Both construct
+and count a list of 10,001 elements with non-tail recursion. The
+runtime harness imports the primitives it needs while retaining the
+original list type, multiplication and recursive functions. The job
+retains the results under `_build/anvil_depth/` and
+`_build/anvil_depth_frontend/`.
+
+The [runtime I/O client](../tests/native_anvil_io_runner.ouro) checks
+argument boundaries, environment variables, a binary stream containing
+NUL bytes, file effects and nested process results. The native run uses
+a second Ouro program to echo arguments and return the requested status.
+The host test keeps its C helper. The Windows observer compares both
+input graphs, executable hashes and direct imports. It retains the raw
+streams and the result of a separate source check with fuel 999999
+under `_build/anvil_io/`.
+
+For the first PR seed, the [forms client](../tests/native_anvil_form_runtime.ouro)
+checks 41 standalone language examples. It runs the checker before and
+after formatting, compares both snapshots and requires a second formatting
+pass to produce the same bytes. Five examples pass their source as an
+explicit unit. Only the named argument shorthand changes layout.
+The runtime harness uses import aliases where a standalone example
+declares a type already supplied by the runtime. It keeps the formatted
+result expression intact. The development run compares the manifest
+from `--forms-inputs` with the hosted generator and runs `--forms`
+with the same limits as the 40 PR expressions. The job preserves all
+164 frontend observations under `_build/anvil_forms_frontend/` and
+the 41 runtime records under `_build/anvil_forms/`.
+
+The [fixer case](../tests/native_anvil_fixer.ouro) exercises the first
+PR seed with twelve frontend commands and one runtime program.
+A dead binding needs review, so preview and `--write` must preserve the
+source and the proposal must still block `--check`. The test then adds
+an extra semicolon. It requires the parser to reject the file without
+emitting a checked program. It writes the certified preview, checks the
+new snapshot and verifies idempotence, a clean lint result and the exact
+runtime output `S Z : Nat` followed by LF. The development job compares
+the three source versions with the hosted recipe and binds the corrected
+body to the executable. It retains the process records and both checked
+programs in `_build/anvil_fixer_frontend/` and the executable and its
+inputs and output in `_build/anvil_fixer/`.
+
+The [tool report](../tests/native_anvil_tool_coverage.ouro) checks 20
+observations from the fixer, documentation, language server and three
+missing golden tests. Its 31 checks include both dirty fixer runs and
+the two typed snapshots. The [fixer replay](../tests/native_anvil_fixer_coverage.ouro)
+requires `review-after.ouro`, a copy read immediately after `--write`.
+It rejects older archives missing this proof. The live test also checks
+that the syntax rejection leaves no snapshot before the next write.
+Artifact transport can omit empty result directories for the formatter
+and fixer self-tests. The documentation output must remain complete.
+
+On failure the [minimizer](../tests/native_anvil_minimize.ouro) tries
+up to 40 [smaller inputs](../tests/native_anvil_shrink.ouro) from the
+PR strategy in generator order. Each attempt starts in a new directory.
+A replacement must reproduce the same property and failure class.
+The client saves the smallest reproducer it found in
+`shrink/finding.json` under the failing case and still exits with an
+error. The hosted gate continues to compile and run the runtime reference
+for each expression and to aggregate the complete Anvil report.
+
+The [source law supervisor](../tests/native_source_laws.ouro) runs
+11 child processes across the toolchain, release and pure sections
+with an empty PATH. Each gets one CPU, 30 seconds,
+3072 MiB and 16 MiB per output stream. Independent checks bind the
+ordered output to the source files and the expected stream digests.
+Each child leaves its arguments, working directory, status, elapsed
+time, peak Job memory and raw streams under `_build/results/source-laws/`.
+
+The `--machine` section asks the assembled native compiler to resolve
+imports from each entry point. Eighteen programs must return 42 with exact
+streams within 300 seconds each. They check machine arithmetic, typed
+literals, static arrays, browser integer helpers, proof erasure, heap
+accounting and immutable views. The [word tests](../tests/native_managed/source_machine_word_edges.ouro)
+exercise carries and masked shifts. The [conversion tests](../tests/native_managed/source_conversion_bits.ouro)
+cover the 81 ordered integer pairs for narrowing, extension and
+reinterpretation. Separate probes check `USize` to `Maybe U32` at both
+bounds and after allocation pressure. The [indirect call tests](../tests/native_managed/source_raw_fn_deferred.ouro)
+check deferred actions and [exact output with embedded NUL](../tests/native_managed/source_raw_fn_stdio.ouro).
+
+A thread test reports two pairs of
+distinct workers with the same controller. A binary64 test runs the
+[19 boundary cases](../tests/native_stage/binary64.golden) from the
+[integer reference](../scripts/native_binary64_suite.py), then rejects
+an incorrect sum and missing arguments. These last four executions have
+30 seconds each. All images must retain their bytes. Only `kernel32.dll`
+is allowed, plus `shell32.dll` for binary64 argument handling.
+
+Five invalid programs cover nominal types, out-of-range literals,
+unchecked division and mixed operator widths. Each must exit 1 during
+compilation, leave no image and write the complete expected diagnostic
+to stderr with empty stdout. Each compile gets 1800 seconds. All 47
+processes have one CPU, 3072 MiB and 16 MiB per output stream.
+The [Windows observer](../.github/scripts/native-machine-cases.ps1)
+pins the diagnostic files and binary64 vectors by SHA-256 and checks
+the image inventory, arguments, measurements and raw streams.
+
+A separate `--stdin` invocation runs the [toolchain child](../tests/native_managed/toolchain_protocol_child.ouro)
+on all 23 binary payloads from [the C reference suite](../scripts/fs_read_suite.py).
+It reads two chunks of up to eight bytes with the same deferred action
+and compares the output to the first 16 input bytes. A 24th process reads
+the four header bytes individually and checks EOF. These cases use one
+CPU, 10 seconds, 3072 MiB and a 16-byte cap on each output stream.
+The [Windows observer](../.github/scripts/native-stdin-cases.ps1) checks
+the raw inputs and outputs, command arguments, process status and
+resource observations under `_build/results/source-laws/stdin/`.
+
+The toolchain section covers 18 reader and 19 subprocess checks.
+The Windows observer also passes `--startup` with `--toolchain`.
+The supervisor checks Unicode in environment names and values and
+distinguishes an empty variable from a missing one. In a private
+temporary directory it runs a saved file creation action twice and
+checks that the paths differ. It reuses the same copy action with
+binary, empty and replacement content, then verifies cleanup.
+
+The release section covers 71 model and 12 staging checks. It also
+[compares every file and directory](../tests/native_release_tree.ouro)
+in the completed and partially written release trees. The pure section
+covers 149 CLI argument cases, 53 process capture results, 16 bounded
+read laws and three cleanup faults. Each fault must print its own marker
+and exit with code 73. The live process and disk probes remain separate.
+
+The [disk supervisor](../tests/native_fs_bounded_run.ouro) checks 22
+small cases and two reads of a 31 MiB plus one byte fixture. Windows
+creates a symbolic link and holds an exclusive file handle during the
+locked read. One Windows Job limits the entire tree to one CPU and
+3072 MiB for 300 seconds. Each child also has a 30 second limit. The large
+cases allow exactly 32505857 bytes of stdout. Other streams keep the
+16 MiB limit. The supervisor records raw streams and a partial report
+after each attempt under `_build/results/source-laws/bounded/`. A failed
+or incomplete report fails the job. The Windows step independently
+checks the ordered arguments, input hashes, exit codes and streams.
+The artifact records the symbolic link and target before and after the
+run and omits the link itself. The assembly receipt
+binds the tested images to the current run and its selected producer.
+
+The [read status runner](../tests/native_fs_status.ouro) starts 14 separate
+processes. It checks empty and missing files, invalid and Unicode paths,
+exclusive locks, deferred actions, checked failures and two complete 8 MiB
+reads before and after the lock refusals. Windows verifies raw
+streams, process limits and the locked input. Reports go to
+`_build/results/source-laws/status/`. The development producer must also
+reject three read status and eight process fixtures with the expected
+lowering diagnostics and no image. The separate n1-host checks still
+verify which cases require a managed fallback diagnostic.
+
+The [raw read driver](../tests/native_managed/source_file_read_raw.ouro)
+covers 18 cases including the original Windows argument boundaries
+and empty, Unicode and malformed paths. The
+[live runner](../tests/native_fs_live.ouro) checks existence and directory
+queries in separate processes because each malformed path terminates
+the native process with code 73. The C self-test has its own 16-case
+contract. The development job runs the native cases and keeps the C
+checks separate. Seven additional runs exercise absolute analyzer scopes
+against the family list printed by the same driver. A failed scope must
+produce a diagnostic without a completion banner. Windows holds the input
+open exclusively for the locked read and checks its contents before and
+after releasing the handle.
+
+The [projection client](../tests/native_analyze_projection.ouro) checks
+18 import and 38 API header cases on LF and CRLF inputs. It compares
+the staged bytes and exported signatures, including fingerprints and
+errors for invalid declarations.
+
+The [aggregation client](../tests/native_analyze_aggregation.ouro) checks
+the native drive executor in 42 cases with controlled worker responses.
+It verifies the order and arguments of 86 capture calls, the resulting
+streams and reports, and rejection of changed files even when their size
+stays the same. The Windows job records the traces in
+`_build/analyze_aggregation/`. The provider and public CLI run separately.
+
+The [strict project client](../tests/native_analyze_project.ouro) runs
+`ouro-analyze.exe --strict` from the repository root for the precision
+suite’s `project_no_fp` case. It compares all selected sources and the API
+baseline before and after the command. The public analyzer runs the local,
+format and architecture passes with a 120-second and 500 MiB limit per
+base worker. The Windows job keeps the source list, sibling digests,
+streams and observation in `_build/analyze_project/`.
+
+The [production runner](../tests/native_analyze_production.ouro) checks
+the strict and all-family selections on Windows. The
+[acceptance job](../.github/scripts/native-analyze-production.ps1) locks
+the policy, executable files, receipt and source files during the sweeps.
+Development builds compare the ordered paths and SHA-256 digests with
+the hosted selector on the same revision. The `accepted-tools-production`
+artifact retains the input list, report and both sets of streams.
+The nightly and manual hosted production gates remain required.
+
+The `retained-native` profile launches the [retained compiler tests](../tests/compiler_retained_tests.ouro)
+and requires the 55 result lines in order, the final marker, exit zero
+and an empty error stream. It verifies the [kernel budgets](../quality/kernel_budgets.json)
+before and after execution. The supervised child must finish within
+500 ms. This direct PE run leaves the separate hosted cache checks in
+force. Repository gate profiles also require the expected report path,
+profile and ordered checks on stdout and reject unexpected stderr.
+
+The [repository controls](../tests/native_repo_controls.ouro) exercise
+seven small checkouts and seven test manifest cases using the native
+repository gate and test runner directly. They check report contents,
+diagnostics, refusal of invalid selections and the four executable images.
+
+The [ergonomics suite](../tests/native_ergonomics.ouro) checks 482 language
+and record examples in 35 batches. It reads the checked-in cases, constructs
+the remaining forms and assigns eight units of the 29-unit batch budget to
+each case that imports standard IO. Five selections contain multiple
+standard IO cases. The runner executes their cases individually in
+manifest order after verifying that each full ID selects exactly one case.
+It records the original 35 selections in `selectors.tsv` and the resulting
+44 invocations in `invocations.tsv`. Each child has 300 seconds, 3072 MiB
+and one worker. The runner checks both plans after execution and requires
+all case IDs in order and the matching final count.
+
+The [Shed tests](../tests/native_shed_tests.ouro) cover report coverage,
+diagnostics and SARIF. The Windows job also runs the public command on the
+same files with one and two partitions, compares both reports byte for byte
+and rejects aliased output paths. The
+[package tests](../tests/native_release_package_tests.ouro) check release
+layouts for both platforms, compressed inputs, compiler wrappers, report
+checksums and changed contents. The
+[archive CLI tests](../tests/native_release_package_cli_tests.ouro)
+check ten command forms and produce matching archives for source, Windows
+and Linux inputs. The Windows job tests those archives through the public
+commands and rejects mismatched platforms, formats and report contents.
+
+The [packaging tests](../tests/native_release_pack_tests.ouro)
+build eight small archives from fixed inputs. They use stored DEFLATE
+blocks for ZIP and gzip, plain TAR and raw blocks for Zstandard.
+[Zstandard tests](../tests/native_zstd_tests.ouro) also cover compressed
+package comparisons, table reuse and rejections. Windows acceptance
+cross-checks the compressed Linux and Windows fixtures against the ZIP
+files and checks that raw-only commands still reject compressed blocks.
+The public archive checker compares the contents against a separate
+source tree and compiler fixtures. The job repeats the build in another
+directory, compares all bytes and rejects reuse of an existing directory.
+The job also creates both platform pairs through `coil toolchain archive
+pack-pair` and compares each file with the fixture writer before running
+`verify-pair` on the results. The small compiler fixtures contain test data
+only.
+
+The [bundle tests](../tests/native_release_bundle_tests.ouro) create
+synthetic archive pairs for all five release platforms. The job computes
+the expected digest independently and exercises `coil toolchain release archives`
+on the complete fixture and on copies with modified inventory, checksums
+and metadata. The placeholder binaries are data for the archive reader.
+They provide no evidence of a platform build or release.
+
+The [admission tests](../tests/native_release_admission_tests.ouro) and
+[Windows checks](../.github/scripts/native-admission.ps1) replay Full and
+snapshot observations through the native command. They exercise stale
+attempts, incomplete job listings and failed Kernel steps with local data.
+The external observer remains responsible for GitHub provenance and freshness.
+The [platform checks](../.github/scripts/native-release-platform.ps1)
+exercise the five supported release host records and reject mismatched
+hosts, dirty checkouts and changed observations. These synthetic fixtures
+do not establish package behavior on the five hosts.
+The [assembly checks](../.github/scripts/native-assembly.ps1) build local
+directories from five synthetic platform records. They compare repeated
+Full results and reject changed inputs before accepting a staged bundle.
+
+The [quickstart client](../tests/native_quickstart.ouro) checks IO and
+effects, evaluates the natural-number example through `coil eval` and runs
+the demo tests. Nine variants exercise the sample's own definitions.
+The [evaluation tests](../tests/native_eval_laws.ouro) cover argument
+handling, imported terms, result printing and rejection of invalid input.
+
+The [structural report verifier](../tools/structural/report.ouro) checks
+the rule inventory, source coverage, classifications and counts. It
+derives fixture ownership from the analyzer, quality, semantic and lexical
+manifests. Generated boundaries require matching stage0 hashes. Development
+builds generate the full report on Linux and recheck it against Git on
+Windows. The Windows verifier replays the lexical fixtures with the
+[native extractor](../tools/structural/symbols.ouro). It removes each
+reported exemption in memory, then [reconstructs the exemptions](../tools/structural/classification_inputs.ouro)
+from the files that own them.
+
+The native tests include [three exception rules](../tools/structural/python_fallback.ouro)
+and [literal boolean conditions](../tools/structural/python_branches.ouro)
+for Python. A [source reader](../tools/structural/python_control.ouro)
+extracts conditionals, exception handlers and calls from UTF-8 bytes.
+The [scope reader](../tools/structural/python_owners.ouro) identifies
+module functions, direct methods, test methods and the module body.
+These [four checks](../tools/structural/python_control_file.ouro)
+take a path and source text. They sort and deduplicate the affected
+call names. [Thirty-seven checks](../tests/native_structural_python_control_tests.ouro)
+cover source positions, continuations, nested suites, f-strings,
+indirect calls and malformed input. [Twenty-six more](../tests/native_structural_python_owner_tests.ouro)
+exercise scope and declaration errors. The reader does not validate
+the full Python grammar or preserve the order of every nested call.
+The [binding reader](../tools/structural/python_bindings.ouro) resolves
+module declarations, assignments and import aliases for the structural
+fingerprint tests. The last binding of a name wins. An imported member
+uses the neighboring module only when its path is in the supplied source
+map. Substituting a representative keeps the original dependency.
+[The binding tests](../tests/native_structural_python_binding_tests.ouro)
+exercise local names, aliases, shadowing and unsupported syntax.
+The [scanner](../tools/structural/python_scan.ouro) tracks nested f-string
+fields, including calls and assignments inside format specifications.
+It ignores escaped braces and literal text. It rejects unsupported
+named Unicode escapes inside nested strings.
+Given a normalized Python declaration and its operations, the
+[metric projector](../tools/structural/python_projection.ouro) computes
+fingerprints and records the original dependencies. The
+[resolver](../tools/structural/python_convergence.ouro) refreshes affected
+declarations until the representatives stop changing. The
+[projection tests](../tests/native_structural_python_projection_tests.ouro)
+and [resolution tests](../tests/native_structural_python_convergence_tests.ouro)
+cover duplicate keys, cyclic dependencies, substitutions and refusals.
+The [function normalizer](../tools/structural/python_normalization.ouro)
+takes a supplied syntax tree for a synchronous or asynchronous function.
+It computes local names, operations, references, calls and wrapper status.
+[Seven checks](../tests/native_structural_python_normalization_tests.ouro)
+cover name binding, nested scopes, traversal order and invalid nodes.
+The [module analysis](../tools/structural/python_module.ouro) checks
+source locations and projects functions, methods, configuration settings
+and the module body into the same declaration order as the reference.
+The [primary expression parser](../tools/structural/python_primary.ouro)
+takes a complete token sequence and returns a tree with start and end
+lines. It handles ASCII names in load context, supported constants,
+parentheses, attributes, lists, tuples, indices, slices, dictionaries, sets
+and calls with positional arguments, keywords and unpacking.
+[Twenty-two tests](../tests/native_structural_python_primary_tests.ouro)
+cover traversal order, source ranges and refusals.
+The [expression parser](../tools/structural/python_expression.ouro)
+uses those same primary expressions with unary, binary and boolean
+operators, comparisons and conditional expressions. It preserves
+parentheses around nested boolean expressions and comparison chains.
+[Nine checks](../tests/native_structural_python_named_tests.ouro)
+cover assignment expressions in conditions and delimited items. Their
+targets must be names. The parser rejects assignments inside formatted
+string fields and requires parentheses in comprehension elements.
+The [formatted string parser](../tools/structural/python_formatted.ouro)
+uses the scanner's field boundaries to parse nested expressions, escaped
+braces and conversions. Adjacent strings share a single sequence of
+text and replacement fields. For debug fields such as `f"{x=}"`, the
+parser preserves the label and surrounding spaces. It accepts plain
+single-line format specifications and rejects nested specifications,
+mixed bytes and text, and debug labels with a hash character.
+[Thirty-four tests](../tests/native_structural_python_expression_tests.ouro)
+check precedence, associativity, missing operands, starred items and
+the structure and line ranges of formatted strings.
+The [comprehension parser](../tools/structural/python_generators.ouro)
+keeps generator expressions, list, set and dictionary comprehensions
+distinct. It preserves the order of nested loops and filters, including
+asynchronous loops. [Fifteen tests](../tests/native_structural_python_generator_tests.ouro)
+cover nested unpacking, invalid targets and ambiguous call arguments.
+The [simple statement parser](../tools/structural/python_statement.ouro)
+takes a single tokenized statement. It handles expressions, assignments,
+annotations, augmented assignments, assertions, exceptions and control
+transfers. It also distinguishes scope declarations, deletion, standalone
+`yield` and `yield from`. [Assignment and deletion targets](../tools/structural/python_targets.ouro)
+preserve load context on the base of an attribute or a subscript
+and on each index. [Sixteen tests](../tests/native_structural_python_statement_tests.ouro)
+cover these contexts, unpacking, line ranges and malformed statements.
+The [import parser](../tools/structural/python_import_statement.ouro)
+handles dotted paths, relative imports and aliases. [Eight tests](../tests/native_structural_python_import_tests.ouro)
+check locations and reject malformed paths and member lists.
+The [module parser](../tools/structural/python_module_parse.ouro) groups
+statements by indentation and separates inline suites at semicolons.
+It attaches `elif` and `else` to the corresponding conditional or loop.
+[Exception handlers](../tools/structural/python_try.ouro) preserve the
+order and ranges of handlers, `else` and `finally` blocks. The
+[context manager parser](../tools/structural/python_with.ouro) distinguishes
+a list of managers from a tuple expression and assigns store context
+to each `as` target. [Seventeen tests](../tests/native_structural_python_suite_tests.ouro)
+cover nested suites, invalid clause order, inline bodies, asynchronous
+loops and context managers, imports and projection into module symbols.
+The parser leaves validation of control transfers to the enclosing scope.
+The [pattern parser](../tools/structural/python_match.ouro) recognizes
+`case` only at the direct child indentation of a `match` statement.
+[Seven checks](../tests/native_structural_python_match_tests.ouro)
+cover guards, sequences, alternatives, positional class patterns and
+invalid clauses. Mapping patterns, keyword class patterns and explicit
+`as` aliases remain unsupported.
+The [parameter parser](../tools/structural/python_parameters.ouro)
+separates positional and keyword parameters, defaults and annotations.
+The [lambda parser](../tools/structural/python_lambda.ouro) shares
+the [parameter ordering rules](../tools/structural/python_parameter_list.ouro)
+and keeps defaults separate from the surrounding call or tuple.
+[Sixteen tests](../tests/native_structural_python_parameter_tests.ouro)
+check order, spans, invalid signatures and lambda precedence. The [definition parser](../tools/structural/python_definition.ouro)
+builds class and function nodes, including asynchronous definitions
+and decorators. [Seven tests](../tests/native_structural_python_definition_tests.ouro)
+check method order, nested declarations, malformed headers and decorators.
+The parser rejects unsupported syntax such as type parameter lists
+and unparenthesized lambda annotations. The hosted repository check remains required.
+The [token reader](../tools/structural/python_tokens.ouro) uses each
+word's UTF-8 byte range to distinguish adjacent punctuation from
+separated symbols. It combines operators and decimal literals, keeps
+quoted strings intact and preserves the original statement inventory.
+[Eight checks](../tests/native_structural_python_tokens_tests.ouro)
+cover offsets, line endings, adjacency, unsupported numeric spellings
+and the limit of 200 nested delimiters, including replacement fields.
+The [number reader](../tools/structural/python_number.ouro) converts a
+single unsigned Python token to its AST number spelling. It handles
+decimal, binary, octal and hexadecimal integers and a bounded subset of
+decimal floats. Tokens can have at most 256 bytes. For nonzero floats
+the reader accepts up to 15 significant digits and limits the explicit
+and normalized decimal exponents to magnitudes of 99. [Eight checks](../tests/native_structural_python_number_tests.ouro)
+cover digit separators, radix conversion, notation and rejection.
+The [literal decoder](../tools/structural/python_quoted.ouro) joins plain
+string and byte tokens. It preserves surrogate escapes as code points.
+[Nine tests](../tests/native_structural_python_quoted_tests.ouro) cover
+these values, malformed tokens and rejection of formatted strings and
+named Unicode escapes.
+The [comment scanner](../tools/structural/python_comments.ouro) keeps
+byte offsets and character columns. It rejects ambiguous comments after
+a bare carriage return. The [reference analysis](../tools/structural/python_references.ouro)
+uses names and attributes from the supplied tree and checks which
+declaration owns each annotation.
+[Eighteen tests](../tests/native_structural_python_module_tests.ouro)
+cover ordering, positions, references, classification and refusal.
+The [source reader](../tools/structural/python_source.ouro) derives
+references and configuration calls from one parsed file. Each function
+owns its complete subtree. The module owns the remaining top-level
+statements outside classes and functions.
+[Five source checks](../tests/native_structural_surface_tests.ouro)
+cover nested defaults, repeated calls, argument positions and refusals.
+
+The [project analyzer](../tools/structural/python_project.ouro) accepts
+a list of paths and source strings. It orders the paths and rejects
+duplicates before resolving [module bindings](../tools/structural/python_ast_bindings.ouro)
+against that inventory. The [Python work analysis](../tools/structural/python_work_analysis.ouro)
+locates advisory findings using the same parsed tree, source and comments.
+The analyzer combines these with the lexical findings, resolves owners,
+merges repeated evidence and computes the report counts after classification.
+Unsupported syntax or ambiguous source locations stop the analysis.
+[Binding tests](../tests/native_structural_python_ast_binding_tests.ouro),
+[work tests](../tests/native_structural_python_work_analysis_tests.ouro)
+and [project tests](../tests/native_structural_python_project_tests.ouro)
+cover these operations and their rejection paths. Supplied projects have
+no repository fixture exclusions.
+
+For repository inputs, `st_inventory_project` checks the ordered paths
+against the full set of supplied files. It recomputes both generated
+source hashes and derives [fixture boundaries](../tools/structural/project_boundaries.ouro)
+from the manifests. A negative lexical fixture must fail to lex. Source
+files and the same six text formats as the hosted scan contribute name
+references. Other files, including binary archives, contribute only their
+paths to the inventory digest. The mandatory hosted check still reads
+the Git checkout and validates the production report.
+
+The [native checkout reader](../tools/structural/checkout.ouro) runs
+Git twice and compares the second inventory and every input byte
+against the first snapshot. An untracked file counts even if it is
+omitted from release packages. For the two generated C files, the
+[release digest reader](../tools/native_release_digest.ouro) computes
+SHA-256 using Windows CNG. It compares every byte with the snapshot
+while the file handle denies writes and deletion. The checkout and its
+parent directories must stay immutable. The [scan command](../tools/structural/scan.ouro)
+publishes the full report under `_build` and runs the existing report
+verifier before returning success. The [Windows test](../.github/scripts/native-structural-scan.ps1)
+compares all three reports from a small Git project against the hosted
+reference, including an untracked Python file with two blocking findings.
+It also changes one byte of a generated file and requires an incomplete
+report with a digest error. A [separate Windows job](../.github/scripts/native-structural-checkout.ps1)
+runs the native scanner on the complete checkout and reopens its report
+through the verifier. Development builds also compare the full report
+byte for byte with the hosted report from the same commit. The hosted
+repository gate stays in place.
+
+The [structural report suite](../tests/native_structural_report_tests.ouro)
+checks 673 ordered results. These include 25 groups covering 146 distinct
+scanner inputs and 15 additional token and ownership checks.
+The [Python projection](../tools/structural/python_projection.ouro) preserves
+isolated surrogate escapes in string literals and distinguishes them from
+literal backslashes. It checks the original tuple byte for byte after
+decoding. Identifiers and report JSON still require Unicode scalars.
+Run the same executable with `--runtime-sources` from the checkout root
+to test the
+[platform-specific declarations](../tests/native_structural_scan_io.ouro)
+in `runtime/ouro_io.c` and `runtime/ouro_io_selftest.c`. Both files
+must be readable and contain the required symbols.
+
+The [replay](../tools/structural/python_control_replay.ouro) scans all
+production Python sources in the checked Git inventory, including files
+with no reported findings. It merges repeated evidence and compares the
+four rules in report order. Each file must fit within 1 MiB and remain
+identical on a second read. The hosted check still runs Python's independent
+AST analysis, marker classification and blocking suite.
+
+The [quality laws](../tests/native_quality_suite.ouro)
+run the five checked input, diagnostic and semantic programs.
+The [session reader](../tests/native_quality_session.ouro) checks all seven
+frames before the ordered list of semantic test results.
+
+The Windows firewall job runs the [Clippy grade suite](../tests/native_clippy_grade.ouro)
+through `coil shed`. It checks strict and release suppression policy, 114
+negative fixtures, 153 clean cases and the project warning mode. The runner
+requires all 117 expected rule matches, verifies the complete JSON and SARIF
+reports against stdout and checks that the inputs are unchanged. The job
+archives the four output files for each of the eleven invocations.
+The same job checks 12 frontend failures, 15 source policy cases and
+three invalid source selections in a separate workspace.
+
+Two Windows jobs cover the rest of the grade fixtures in parallel.
+The [precision client](../tests/native_clippy_precision.ouro) starts a new
+structural worker for each of 270 semantic cases, six alias cases and five
+runtime import cases. The job checks four reports and 562 output streams.
+The [argument and registry client](../tests/native_clippy_closed_run.ouro)
+checks eight malformed command lines and 53 registry and output cases.
+It isolates the registry under a private root, exercises 16 mutations and
+requires the worker to reject a finding with an unregistered rule.
+Both jobs check their binaries against the assembly receipt and retain
+their reports and output streams under `_build/results`.
+
+Both Windows builds record 18 Clippy phases across four jobs.
+The [native collector](../tests/native_clippy_summary.ouro) checks
+each journal against the revision, tool receipt and fixture manifest.
+Missing or corrupt journals fail the check. The `clippy-grade-summary`
+artifact contains the journals, `suite.json` and `timings.json`. Durations
+measure individual phases inside each job. Several phases run concurrently.
+
+Both Windows builds run the [Clippy probes](../tests/native_clippy_probes.ouro)
+against 44 structural fixtures and the grade invariants. Each job checks the
+ordered proof groups, contracts, resources, lifetime, precision and
+process status results. The runner saves both streams for all 20 commands
+under `_build/clippy-probes`. Its `semantic-laws.json` records the command,
+status, elapsed time and peak Windows Job memory for each of the 17 law
+runs. The [hosted suite](../scripts/clippy_grade_suite.py) still checks
+the production scans and report policies.
+
+The [strict suite](../tests/native_strict_suite.ouro) compares the selected
+files before and after the release scan and checks the reported counts,
+findings, SARIF results and migration text. The
+[lint suite](../tests/native_lint_suite.ouro) checks individual diagnostics,
+ordered batches, sessions and transitive imports. The
+[syntax suite](../tests/native_syntax_suite.ouro) exercises profiles,
+literals, input selection and edits. Its
+[Windows observer](../.github/scripts/native-quality.ps1) checks rejection
+of directory junctions and verifies NTFS attributes and alternate data
+streams across a write, check and repeated write.
+
+The [production lint runner](../tests/native_lint_production.ouro)
+uses the same [shard selection](../tools/lint_shard.ouro) as the lint
+driver. It captures the sample app's transitive imports, installs its
+registry packages in a fresh directory and checks the lock and installed
+files. The [Windows observer](../.github/scripts/native-production-lint.ps1)
+compares all four `--list` results with an independent directory walk.
+Eight Windows jobs also run `--production-slice N/128 --out _build/NEW_DIR`
+for 16 selections each. They split each quarter into 32 disjoint parts in
+inventory order and [run four workers](../.github/scripts/native-production-batch.ps1)
+at a time on distinct CPUs. Each worker subdivides its selection into
+one child per source, up to 128 children. Larger selections distribute
+the remaining sources cyclically. Every child invokes `coil lint --deny`
+on the full roots with both `--shard` and `--subshard`. After the last
+child the worker rediscovers the inventory. The observer checks each
+child's selected paths, status and both output streams, the whole slice
+and the five installed package sources. Each lint invocation retains
+its 900 second, 3072 MiB and one CPU limits. The four hosted production
+lint jobs continue to check all three diagnostic families.
+
+For the Anvil user test and the syntax suite, the workflow
+[samples child processes](../.github/scripts/native-client-timing.ps1)
+and saves up to 1 MiB per suite in `_build/results/*-process-timing.jsonl`.
+Use the recorded wall time, CPU time, peak working set and processor
+affinity to investigate timeouts. Samples may miss short processes.
+The last observed counters give lower bounds. These logs have no effect
+on the verdict or the Windows Job limits.
+
+The native [hygiene checks](../tools/native_hygiene.ouro) cover 22 source
+and routing checks. The release checker also verifies the generated files.
+The host gate continues to execute the real packer self-test.
+The [Git inventory](../tools/native_release_sources.ouro) runs the supplied
+Git program directly and rejects unsafe paths, missing documents, unmerged
+entries and filesystem indirection. The package generator and its self-tests
+remain separate checks.
+
+On Windows the [selection test](../tests/native_release_selection.ouro)
+checks both tracked and untracked files in a temporary Git repository.
+The [observer](../.github/scripts/native-release-selection.ps1) replaces
+a tracked file's parent with a junction. Inventory, ZIP and TAR.GZ checks
+must reject that parent, and the public packer must refuse to create either
+a package or a staging directory. The observer restores the directory
+and repeats the successful checks.
+
+The separate probes compile and run the tool policy suites with N3. The
+[external observer](../.github/scripts/native-platform.ps1) measures
+blocking sleep, action reuse and conversion limits, and exercises WinHTTP
+against a local IPv4 listener. Up to four compiler processes build the
+eight HTTP probes in separate directories. The observer waits for all
+builds, rechecks the images and runs the HTTP cases in their declared
+order. It records binary streams, image hashes, request bodies and marker
+times. All HTTP traffic stays on `127.0.0.1`. The client checks that
+`http_post` preserves status 207 and 418 and their binary bodies, returns
+empty headers and distinguishes an HTTP error from a transport failure.
+A refused connection and a rejected header must return status zero with
+an empty body and a nonempty reason. The rejected header must produce
+the same reason as the underlying primitive without sending a request.
+Both Windows producers also build the [native PE import test](../tests/native_platform_imports.ouro).
+Before running any service probe the observer locks its image. The test
+compares every imported DLL and symbol with the expected set and must
+reject the other service's set. The compiler runs in the checkout.
+Each service invocation uses a fresh empty directory, the two Windows
+directory variables and an empty PATH. The observer checks that the
+directory stays empty and retains the inspector receipt separately.
+Clearing PATH cannot establish host isolation. These runs cover individual
+contracts and leave the full PR and release checks in force.
+
 Use Windows x86-64 and a shell that can execute PE images. Follow the
 [standalone build commands](tooling.md#standalone-native-tools) and put
 the candidates in one directory. The [candidate observer](../scripts/native_suite_tools.py)
@@ -618,9 +1852,9 @@ checks these files for each suite.
 | Suite | Required sibling images |
 | --- | --- |
 | LSP | `coil.exe`, `ouro-fmt.exe`, `ouro-lsp.exe`, `ouro-native-build.exe` |
-| Packages | `coil.exe`, `ouro-pkg.exe` |
-| User tests and compiler checking | `coil.exe`, `ouro-test.exe` |
-| Samples | `coil.exe`, `ouro-test.exe` |
+| Packages | `coil.exe`, `ouro-pkg.exe`, `ouro-native-build.exe` |
+| User tests and compiler checking | `coil.exe`, `ouro-test.exe`, `ouro-native-build.exe` |
+| Samples | `coil.exe`, `ouro-test.exe`, `ouro-native-build.exe` |
 
 Use fresh output directories. Each suite creates `native-candidates.json`
 exclusively and refuses to overwrite a previous snapshot.
@@ -794,8 +2028,13 @@ Use the plan's `profile` and `selection_reason` to distinguish these cases.
 | `complete-critical` | Manual **CI** dispatch requests `--full`. It includes nightly Anvil, all four production lint shards, both lint fixture phases and extended analyzer precision. |
 
 The planner treats a missing revision, failed Git command, timeout, empty
-diff, invalid path or oversized diff as unavailable. If only the source-head
-diff is unavailable, the tested diff can still select validation groups and
+diff, invalid path or oversized diff as unavailable. When the tested path list
+exceeds 32,768 characters in its JSON encoding, the expanded PR also runs all
+production lint shards, both lint fixture phases, extended analyzer precision,
+all analyzer contracts and parity smoke. The shards cover changed sources.
+The selection key distinguishes this route from an empty diff without sending
+the oversized list to workers. Nightly Anvil still requires manual CI dispatch.
+If only the source-head diff is unavailable, the tested diff still selects groups and
 dependency review is required. The separate [Full workflow](#hosted-workflows)
 provides release evidence for the candidate commit.
 
@@ -839,6 +2078,119 @@ Use `selection_flags`, `not_applicable_jobs` and `not_applicable_gates` to
 explain omissions. Check each scoped gate's arguments in the owning job's
 `planned_commands`. If routing omits a required gate, restore the broader
 route and run CI for the affected SHA. `Kernel` requires verified GitHub results.
+
+The [native CLI](tooling.md#native-repository-checks) compares the plan's
+job assignments with the original Paths outputs. Pass
+`--github-output _build/ci/paths.txt` to **one** of the planning commands
+above with a fresh output file. For the targeted plan, run the following
+command with the Windows tools from the same commit.
+
+```sh
+coil toolchain check --verify-plan-coverage \
+  _build/ci/targeted-plan.json _build/ci/paths.txt "$TESTED_SHA"
+```
+
+To list or run a complete compiler, sample or production lint group
+locally, pass the same plan, Paths output and tested SHA to
+[`coil toolchain check --run-plan-group`](tooling.md#native-repository-checks).
+The [Windows check](../.github/scripts/native-plan-group.ps1) compares the
+last compiler shard with its exact fixture path and the first production
+lint shard with its required worker command. It rejects a stale SHA,
+unselected and unsupported groups, conflicting matrix flags, extra
+selectors, duplicate switches and unsafe output paths. A refused test
+environment override must leave
+only the checked selection and the original inputs. Hosted planning,
+report verification and Kernel remain required.
+
+The [coverage calculation](../tools/ci_gate/coverage.ouro) derives each
+selected compiler shard's ordered fixtures from the native test inventory.
+It checks job, gate and fixture IDs, including services outside the matrices.
+It also compares `workflow_jobs` with the [PR job registry](../tools/ci_gate/workflow_jobs.ouro).
+This list includes every job Kernel waits for, even when the plan skips it.
+The [digest check](../tools/ci_gate/coverage_digest.ouro) compares the SHA-256
+of the complete plan with `plan_digest` from Paths. It sorts object keys,
+preserves array order and uses compact, ASCII-escaped JSON without a final
+newline. Plan numbers must be nonnegative integers. The client also checks
+that both copies of `selection_key` match and use lowercase hexadecimal.
+It validates the format of the policy and inventory digests, requires an
+explicit base SHA or JSON null and rejects a blank selection reason.
+The planner remains responsible for computing those digests from the checkout.
+
+Use trusted Paths outputs from the same run. The client relies on the
+planner's routing decision and checkout. Workers recompute the selection
+key. Kernel still verifies the plan digest, tool requirements, provenance
+and execution results.
+
+To check the results that GitHub presents to Kernel, save its
+`toJSON(needs)` object as UTF-8 JSON. Use the same tested commit and plan.
+
+```sh
+coil toolchain check --verify-workflow-results \
+  _build/ci/targeted-plan.json _build/ci/needs.json "$TESTED_SHA"
+```
+
+The [native results check](../tools/ci_gate/coverage_results.ouro)
+requires the complete job inventory, `success` for selected jobs and
+`skipped` for the rest. It checks Paths outputs, the plan digest, matrix
+assignments, selection flags and compiler key. It compares each selected
+Anvil profile with its [ordered case list](../tools/ci_gate/native_anvil_surface_plan.ouro).
+A digest of sorted case IDs alone cannot detect a change in execution
+order. Both omission maps must be present. An omitted job or gate cannot
+also appear in the selection, and each reason must contain at least one
+non-whitespace character. The [shard test client](../tests/native_shard_summary_tests.ouro)
+retains the same three verification switches. The development job passes
+it a complete plan and synthetic job results.
+
+Both Windows routes also [exercise the public CLI](../.github/scripts/native-plan-cli.ps1)
+on a synthetic plan for `compiler-16`. The test checks the selected fixture,
+the matching gate report and the complete workflow job list. A stale SHA,
+a skipped job, an omitted fixture, a future report, an invalid attempt,
+an oversized input, a path outside the checkout or extra arguments must
+fail. The test compares both streams
+byte for byte and checks that all inputs remain unchanged.
+
+To check the downloaded gate reports too, supply the directory from
+Kernel's artifact download, the run ID and the current attempt number.
+Use the tested merge commit for a PR.
+
+```sh
+coil toolchain check --verify-report-coverage \
+  _build/ci/targeted-plan.json _build/ci/needs.json _build/ci/results \
+  "$TESTED_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+```
+
+The [attempt selector](../tools/ci_gate/coverage_attempts.ouro) accepts
+only `ci-result-ATTEMPT-JOB` directories for planned jobs with gates.
+It takes the latest attempt for each job, including earlier successes
+after a partial rerun. A future attempt, missing job or invalid latest
+report fails the check. Each selected directory must contain exactly
+one regular `ci-summary.json` file.
+
+The [report verifier](../tools/ci_gate/coverage_reports.ouro) checks job
+ownership, build identity, gate results, ordered fixtures and scoped
+commands against the supplied inputs. It also checks which jobs require
+each prepared tool family and compares artifact hashes. A successful
+run prints `CI_REPORT_COVERAGE_OK` with report, gate and fixture counts.
+
+The client also checks three kinds of evidence in the summaries.
+
+- [Quality cases](../tools/ci_gate/coverage_quality.ouro) must cover the
+  selected analyzer families, cores and contract cases or the required
+  lint suite. Each named case needs matching expected and observed exit
+  codes and a nonnegative duration.
+- [Kernel probes](../tools/ci_gate/coverage_evidence.ouro) must have the
+  operation and depth pairs from the native probe plan in order. A full
+  run includes a separate list of contract cases. The client also checks
+  registered lint, analyzer and kernel commands against their scopes.
+- [Policy receipts](../tools/ci_gate/coverage_policy.ouro) must identify
+  the parent inventory report in the same job. The receipt binds the
+  selected attempt, run, commit, plan and parent digest. A direct policy
+  check without that parent must use its own repository gate command.
+
+The hosted [results verifier](../scripts/ci_results.py) remains required
+to establish provenance and to derive the selection and commands from
+the event and checkout. Summaries alone cannot establish the contents of
+the original binaries or raw probe reports.
 
 ### Shared tools and compiler budgets
 
@@ -1130,6 +2482,31 @@ duplicated, unknown, or malformed selections fail. Omitting
 `--shard` runs the full inventory. Each hosted shard has its own output directory
 and retains the same checker, build, execution, and failure requirements.
 
+The [source-span fixture](../tests/source_span_tests.ouro) and its
+[preprocessor](../tests/source_span_prepare.ouro) have separate import
+closures. The runner checks and builds both entries, saving the second
+entry's logs as `source_spans.prepare.check` and `source_spans.prepare.build`.
+Each check and build keeps the 1800-second native limit. The same 300-second
+limit covers the entire test process tree, including preprocessing.
+The fixture binds its [arguments and file checks](../tests/source_span_host.ouro)
+and [process capture](../tests/source_span_process.ouro) to the existing
+runtime operations and their checked Windows providers. The preprocessor
+checks the file kind and read status. The parent checks each child status,
+both streams and the progress file. Windows also exercises missing files,
+directories and out-of-range partitions.
+The [wire format](../tests/source_span_wire.ouro) quotes NUL and percent
+bytes so the C stream writer can carry the full source. The reader checks
+the requested case or path, the encoding and the original byte count.
+One child per repository file shares its expanded bytes, parse tree and
+token index across partitions. Each partition still reparses the assigned
+expressions and checks their byte slices. The runner requires the complete
+[transcript](../tests/source_span_tests.golden) with 128 passing rows and
+31 summaries. Windows also checks the exact bytes and empty standard error.
+A missing companion or partition fails the fixture.
+For an explicit `coil test` invocation, the runner recognizes this fixture
+by its filename and the first line `-- Test companion source_span_prepare.ouro`.
+A file with the same name and no marker runs normally.
+
 ### Compare shard layouts
 
 Calculate a candidate order from completed native timings. Set
@@ -1410,7 +2787,7 @@ not establish native bootstrap or isolated-host acceptance.
 
 The same Windows process owner also emits the native toolchain model, reader,
 IO fixture and source-owned protocol child from their complete current closures.
-All 60 model, 18 paired-reader and 19 IO law lines are required in source order,
+All 69 model, 18 paired-reader and 19 IO law lines are required in source order,
 with exact raw output and empty stderr. The reader runs from the repository root;
 the IO fixture uses a fresh owned directory, unrelated cwd, literal Unicode
 environment and the checked bounded-process API. Source, producer, native
@@ -1483,6 +2860,20 @@ different measurement and is not reused as an executable baseline.
 it never updates the blocking budgets.
 
 ### Scale and depth
+
+Both Windows builds exercise the [Ouro probe runner](../tests/native_kernel_suite.ouro).
+The producer builds both existing probe entry points and the runner. After
+assembly checks their hashes, the runner accepts only a fixed sibling image
+whose SHA-256 matches the receipt. It holds a read lock across the suite and
+checks the [ordered cases and process responses](../tools/ci_gate/native_kernel_probes.ouro)
+with an empty search path. Each child has one CPU and a 3072 MiB job limit.
+
+The Windows jobs run `--scope contracts` for `--profile scale`
+and `--profile depth`, with `--sha256` set to the lowercase probe digest.
+The eight scale processes include the two-item constant inventory. The
+sixteen depth processes include the expected rejection. Both profiles accept
+`--scope full` to run the large inputs before the contracts. The required canonical
+measurements below still need independent build receipts.
 
 For ordinary production-source changes, `checker` runs `compiler-depth-contracts`
 with `scripts/kernel_scale.py --profile depth --scope contracts`. One build
@@ -1636,8 +3027,11 @@ and assertions in Ouro. Their documented shell commands are compiler/bootstrap
 compatibility launchers; `lint_suite.sh` compiler-checks
 `tools/clippy/core.ouro`, `tools/clippy/scan.ouro`,
 `tools/clippy/structural_main.ouro`, and `tools/clippy/main.ouro`, then runs the
-host-bound Python Shed fixture suite. `scripts/process_stdin.sh` is the
-stdin adapter for these launchers.
+host-bound Python Shed fixture suite. The [sample runner](../tools/test/process.ouro)
+reads fixture bytes through the checked file API. On Windows it sends
+them directly to the bounded child. The C-hosted runner pipes a quoted
+argument through a fixed shell command. Neither route calls
+[`process_stdin.sh`](../scripts/process_stdin.sh).
 
 Host-script retirement follows the evidence rules in
 [Native repository gates](native_repo_gates.md#compatibility-and-host-reference-boundaries).

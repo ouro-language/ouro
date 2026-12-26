@@ -1,0 +1,171 @@
+-- @entry main
+-- A fresh directory and one bounded process per PR mutation. The acceptance
+-- job pins the checker, lint launcher and all sibling tools for the run.
+import "native_anvil_contract_coverage.ouro", "native_anvil_editor_coverage.ouro",
+  "native_anvil_recipe_coverage.ouro", "native_anvil_replay.ouro", "native_anvil_seed_cases.ouro", "native_anvil_manifest.ouro", "native_anvil_manifest_model.ouro",
+  "native_anvil_user_coverage.ouro",
+  "native_anvil_module_coverage.ouro",
+  "native_anvil_import_coverage.ouro", "native_anvil_module_run.ouro",
+  "native_anvil_frontend.ouro", "native_anvil_frontend_model.ouro",
+  "native_anvil_cache_run.ouro", "native_anvil_cache_view.ouro",
+  "native_anvil_text.ouro", "native_anvil_text_model.ouro",
+  "native_anvil_io_runner.ouro", "native_anvil_user_runner.ouro",
+  "native_anvil_library.ouro", "native_anvil_imports.ouro", "native_anvil_clean.ouro",
+  "native_anvil_missing_golden.ouro", "native_anvil_lsp.ouro", "native_anvil_recipes.ouro",
+  "native_anvil_parity_coverage.ouro", "native_anvil_parity_coverage_model.ouro",
+  "native_anvil_tool_coverage.ouro", "native_anvil_documentation.ouro", "native_anvil_regressions.ouro",
+  "native_anvil_surface_run_model.ouro", "native_anvil_process.ouro";
+
+private def nasr_tag : String := "NATIVE_ANVIL_SURFACE";
+
+private def nasr_files (create : Bool) (dir : String) (item : AnvilNegative) : IO Unit :=
+    let rows := Cons (Pair String String) (nman_dep "bad.ouro" (AnvilNegative_source item))
+      (AnvilNegative_dependencies item) in
+    io_foreach (Pair String String) (nman_materialize nasr_tag dir create) rows;
+
+private def nasr_artifact (dir : String) : IO Bool :=
+    let file := "bad.checked" in
+    match! fs_kind_checked (fs_child dir file) with
+    | Left cause => do nman_fail nasr_tag (fs_error_message cause); io_pure Bool True
+    | Right kind => match kind with
+      | FsPathUnavailable => match! fs_list_checked dir with
+        | Left cause => do nman_fail nasr_tag (fs_error_message cause); io_pure Bool True
+        | Right names => io_pure Bool (nullb String names || elem String str_eq file names)
+        end
+      | FsRegularFile | FsDirectory | FsUnsafeEntry => io_pure Bool True
+      end
+    end;
+
+private def nasr_execute (dir name : String) (item : AnvilNegative) (command : CommandSpec) : IO Unit :=
+    let tool := AnvilNegative_tool item in
+    let check := str_eq tool "check" in
+    do nman_mkdir nasr_tag dir;
+       nasr_files True dir item;
+       let! start := nasr_time nasr_tag;
+       let! observed := nasr_capture dir command;
+       let! stop := nasr_time nasr_tag;
+       let! artifact := if check then nasr_artifact dir else io_pure Bool False;
+       let issue := if ltb_nat stop start then "process clock reversed" else
+         nasr_case_issue dir item (native_anvil_process observed) artifact in
+       do nasr_observation nasr_tag dir dir name command (sub stop start) observed issue;
+          nasr_files False dir item;
+          println (str_concat "ANVIL_NEGATIVE_OK " name)
+
+private def nasr_run (image work : String) (seed : Nat) (template : AnvilNegative) : IO Unit :=
+    let item := nasi_seed seed template in
+    let name := nasr_case_name seed item in
+    let dir := fs_child work name in
+    let worker := if str_eq (AnvilNegative_tool item) "lint" then "ouro-lint.exe" else "ouro-anvil-check.exe" in
+    match native_sibling_command image worker (nasr_words dir item) with
+    | Left cause => nman_fail nasr_tag (native_sibling_error_message cause)
+    | Right command => nasr_execute dir name item command
+    end;
+
+private def nasr_batch (image root tool : String) (ordered : List AnvilNegative) : IO Unit :=
+    let rows := nasr_cases tool ordered in
+    let seeds := take Nat 2 nas_seeds in
+    let count := mul (length Nat seeds) (length AnvilNegative rows) in
+    let work := fs_child root (str_concat "_build/anvil_" tool) in
+    do nman_require nasr_tag (eq_nat_list seeds [1,2] && eq_nat count (nasr_count tool)) "mutation plan";
+       nman_mkdir nasr_tag work;
+       nman_write nasr_tag (fs_child work "inputs.json") (str_concat (json_print (JArr (nasi_inputs ordered))) "\n");
+       io_foreach Nat (fun (seed : Nat) => io_foreach AnvilNegative (nasr_run image work seed) rows) seeds;
+       println (str_cat4 "ANVIL_NEGATIVE_RUN: PASS tool=" tool " cases=" (str_of_nat count))
+
+private def nasr_prepare (tool image root : String) : IO Unit :=
+    do let! registry := selftest_fs_read (nman_prefix nasr_tag) "quality/smith/strategies.json";
+       let! expected := selftest_fs_read (nman_prefix nasr_tag) "quality/smith/diagnostic_contract.json";
+       let contract := jsonx_parse_or_null expected in
+       do nman_require nasr_tag (nas_registry (jsonx_parse_or_null registry) contract) "Anvil surface registry";
+          match nasi_ordered nasi_catalog (qr_obj contract "mutations") with
+          | Nothing => nman_fail nasr_tag "Anvil diagnostic contract"
+          | Just ordered => if str_eq tool "regressions-check" then nreg_batch nasr_tag root ordered (nasr_run image)
+              else if str_eq tool "lint-clean" then nacl_batch nasr_tag image root
+              else if str_eq tool "lsp" then nalsp_batch nasr_tag image root
+              else if str_eq tool "documentation" then nadoc_batch nasr_tag image root
+              else if str_eq tool "frontend" || str_eq tool "frontend-inputs" then
+                nafr_run nasr_tag root (str_eq tool "frontend-inputs")
+              else if str_eq tool "library" || str_eq tool "library-inputs" then
+                nlib_run nasr_tag root (str_eq tool "library-inputs")
+              else if str_eq tool "recipes" || str_eq tool "recipe-inputs" then
+                nrec_run nasr_tag root (str_eq tool "recipe-inputs")
+              else nasr_batch image root tool ordered
+          end
+
+private def nasr_start (tool : String) : IO Unit :=
+    let names : List String := if str_eq tool "lint" || str_eq tool "lint-clean" then
+      ["ouro-lint.exe", "ouro-lint-style.exe", "ouro-clippy-grade-firewall.exe", "ouro-clippy-structural.exe"]
+      else if str_eq tool "documentation" then ["ouro-doc.exe"]
+      else if str_eq tool "lsp" then ["ouro-lsp.exe","ouro-native-build.exe"]
+      else if elem String str_eq tool ["recipes","recipe-inputs","library","library-inputs","frontend","frontend-inputs"] then [] else ["ouro-anvil-check.exe"] in
+    nasr_launch nasr_tag names (nasr_prepare tool);
+
+def main : IO Unit :=
+    do let! raw := argv;
+       let! path := env_or "PATH" "";
+       nman_require nasr_tag (str_null path) "expected empty PATH";
+       let words := tail String raw in
+       if list_eq String str_eq words ["--self-test"] then
+         do nman_require nasr_tag (nacc_laws && naec_laws && narc_laws && narv_laws && nasc_seed_laws && nasr_laws && nreg_laws && nadoc_laws && nalsp_laws && namg_laws && nacl_laws &&
+              nauc_laws && namx_laws && naip_laws && naur_laws && nlib_laws && nrec_laws && nart_inventory_laws &&
+              naio_laws && naio_check_laws && natx_laws && nafr_laws && namv_laws && namc_laws && namo_laws && nparc_laws && natc_laws) "self-test";
+            println "ANVIL_NEGATIVE_RUN_LAWS: PASS"
+       else if eq_nat (length String words) 2 && str_eq (head String "" words) "--seed-cases" then
+         nasc_run (last String "" words)
+       else if eq_nat (length String words) 2 && str_eq (head String "" words) "--seed-coverage" then
+         nasc_coverage (last String "" words)
+       else if eq_nat (length String words) 2 && str_eq (head String "" words) "--replay-coverage" then
+         narv_run (last String "" words)
+       else if eq_nat (length String words) 2 && str_eq (head String "" words) "--contract-coverage" then
+         nacc_run (last String "" words)
+       else if eq_nat (length String words) 2 && str_eq (head String "" words) "--user-coverage" then
+         nauc_run (last String "" words)
+       else if eq_nat (length String words) 2 && str_eq (head String "" words) "--module-coverage" then
+         namx_run (last String "" words)
+       else if eq_nat (length String words) 2 && str_eq (head String "" words) "--import-coverage" then
+         naip_run (last String "" words)
+       else if eq_nat (length String words) 2 && str_eq (head String "" words) "--editor-coverage" then
+         naec_run (last String "" words)
+       else if eq_nat (length String words) 2 && str_eq (head String "" words) "--parity-coverage" then
+         nparc_run (last String "" words)
+       else if eq_nat (length String words) 2 && str_eq (head String "" words) "--tool-coverage" then
+         natc_run (last String "" words)
+       else if narc_requested words then narc_run (nth String "" 1 words) (last String "" words)
+       else if list_eq String str_eq words ["--tool","lint"] then nasr_start "lint"
+       else if list_eq String str_eq words ["--tool","check"] then nasr_start "check"
+       else if list_eq String str_eq words ["--regressions-check"] then nasr_start "regressions-check"
+       else if list_eq String str_eq words ["--lsp"] then nasr_start "lsp"
+       else if list_eq String str_eq words ["--lint-clean"] then nasr_start "lint-clean"
+       else if elem (List String) (list_eq String str_eq) words
+         [["--import-modules","collect"],["--import-modules","one"],["--import-modules","many"]] then
+         nasr_launch nasr_tag nai_workers (nai_batch nasr_tag (nth String "" 1 words))
+       else if elem (List String) (list_eq String str_eq) words
+         [["--module-cache","cold"],["--module-cache","warm"],["--module-cache","disabled"],["--module-cache","changed"]] then
+         nasr_launch nasr_tag namv_workers (namr_batch nasr_tag (nth String "" 1 words))
+       else if elem (List String) (list_eq String str_eq) words
+         [["--user-runner","programs"],["--user-runner","runner"],
+          ["--user-runner","discovery"],["--user-runner","golden"]] then
+         nasr_launch nasr_tag naur_workers (naur_batch nasr_tag (nth String "" 1 words))
+       else if list_eq String str_eq words ["--text-tools"] then
+         nasr_launch nasr_tag natx_workers (natx_batch nasr_tag)
+       else if list_eq String str_eq words ["--check-io"] then nasr_launch nasr_tag naio_workers (naio_check nasr_tag)
+       else if list_eq String str_eq words ["--prepare-io"] || list_eq String str_eq words ["--run-io"] then
+         nasr_launch nasr_tag [] (fun (_image root : String) =>
+           naio_batch nasr_tag root (str_eq (head String "" words) "--prepare-io"))
+       else if list_eq String str_eq words ["--missing-golden"] then
+         nasr_launch nasr_tag namg_workers (namg_batch nasr_tag)
+       else if list_eq String str_eq words ["--documentation"] then nasr_start "documentation"
+       else if list_eq String str_eq words ["--manifest-inputs"] then
+         nasr_launch nasr_tag [] (namc_batch nasr_tag True)
+       else if list_eq String str_eq words ["--manifest"] then
+         nasr_launch nasr_tag namc_workers (namc_batch nasr_tag False)
+       else if list_eq String str_eq words ["--module-suffixes"] then
+         nasr_launch nasr_tag namo_workers (namo_batch nasr_tag)
+       else if list_eq String str_eq words ["--frontend-inputs"] then nasr_start "frontend-inputs"
+       else if list_eq String str_eq words ["--frontend"] then nasr_start "frontend"
+       else if list_eq String str_eq words ["--library-inputs"] then nasr_start "library-inputs"
+       else if list_eq String str_eq words ["--library"] then nasr_start "library"
+       else if list_eq String str_eq words ["--recipe-inputs"] then nasr_start "recipe-inputs"
+       else if list_eq String str_eq words ["--recipes"] then nasr_start "recipes"
+       else do eprintln "usage: ouro-suite-anvil-run --self-test | --seed-cases ORIGINAL_ROOT | --seed-coverage ORIGINAL_ROOT | --replay-coverage ORIGINAL_ROOT | --contract-coverage ORIGINAL_ROOT | --user-coverage ORIGINAL_ROOT | --module-coverage ORIGINAL_ROOT | --import-coverage ORIGINAL_ROOT | --editor-coverage ORIGINAL_ROOT | --parity-coverage ORIGINAL_ROOT | --tool-coverage ORIGINAL_ROOT | --recipe-coverage ORIGINAL_ROOT library|frontend|runtime_io | --tool lint|check | --regressions-check | --lsp | --documentation | --user-runner programs|runner|discovery|golden | --text-tools | --prepare-io | --run-io | --check-io | --missing-golden | --import-modules collect|one|many | --module-cache cold|warm|disabled|changed | --lint-clean | --recipe-inputs | --recipes | --frontend-inputs | --frontend | --library-inputs | --library | --manifest-inputs | --manifest | --module-suffixes";
+               exit 2

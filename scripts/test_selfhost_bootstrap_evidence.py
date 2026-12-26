@@ -276,6 +276,21 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
             ref["sha256"] = evidence.sha256_file(receipt_path)
             self.assert_native_failure(root, result, "C seed acceptance receipt")
 
+    def test_native_inspected_image_must_match_the_pinned_bytes(self):
+        import frontend_native_process as native
+
+        inspect = native.inspect_image
+
+        def inspect_changed(path, *args, **kwargs):
+            result = inspect(path, *args, **kwargs)
+            return {**result, "sha256": "0" * 64}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = native_fixture(root)
+            with patch.object(native, "inspect_image", side_effect=inspect_changed):
+                self.assert_native_failure(root, result, "image changed during inspection")
+
     def test_native_complete_image_comparison_rejects_changed_runtime_tail(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

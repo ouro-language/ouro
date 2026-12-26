@@ -1,0 +1,143 @@
+-- Read the native source-only preflight and its two captured streams in an
+-- immutable checkout. The expected revision comes from the caller. Never
+-- open names taken from a report or run release commands here.
+import "../tools/native_release_sources.ouro";
+import "../tools/native_release_assemble_manifest.ouro", "../tools/native_release_assemble_model.ouro",
+  "../tools/native_release_check_model.ouro", "../tools/native_release_pack_io.ouro",
+  "../tools/native_release_package_cli.ouro", "../tools/native_release_digest.ouro",
+  "../tools/native_release_io.ouro", "../tools/native_release_cli.ouro", "../tools/native_build_args.ouro",
+  "../tools/quality/json_report.ouro", "../std/fs.ouro", "../std/stringx.ouro", "../std/collections.ouro";
+
+def release_preflight_args (args : List String) : Bool :=
+    let word (n : Nat) := nth String "" n args in
+    let out := word 1 in
+    let revision := word 3 in
+    let parsed := native_release_check_revision (str_concat revision "\n") in
+    all Bool (fun (item : Bool) => item)
+      [ eq_nat (length String args) 4, str_eq (word 0) "--verify-check", str_eq (word 2) "--source-sha"
+      , all String native_release_pack_output_valid [out,str_concat out ".log",str_concat out ".err"]
+      , match parsed with | Nothing => False | Just sha => str_eq sha revision end ];
+
+private def preflight_inventory (names : List String) : Bool :=
+    let required := Cons String "SHA256SUMS" assemble_meta_names in
+    if eq_nat (length String names) 3 then list_eq String str_eq (str_sort required) (str_sort names) else False;
+
+private def preflight_count (revision out source receipt package : String) : Either String Nat :=
+    let bad := Left String Nat in
+    match assemble_object package with
+    | Left _ => bad "invalid extension metadata"
+    | Right owner => if str_eq (qr_str_or owner "version" "") native_build_compiled_version then
+        match assemble_object source with
+        | Left _ => bad "invalid source manifest"
+        | Right manifest => match assemble_object receipt with
+          | Left _ => bad "invalid release report"
+          | Right report =>
+              let files := qr_arr manifest "files" in
+              let has (name : String) := any Json (fun (item : Json) =>
+                if let JStr path := item then str_eq path name else False) files in
+              if andb (has "Ouro.seal") (has "tools/native_build.ouro") then
+                if assemble_metadata_valid revision out manifest report then Right String Nat (length Json files)
+                else bad "inconsistent source manifest or report"
+              else bad "missing required release input"
+          end
+        end
+      else bad "extension version differs from release"
+    end;
+
+-- Reconstruct the stdout protocol independently from the producer. Only
+-- measured digests are used, never fields in the log or checksum file.
+private def preflight_protocol (out : String) (count : Nat) (manifest report sums stdout stderr : String) : Bool :=
+    let first := native_release_sum_row native_release_check_manifest_name manifest in
+    let second := native_release_sum_row native_release_check_report_name report in
+    let expected := str_join ""
+      [ "RELEASE_PACKAGE: PASS version=", native_build_compiled_version, " files=", str_of_nat count
+      , " out=", out, " check_only=1 platform=-\nRELEASE_SHA256 ", first, "RELEASE_SHA256 ", second ] in
+    andb (str_null stderr) (andb (str_eq sums (str_concat first second)) (str_eq expected stdout));
+
+private def preflight_read (path : String) (limit : Nat) : IO (Either String (Pair String String)) :=
+    let fail := release_fail (Pair String String) in
+    match! native_release_archive_read path limit with
+    | Left cause => fail cause
+    | Right text => match! native_release_text_digest path text with
+      | Left cause => fail cause
+      | Right digest => release_ok (Pair String String) (MkPair String String text digest)
+      end
+    end;
+
+private def preflight_streams (out : String) (count : Nat) (manifest report : String) : IO (Either String Unit) :=
+    let fail := release_fail Unit in
+    match! preflight_read (fs_child out "SHA256SUMS") (pow_nat 2 12) with
+    | Left cause => fail cause
+    | Right sums => match! preflight_read (str_concat out ".log") (pow_nat 2 14) with
+      | Left cause => fail cause
+      | Right log => match! preflight_read (str_concat out ".err") 0 with
+        | Left cause => fail cause
+        | Right errors =>
+            let bytes := fst String String in
+            if preflight_protocol out count manifest report (bytes sums) (bytes log) (bytes errors) then
+              match! fs_list_checked out with
+              | Left cause => fail (fs_error_message cause)
+              | Right files => if preflight_inventory files then release_ok Unit MkUnit
+                  else fail "unexpected preflight inventory"
+              end
+            else fail "preflight hashes or streams differ"
+        end
+      end
+    end;
+
+private def preflight_verify (out revision : String) : IO (Either String Unit) :=
+    let fail := release_fail Unit in
+    match! preflight_read (fs_child out native_release_check_manifest_name) assemble_manifest_limit with
+    | Left cause => fail cause
+    | Right source => match! preflight_read (fs_child out native_release_check_report_name) (pow_nat 2 12) with
+      | Left cause => fail cause
+      | Right receipt => match! preflight_read "editors/vscode/package.json" (pow_nat 2 20) with
+        | Left cause => fail cause
+        | Right owner =>
+            let bytes := fst String String in
+            match preflight_count revision out (bytes source) (bytes receipt) (bytes owner) with
+            | Left cause => fail cause
+            | Right count => preflight_streams out count (snd String String source) (snd String String receipt)
+            end
+        end
+      end
+    end;
+
+def release_preflight_verify (args : List String) : IO Unit :=
+    if release_preflight_args args then
+      match! preflight_verify (nth String "" 1 args) (nth String "" 3 args) with
+      | Left cause => do eprintln (str_concat "release preflight: " cause); exit 1
+      | Right _ => println "NATIVE_RELEASE_PREFLIGHT_OK"
+      end
+    else do eprintln "usage: --verify-check _build/OUT --source-sha SHA"; exit 2
+
+def release_preflight_laws (revision out source receipt : String) : List (Pair String Bool) :=
+    let owner := str_cat3 "{\"version\":\"" native_build_compiled_version "\"}" in
+    let count := S (length String native_release_pr_required) in
+    let ok (sha body report package : String) := match preflight_count sha out body report package with
+      | Left _ => False | Right actual => eq_nat actual count end in
+    let first := str_repeat "a" 64 in
+    let second := str_repeat "b" 64 in
+    let sums := str_concat (native_release_sum_row native_release_check_manifest_name first)
+      (native_release_sum_row native_release_check_report_name second) in
+    let log := native_release_check_output out count first second in
+    let protocol := preflight_protocol out count first second in
+    let names := Cons String "SHA256SUMS" assemble_meta_names in
+    let args (root sha : String) := release_preflight_args ["--verify-check",root,"--source-sha",sha] in
+    let row (name : String) := MkPair String Bool (str_concat "release-preflight/" name) in
+    [ row "argv" (andb (args out revision) (all Bool notb
+        [args "_build/../x" revision,args out "wrong",args out (str_concat revision "\r"),
+         release_preflight_args ["--verify-check",out,"--source-sha",revision,"extra"]]))
+    , row "documents" (ok revision source receipt owner)
+    , row "revision" (notb (ok (str_repeat "c" 40) source receipt owner))
+    , row "missing-builder" (notb (ok revision (str_replace source "tools/native_build.ouro" "tools/other.ouro") receipt owner))
+    , row "version" (notb (ok revision source receipt "{\"version\":\"stale\"}"))
+    , row "report" (notb (ok revision source (str_replace receipt "\"pass\":true" "\"pass\":false") owner))
+    , row "inventory" (andb (preflight_inventory names)
+        (all (List String) (fun (items : List String) => notb (preflight_inventory items))
+          [assemble_meta_names,Cons String "extra" names,Cons String "sha256sums" assemble_meta_names]))
+    , row "protocol" (protocol sums log "")
+    , row "sums" (notb (protocol (str_replace sums first second) log ""))
+    , row "streams" (all Bool notb [protocol sums log "error",protocol sums (str_concat log "\n") "",
+        protocol sums (str_replace log second first) "",protocol sums (str_replace log "files=" "files=0") ""])
+    ];

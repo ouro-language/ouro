@@ -16,6 +16,7 @@ from repo_support import (
     NativeGateOutcome,
     bind_relative_path,
     native_gate_compatibility_metadata,
+    native_gate_metrics,
     native_gate_options,
     run_native_repo_gate,
     write_json_atomic,
@@ -28,18 +29,9 @@ REPORT_KIND = 'ouro.github-project-gate.v3'
 
 def version_metrics(native: dict[str, Any]) -> dict[str, str]:
     result: dict[str, str] = {}
-    gates = native.get('gates', [])
-    if not isinstance(gates, list):
-        return result
-    for gate in gates:
-        if not isinstance(gate, dict) or gate.get('name') != 'version-baseline-parity':
-            continue
-        metrics = gate.get('metrics', [])
-        if not isinstance(metrics, list):
-            continue
-        for metric in metrics:
-            if isinstance(metric, dict) and isinstance(metric.get('name'), str):
-                result[str(metric['name'])] = '' if metric.get('value') is None else str(metric['value'])
+    for metric in native_gate_metrics(native, 'version-baseline-parity'):
+        if isinstance(metric.get('name'), str):
+            result[str(metric['name'])] = '' if metric.get('value') is None else str(metric['value'])
     return result
 
 

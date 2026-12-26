@@ -1,0 +1,230 @@
+-- Native lint fixtures and semantic contracts. All subprocesses are loaded
+-- siblings. Require a fresh result tree to exclude stale reports.
+import "native_lint_suite_inputs.ouro", "native_lint_suite_semantic.ouro",
+  "native_lint_production.ouro", "native_lint_production_inputs.ouro", "../tools/native_cli_args.ouro", "../std/pathx.ouro",
+  "../tools/native_release_pack_io.ouro", "../std/process.ouro", "../std/fs.ouro", "../std/collections.ouro";
+
+private def nlint_write_fixture (root : String) (item : NativeLintInput) : IO Unit :=
+    let (NativeLintCase stem text _) := item in
+    nlint_write (fs_child root (str_concat stem ".ouro")) text;
+
+private def nlint_check_fixture (root : String) (item : NativeLintInput) : IO Unit :=
+    let (NativeLintCase stem text _) := item in
+    match! fs_read_checked (fs_child root (str_concat stem ".ouro")) with
+    | Left cause => nlint_fail (fs_error_message cause)
+    | Right actual => nlint_expect (str_concat "changed fixture " stem) (str_eq actual text)
+    end;
+
+private def nlint_report (out kind : String) (item : NativeLintInput) : IO Unit :=
+    let (NativeLintCase stem _ diagnostic) := item in
+    -- --selftest covers direct files. The public launcher walks subdirectories.
+    if str_contains stem "/" then io_unit else
+    let base := fs_child out (str_cat3 kind "_" stem) in
+    do let! report := fs_read_checked (str_concat base ".out");
+       let! errors := fs_read_checked (str_concat base ".err");
+       match report with
+       | Left cause => nlint_fail (fs_error_message cause)
+       | Right found => match errors with
+         | Left cause => nlint_fail (fs_error_message cause)
+         | Right err => nlint_expect (str_concat "report " stem) (str_null err &&
+             (if str_null diagnostic then str_null found else str_contains found diagnostic))
+         end
+       end;
+
+private def nlint_selftest (out bad good : String) : IO Unit :=
+    let reports := fs_child out "reports" in
+    let flags : List String := ["--selftest", str_concat "--out=" reports,
+      str_concat "--bad-root=" bad, str_concat "--good-root=" good] in
+    do io_foreach NativeLintInput (nlint_write_fixture bad) nlint_bad;
+       io_foreach NativeLintInput (nlint_write_fixture good) nlint_good;
+       let! result := nlint_tool out "selftest" flags 0;
+       nlint_expect "selftest" (str_null (proc_stderr result) && str_eq (proc_stdout result)
+         "=== bad (must report) ===\nbad_miss=0\n=== good (must be clean) ===\ngood_fp=0\n");
+       io_foreach NativeLintInput (nlint_report reports "bad") nlint_bad;
+       io_foreach NativeLintInput (nlint_report reports "good") nlint_good;
+       nlint_ok "fixture-corpus";
+
+private def nlint_launcher (out bad good : String) : IO Unit :=
+    let explicit := fs_child good "_build/ignored.ouro" in
+    do let! negative := nlint_public out "launcher-bad" ["--deny", bad] 1;
+       nlint_expect "large and unsupported" (nlint_rows negative (fs_child bad "large-source.ouro:")
+         "3:37: warning[OURO-LINT002]" && nlint_rows negative (fs_child bad "unsupported-mutual.ouro:") " parse-fail");
+       let! positive := nlint_public out "launcher-good" ["--deny", good] 0;
+       nlint_clean "clean directory" positive;
+       let! ignored := nlint_public out "launcher-explicit" [explicit] 1;
+       nlint_expect "explicit" (nlint_rows ignored explicit "OURO-LINT002");
+       io_foreach NativeLintInput (nlint_check_fixture bad) nlint_bad;
+       io_foreach NativeLintInput (nlint_check_fixture good) nlint_good;
+       nlint_ok "launcher";
+
+private def nlint_lexer (out file mode : String) : IO Unit :=
+    do let! result := nlint_tool out (str_concat "lex-" mode) [str_concat "--" mode, file] 1;
+       nlint_expect mode (str_null (proc_stderr result) &&
+         str_eq (proc_stdout result) (str_concat file ": lex-malformed\n"));
+
+private def nlint_boundary (out root : String) : IO Unit :=
+    let bad := fs_child root "bad.ouro" in
+    let empty := fs_child root "empty" in
+    let near := fs_child root "near-miss.ouro" in
+    let lex := fs_child root "lex-malformed.ouro" in
+    let roots : List String := ["--shard", "1/1", near, bad] in
+    let source := "import \"missing.ouro\";\ndef ok : Type := Type;\n" in
+    do nlint_create root;
+       nlint_create empty;
+       nlint_write bad source;
+       nlint_write near (str_concat "-- " source);
+       let! result := nlint_public out "near-miss" ["--deny", near] 0;
+       nlint_clean "near-miss" result;
+       let! style := nlint_tool out "style-only" ["--family", "style", near] 0;
+       nlint_clean "style-only" style;
+       let! missing := nlint_public out "missing-import" ["--deny", bad] 1;
+       nlint_expect "missing" (str_contains (proc_stderr missing) "missing.ouro");
+       let! first := nlint_public out "subshard-bad" (append String roots ["--subshard", "1/2"]) 1;
+       nlint_expect "subshard bad" (str_eq (proc_stderr first) (proc_stderr missing) &&
+         str_eq (proc_stdout first) (proc_stdout missing));
+       let! second := nlint_public out "subshard-good" (append String roots ["--subshard", "2/2"]) 0;
+       nlint_clean "subshard good" second;
+       let! unselected := nlint_public out "subshard-empty" (append String roots ["--subshard", "3/3"]) 2;
+       nlint_expect "subshard empty" (str_contains (proc_stderr unselected) "no selected source files");
+       let! scope := nlint_public out "empty-scope" ["--deny", empty] 2;
+       nlint_expect "empty" (str_contains (proc_stderr scope) "no selected source files");
+       let! unknown := nlint_public out "unknown-option" ["--enable-no-such-rule"] 2;
+       nlint_expect "unknown" (str_contains (proc_stderr unknown) "unknown lint option");
+       nlint_write lex "def text : String := \"unterminated\n";
+       io_foreach String (nlint_lexer out lex) ["single-file", "batch-files"];
+       nlint_ok "input-boundaries";
+
+private def nlint_style_usage (out label : String) (args : List String) : IO Unit :=
+    do let! result := nlint_run out label "ouro-lint-style.exe" args 2;
+       nlint_expect label (str_null (proc_stdout result) && str_contains (proc_stderr result) "--series-files");
+
+-- Compare both streams in request order, with a malformed import in the
+-- middle and a repeated file at the end. --batch-files sorts globally and
+-- aborts on the first input failure, so it cannot serve this contract.
+private def nlint_style_series (out root : String) : IO Unit :=
+    let z := fs_child root "style-z.ouro" in
+    let bad := fs_child root "style-malformed.ouro" in
+    let a := fs_child root "style-a.ouro" in
+    let style := nlint_run out in
+    let image := "ouro-lint-style.exe" in
+    let one := fun (path : String) => (["--profile", "release", "--single-file", path] : List String) in
+    do nlint_write z "open Names;\n";
+       nlint_write bad "import \"a.ouro\", missing;\n";
+       nlint_write a "import \"a.ouro\" as lower;\n";
+       nlint_style_usage out "style-empty" ["--series-files"];
+       nlint_style_usage out "style-mixed" [z, "--series-files", a];
+       nlint_style_usage out "style-excess" (Cons String "--series-files" (replicate String z 17));
+       let! first := style "style-z" image (one z) 1;
+       let! malformed := style "style-malformed" image (one bad) 1;
+       let! last := style "style-a" image (one a) 1;
+       nlint_expect "style locations" (nlint_rows first z ":1:1: deny[OURO-LINT044]"
+         && nlint_rows last a ":1:20: deny[OURO-LINT043]");
+       nlint_expect "style error" (str_null (proc_stdout malformed)
+         && str_contains (proc_stderr malformed) "malformed import declaration");
+       let! series := style "style-series" image ["--profile", "release", "--series-files", z, bad, a, z] 1;
+       nlint_expect "style series stdout" (str_eq (proc_stdout series)
+         (str_cat3 (proc_stdout first) (proc_stdout last) (proc_stdout first)));
+       nlint_expect "style series stderr" (str_null (proc_stderr first) && str_null (proc_stderr last)
+         && str_eq (proc_stderr series) (proc_stderr malformed));
+
+private def nlint_batch (out root : String) : IO Unit :=
+    let first := fs_child root "first.ouro" in
+    let bad := fs_child root "bad.ouro" in
+    let last := fs_child root "last.ouro" in
+    do nlint_create (fs_child root "sub");
+       nlint_write (fs_child root "shared.ouro") "inductive Flag : Type := | On : Flag;\n";
+       nlint_write first "import \"shared.ouro\" exposing (On as Enabled);\ndef a : Flag := Enabled;\n";
+       nlint_write last (str_concat "import \"sub/../shared.ouro\" exposing (On as Active);\n"
+         "def b : Flag := Active;\ndef c : Flag := unknown_after_error;\n");
+       let! a := nlint_tool out "single-first" ["--single-file", first] 0;
+       let! b := nlint_tool out "single-bad" ["--single-file", bad] 1;
+       let! c := nlint_tool out "single-last" ["--single-file", last] 1;
+       let! series := nlint_tool out "batch-series" ["--batch-files", first, bad, last] 1;
+       nlint_expect "batch diagnostics" (str_contains (proc_stderr series) "missing.ouro" &&
+         str_contains (proc_stdout series) "last.ouro:3:");
+       nlint_expect "batch stdout" (str_eq (proc_stdout series)
+         (str_cat3 (proc_stdout a) (proc_stdout b) (proc_stdout c)));
+       nlint_expect "batch stderr" (str_eq (proc_stderr series)
+         (str_cat3 (proc_stderr a) (proc_stderr b) (proc_stderr c)));
+       nlint_style_series out root;
+       nlint_ok "batch-series";
+
+private def nlint_unicode (out root : String) : IO Unit :=
+    let dir := fs_child root "каталог с пробелами" in
+    let file := fs_child dir "漢字 file.ouro" in
+    do nlint_write file "def unicode_value : Type := not_defined;\n";
+       let! result := nlint_tool out "unicode" ["--deny", dir] 1;
+       nlint_expect "unicode" (str_null (proc_stderr result) &&
+         nlint_rows result file ":1:29: warning[OURO-LINT002]");
+       nlint_ok "unicode";
+
+private def nlint_refuse_env (name : String) : IO Unit := match! prim_env_get name with
+    | Nothing => io_unit
+    | Just _ => nlint_fail (str_concat "override refused " name)
+    end;
+
+-- Shed reads OURO_ROOT when locating the quality registry. A suite must
+-- always operate on the checkout it was started in.
+private def nlint_repo_root : IO Unit := match! prim_env_get "OURO_ROOT" with
+    | Nothing => io_unit
+    | Just configured =>
+        do let! actual := prim_fs_realpath ".";
+           let! target := prim_fs_realpath configured;
+           nlint_expect "OURO_ROOT must match cwd" (notb (str_null target) && str_eq actual target)
+    end;
+
+private def nlint_preflight : IO Unit :=
+    do nlint_repo_root;
+       io_foreach String nlint_refuse_env ["OURO_LINT_STYLE_EXE", "OURO_LINT_SEMANTIC_EXE",
+         "OURO_CI_LINT_STAGE", "OURO_CI_LINT_SUBSHARD"];
+
+private def nlint_execute (out : String) : IO Unit :=
+    let bad := fs_child out "bad" in
+    let good := fs_child out "good" in
+    let boundary := fs_child out "input-boundary" in
+    do nlint_preflight;
+       nlint_create out;
+       nlint_selftest out bad good;
+       nlint_launcher out bad good;
+       nlint_boundary out boundary;
+       nlint_batch out boundary;
+       nlint_unicode out boundary;
+       nlint_semantic out;
+       println "NATIVE_LINT_SUITE_OK";
+
+private def nlint_usage : IO Unit := do eprintln "usage: native-lint-suite --out NEW_DIR"; exit 2;
+
+private def nlint_production_args (args : List String) : IO Unit :=
+    let shard := nth String "" 0 args in
+    let out := nth String "" 2 args in
+    let list_only := list_eq String str_eq (drop String 3 args) ["--list"] in
+    if elem String str_eq shard ["1/4", "2/4", "3/4", "4/4"] &&
+        str_eq (nth String "" 1 args) "--out" && native_release_pack_output_valid out &&
+        (list_only || nullb String (drop String 3 args))
+      then do nlint_preflight; nlint_production_sweep out shard list_only False
+      else do eprintln "usage: native-lint-suite --production N/4 --out _build/NEW_DIR [--list]"; exit 2;
+
+private def nlint_slice_args (args : List String) : IO Unit :=
+    let shard := head String "" args in
+    let out := nth String "" 2 args in
+    let valid := if let Right _ := nlp_slice_selection shard then True else False in
+    if valid && str_eq (nth String "" 1 args) "--out" && native_release_pack_output_valid out &&
+        nullb String (drop String 3 args)
+      then do nlint_preflight; nlint_production_sweep out shard False True
+      else do eprintln "usage: native-lint-suite --production-slice N/128 --out _build/NEW_DIR"; exit 2;
+
+private def nlint_args (words : List String) : IO Unit := match words with
+    | Nil => nlint_usage
+    | Cons flag rest => if str_eq flag "--production" then nlint_production_args rest else
+      if str_eq flag "--production-slice" then nlint_slice_args rest else match rest with
+      | Nil => nlint_usage
+      | Cons path extra => if str_eq flag "--out" && notb (str_null path) && nullb String extra
+          then nlint_execute (path_from_host path) else nlint_usage
+      end
+    end;
+
+-- @entry main
+def main : IO Unit := match! native_cli_read_test_hosted_override with
+    | Just name => nlint_fail (str_concat "hosted override refused " name)
+    | Nothing => do let! arguments := argv; nlint_args (tail String arguments)
+    end;

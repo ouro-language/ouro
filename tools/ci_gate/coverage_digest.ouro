@@ -1,0 +1,73 @@
+-- Canonical bytes of a checked planner value, matching repo_support.hash_json.
+-- Hash each fragment in order, without materializing another complete plan.
+import "../quality/digest.ouro",
+  "coverage.ouro", "../quality/json_report.ouro", "../quality/text.ouro",
+  "../../std/crypto.ouro", "../../std/collections.ouro", "../../std/json.ouro",
+  "../../std/text.ouro", "../../std/char.ouro";
+
+private def cpd_push (state : Sha256Stream) (text : String) : Either CiCoverageError Sha256Stream :=
+    match sha256_stream_update state text with
+    | Left _ => Left CiCoverageError Sha256Stream CiCoverageDigestStream
+    | Right next => Right CiCoverageError Sha256Stream next
+    end;
+
+private def cpd_sequence (A : Type) (emit : Sha256Stream -> A -> Either CiCoverageError Sha256Stream)
+    (opening closing : String) (state : Sha256Stream) (items : List A) : Either CiCoverageError Sha256Stream :=
+    let next (acc : Sha256Stream) (item : A) :=
+      match cpd_push acc "," with
+      | Left cause => Left CiCoverageError Sha256Stream cause
+      | Right after => emit after item
+      end in
+    match items with
+    | Nil => cpd_push state (str_concat opening closing)
+    | Cons first rest =>
+      let? (Left, Right) : Either CiCoverageError Sha256Stream do
+        let start : Sha256Stream := (cpd_push state opening)?;
+        let head_state : Sha256Stream := (emit start first)?;
+        let body : Sha256Stream := (list_try_fold_result CiCoverageError A Sha256Stream next head_state rest)?;
+        (cpd_push body closing)?
+      end
+    end;
+
+private def cpd_field (emit : Sha256Stream -> Json -> Either CiCoverageError Sha256Stream)
+    (state : Sha256Stream) (entry : Pair String Json) : Either CiCoverageError Sha256Stream :=
+    let (MkPair key value) := entry in
+    match cpd_push state (str_concat (qt_py_escape key) ":") with
+    | Left cause => Left CiCoverageError Sha256Stream cause
+    | Right next => emit next value
+    end;
+
+-- parse_json_checked has validated UTF-8, numeric syntax and unique keys.
+-- Plans use natural numbers only. Never copy a float's wire spelling as if
+-- it were Python's normalized representation.
+private def cpd_visit : Nat -> Sha256Stream -> Json -> Either CiCoverageError Sha256Stream :=
+    fix visit (depth : Nat) (state : Sha256Stream) (doc : Json) : Either CiCoverageError Sha256Stream :=
+      match depth with
+      | Z => Left CiCoverageError Sha256Stream CiCoverageBadPlanJson
+      | S rest =>
+        match doc with
+        | JNull => cpd_push state "null"
+        | JBool value => cpd_push state (if value then "true" else "false")
+        | JNum raw => if str_is_digits raw then cpd_push state raw
+            else Left CiCoverageError Sha256Stream CiCoverageBadNumber
+        | JStr text => cpd_push state (qt_py_escape text)
+        | JArr items => cpd_sequence Json
+            (fun (acc : Sha256Stream) (item : Json) => visit rest acc item) "[" "]" state items
+        | JObj fields => cpd_sequence (Pair String Json)
+            (cpd_field (fun (acc : Sha256Stream) (item : Json) => visit rest acc item))
+            "{" "}" state (qr_sort_pairs fields)
+        end
+      end;
+
+-- The caller owns the independently supplied Paths outputs.
+def ci_check_plan_digest (plan : Json) (expected : String) : Either CiCoverageError Unit :=
+    let bad := Left CiCoverageError Unit in
+    if notb (qt_sha256_hex expected) then bad CiCoverageBadDigest else
+    match cpd_visit json_max_depth sha256_stream_init plan with
+    | Left cause => bad cause
+    | Right state => match sha256_stream_final state with
+      | Left _ => bad CiCoverageDigestStream
+      | Right actual => if str_eq actual expected then Right CiCoverageError Unit MkUnit
+          else bad CiCoverageBadDigest
+      end
+    end;

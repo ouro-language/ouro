@@ -1,0 +1,109 @@
+-- Python's structural owner map is syntactic. A from-import may name a
+-- neighboring source, depending only on the supplied inventory. It never
+-- resolves a package or asks the filesystem to find an import.
+import "python_calls.ouro", "../../std/pathx.ouro", "../../std/collections.ouro";
+
+record STPythonBinding : Type where
+    name : String;
+    fallback : String;
+    imported : Maybe (Pair String String);
+end;
+
+def st_python_binding_owner (present : String -> Bool) (item : STPythonBinding) : String :=
+    let (MkSTPythonBinding _ fallback imported) := item in
+    match imported with
+    | Nothing => fallback
+    | Just target => let (MkPair path member) := target in
+        if present path then str_cat3 path "#" member else fallback
+    end;
+
+def st_python_binding_name (word : String) : Bool :=
+    st_python_name_token word && st_python_supported_spelling word &&
+      notb (elem String str_eq word ["False","True","None"]);
+
+def st_python_one_item (A : Type) (items : List A) : Bool :=
+    match items with
+    | Nil => False
+    | Cons _ rest => nullb A rest
+    end;
+
+private def stpim_dotted (words : List String) : Bool :=
+    (fix scan (pending : List String) (want_name : Bool) : Bool := match pending with
+      | Nil => notb want_name
+      | Cons x rest =>
+        if (if want_name then st_python_binding_name x else str_eq x ".")
+        then scan rest (notb want_name) else False
+      end) words True;
+
+-- Only the immediate directory is used by _python_owner_bindings. Leading
+-- relative dots live in ImportFrom.level, not in the module spelling.
+private def stpim_from (path : String) (module_words : List String) : Maybe (Pair String String) :=
+    let module_parts := drop_while String (str_eq ".") module_words in
+    if nullb String module_words || notb (nullb String module_parts || stpim_dotted module_parts) then
+      Nothing (Pair String String)
+    else let absolute := str_join "" (map String String st_python_identifier_name module_parts) in
+      let filename := str_concat (str_replace absolute "." "/") ".py" in
+      let dir := path_dirname path in
+      let target := if str_eq dir "." then filename else str_cat3 dir "/" filename in
+      Just (Pair String String) (MkPair String String absolute target);
+
+private def stpim_alias (from : Maybe (Pair String String)) (words : List String)
+    : Maybe STPythonBinding :=
+    let (MkPair name tail_words) := span String (fun w => notb (str_eq w "as")) words in
+    let alias := nth String "" 1 tail_words in
+    let star := list_eq String str_eq name ["*"] in
+    let valid := match from with
+      | Nothing => stpim_dotted name
+      | Just _ => star || (st_python_one_item String name && st_python_binding_name (head String "" name))
+      end in
+    let renamed := notb (nullb String tail_words) in
+    if notb valid || (renamed && (star || notb (eq_nat (length String tail_words) 2 &&
+          st_python_binding_name alias))) then Nothing STPythonBinding
+    else let key := st_python_identifier_name (if renamed then alias else head String "" name) in
+      let member := str_join "" (map String String st_python_identifier_name name) in
+      let module_name := match from with
+        | Nothing => member
+        | Just pair => fst String String pair
+        end in
+      let candidate := match from with
+        | Nothing => Nothing (Pair String String)
+        | Just pair => Just (Pair String String) (MkPair String String (snd String String pair) member)
+        end in
+      Just STPythonBinding (MkSTPythonBinding key (str_join "" ["import:", module_name, ":", member]) candidate);
+
+private def stpim_aliases (from : Maybe (Pair String String)) (bracketed : Bool) (words : List String)
+    : Maybe (List STPythonBinding) :=
+    let reject := Nothing (List STPythonBinding) in
+    let complete (rev : List STPythonBinding) := Just (List STPythonBinding)
+      (reverse_lin STPythonBinding rev) in
+    if nullb String words || (elem String str_eq "*" words &&
+         (bracketed || notb (list_eq String str_eq words ["*"]))) then reject else
+    (fix scan (pending current : List String) (rev : List STPythonBinding)
+        : Maybe (List STPythonBinding) := match pending with
+      | Nil => if bracketed && nullb String current then complete rev else
+          match stpim_alias from (reverse_lin String current) with
+          | Nothing => reject
+          | Just found => complete (Cons STPythonBinding found rev)
+          end
+      | Cons x rest => if str_eq x "," then match stpim_alias from (reverse_lin String current) with
+          | Nothing => reject
+          | Just found => scan rest [] (Cons STPythonBinding found rev)
+          end
+        else scan rest (Cons String x current) rev
+      end) words [] [];
+
+def st_python_import_bindings (path : String) (words : List String) : Maybe (List STPythonBinding) :=
+    let first := head String "" words in
+    let more := tail String words in
+    if str_eq first "import" then stpim_aliases (Nothing (Pair String String)) False more
+    else if str_eq first "from" then
+      let (MkPair module_words pending) := span String (fun x => notb (str_eq x "import")) more in
+      match stpim_from path module_words with
+      | Nothing => Nothing (List STPythonBinding)
+      | Just pair =>
+        let aliases := tail String pending in
+        let grouped := str_eq (head String "" aliases) "(" && str_eq (last String "" aliases) ")" in
+        stpim_aliases (Just (Pair String String) pair) grouped
+          (if grouped then init String (tail String aliases) else aliases)
+      end
+    else Nothing (List STPythonBinding);

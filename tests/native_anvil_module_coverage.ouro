@@ -1,0 +1,157 @@
+-- Replay the original suffix and cache commands. The observer separately
+-- checks both C stream digests and every byte of the seven cache artifacts.
+import "native_anvil_cache_commands.ouro", "native_anvil_cache_run.ouro", "native_anvil_cache_view.ouro",
+  "native_anvil_imports.ouro", "native_anvil_module_run.ouro", "native_anvil_positive_model.ouro",
+  "native_anvil_seed_cases.ouro", "native_anvil_seed_coverage.ouro", "native_check_manifest_support.ouro",
+  "../tools/ci_gate/native_anvil_client.ouro", "../tools/quality/json_report.ouro",
+  "../std/collections.ouro", "../std/io.ouro", "../std/jsonx.ouro", "../std/stringx.ouro";
+
+private def namx_tag : String := "NATIVE_ANVIL_MODULE_COVERAGE";
+
+private def namx_suffix_work : String := "_build/anvil_module_suffixes";
+
+private def namx_work : String := "_build/anvil_module_cache";
+
+private def namx_suffix_name (index : Nat) : String := str_concat "suffix-" (str_of_nat (S index));
+
+private def namx_suffixes : List String :=
+    map_indexed String String (fun (index : Nat) (_suffix : String) => namx_suffix_name index) (namo_suffixes 1);
+
+private def namx_phases : List String := ["cold","warm","disabled","before","changed","after"];
+
+private def namx_jobs (log label : String) : IO Unit :=
+    let one := elem String str_eq label ["cold","disabled"] || str_starts label "suffix-" in
+    nasc_expect (fs_child log "jobs.txt") (if one then "1\n1\n" else "4\n4\n");
+
+private def namx_suffix (root : String) (item : Pair Nat String) : IO Unit :=
+    let (MkPair index suffix) := item in
+    let name := namx_suffix_name index in
+    let log := fs_child namx_suffix_work name in
+    let dir := fs_child root (fs_child namx_suffix_work "case") in
+    let words : List String := [nasc_tool root namo_image,fs_child dir "module.ouro","999999","--module",suffix] in
+    let judge (seen : NativeAnvilObservation) := namo_issue index suffix (native_anvil_process seen) in
+    let errors := if ltb_nat index 2 then str_concat "ouro1: compiled ok\nouro1: walking cores\n"
+      "ouro1: walked cores n=1\nouro1: emit cores=1 names=4\n"
+      else "ouro1: --module must be empty or match _[A-Za-z0-9_]+\n" in
+    do nasc_process log dir name words ["jobs.txt"] judge;
+       namx_jobs log name;
+       nasc_expect (fs_child log "stderr.bin") errors
+
+private def namx_worker (root label : String) (initial : Maybe Json) : IO Json :=
+    let log := fs_child namx_work label in
+    let dir := fs_child root namc_dir in
+    let words := Cons String (nasc_tool root "ouro-anvil-cache.exe") (namc_args dir label) in
+    do nasc_process log dir label words ["jobs.txt"] (namr_issue label);
+       namx_jobs log label;
+       nasc_file (namc_report_path namc_dir label);
+       let! doc := namr_previous namx_tag namc_dir label initial;
+       nman_require namx_tag (str_eq (qr_str_or doc "fuel" "") "16000") "cache fuel";
+       io_pure Json doc
+
+private def namx_check (root name : String) (previous : Maybe String) : IO String :=
+    let log := fs_child namx_work name in
+    let dir := fs_child root namc_dir in
+    let words := Cons String (nasc_tool root "ouro-anvil-check.exe") (nai_module_args dir "root" "leaf.ouro") in
+    let judge (seen : NativeAnvilObservation) := nap_issue (NapChecked "" (Nothing String)) (native_anvil_process seen) in
+    do nasc_process log dir name words ["jobs.txt","program.checked"] judge;
+       namx_jobs log name;
+       let! raw := nasc_read (fs_child log "program.checked");
+       let issue := namv_core previous raw in
+       do nman_require namx_tag (str_null issue) (str_cat3 name " " issue);
+          io_pure String raw
+
+-- Keys come from namv_parse, which validates the 64 hexadecimal digits.
+-- Never use a recorded path or command to locate a file.
+private def namx_keys (group : String) (rows : List Json) : List String :=
+    let value (doc : Json) := qr_str_or doc (str_concat group "_key") "" in
+    let file (key : String) := str_cat3 "build_anvil_module_cache__" key ".json" in
+    map String String file (str_sort_uniq (map Json String value rows));
+
+private def namx_artifacts (cold changed : Json) : IO Unit :=
+    let cache := namc_cache namc_dir in
+    let bank := fs_child cache "selfhost-modules" in
+    let rows := append Json (qr_arr cold "modules") (qr_arr changed "modules") in
+    let part (group : String) (count : Nat) :=
+      let dir := fs_child bank group in
+      let files := namx_keys group rows in
+      do nman_require namx_tag (eq_nat (length String files) count) (str_concat "cache keys " group);
+         nasc_dir dir files;
+         io_foreach String (fun (name : String) => nasc_file (fs_child dir name)) files
+    in
+    do nasc_dir cache ["selfhost-modules"];
+       nasc_dir bank ["direct","closure"];
+       part "direct" 3;
+       part "closure" 4
+
+-- The live observer checks that these three work directories are empty.
+-- Archives can omit them. If preserved, each one must still be empty.
+private def namx_case : IO Unit :=
+    let work : List String := ["cold","warm","disabled"] in
+    let required : List String := ["root.ouro","leaf.ouro","cold.json","warm.json","disabled.json","changed.json"] in
+    let verify (name : String) := nasc_dir (fs_child namc_dir name) [] in
+    let source (item : Pair String String) :=
+      let (MkPair name text) := item in nasc_expect (fs_child namc_dir name) text in
+    do nasc_directory namc_dir;
+       match! fs_list_checked namc_dir with
+       | Left cause => nman_fail namx_tag (fs_error_message cause)
+       | Right names =>
+           let kept := filter String (fun (name : String) => elem String str_eq name names) work in
+           do nasc_dir namc_dir (append String required kept);
+              io_foreach String verify kept;
+              io_foreach (Pair String String) source (namv_cases 1 True)
+       end
+
+private def namx_cache (root : String) : IO Unit :=
+    do nasc_inputs namx_work (namv_inventory 1) (append String ["case","mc-1"] namx_phases);
+       namx_case;
+       let! cold := namx_worker root "cold" (Nothing Json);
+       let other (label : String) := namx_worker root label (Just Json cold) in
+       do let! _warm := other "warm";
+          let! _disabled := other "disabled";
+          let! before := namx_check root "before" (Nothing String);
+          let! changed := other "changed";
+          let! _after := namx_check root "after" (Just String before);
+          namx_artifacts cold changed
+
+private def namx_properties : List String :=
+    let suffix (n : Nat) (_value : String) := if ltb_nat n 2 then "module-suffix-valid" else "module-suffix-reject" in
+    let checked := NapChecked "" (Nothing String) in
+    flatten String [map_indexed String String suffix (namo_suffixes 1),
+      ["module-cache-cold","module-cache-graph","module-cache-direct_misses",
+       "module-cache-warm","module-cache-graph","module-cache-direct_hits",
+       "module-cache-disabled","module-cache-graph","module-cache-parity"],
+      nscov_step "check" checked,["module-cache-invalidate","module-cache-dependency-invalidation"],
+      nscov_step "module-cache-changed-artifact" checked];
+
+private def namx_render : Json :=
+    let steps := append String namx_suffixes namx_phases in
+    let coverage := JObj [qr_jobj "seed_cases" [],qr_jobj "features" [],qr_jobj "negative_kinds" [],
+      MkPair String Json "properties" (nscov_histogram namx_properties)] in
+    JObj [qr_jstr "kind" "ouro.anvil-pr-module-coverage.v1",qr_jstr "profile" "pr",qr_jnum "seed" 1,
+      qr_jarr "steps" (qr_str_items steps),qr_jnum "processes" (length String steps),
+      qr_jnum "cases" 0,qr_jnum "positive_checks" 0,qr_jnum "negative_checks" 0,
+      qr_jnum "property_checks" (length String namx_properties),MkPair String Json "coverage" coverage];
+
+private def namx_publish (root : String) (_registry : Json) (_ordered : List AnvilNegative) : IO Unit :=
+    do nman_require namx_tag (namo_laws && namv_laws) "module laws";
+       nasc_inputs namx_suffix_work (namo_inventory 1) (Cons String "case" namx_suffixes);
+       nasc_dir (fs_child namx_suffix_work "case") ["module.ouro"];
+       nasc_expect (fs_child namx_suffix_work "case/module.ouro") namo_source;
+       io_foreach (Pair Nat String) (namx_suffix root) (indexed String (namo_suffixes 1));
+       namx_cache root;
+       println (json_print namx_render)
+
+def namx_run (root : String) : IO Unit := nasc_verified root (namx_publish root);
+
+def namx_laws : Bool :=
+    let properties := qr_obj (qr_obj namx_render "coverage") "properties" in
+    let count (key : String) := fromMaybe Nat 0 (jsonx_get_nat properties key) in
+    let message := "ANVIL_CACHE_OK cold\n" in
+    let capture (output : String) :=
+      namr_issue "cold" (MkNativeAnvilObservation "ok" "" (Just Nat 0) (Just Nat 1) output "") in
+    eq_nat (length String namx_properties) 28 && eq_nat (length String namx_suffixes) 10 &&
+      eq_nat (count "module-suffix-valid") 2 && eq_nat (count "module-suffix-reject") 8 &&
+      eq_nat (count "module-cache-graph") 3 && eq_nat (count "module-cache-changed-artifact") 1 &&
+      eq_nat (count "accepts-typed-source") 2 && eq_nat (count "core-emitted") 2 &&
+      eq_nat (count "core-protocol") 2 && eq_nat (count "native-compile") 0 && eq_nat (count "emit-c") 0 &&
+      str_null (capture message) && notb (str_null (capture "ANVIL_CACHE_OK warm\n"));

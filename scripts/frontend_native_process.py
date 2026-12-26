@@ -8,6 +8,7 @@ law receipt as evidence of a Windows image, and never builds a second producer.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import ctypes
 import hashlib
 import json
@@ -88,17 +89,21 @@ def rejection_entry(name):
     return f"tests/native_managed/reject/source_process_bounded_{name}.ouro"
 
 
+def checked_source_snapshot(root: Path, closures, captured, label: str):
+    for entry, units in closures.items():
+        require(units and units[-1] == entry and len(units) == len(set(units)),
+                f"incomplete {label} source closure: {entry}")
+    names = sorted({name for units in closures.values() for name in units})
+    require(all((root / name).resolve().is_relative_to(root) for name in names),
+            f"{label} source escapes the repository")
+    return {"closures": closures, "sources": {name: captured[name].sha256 for name in names}}
+
+
 def source_snapshot(*, parse_bytes: ImportBytesParser | None = None, read_source: SourceBytesReader | None = None):
     entries = (API, CAPTURE, DENIED, *CLI_ENTRIES, *TOOLCHAIN_ENTRIES, *RELEASE_ENTRIES, RELEASE_STREAM_ENTRY,
                *(rejection_entry(name) for name, _, _ in REJECTIONS))
     closures, captured = capture_unit_inputs(entries, parse_bytes=parse_bytes, read_source=read_source)
-    for entry, units in closures.items():
-        require(units and units[-1] == entry and len(units) == len(set(units)),
-                f"incomplete native process source closure: {entry}")
-    names = sorted({name for units in closures.values() for name in units})
-    require(all((ROOT / name).resolve().is_relative_to(ROOT) for name in names),
-            "native process source escapes the repository")
-    return {"closures": closures, "sources": {name: captured[name].sha256 for name in names}}
+    return checked_source_snapshot(ROOT, closures, captured, "native process")
 
 
 def verify_rejection(result, diagnostic, output, scalar_fallback=False):
@@ -151,7 +156,7 @@ CLI_WORDS = ("", "space name", "雪😀", 'quote"here', "trailing\\", 'many\\\\"
              "--", "--out", "elsewhere.exe", "&|<>", "lsp", "pkg", "test", "fmt")
 CLI_INPUT = bytes((65, 0, 255, 128, 10, 13, 90))
 CLI_OUT, CLI_ERR = bytes((65, 0, 255, 13, 10)), bytes((69, 0, 255, 13, 10))
-TOOLCHAIN_LAWS = (("tests/native_toolchain_model_tests.ouro", "native-toolchain", 60),
+TOOLCHAIN_LAWS = (("tests/native_toolchain_model_tests.ouro", "native-toolchain", 69),
                   ("tests/native_toolchain_reader_tests.ouro", "native-toolchain-reader", 18),
                   ("tests/native_toolchain_io_tests.ouro", "native-toolchain-io", 19))
 TOOLCHAIN_CHILD = "tests/native_managed/toolchain_protocol_child.ouro"
@@ -790,20 +795,31 @@ def verify_toolchain_report(report, work, *, parse_bytes: ImportBytesParser | No
     return verify_source_law_report(report, work, "toolchain", parse_bytes=parse_bytes)
 
 
-def verify_release_report(report, work, steps, *, parse_bytes: ImportBytesParser | None = None):
-    verify_source_law_report(report, work, "release-stage", parse_bytes=parse_bytes)
-    labels = ["release-stage-" + label for _entry, label, _count in RELEASE_LAWS]
-    observed = [row for row in steps if row.get("label") in labels]
-    require([row.get("label") for row in observed] == labels, "native release host steps are missing or duplicated")
-    for step, row in zip(observed, report["rows"], strict=True):
+def _verify_release_steps(steps, rows, section: str):
+    for step, row in zip(steps, rows, strict=True):
         require(step.get("environment_policy") == RELEASE_ENV and type(step.get("returncode")) is int
                 and all(step.get(field) == row.get(field) for field in
                         ("argv", "cwd", "environment_overrides", "status", "returncode", "capture",
                          "stdout_hex", "stderr_hex", "stdout_sha256", "stderr_sha256"))
                 and step.get("stdout") == Path(row["stdout_path"]).name
                 and step.get("stderr") == Path(row["stderr_path"]).name,
-                "native release selected environment or host byte receipt differs")
+                section + " selected environment or host byte receipt differs")
+
+
+def verify_release_report(report, work, steps, *, parse_bytes: ImportBytesParser | None = None):
+    verify_source_law_report(report, work, "release-stage", parse_bytes=parse_bytes)
+    labels = ["release-stage-" + label for _entry, label, _count in RELEASE_LAWS]
+    observed = [row for row in steps if row.get("label") in labels]
+    require([row.get("label") for row in observed] == labels, "native release host steps are missing or duplicated")
+    _verify_release_steps(observed, report["rows"], "native release")
     return report
+
+
+def _record_stream_files(row, work: Path, label: str):
+    for stream, suffix in (("stdout", ".out"), ("stderr", ".err")):
+        path = work / (label + suffix)
+        row[stream + "_path"] = path.relative_to(ROOT).as_posix()
+        row[stream + "_sha256"] = sha256_file(path)
 
 
 def run_source_law_section(section, producer, work, run, build_timeout, probe_timeout, verify_inputs, *,
@@ -851,15 +867,13 @@ def run_source_law_section(section, producer, work, run, build_timeout, probe_ti
             if section == "release-stage":
                 require(not fixture.exists(), "native release IO fixture was created before its execution")
             cwd, command, environment = source_law_plan(section, report["images"], work, entry)
-            result = run(section + "-" + label, command, probe_timeout, cwd=cwd,
+            stream_label = section + "-" + label
+            result = run(stream_label, command, probe_timeout, cwd=cwd,
                          capture_bytes=True, environment_overrides=environment)
             row = {"entry": entry, "cwd": str(cwd), "environment_overrides": dict(environment)}
             report["rows"].append(row)
             row.update(bytes_run_record(result))
-            for stream in ("stdout", "stderr"):
-                path = work / (section + "-" + label + (".out" if stream == "stdout" else ".err"))
-                row[stream + "_path"] = path.relative_to(ROOT).as_posix()
-                row[stream + "_sha256"] = sha256_file(path)
+            _record_stream_files(row, work, stream_label)
             verify_source_law_row(row, report, work, entry, label, count, section)
             unchanged()
         if section == "release-stage":
@@ -1078,14 +1092,7 @@ def verify_release_stream_report(report, work, steps=None, *, parse_bytes: Impor
             require(emitted.get(stream) == Path(image[stream + "_path"]).name
                     and emitted.get(stream + "_sha256") == image[stream + "_sha256"],
                     "native release stream host emission raw receipt differs")
-        for step, row in zip(observed[1:], rows, strict=True):
-            require(step.get("environment_policy") == RELEASE_ENV and type(step.get("returncode")) is int
-                    and all(step.get(field) == row.get(field) for field in
-                            ("argv", "cwd", "environment_overrides", "status", "returncode", "capture",
-                             "stdout_hex", "stderr_hex", "stdout_sha256", "stderr_sha256"))
-                    and step.get("stdout") == Path(row["stdout_path"]).name
-                    and step.get("stderr") == Path(row["stderr_path"]).name,
-                    "native release stream selected environment or host byte receipt differs")
+        _verify_release_steps(observed[1:], rows, "native release stream")
     return report
 
 
@@ -1118,16 +1125,13 @@ def run_release_stream_section(producer, work, run, build_timeout, probe_timeout
         output = directory / "images" / "release_stream.exe"
         logical = output.relative_to(ROOT).as_posix()
         units = lineage["runtime_inputs"]["closures"][RELEASE_STREAM_ENTRY]
-        result = run("release-stream-emit-release_stream",
-                     [str(producer), RELEASE_STREAM_ENTRY, logical, *units], build_timeout)
+        emit_label = "release-stream-emit-release_stream"
+        result = run(emit_label, [str(producer), RELEASE_STREAM_ENTRY, logical, *units], build_timeout)
         emission = asdict(result)
         verify_native_raw_fn_emission(emission, logical, len(units))
         image = {"path": logical, "image": release_stream_image(output), "emission": emission}
         report["image"] = image
-        for stream in ("stdout", "stderr"):
-            path = work / ("release-stream-emit-release_stream" + (".out" if stream == "stdout" else ".err"))
-            image[stream + "_path"] = path.relative_to(ROOT).as_posix()
-            image[stream + "_sha256"] = sha256_file(path)
+        _record_stream_files(image, work, emit_label)
         unchanged()
         (directory / "unrelated cwd 雪").mkdir()
         inputs = directory / "inputs 雪"
@@ -1143,13 +1147,11 @@ def run_release_stream_section(producer, work, run, build_timeout, probe_timeout
             row = {"case": case["case"], "cwd": str(cwd), "environment_overrides": dict(RELEASE_ENV),
                    "before": release_stream_files(work, case, False)}
             report["rows"].append(row)
-            result = run("release-stream-" + case["case"], command, probe_timeout, cwd=cwd,
+            label = "release-stream-" + case["case"]
+            result = run(label, command, probe_timeout, cwd=cwd,
                          capture_bytes=True, environment_overrides=dict(RELEASE_ENV))
             row.update(bytes_run_record(result))
-            for stream in ("stdout", "stderr"):
-                path = work / ("release-stream-" + case["case"] + (".out" if stream == "stdout" else ".err"))
-                row[stream + "_path"] = path.relative_to(ROOT).as_posix()
-                row[stream + "_sha256"] = sha256_file(path)
+            _record_stream_files(row, work, label)
             row["after"] = release_stream_files(work, case, True)
             verify_release_stream_row(row, work, case)
             unchanged()
@@ -1261,6 +1263,17 @@ def inspect_image(path, expected_imports, required_symbols=None):
     return result
 
 
+@contextmanager
+def native_section_report(directory: Path, report):
+    try:
+        yield
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
+        report.update(status="failed", error=str(error))
+        raise
+    finally:
+        write_json_atomic(directory / "report.json", report)
+
+
 def run_section(producer, work, run, build_timeout, probe_timeout, verify_inputs, *,
                 parse_bytes: ImportBytesParser | None = None, api_only: bool = False):
     if os.name != "nt":
@@ -1289,7 +1302,7 @@ def run_section(producer, work, run, build_timeout, probe_timeout, verify_inputs
             require(inspect_image(ROOT / row["path"], IMPORTS[entry]) == row["image"],
                     "native process image changed: " + entry)
 
-    try:
+    with native_section_report(directory, report):
         for entry in ((API,) if api_only else (API, CAPTURE, DENIED)):
             unchanged()
             output = directory / (Path(entry).stem + ".exe")
@@ -1351,12 +1364,6 @@ def run_section(producer, work, run, build_timeout, probe_timeout, verify_inputs
                                                               parse_bytes=parse_bytes)
         unchanged()
         report["status"] = "passed"
-    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
-        report["status"] = "failed"
-        report["error"] = str(error)
-        raise
-    finally:
-        write_json_atomic(directory / "report.json", report)
     return report
 
 

@@ -89,6 +89,21 @@ explicit `remove` rows for retired scripts. Each row records `kind`, `path`,
 `evidence`, and `migration_status` (`remove`, `migrate`, `thin-wrapper`, or
 `host-bound`).
 
+For a `migrate` row, read `native_replacement` with `parity_status` and
+`blocker`. A partial replacement can cover only one execution path.
+For example, [native Strict](../tools/strict/main.ouro) checks sources and
+writes reports. The [Windows structural scanner](../tools/structural/scan.ouro)
+reads the checkout, derives findings and verifies its report. The hosted
+[Python launcher](../scripts/strict_quality_firewall.py) still runs the
+[structural gate](quality.md#repository-structural-gate) and supplies the
+comparison report for the Windows development run. Both rows stay in
+`migrate` while those callers depend on Python.
+
+The [native Shed coordinator](../tools/native_shed.ouro) runs the
+[Clippy reporter](../tools/clippy/main.ouro) and checks the worker reports.
+The inventory names the coordinator as the replacement for
+[`scripts/shed.py`](../scripts/shed.py) and lists the reporter as evidence.
+
 Inspect `ci-summary.json` for the overall result and `host-bound-report.json`
 for the gate result. The delegated repository profile `control-plane-native`
 checks [inventory consistency](../tools/repo_gate/parity_closure.ouro).
@@ -109,9 +124,35 @@ Keep `wrapper-only` paths limited to CLI compatibility and delegate policy
 logic to its owner. Record the concrete host capability or reviewed trust or
 parity blocker for every `not-removable` path before considering removal.
 
-The host inventory includes the [Markdown prose gate](ci.md#validation-matrix)
-and its tests. The gate uses Git and Python to check repository documentation
-before compiler tools are available.
+The Windows tool checks also cover three scripts that retain hosted work.
+
+- [Source hygiene](../tools/native_hygiene.ouro) checks source files and compiler
+  wiring. The hosted bootstrap runs the packer self-test.
+- The [LSP client](../tests/native_lsp_suite.ouro) sends framed requests to
+  `coil lsp` and checks each reply in order. The hosted reference can also
+  send the next request after reading the previous reply.
+- The [package client](../tests/native_pkg_suite.ouro) checks a private registry,
+  lock files and binary digests in fresh projects. The hosted reference also
+  checks candidate receipts and selects compiler wrappers.
+
+The [native CI tests](../tests/native_check_tests.ouro) require each script
+to name its own replacement and evidence while the host duties remain.
+
+The [coverage reader](../tools/ci_gate/coverage_reader.ouro) checks a
+[CI plan and its results](ci.md#reproduce-a-pr-plan) through
+`coil toolchain check`. The inventory keeps [the hosted verifier](../scripts/ci_results.py)
+in `host-bound` with partial coverage. Kernel still obtains the original
+GitHub job results and downloads the reports for the tested commit.
+
+The inventory links the [Markdown prose gate](ci.md#validation-matrix) to
+`docs-native`. The hosted planner still needs Git change detection and
+runs the Python check before compiler tools are available.
+
+The [native release checks](tooling.md#native-release-checks) verify the
+source inventory against a clean revision and replay candidate, platform
+and assembly evidence offline. The release workflow still obtains GitHub
+records, packages the hosted compilers and tests each on its own platform.
+The inventory keeps all three scripts host-bound.
 
 ### Retirement checks
 
@@ -132,6 +173,20 @@ startup, report and rebuild failures.
 ### Compatibility wrapper reports
 
 The local docs, project, and workflow policy lives in `tools/repo_gate/`.
+The [Markdown checks](../tools/repo_gate/checks.ouro) verify local link
+paths and reference definitions. A separate pass checks inline destinations
+in prose. It skips same-line code spans, reports unclosed links and rejects
+empty destinations or malformed titles. Inline and reference links are
+checked for unsupported URI schemes, missing HTTP hosts and literal
+backslashes. The gate never contacts a link target. For a local destination,
+the [path check](../tools/repo_gate/markdown_path.ouro) removes the query
+and fragment, decodes percent escapes once as UTF-8 and preserves literal
+plus signs. Both the relative path and its resolved target must stay inside
+the checkout. Diagnostics keep the original spelling. As in the hosted text
+gate, the first closing parenthesis ends an inline destination, even inside
+a quoted title or after a backslash. Percent-encode parentheses in inline
+paths. A reference definition can use a parenthesized title.
+
 `scripts/docs_examples_gate.py`, `scripts/github_project_gate.py`, and
 `scripts/github_workflow_gate.py` remove any previous native report before
 delegating. Their [shared validator](../scripts/repo_support.py) requires a
@@ -165,6 +220,12 @@ mutable external action refs, missing runner-job timeouts, duplicate display
 names, unsafe cache save paths and unsupported `scripts/ci_gate.py` invocations.
 The scanner checks native asynchronous steps in workflow jobs. Local
 composite actions and publishing jobs require synchronous steps.
+
+For [PR validation](../.github/workflows/ouro-pr.yml), the scanner checks
+every validation job against the [PR job registry](../tools/ci_gate/workflow_jobs.ouro)
+and requires Kernel to depend on all of them. Removing a job and its
+dependency together fails the check. Kernel and the separate notification
+for a cancelled Portable job are outside this inventory.
 
 The permitted reusable workflow call is the release candidate's exact-SHA
 call to Full. Assembly depends on

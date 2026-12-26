@@ -1,0 +1,229 @@
+-- Combine only the independently verified PR projections. Their checked
+-- digests and the provenance of the captured processes belong to the
+-- observer. This is a strategy coverage check, not an Anvil verdict.
+import "native_anvil_surface_model.ouro", "../std/listx.ouro", "../std/jsonx.ouro",
+  "../tools/quality/json_report.ouro", "../std/json.ouro", "../std/json_types.ouro";
+
+def nast_sections : List String :=
+    ["seed","replay","library","frontend","io","editor","contract","user","import","parity","tool","module","typed"];
+
+inductive AnvilCoverageIssue : Type :=
+  | AnvilCoverageMissing : AnvilCoverageIssue
+  | AnvilCoverageGaps : List String -> AnvilCoverageIssue;
+
+def nast_message (issue : AnvilCoverageIssue) : String :=
+    match issue with
+    | AnvilCoverageMissing => "incomplete Anvil coverage inputs"
+    | AnvilCoverageGaps problems => str_join "\n" problems
+    end;
+
+private def nast_count_limit : Nat := pow_nat 2 12;
+
+private def nast_json_limits : JsonCodecLimits :=
+    MkJsonCodecLimits (pow_nat 2 16) 16 (pow_nat 2 13) (pow_nat 2 12) 5 (pow_nat 2 12) (pow_nat 2 22);
+
+private def nast_fields : List String := ["seed_cases","features","negative_kinds","properties"];
+
+private def nast_value (value : Json) : Nat := fromMaybe Nat 0 (jsonx_as_nat value);
+
+private def nast_total (values : List Json) : Nat :=
+    foldl Json Nat (fun (n : Nat) (v : Json) => add n (nast_value v)) 0 values;
+
+private def nast_counter (row : Pair String Json) : Bool :=
+    let (MkPair key value) := row in
+    let count := nast_value value in
+    notb (str_null key) && 0 < count && leb_nat count nast_count_limit &&
+      str_eq (prim_string_of_nat count) (json_print value);
+
+private def nast_counts (coverage : Json) (name : String) : Bool :=
+    let group := qr_get_or coverage name JNull in
+    qr_is_obj group && all (Pair String Json) nast_counter (qr_pairs group);
+
+private def nast_sum (coverage : Json) (name : String) : Nat :=
+    nast_total (map (Pair String Json) Json (snd String Json) (qr_pairs (qr_obj coverage name)));
+
+private def nast_equal (doc : Json) (key : String) (value : Nat) : Bool :=
+    str_eq (json_print (qr_get_or doc key JNull)) (prim_string_of_nat value);
+
+private def nast_scope (section : String) (doc counts : Json) : Bool :=
+    let keys := jsonx_object_keys (qr_obj counts "seed_cases") in
+    if str_eq section "seed" then
+      list_eq String str_eq keys nas_plan &&
+        list_eq String str_eq (map Nat String prim_string_of_nat nas_seeds)
+          (map Json String json_print (qr_arr doc "seeds"))
+    else nullb String keys && (str_eq section "replay" || nast_equal doc "seed" 1);
+
+private def nast_inventory (doc : Json) (key : String) (expected : Nat) (required : List String) : Bool :=
+    let values := qr_arr doc key in
+    if notb (eq_nat (length Json values) expected) then False
+    else match list_traverse_maybe Json String qr_as_str values with
+      | Nothing => False
+      | Just names =>
+          notb (elem String str_eq "" names) &&
+          eq_nat (length String names) (length String (nas_sorted_unique names)) &&
+          all String (fun (item : String) => elem String str_eq item names) required
+      end;
+
+-- Check the PR process inventory independently of the observer's digest.
+-- A passing property can depend on several processes, as in parity and
+-- the manifest controls. A process count is never a property count.
+private def nast_records (section : String) (doc : Json) : Bool :=
+    let inventory (key : String) (size : Nat) := nast_inventory doc key size [] in
+    let captures (count : Nat) := nast_equal doc "processes" count in
+    let one_each (key : String) (count : Nat) := inventory key count && captures count in
+    if str_eq section "typed" then one_each "programs" 14 && nast_equal doc "property_checks" 14
+    else if str_eq section "user" then one_each "steps" 10 && nast_equal doc "native_builds" 2
+    else if str_eq section "import" then one_each "steps" 5
+    else if str_eq section "module" then one_each "steps" 16
+    else if str_eq section "contract" then inventory "manifest" 16 && captures 18
+    else if str_eq section "parity" then inventory "programs" 19 && captures 77
+    else if str_eq section "tool" then inventory "recipes" 4 && captures 20
+    else if str_eq section "library" then inventory "programs" 9
+    else if str_eq section "frontend" then
+      nast_inventory doc "programs" 3 ["analyzer_ast","analyzer_lines","parser_contract"]
+    else str_eq section "io" && nast_inventory doc "programs" 2 ["main","helper"];
+
+private def nast_checks (section : String) (doc : Json) : Bool :=
+    let counts (cases positive : Nat) :=
+      nast_equal doc "cases" cases && nast_equal doc "positive_checks" positive in
+    let size (key : String) := length Json (qr_arr doc key) in
+    if str_eq section "seed" then counts (length Nat nas_seeds) (length Nat nas_seeds)
+    else if str_eq section "replay" then
+      let positives : List String := ["applied_lambda_match","do_case_binding"] in
+      let recipes := append String positives ["extract_large_literal","json_array_trailing_comma"] in
+      nast_inventory doc "forms" 41 [] && nast_inventory doc "saved" 13 recipes &&
+        counts (size "saved") (add (size "forms") (length String positives))
+    else if str_eq section "editor" then
+      nast_inventory doc "text_tools" 51 [] && nast_inventory doc "lint_contracts" 7 [] &&
+        nast_equal doc "processes" 70 &&
+        counts (add (size "text_tools") (size "lint_contracts")) 0
+    else counts 0 0 && nast_records section doc;
+
+private def nast_part (section : String) (doc : Json) : Bool :=
+    let recipe := elem String str_eq section ["library","frontend","io"] in
+    let kind := str_cat3 "ouro.anvil-pr-" (if recipe then "recipe" else section) "-coverage.v1" in
+    let group := if str_eq section "io" then "runtime_io" else section in
+    let coverage := qr_obj doc "coverage" in
+    str_eq (qr_str_or doc "kind" "") kind && str_eq (qr_str_or doc "profile" "") "pr" &&
+      (notb recipe || str_eq (qr_str_or doc "group" "") group) &&
+      list_eq String str_eq (jsonx_object_keys coverage) nast_fields &&
+      all String (nast_counts coverage) nast_fields && nast_scope section doc coverage &&
+      nast_equal doc "negative_checks" (nast_sum coverage "negative_kinds") &&
+      nast_equal doc "property_checks" (nast_sum coverage "properties") &&
+      nast_checks section doc;
+
+def nast_parse (section bytes : String) : Maybe Json :=
+    match parse_json_checked nast_json_limits bytes with
+    | Left _ => Nothing Json
+    | Right doc => if nast_part section doc then Just Json doc else Nothing Json
+    end;
+
+-- Fold adjacent weighted keys once. A count never controls list allocation.
+private def nast_combine (acc : List (Pair String Json)) (row : Pair String Json)
+    : List (Pair String Json) :=
+    let (MkPair name value) := row in
+    let insert := Cons (Pair String Json) row acc in
+    match acc with
+    | Nil => insert
+    | Cons prev more =>
+      let (MkPair key count) := prev in
+      if str_eq key name then
+        Cons (Pair String Json) (qr_jnum key (add (nast_value count) (nast_value value))) more
+      else insert
+    end;
+
+private def nast_merge (parts : List Json) (name : String) : Pair String Json :=
+    let field (doc : Json) := qr_pairs (qr_obj (qr_obj doc "coverage") name) in
+    let rows := concat_map Json (Pair String Json) field parts in
+    let merged := foldl (Pair String Json) (List (Pair String Json)) nast_combine [] (qr_sort_pairs rows) in
+    qr_jobj name (reverse_lin (Pair String Json) merged);
+
+-- Check ownership before combining reports. Moving a generated AST tag into
+-- the single saved AVar program leaves the combined histogram unchanged.
+private def nast_analyzer_counts (coverage : Json) (field prefix : String) (expected : List String) : Bool :=
+    let counters := qr_obj coverage field in
+    let selected := filter String (fun name => str_starts name prefix) (jsonx_object_keys counters) in
+    eq_nat (length String selected) (length String expected) &&
+      all String (fun name => nast_equal counters name 1) expected;
+
+private def nast_analyzer_part (tags : List String) (section : String) (doc : Json) : Bool :=
+    let coverage := qr_obj doc "coverage" in
+    let counts := nast_analyzer_counts coverage in
+    let matches (features properties : List String) :=
+      counts "features" "analyzer:" features && counts "properties" "analyzer-" properties in
+    if str_eq section "replay" then
+      let other := filter String (fun name => notb (str_eq name "analyzer:AVar")) tags in
+      matches ["analyzer:AVar"] ["analyzer-ast"] &&
+        nast_inventory doc "excluded_features" (length String other) other
+    else if str_eq section "frontend" then
+      matches (Cons String "analyzer:line-splitting" tags) ["analyzer-ast","analyzer-lines"]
+    else matches [] [];
+
+private def nast_analyzer_issues (source : Json) (parts : List Json) : List String :=
+    let tags := map String String (str_concat "analyzer:")
+      (filter_map Json String qr_as_str (qr_arr source "analyzer_ast")) in
+    let check (section : String) (doc : Json) : List String :=
+      if nast_analyzer_part tags section doc then [] else [str_concat "invalid analyzer coverage in " section] in
+    flatten String (zip_with String Json (List String) check nast_sections parts);
+
+private def nast_complete (source declared coverage : Json) : List String :=
+    let cases := qr_obj coverage "seed_cases" in
+    let negative := jsonx_object_keys (qr_obj coverage "negative_kinds") in
+    let expected := nas_sorted_unique nas_mutations in
+    let issues := if list_eq String str_eq negative expected then ([] : List String)
+      else ["unexpected negative strategy inventory"] in
+    flatten String [issues, nas_case_problems nas_plan cases, nas_compare source declared coverage];
+
+def nast_result (source registry : Json) (parts : List Json) : Either AnvilCoverageIssue Json :=
+    let coverage := JObj (map String (Pair String Json) (nast_merge parts) nast_fields) in
+    let declared := qr_obj (qr_obj registry "layers") "surface" in
+    let total (name : String) :=
+      nast_total (map Json Json (fun (doc : Json) => qr_get_or doc name JNull) parts) in
+    let problems := append String (nast_complete source declared coverage) (nast_analyzer_issues source parts) in
+    if notb (eq_nat (length Json parts) (length String nast_sections)) then
+      Left AnvilCoverageIssue Json AnvilCoverageMissing
+    else if notb (nullb String problems) then Left AnvilCoverageIssue Json (AnvilCoverageGaps problems)
+    else Right AnvilCoverageIssue Json (JObj [
+      qr_jstr "kind" "ouro.anvil-pr-surface-coverage.v1", qr_jstr "profile" "pr",
+      qr_jarr "sections" (qr_str_items nast_sections), qr_jnum "cases" (total "cases"),
+      qr_jnum "positive_checks" (total "positive_checks"), qr_jnum "negative_checks" (total "negative_checks"),
+      qr_jnum "property_checks" (total "property_checks"), MkPair String Json "coverage" coverage]);
+
+private def nast_analyzer_laws : Bool :=
+    let tags : List String := ["analyzer:AVar","analyzer:AHole"] in
+    let count (key : String) := qr_jnum key 1 in
+    let props := map String (Pair String Json) count in
+    let report (features properties excluded : List String) :=
+      JObj [qr_jobj "coverage" [qr_jobj "features" (props features), qr_jobj "properties" (props properties)],
+            qr_jarr "excluded_features" (qr_str_items excluded)] in
+    let generated := Cons String "analyzer:line-splitting" tags in
+    let checks : List String := ["analyzer-ast","analyzer-lines"] in
+    let saved := report ["analyzer:AVar"] ["analyzer-ast"] in
+    let replay := nast_analyzer_part tags "replay" in
+    let frontend := nast_analyzer_part tags "frontend" in
+    replay (saved ["analyzer:AHole"]) && frontend (report generated checks []) &&
+      notb (replay (saved [])) && notb (replay (report tags ["analyzer-ast"] ["analyzer:AHole"])) &&
+      notb (frontend (report generated ["analyzer-ast"] [])) &&
+      notb (frontend (report ["analyzer:AVar","analyzer:line-splitting"] checks [])) &&
+      notb (nast_analyzer_part tags "typed" (report [] ["analyzer-ast"] []));
+
+def nast_laws : Bool :=
+    let counts (name : String) (value : Nat) :=
+      JObj [qr_jobj "coverage" [qr_jobj "properties" [qr_jnum name value]]] in
+    let pair := nast_merge [counts "z" 2, counts "a" 1, counts "z" 3] "properties" in
+    let reject (text : String) := if let Nothing := nast_parse "editor" text then True else False in
+    let example := JObj [qr_jnum "cases" 0,qr_jnum "positive_checks" 0] in
+    let recipes : List String := ["fixer","documentation","language_server","selftest_missing_golden"] in
+    let tool := JObj [qr_jnum "cases" 0,qr_jnum "positive_checks" 0,qr_jnum "processes" 20,
+      qr_jarr "recipes" (qr_str_items recipes)] in
+    let steps (names : List String) (count : Nat) :=
+      JObj [qr_jarr "steps" (qr_str_items names), qr_jnum "processes" count] in
+    let names : List String := ["collect","collect-dot","check-one","check-many","check-open"] in
+    nast_analyzer_laws && nast_records "import" (steps names 5) && notb (nast_records "import" (steps names 4)) &&
+      notb (nast_records "import" (steps (tail String names) 5)) &&
+      notb (nast_records "import" (steps (Cons String "check-open" (tail String names)) 5)) &&
+      nast_checks "tool" tool && notb (nast_checks "tool" example) && notb (nast_checks "replay" example) &&
+      notb (nast_checks "seed" example) && notb (nast_checks "editor" example) &&
+      str_eq (json_print (JObj [pair])) "{\"properties\":{\"a\":1,\"z\":5}}" &&
+      notb (nast_counter (qr_jnum "x" 0)) && notb (nast_counter (qr_jnum "" 1)) &&
+      notb (nast_counter (qr_jstr "x" "1")) && reject "{}" && reject "{\"profile\":\"pr\",\"profile\":\"pr\"}";

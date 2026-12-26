@@ -1,0 +1,272 @@
+-- Inspect the caller and callee independently. The executable capture
+-- fixture exercises the same ABI across several collections.
+import "native_byte_list_laws.ouro", "native_byte_copy_tests.ouro", "native_capture_tests.ouro",
+  "../compiler/native/managed_order.ouro",
+  "../compiler/native/managed_arity.ouro", "compiler_wide_nat_fixtures.ouro", "native_list_length_tests.ouro", "native_list_append_tests.ouro", "native_list_member_tests.ouro",
+  "native_direct_tests.ouro", "native_word_checked_fixtures.ouro", "compiler_startup_test_support.ouro";
+
+private def capture_slot (expected : Nat) (instruction : MirInstruction) : Bool :=
+    if let MirStore base disp value := instruction then
+      if let Right bytes := x64_displacement_bytes disp then
+        if checked_word_use 2 base && pe_bytes_equal bytes [40, 0, 0, 0] then
+          if eqNat 3 expected then
+            if let MirBits kind bits := (value : MirValue) then
+              if let Right raw := x64_word64_bytes bits then
+                mir_type_equal kind MirManagedPtr && pe_bytes_equal raw [0,0,0,0,0,0,0,0]
+              else False
+            else False
+          else checked_word_use expected value
+        else False
+      else False
+    else False;
+
+private def capture_emission (kind : Nat) (recursive : Bool) (values : List MirValue) (expected : Nat) : Bool :=
+    checked_word_with (fun (program : CheckedProgram) =>
+      let compiler := checked_word_compiler program in
+      let emitted := managed_emit_callable compiler kind 123 recursive values (checked_word_state 2) in
+      if let Right function := checked_word_fragment_result MirManagedPtr emitted then
+        let code := mir_program_instructions (MirProgramDef [function] [] [] 1) in
+        if let Cons first _ := code then
+          if let MirManagedAlloc id _ _ descriptor _ := (first : MirInstruction) then
+            eqNat id 2 && eqNat descriptor (managed_descriptor compiler kind) &&
+              eqNat (length MirInstruction code) 4 && any MirInstruction (capture_slot expected) code
+          else False
+        else False
+      else False);
+
+private def capture_bindings (two : Bool) : Bool :=
+    let erased : Maybe MirValue := Nothing MirValue in
+    let present (id : Nat) : Maybe MirValue := Just MirValue (MirUse id) in
+    let last : Maybe MirValue := if two then present 9 else erased in
+    let scope : List (Maybe MirValue) := [erased, present 8, erased, last] in
+    if let Right result := managed_capture_scope scope 0 (checked_word_state 2) then
+      let (MkPair bound state) := (result : Pair ManagedScope ManagedState) in
+      let slot (item : Maybe MirValue) : Nat := match item with | Nothing => 0
+        | Just value => if let MirUse id := (value : MirValue) then S id else 99 end in
+      let code := mir_program_instructions
+        (MirProgramDef [managed_finish_function 1 [99] [] (MirUse 1) state] [] [] 1) in
+      if two then pe_bytes_equal (map (Maybe MirValue) Nat slot bound) [0,3,0,4] && eqNat (length MirInstruction code) 2
+      else pe_bytes_equal (map (Maybe MirValue) Nat slot bound) [0,1,0,0] && nullb MirInstruction code
+    else False;
+
+-- Projections must agree with the ordered scans even for duplicate and
+-- absent keys. These synthetic tables do not enter checked source lowering.
+private def table_test_contract (key tag : Nat) : LowerContract :=
+    let typ := CSort tag in
+    LowerContractOf key typ [] (LowerTypeOf typ (Nothing MirType) False) (Nothing PrimitiveBinding);
+
+private def table_test_tag (tag : Nat) (found : Maybe LowerContract) : Bool :=
+    if let Just contract := found then
+      let (LowerContractOf _ annotation _ _ _) := contract in
+      if let CSort value := (annotation : CoreTerm) then eqNat tag value else False
+    else False;
+
+private def table_test_laws (base : Nat) : List StartupTest :=
+    let key : Nat := S base in
+    let row (name : List Nat) (id : Nat) : Pair (List Nat) Nat := MkPair (List Nat) Nat name id in
+    let rows : List (Pair (List Nat) Nat) := [row b"small" 1, row b"first" key, row b"second" key] in
+    let names : InternState := MkIntern rows 5 [] 0 in
+    let program : CheckedProgram := CheckedProgramOf names [] [] in
+    let contracts : List LowerContract := [table_test_contract 1 4, table_test_contract key 8, table_test_contract key 9] in
+    let globals : List Nat := [key] in
+    let compiler : ManagedCompiler := managed_compiler_from_program program globals 0 0 0 0 0 0 contracts
+      (check_environment_from_entries []) in
+    let updated : ManagedCompiler := managed_compiler_with_raw compiler [table_test_contract key 10] in
+    let scope : List (Maybe MirValue) := [] in
+    let label (id : Nat) (expected : List Nat) : Bool :=
+      if let Right actual := managed_compiler_label updated id then
+        if let Right original := lower_label names id then
+          pe_bytes_equal actual expected && pe_bytes_equal actual original
+        else False
+      else False in
+    [startup_test_assert "Global names above U64 retain the first table entry"
+       (label key b"first" && label 1 b"small"),
+     startup_test_assert "A missing label retains its metadata mismatch ID"
+       (if let Left error := managed_compiler_label updated base then
+          if let LowerMetadataMismatch id := (error : NativeLowerError) then eqNat id base else False
+        else False),
+     startup_test_assert "Repeated raw contracts select the first row"
+       (table_test_tag 8 (managed_compiler_contract compiler key) && table_test_tag 8 (lower_find_contract key contracts)),
+     startup_test_assert "Replacing raw contracts cannot reuse an obsolete lookup"
+       (table_test_tag 10 (managed_compiler_contract updated key) &&
+          (if let Nothing := managed_compiler_contract updated 1 then True else False)),
+     startup_test_assert "Erased argument lookup distinguishes narrow and wide IDs"
+       (managed_erased_argument compiler scope (CConst key) && notb (managed_erased_argument updated scope (CConst 1)))];
+
+-- Positive fast paths and fallbacks must both preserve the exact result
+-- and error ID of the ordered symbol search.
+private def table_test_symbol (names : List (Pair (List Nat) Nat)) (ids query : List Nat)
+    (fast : Bool) : Bool :=
+    let entries := map Nat Entry (fun (id : Nat) => MkEntry id (CSort 0) (Nothing CoreTerm)) ids in
+    let program := CheckedProgramOf (MkIntern names 30 [] 0) entries [] in
+    let environment := check_environment_from_entries entries in
+    let compiler := managed_compiler_from_program program [] 0 0 0 0 0 0 [] environment in
+    let (ManagedLookupsOf _ _ _ _ lookup) := managed_compiler_lookups compiler in
+    let found : Bool := if let Just _ := lookup query then True else False in
+    if compiler_bool_equal fast found then
+      match managed_source_symbol_using program environment query, managed_compiler_symbol compiler query with
+      | Right original, Right selected => eqNat original selected
+      | Left a, Left b =>
+          if let LowerMetadataMismatch id := (a : NativeLowerError) then
+            if let LowerMetadataMismatch actual := (b : NativeLowerError) then eqNat id actual else False
+          else if let LowerUnknownGlobal id := (a : NativeLowerError) then
+            if let LowerUnknownGlobal actual := (b : NativeLowerError) then eqNat id actual else False
+          else False
+      | Left _, Right _ => False | Right _, Left _ => False end
+    else False;
+
+private def table_test_symbols (_ : Unit) : List StartupTest :=
+    let row (name : List Nat) (id : Nat) : Pair (List Nat) Nat := MkPair (List Nat) Nat name id in
+    let key := b"raw" in
+    let symbol := b"_ouro_m_19_raw" in
+    let selected := row symbol 9 in
+    let probe := table_test_symbol in
+    [startup_test_assert "Unique runtime definition ignores unresolved interned spelling"
+       (probe [row key 7, selected] [9] key True),
+     startup_test_assert "Qualified identity remains an exact lookup" (probe [selected] [9] symbol False),
+     startup_test_assert "Only canonical module ordinals supply runtime names"
+       (probe [row b"_ouro_m_0_raw" 2] [2] key True && probe [row b"_ouro_m_01_raw" 2] [2] key False),
+     startup_test_assert "Raw name collisions retain the metadata failure"
+       (probe [selected, row key 7] [7,9] key False && probe [selected, row b"_ouro_m_0_raw" 7] [7,9] key False),
+     startup_test_assert "Multiple declarations and stale spellings remain invalid"
+       (probe [selected] [9,9] key False && probe [row b"other" 9, selected] [9] key False),
+     startup_test_assert "A missing raw declaration retains the unknown global failure"
+       (probe [selected] [1] key False && probe [] [9] key False)];
+
+-- The shape probe does not replace checking. Test its binding depth on
+-- both sides of a let and keep ambiguous signatures away from the worker.
+private def table_test_choice (_ : Unit) : List StartupTest :=
+    let arm (index : Nat) : CoreTerm := CConstruct 13 index 0 in
+    let choose (code : Nat) (test_equal : Bool) (a b c : Nat) : Bool :=
+      if let Just choice := managed_order_table 13 [arm a, arm b, arm c] then
+        if let ManagedOrderTest comparison tag := (choice : ManagedOrderChoice) then
+          let operation : Bool :=
+            if test_equal then if let MirEqual := (comparison : MirComparison) then True else False
+            else if let MirNotEqual := (comparison : MirComparison) then True else False in
+          operation && eqNat tag code
+        else False
+      else False in
+    let reject (arms : List CoreTerm) : Bool :=
+      if let Just _ := managed_order_table 13 arms then False else True in
+    [startup_test_assert "Scalar order tests preserve all three one-hot tables"
+       (choose 0 True 0 1 1 && choose 1 True 1 0 1 && choose 2 True 1 1 0),
+     startup_test_assert "Scalar order tests preserve all three complementary tables"
+       (choose 0 False 1 0 0 && choose 1 False 0 1 0 && choose 2 False 0 0 1),
+     startup_test_assert "Constant tables and missing or extra branches use ordinary lowering"
+       (reject [arm 0, arm 0, arm 0] && reject [arm 1, arm 1, arm 1] &&
+        reject [arm 1, arm 0] && reject [arm 1, arm 1, arm 0, arm 1]),
+     startup_test_assert "Only the exact nullary constructors can project a tag"
+       (reject [CConstruct 14 0 0, arm 1, arm 1] && reject [arm 0, CConstruct 13 1 1, arm 1] &&
+        reject [arm 2, arm 1, arm 1] && reject [arm 1, arm 0, CRel 0])];
+
+private def table_test_polymorphic (_ : Unit) : List StartupTest :=
+    let sort := CSort 0 in
+    let make (head : CoreTerm) := CApp (CApp head (CRel 1)) (CRel 0) in
+    let fields := make (CInd 7) in
+    let typed (domain : CoreTerm) := CPi sort (CPi sort (CPi domain (CRel 1))) in
+    let term (domain : CoreTerm) :=
+      CLam sort (CLam sort (CLam domain (CLetIn (CRel 0) domain (CRel 0)))) in
+    let accepts (annotation value : CoreTerm) : Bool :=
+      if let Just plan := managed_arity check_environment_empty annotation value then
+        let (ManagedArityOf erased arity _) := plan in erased && eqNat arity 1
+      else False in
+    let opaque := make (CConst 7) in
+    [startup_test_assert "Two erased slots precede an applied data binder"
+       (accepts (typed fields) (term fields)),
+     startup_test_assert "An opaque type head cannot certify a data binder"
+       (notb (accepts (typed opaque) (term opaque))),
+     startup_test_assert "The checked telescope still controls the second parameter"
+       (notb (accepts (typed fields) (term (make (CInd 8))))),
+     startup_test_assert "A third erased slot uses the ordinary path"
+       (notb (accepts (CPi sort (typed fields)) (CLam sort (term fields))))];
+
+private def table_test_fields (_ : Unit) : List StartupTest :=
+    let number : CoreTerm := CInd 42 in
+    let choose (fields : List Nat) (arms : List CoreTerm) : Bool :=
+      let signature := CPi number (CPi number number) in
+      let comparison := CApp (CApp (CConst 71) (CRel 1)) (CRel 0) in
+      let inner := CCase (MkCaseInfo 9 0 fields) (CLam (CInd 9) number) comparison arms in
+      if let Just _ := managed_arity check_environment_empty signature (CLam number (CLam number inner)) then True else False in
+    let worker (result item : CoreTerm) : Bool :=
+      let body := CLam number (CApp (CConstruct 5 0 0) item) in
+      if let Just _ := managed_arity check_environment_empty (CPi number result) body then True else False in
+    let computed := CApp (CConst 7) (CRel 0) in
+    let selectors : List CoreTerm := [CRel 1, CRel 1, CRel 0] in
+    [startup_test_assert "An inductive result with an evaluated field can use a worker"
+       (worker (CInd 5) computed),
+     startup_test_assert "Forwarding, an open result and a remaining binder do not select construction"
+       (notb (worker (CInd 5) (CRel 0)) && notb (worker (CRel 0) computed) &&
+        notb (worker (CPi number (CInd 5)) computed)),
+     startup_test_assert "Three-way homogeneous selectors preserve ordinary branch lowering"
+       (choose [0,0,0] selectors),
+     startup_test_assert "Selectors cannot hide payloads, computations or missing cases"
+       (notb (choose [0,0,1] selectors) && notb (choose [0,0,0] [CRel 1, computed, CRel 0]) &&
+        notb (choose [0,0] [CRel 1, CRel 0]))];
+
+private def table_test_calls (_ : Unit) : List StartupTest :=
+    let number : CoreTerm := CInd 42 in
+    let flag : CoreTerm := CInd 43 in
+    let step (result : CoreTerm) := CPi flag (CPi number result) in
+    let selected (result term : CoreTerm) : Bool :=
+      let body : CoreTerm := CLam flag (CLam number term) in
+      if let Just plan := managed_arity check_environment_empty (step result) body then
+        let (ManagedArityOf erased arity inner) := plan in
+        notb erased && eqNat arity 2 && eqTerm 30 term inner
+      else False in
+    let apply (head : CoreTerm) := CApp (CApp head (CRel 1)) (CRel 0) in
+    let repeat (arity : Nat) := apply (CFix 0 0 arity (step number) (CLam flag (CLam number (CRel 0)))) in
+    let nested := CApp (CConst 7) (CRel 0) in
+    let call := CApp (CApp (CConst 8) nested) (CRel 1) in
+    let wide : Nat -> CoreTerm -> CoreTerm :=
+      fix go (left : Nat) (term : CoreTerm) : CoreTerm :=
+        match left with | Z => term | S next => go next (CApp term (CRel 0)) end in
+    [startup_test_assert "Global call worker retains the computed operand and both binders"
+       (selected number call && selected number (wide 6 call)),
+     startup_test_assert "Forwarding, indirect and over-wide calls stay on the ordinary path"
+       (notb (selected number (apply (CConst 8))) && notb (selected number (CApp (CRel 1) nested)) &&
+         notb (selected number (wide 7 call))),
+     startup_test_assert "A call cannot establish a concrete result for an open or partial signature"
+       (notb (selected (CRel 0) call) && notb (selected (CPi number flag) call)),
+     startup_test_assert "An applied local fixpoint must have exactly the declared operand count"
+       (selected number (repeat 2) && notb (selected number (repeat 1)) && notb (selected number (repeat 3)))];
+
+private def table_test_recursive (_ : Unit) : List StartupTest :=
+    let number : CoreTerm := CInd 42 in
+    let signature : CoreTerm := CPi number (CPi number (CPi number number)) in
+    let step (self : CoreTerm) : CoreTerm := CApp (CApp (CApp self (CRel 0)) (CRel 2)) (CRel 1) in
+    let inner (self : CoreTerm) : CoreTerm := CLetIn (CRel 2) number (step self) in
+    let body : CoreTerm := CLam number (CLam number (CLam number (inner (CRel 4)))) in
+    let recursive : CoreTerm := CFix 0 0 3 signature body in
+    let selected : Bool := if let Just plan := managed_arity check_environment_empty signature recursive then
+      let (ManagedArityOf erased arity rebound) := managed_arity_rebind 9 recursive plan in
+      notb erased && eqNat arity 3 && eqTerm 30 (inner (CConst 9)) rebound
+    else False in
+    let reject (term : CoreTerm) : Bool := if let Just _ := managed_arity check_environment_empty signature term then False else True in
+    [startup_test_assert "Closed recursive worker rebinds self beneath a let" selected,
+     startup_test_assert "Worker cannot consume a mismatched recursive telescope"
+       (reject (CFix 0 0 2 signature body) && reject (CFix 0 0 3 number body)),
+     startup_test_assert "A non-lambda fixpoint retains checked closure lowering"
+       (reject (CFix 0 0 3 signature (CRel 0)))];
+
+def main : IO Unit :=
+    let pair (law : Pair String Bool) : StartupTest :=
+      let (MkPair label passed) := law in startup_test_assert label passed in
+    let combine : List StartupTest -> List StartupTest -> List StartupTest := append StartupTest in
+    let scalar := combine (native_byte_list_laws MkUnit)
+      (combine (table_test_fields MkUnit) (table_test_choice MkUnit)) in
+    let indexed := combine scalar
+      (combine (table_test_symbols MkUnit) (table_test_laws compiler_test_wide_nat_base)) in
+    let plans := combine (combine (native_byte_copy_tests MkUnit) (native_capture_tests MkUnit))
+      (combine (table_test_polymorphic MkUnit) (combine (table_test_calls MkUnit) (table_test_recursive MkUnit))) in
+    startup_test_run (combine plans (combine indexed (combine
+      [startup_test_assert "Closed callable has one allocation and a null environment"
+         (capture_emission 3 False [] 3),
+       startup_test_assert "Single action capture is stored in the traced slot"
+         (capture_emission 5 False [MirUse 1] 1),
+       startup_test_assert "A recursive singleton traces the closure itself"
+         (capture_emission 3 True [managed_bits MirManagedPtr 0] 2),
+       startup_test_assert "Erased slots survive direct capture binding" (capture_bindings False),
+       startup_test_assert "Two captures keep separate field loads in scope order" (capture_bindings True)]
+      (combine (map (Pair String Bool) StartupTest pair (native_direct_tests MkUnit))
+        (combine (native_list_length_tests MkUnit)
+          (combine (native_list_append_tests MkUnit) (native_list_member_tests MkUnit)))))));

@@ -1,0 +1,132 @@
+-- Compare each sequence to caller-owned bytes. A match from an earlier
+-- position must agree over the entire span, including overlapping copies.
+-- Successful checks never need an expandable decompression buffer.
+import "native_zstd_tables.ouro", "native_zstd_fse.ouro", "native_zstd_bits.ouro",
+  "../std/string.ouro", "../std/listx.ouro", "../std/collections.ouro";
+
+inductive ZstdOffsets : Type :=
+  | ZstdOffsetsOf : Nat -> Nat -> Nat -> ZstdOffsets;
+
+private inductive ZstdStates : Type :=
+  | ZstdStatesOf : Nat -> Nat -> Nat -> Nat -> ZstdStates;
+
+private inductive ZstdLengths : Type :=
+  | ZstdLengthsOf : Nat -> Nat -> Nat -> Nat -> ZstdLengths;
+
+private def zstd_repeated (recent : ZstdOffsets) (value literal_count : Nat) : ZstdOffsets :=
+    let (ZstdOffsetsOf a b c) := recent in
+    if ltb_nat 3 value then ZstdOffsetsOf (sub value 3) a b else
+      let code := if eq_nat literal_count 0 then S value else value in
+      if eq_nat code 1 then recent else if eq_nat code 2 then ZstdOffsetsOf b a c
+      else if eq_nat code 3 then ZstdOffsetsOf c a b else ZstdOffsetsOf (pred a) a b;
+
+-- For both length alphabets a direct prefix is followed by four
+-- one-bit codes, then pairs of two-, three- and four-bit codes. The
+-- final power-of-two tail starts at code 25 for LL and 43 for ML.
+private def zstd_length_field (code : Nat) (literal : Bool) : Pair Nat Nat :=
+    let direct := if literal then 16 else 32 in
+    let extra := if literal then 0 else 3 in
+    if ltb_nat code direct then MkPair Nat Nat (add code extra) 0
+    else if leb_nat (if literal then 25 else 43) code then
+      let width := sub code (if literal then 19 else 36) in
+      MkPair Nat Nat (add extra (pow_nat 2 width)) width
+    else
+      let index := sub code direct in
+      let start := add direct extra in
+      if ltb_nat index 4 then MkPair Nat Nat (add start (mul 2 index)) 1
+      else let (MkPair width odd) := divmod_nat index 2 in
+        MkPair Nat Nat (add start (mul (add 2 odd) (pow_nat 2 width))) width;
+
+private def zstd_lengths (s : String) (bits ll distance ml : Nat) : Maybe ZstdLengths :=
+    let (MkPair lbase lw) := zstd_length_field ll True in
+    let (MkPair mbase mw) := zstd_length_field ml False in
+    let need := add distance (add lw mw) in
+    if andb (leb_nat need bits) (leb_nat distance 29) then
+      let after := sub bits distance in
+      let offset := add (pow_nat 2 distance) (zstd_back s bits distance) in
+      let copied := add mbase (zstd_back s after mw) in
+      let direct := add lbase (zstd_back s (sub after mw) lw) in
+      Just ZstdLengths (ZstdLengthsOf (sub bits need) direct copied offset)
+    else Nothing ZstdLengths;
+
+-- Sequence states are initialized LL, OF, ML. Subsequent transitions
+-- consume LL, ML, OF bits. The final symbols require no transition.
+private def zstd_first (s : String) (tables : ZstdTables) : Maybe ZstdStates :=
+    let (ZstdTablesOf l o m) := tables in
+    let lw := zstd_table_log l in
+    let ow := zstd_table_log o in
+    let mw := zstd_table_log m in
+    let need := add lw (add ow mw) in
+    match zstd_payload_bits s with
+    | Nothing => Nothing ZstdStates
+    | Just total =>
+      if leb_nat need total then
+        let next := sub total lw in
+        Just ZstdStates (ZstdStatesOf (sub total need) (zstd_back s total lw)
+          (zstd_back s next ow) (zstd_back s (sub next ow) mw))
+      else Nothing ZstdStates
+    end;
+
+private def zstd_move (s : String) (remaining bits : Nat) (l o m : ZstdCell) : Maybe ZstdStates :=
+    let (ZstdCellOf _ lw lb) := l in
+    let (ZstdCellOf _ ow ob) := o in
+    let (ZstdCellOf _ mw mb) := m in
+    let used := add lw (add mw ow) in
+    if eq_nat remaining 0 then Just ZstdStates (ZstdStatesOf bits 0 0 0)
+    else if leb_nat used bits then
+      let next := sub bits lw in
+      Just ZstdStates (ZstdStatesOf (sub bits used) (add lb (zstd_back s bits lw))
+        (add ob (zstd_back s (sub next mw) ow)) (add mb (zstd_back s next mw)))
+    else Nothing ZstdStates;
+
+private def zstd_symbol (cell : ZstdCell) : Nat := let (ZstdCellOf symbol _ _) := cell in symbol;
+
+private def zstd_agree (source expected : String) (at out count : Nat) : Bool :=
+    if eq_nat count 0 then True
+    else prim_string_eq (str_slice source at count) (str_slice expected out count);
+
+def zstd_sequences (section : ZstdSection) (expected literals : String) (window start cap : Nat)
+    (recent : ZstdOffsets) : Maybe (Pair Nat ZstdOffsets) :=
+    let (ZstdSectionOf count tables s) := section in
+    let (ZstdTablesOf lengths offsets matches) := tables in
+    let stop := add start cap in
+    let size := str_len literals in
+    let bad := Nothing (Pair Nat ZstdOffsets) in
+    match zstd_first s tables with
+    | Nothing => bad
+    | Just first =>
+      (fix compare (pending out pos : Nat) (repeats : ZstdOffsets) (current : ZstdStates) : Maybe (Pair Nat ZstdOffsets) :=
+        let (ZstdStatesOf bits a b c) := current in
+        match pending with
+        | Z =>
+          let tail_size := sub size pos in
+          let total := add out tail_size in
+          if andb (andb (eq_nat bits 0) (leb_nat total stop)) (zstd_agree literals expected pos out tail_size) then
+            Just (Pair Nat ZstdOffsets) (MkPair Nat ZstdOffsets total repeats)
+          else bad
+        | S rest =>
+          let l := zstd_cell lengths a in
+          let o := zstd_cell offsets b in
+          let m := zstd_cell matches c in
+          match zstd_lengths s bits (zstd_symbol l) (zstd_symbol o) (zstd_symbol m) with
+          | Nothing => bad
+          | Just command =>
+            let (ZstdLengthsOf left direct copied offset) := command in
+            let history := zstd_repeated repeats offset direct in
+            let (ZstdOffsetsOf distance _ _) := history in
+            let split := add out direct in
+            let next := add split copied in
+            let used := add pos direct in
+            if all Bool (fun (item : Bool) => item)
+                [leb_nat next stop,leb_nat used size,ltb_nat 0 distance,leb_nat distance window,leb_nat distance split] then
+              if andb (zstd_agree literals expected pos out direct)
+                  (zstd_agree expected expected (sub split distance) split copied) then
+                match zstd_move s rest left l o m with
+                | Nothing => bad
+                | Just states => compare rest next used history states
+                end
+              else bad
+            else bad
+          end
+        end) count start 0 recent first
+    end;

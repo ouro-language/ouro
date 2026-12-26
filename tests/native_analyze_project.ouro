@@ -1,0 +1,151 @@
+-- @entry main
+-- The invoker locks the client, analyzer, both workers and API baseline
+-- against the assembly and checks inputs.txt against independent discovery.
+import "native_analyze_project_model.ouro", "native_analyze_provider_model.ouro",
+  "../tools/analyze/native_request.ouro", "../tools/analyze/native_policy.ouro",
+  "../tools/native_release_sum_error.ouro", "../tools/native_release_cli.ouro", "../tools/native_release_model.ouro",
+  "../tools/native_sibling_model.ouro", "../tools/native_capture_streams.ouro", "../tools/selftest_fs.ouro",
+  "../tools/quality/json_report.ouro", "../std/fs_create.ouro", "../std/executable.ouro", "../std/report.ouro";
+
+private def npj_prefix : String := "NATIVE_ANALYZE_PROJECT: FAIL ";
+private def npj_api : String := "quality/api_surface.tsv";
+
+private def npj_fail (reason : String) : IO Unit := do eprintln (str_concat npj_prefix reason); exit 1
+
+private def npj_require (ok : Bool) (reason : String) : IO Unit := if ok then io_unit else npj_fail reason;
+
+private def npj_kind (path : String) (allowed : FsPathKind -> Bool) : IO Unit :=
+    match! fs_kind_checked path with
+    | Left cause => npj_fail (fs_error_message cause)
+    | Right kind => npj_require (allowed kind) (str_concat "unexpected entry " path)
+    end;
+
+private def npj_verify (path bytes : String) : IO Unit :=
+    do let! actual := selftest_fs_read npj_prefix path;
+       npj_require (prim_string_eq actual bytes) (str_concat "changed file " path)
+
+private def npj_store (directory name text : String) : IO Unit :=
+    let path := fs_child directory name in
+    do npj_kind directory (fun (kind : FsPathKind) => if let FsDirectory := kind then True else False);
+       npj_kind path (fun (kind : FsPathKind) => if let FsPathUnavailable := kind then True else False);
+       selftest_fs_require npj_prefix (fs_write_checked path text);
+       npj_verify path text
+
+private def npj_snapshot (bin : String) : IO String :=
+    match! native_release_images_snapshot bin npj_images with
+    | Left cause => do npj_fail cause; io_pure String ""
+    | Right sums => io_pure String sums
+    end;
+
+private def npj_inputs (root : String) (request : NativeAnalyzeRequest) : IO (List NativeAnalyzeSource) :=
+    match! native_analyze_discover root root request with
+    | Left cause => do npj_fail (native_analyze_input_message cause); io_pure (List NativeAnalyzeSource) []
+    | Right sources => io_pure (List NativeAnalyzeSource) sources
+    end;
+
+private def npj_clock : IO Nat := match! time_now_nat with
+    | Nothing => do npj_fail "missing process clock"; io_pure Nat 0
+    | Just current => io_pure Nat current
+    end;
+
+private def npj_observe (out program : String) (files start stop : Nat)
+    (answer : Either ProcessCaptureError ProcessCaptureResult) : IO Unit :=
+    let (ProcessCaptureLimitsOf timeout memory cpu output_limit error_limit) := npj_limits in
+    let write (status reason : String) (code peak : Json) (output errors : String) : IO Unit :=
+      let row := JObj [qr_jstr "label" "project_no_fp", qr_jnum "files" files,
+          qr_jarr "argv" (qr_str_items (Cons String program npj_words)),
+          qr_jstr "status" status, qr_jbool "pass" (str_null reason), qr_jstr "reason" reason,
+          MkPair String Json "exit_code" code, qr_jnum "elapsed_ms" (sub stop start),
+          MkPair String Json "peak_bytes" peak, qr_jnum "timeout_ms" timeout, qr_jnum "memory_mib" memory,
+          qr_jnum "cpu_count" cpu, qr_jnum "stdout_limit" output_limit, qr_jnum "stderr_limit" error_limit,
+          qr_jnum "base_timeout_ms" native_analyze_worker_deadline_ms,
+          qr_jnum "base_memory_mib" native_analyze_base_job_memory_mib] in
+      do npj_store out "project_no_fp.out" output;
+         npj_store out "project_no_fp.err" errors;
+         npj_store out "project_no_fp.json" (str_concat (json_print row) "\n");
+         npj_require (str_null reason) (str_concat "project_no_fp " reason) in
+    match answer with
+    | Left cause =>
+        let (MkPair output errors) := native_capture_streams cause ?? MkPair String String "" "" in
+        let peak := if let ProcessCaptureResourceLimit _ bytes _ _ := cause then JNum (str_of_nat bytes) else JNull in
+        write (process_capture_error_code cause) (process_capture_error_message cause) JNull peak output errors
+    | Right child =>
+        let (ProcessCaptureResultOf result peak) := child in
+        write "ok" (npj_mismatch files start stop child) (JNum (str_of_nat (proc_code result)))
+          (JNum (str_of_nat peak)) (proc_stdout result) (proc_stderr result)
+    end;
+
+private def npj_run (root out bin : String) (request : NativeAnalyzeRequest) : IO Unit :=
+    let command := command_spec (str_concat bin npj_image) npj_words in
+    do let! images := npj_snapshot bin;
+       let! sources := npj_inputs root request;
+       let paths := map NativeAnalyzeSource String native_analyze_source_rel sources in
+       let files := length String paths in
+       let inventory := str_concat (str_join "\n" paths) "\n" in
+       do npj_require (npr_inventory paths) "empty, unordered or duplicate inputs";
+          npj_kind npj_api (fun (kind : FsPathKind) => if let FsRegularFile := kind then True else False);
+          let! baseline := selftest_fs_read npj_prefix npj_api;
+          npj_require (notb (str_null baseline)) "empty API baseline";
+          npj_store out "inputs.txt" inventory;
+          npj_store out "images.sha256" images;
+          let! start := npj_clock;
+          let! answer := process_run_spec_captured_bounded npj_limits command;
+          let! stop := npj_clock;
+          npj_observe out (command_program command) files start stop answer;
+          let! after := npj_snapshot bin;
+          match native_release_compare_sums npj_images images after with
+          | Left cause => npj_fail (native_release_sum_error_message cause)
+          | Right _ => do let! selected := npj_inputs root request;
+              npj_require (list_eq NativeAnalyzeSource npj_same sources selected) "analyzer inputs changed";
+              npj_verify npj_api baseline;
+              npj_verify (fs_child out "inputs.txt") inventory;
+              npj_verify (fs_child out "images.sha256") images;
+              println (str_concat "NATIVE_ANALYZE_PROJECT: PASS files=" (str_of_nat files))
+          end
+
+private def npj_start (root out : String) : IO Unit :=
+    match native_analyze_parse npj_words with
+    | Left cause => npj_fail (native_analyze_request_error_message cause)
+    | Right request => match! executable_path_checked with
+      | Left cause => npj_fail (executable_path_error_message cause)
+      | Right image => match native_sibling_path image "" with
+        | Nothing => npj_fail "missing sibling directory"
+        | Just bin =>
+            do npj_kind "_build" (fun (kind : FsPathKind) => if let FsDirectory := kind then True else False);
+               match! fs_create_dir_exclusive_checked out with
+               | Left cause => npj_fail (fs_create_dir_error_message cause)
+               | Right _ => npj_run root out bin request
+               end
+        end
+      end
+    end;
+
+private def npj_reject_env (key : String) : IO Unit :=
+    match! prim_env_get key with
+    | Nothing => io_unit
+    | Just _ => npj_fail (str_concat "refused environment override " key)
+    end;
+
+private def npj_suite (out : String) : IO Unit :=
+    do io_foreach String npj_reject_env ["OURO_ROOT", "OURO_ANALYZE_ALLOW_UNBOUNDED",
+         "OURO_HOSTED_COMPILER_WRAPPER", "OURO_PR_ANALYZER_DRIVE", "OURO1_COMPILER"];
+       match! native_analyze_root_directory "." with
+       | Left cause => npj_fail (native_analyze_root_error_message cause)
+       | Right caller => match! native_analyze_repo_root caller with
+         | Left cause => npj_fail (native_analyze_root_error_message cause)
+         | Right root => if str_eq root caller then npj_start root out else npj_fail "unexpected repository root"
+         end
+       end
+
+def main : IO Unit :=
+    do let! args := argv;
+       let! path := env_or "PATH" "";
+       npj_require (str_null path) "expected empty PATH";
+       let words := tail String args in
+       let out := path_from_host (nth String "" 1 words) in
+       if list_eq String str_eq words ["--self-test"] then
+         do npj_require npj_laws "self-test"; println "NATIVE_ANALYZE_PROJECT_SELFTEST: PASS"
+       else if eq_nat (length String words) 2 && str_eq (head String "" words) "--out" &&
+           str_starts out "_build/" && native_release_segment_valid (str_drop out 7) && native_release_path_valid out
+         then npj_suite out
+       else do eprintln "usage: ouro-suite-analyze-project --self-test | --out _build/NEW_DIR"; exit 2

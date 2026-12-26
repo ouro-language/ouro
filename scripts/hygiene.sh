@@ -117,7 +117,7 @@ fi
 
 # Needles are literal source text, including `$` assignments.
 # shellcheck disable=SC2016
-if grep -q 'COLLECT="$C_BUILD_DIR/ouro-collect"' scripts/ouro1.sh \
+if grep -Fq 'COLLECT=$(prepare_tool tools/collect.ouro "$C_BUILD_DIR/ouro-collect" native)' scripts/ouro1.sh \
 	&& grep -q 'ensure_collect' scripts/ouro1.sh \
 	&& grep -q 'tools/collect.ouro' scripts/ouro1.sh \
 	&& grep -q 'collect_unit_lines' scripts/ouro1.sh \
@@ -131,7 +131,7 @@ else
 fi
 
 # shellcheck disable=SC2016
-if grep -q 'BIN="$C_BUILD_DIR/ouro-analyze"' scripts/ouro1.sh \
+if grep -Fq 'BIN=$(prepare_tool tools/analyze/main.ouro "$C_BUILD_DIR/ouro-analyze" native)' scripts/ouro1.sh \
 	&& grep -q 'tools/analyze/main.ouro' scripts/ouro1.sh \
 	&& [ -f tools/analyze/main.ouro ] \
 	&& [ ! -f runtime/ouro_analyze_families.c ] \

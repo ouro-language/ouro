@@ -1,0 +1,164 @@
+-- Ordered captures for the real drive executor. The native wire grammar
+-- requires canonical ASCII counts, including where the Python adapter
+-- normalizes Unicode decimal text and leading zeroes before verification.
+import "../tools/analyze/native_drive_executor.ouro", "../std/process.ouro",
+  "../std/collections.ouro", "../std/listx.ouro", "../std/stringx.ouro";
+
+inductive NagReply : Type :=
+  | NagReturn : ProcResult -> NagReply
+  | NagRewrite : String -> ProcResult -> NagReply
+  | NagUnavailable : ProcessCaptureError -> NagReply;
+
+inductive NagExpected : Type :=
+  | NagAggregate : ProcResult -> NagExpected
+  | NagRefusal : String -> String -> String -> NagExpected;
+
+record NagTrial : Type where
+    label : String;
+    query : NagReply;
+    first : NagReply;
+    second : NagReply;
+    calls : Nat;
+    expected : NagExpected;
+end;
+
+def nag_first : String := "std/io.ouro";
+def nag_second : String := "std/fs.ouro";
+
+private def nag_metadata : String := "ANALYZE_FAMILIES families=dataflow\n";
+private def nag_query : NagReply := NagReturn (MkProcResult 0 nag_metadata "");
+private def nag_clean : String := "ANALYZE_DRIVE files=1 findings=0 rejected=0 families=dataflow\n";
+private def nag_ok : NagReply := NagReturn (MkProcResult 0 nag_clean "");
+private def nag_found : String := "ANALYZE_DRIVE files=1 findings=1 rejected=0 families=dataflow\n";
+
+private def nag_finding (rel : String) : String :=
+    str_concat rel ":2:1: warning[OURO-DF001] dataflow/unused-param: unused\n  hint: use it\n  witness: value\n";
+
+private def nag_rejection (rel : String) : String :=
+    str_concat rel ": structured analyzer could not build the unit: parse-fail\n";
+
+private def nag_results : List NagTrial :=
+    let first := nag_finding nag_first in
+    let second := nag_finding nag_second in
+    let first_found := NagReturn (MkProcResult 1 (str_concat first nag_found) "") in
+    let second_found := str_concat second nag_found in
+    let next := NagReturn (MkProcResult 1 second_found "") in
+    let first_error := nag_rejection nag_first in
+    let second_error := nag_rejection nag_second in
+    let reject (message : String) := NagReturn (MkProcResult 1
+        "ANALYZE_DRIVE files=1 findings=0 rejected=1 families=dataflow\n" message) in
+    let second_refusal := reject second_error in
+    let trial (label : String) (a b : NagReply) (status : Nat) (out err : String) :=
+      MkNagTrial label nag_query a b 3 (NagAggregate (MkProcResult status out err)) in
+    let one : String := "ANALYZE_DRIVE files=2 findings=1 rejected=0 families=dataflow\n" in
+    let crlf (text : String) := str_replace text "\n" "\r\n" in
+    let second_only := str_concat second one in
+    [ trial "clean" nag_ok nag_ok 0 "ANALYZE_DRIVE files=2 findings=0 rejected=0 families=dataflow\n" ""
+    , trial "finding-second" nag_ok next 1 second_only ""
+    , trial "finding-first" first_found nag_ok 1 (str_concat first one) ""
+    , trial "finding-order" first_found next 1
+        (str_cat3 first second "ANALYZE_DRIVE files=2 findings=2 rejected=0 families=dataflow\n") ""
+    , trial "finding-and-rejection" first_found second_refusal 1
+        (str_concat first "ANALYZE_DRIVE files=2 findings=1 rejected=1 families=dataflow\n") second_error
+    , trial "rejection-order" (reject first_error) second_refusal 1
+        "ANALYZE_DRIVE files=2 findings=0 rejected=2 families=dataflow\n"
+        (str_concat first_error second_error)
+    , trial "crlf" (NagReturn (MkProcResult 0 (crlf nag_clean) ""))
+        (NagReturn (MkProcResult 1 (crlf second_found) "")) 1 second_only "" ];
+
+private def nag_malformed : String := "missing, malformed or repeated structured completion report";
+private def nag_files : String := "structured report omitted or duplicated requested files";
+private def nag_counts : String := "structured diagnostic counts disagree with the completion report";
+
+private def nag_policy (label : String) (code : Nat) (out err reason : String) : NagTrial :=
+    MkNagTrial label nag_query (NagReturn (MkProcResult code out err)) nag_ok 2
+      (NagRefusal (str_cat4 "structured completion policy failed: " nag_first ": " reason) out err);
+
+private def nag_reports : List NagTrial :=
+    let repeated := str_concat nag_clean nag_clean in
+    let found := str_concat (nag_finding nag_first) nag_found in
+    let unreported : String := "structured worker emitted unreported output" in
+    let crash : String := "crash\n" in
+    let rejected := nag_rejection nag_first in
+    [ nag_policy "repeated-first" 0 repeated "" nag_malformed
+    , MkNagTrial "repeated-second" nag_query nag_ok (NagReturn (MkProcResult 0 repeated "")) 3
+        (NagRefusal (str_cat4 "structured completion policy failed: " nag_second ": " nag_malformed) repeated "")
+    , nag_policy "repeated-before-stderr" 0 repeated crash nag_malformed
+    , nag_policy "negative-files" 0 (str_replace nag_clean "files=1" "files=-1") "" nag_malformed
+    , nag_policy "files-before-families" 0 "ANALYZE_DRIVE files=0 findings=0 rejected=0 families=effects\n"
+        crash nag_files
+    , nag_policy "families-before-counts" 1 (str_replace nag_found "dataflow" "effects") crash
+        "structured report did not run the requested families"
+    , nag_policy "counts-before-stderr" 1 nag_found crash nag_counts
+    , nag_policy "missing-witness" 1 (str_replace found "  witness: value\n" "") "" unreported
+    , nag_policy "unexpected-stderr" 137 nag_clean crash "structured worker emitted an unexpected error"
+    , nag_policy "unreported" 137 (str_concat nag_clean "unreported\n") "" unreported
+    , nag_policy "exit" 137 nag_clean "" "structured exit code disagrees with the completion report"
+    , nag_policy "wrong-path" 1 (str_concat (nag_finding nag_second) nag_found) ""
+        "structured diagnostic names an unrequested file"
+    , nag_policy "duplicate-rejection" 1 (str_replace nag_clean "rejected=0" "rejected=2")
+        (str_concat rejected rejected) "structured report has duplicate or excess rejected files" ];
+
+private def nag_decimals : List NagTrial :=
+    let large := str_concat "1" (str_repeat "0" (S (10 * 100))) in
+    let changed (key digits : String) := str_replace nag_clean key digits in
+    let files := changed "files=1" (str_concat "files=" large) in
+    let invalid (label digits : String) :=
+      nag_policy label 0 (changed "files=1" (str_concat "files=" digits)) "" nag_malformed in
+    [ invalid "native-unicode" "١"
+    , invalid "native-padded" "0001"
+    , invalid "native-unicode-padded" "٠٠١"
+    , invalid "native-long-padded" (str_concat (str_repeat "0" (64 * 10)) "1")
+    , nag_policy "large-files" 0 files "" nag_files
+    , nag_policy "large-findings" 1 (changed "findings=0" (str_concat "findings=" large)) "" nag_counts
+    , nag_policy "large-rejected" 1 (changed "rejected=0" (str_concat "rejected=" large)) "" nag_counts
+    , nag_policy "large-repeat" 0 (str_concat files nag_clean) "" nag_malformed
+    , nag_policy "large-families" 0 (str_replace files "dataflow" "dataflow,dataflow") "" nag_malformed ];
+
+private def nag_failures : List NagTrial :=
+    let query (label : String) (status : Nat) (out err reason : String) := MkNagTrial label
+      (NagReturn (MkProcResult status out err)) nag_ok nag_ok 1 (NagRefusal reason out err) in
+    let partial : String := "partial\n" in
+    let timeout := NagUnavailable (ProcessCaptureTimedOut (120 * (10 * 100)) partial "timeout\n") in
+    [ query "query-empty" 0 "" "" "native family query omitted its report"
+    , query "query-duplicate" 0 (str_concat nag_metadata nag_metadata) ""
+        "native family query has a malformed or repeated report"
+    , query "query-names" 0 "ANALYZE_FAMILIES families=dataflow,dataflow\n" ""
+        "native family query has invalid or repeated family names"
+    , query "query-stderr" 2 nag_metadata "crash\n" "native family query emitted stderr"
+    , query "query-exit" 2 nag_metadata "" "native family query exit=2"
+    , MkNagTrial "query-spawn" (NagUnavailable (ProcessCaptureOsError 2)) nag_ok nag_ok 1
+        (NagRefusal "family query: captured process OS error=2" "" "")
+    , MkNagTrial "query-timeout" timeout nag_ok nag_ok 1
+        (NagRefusal "family query: captured process timeout=120000 ms" partial "timeout\n")
+    , MkNagTrial "worker-timeout" nag_query nag_ok timeout 3
+        (NagRefusal "drive std/fs.ouro: captured process timeout=120000 ms" partial "timeout\n")
+    , MkNagTrial "worker-memory" nag_query
+        (NagUnavailable (ProcessCaptureResourceLimit 10 (pow_nat 2 32) partial "memory\n")) nag_ok 2
+        (NagRefusal "drive std/io.ouro: captured process memory event=10 peak_bytes=4294967296" partial "memory\n") ];
+
+private def nag_mutations : List NagTrial :=
+    let changed (path : String) := NagRefusal
+      (str_concat "source changed before or during a worker call: " path) "" "" in
+    let rewrite (path : String) := NagRewrite path (MkProcResult 0 nag_clean "") in
+    [ MkNagTrial "before-first" (NagRewrite nag_first (MkProcResult 0 nag_metadata "")) nag_ok nag_ok 1
+        (changed nag_first)
+    , MkNagTrial "during-first" nag_query (rewrite nag_first) nag_ok 2 (changed nag_first)
+    , MkNagTrial "before-second" nag_query (rewrite nag_second) nag_ok 2 (changed nag_second)
+    , MkNagTrial "during-second" nag_query nag_ok (rewrite nag_second) 3 (changed nag_second) ];
+
+def nag_trials : List NagTrial :=
+    flatten NagTrial [nag_results, nag_reports, nag_decimals, nag_failures, nag_mutations];
+
+def nag_matches (expected : NagExpected) (actual : Either NativeAnalyzeExecutorError ProcResult) : Bool :=
+    match expected, actual with
+    | NagAggregate want, Right got =>
+        eq_nat (proc_code want) (proc_code got) && prim_string_eq (proc_stdout want) (proc_stdout got) &&
+          prim_string_eq (proc_stderr want) (proc_stderr got)
+    | NagRefusal reason out err, Left failure =>
+        let (MkPair output errors) := native_analyze_executor_streams failure in
+        str_eq reason (native_analyze_executor_message failure) &&
+          prim_string_eq out output && prim_string_eq err errors
+    | NagAggregate _, Left _ => False
+    | NagRefusal _ _ _, Right _ => False
+    end;

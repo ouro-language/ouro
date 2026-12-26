@@ -9,11 +9,12 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-from local_scheduler import JOBS_ENV, MEMORY_ENV, bounded_jobs, positive_integer
+from local_scheduler import JOBS_ENV, MEMORY_ENV, MIB, bounded_jobs, positive_integer
 
 ROOT = Path(__file__).resolve().parents[1]
 # Match the deadline of the Windows validation job.
 WINDOWS_JOB_TIMEOUT_S = 120 * 60
+MAX_JOB_MEMORY_MIB = (2 * sys.maxsize + 1) // MIB
 
 
 def run_windows_producer(command: list[str], env: dict[str, str], memory_mib: int) -> int:
@@ -70,6 +71,9 @@ def main(argv: list[str] | None = None) -> int:
 
         slots = bounded_jobs(positive_integer(env[JOBS_ENV], JOBS_ENV))
         memory_mib = positive_integer(env[MEMORY_ENV], MEMORY_ENV)
+        if memory_mib > MAX_JOB_MEMORY_MIB:
+            raise ValueError(f"{MEMORY_ENV} exceeds the Windows Job limit of {MAX_JOB_MEMORY_MIB} MiB")
+        env[JOBS_ENV] = str(slots)
         print(f"WINDOWS_TARGETED_PRODUCER: START requested_c_workers={slots} job_memory_mib={memory_mib}",
               file=sys.stderr, flush=True)
         return run_windows_producer([*command, str(slots)], env, memory_mib)

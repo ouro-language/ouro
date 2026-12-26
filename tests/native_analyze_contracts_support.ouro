@@ -1,0 +1,95 @@
+-- The golden files are inputs. Do not regenerate them from analyzer output.
+import "native_analyze_contracts_cases.ouro", "native_analyze_inputs_support.ouro",
+  "../tools/analyze/native_composition.ouro", "../tools/native_sibling.ouro",
+  "../std/fs.ouro", "../std/listx.ouro", "../std/stringx.ouro", "../std/report.ouro",
+  "../std/json.ouro", "../std/json_types.ouro", "../std/process.ouro";
+
+def nac_fail (message : String) : IO Unit :=
+    do eprintln (str_concat "NATIVE_ANALYZE_CONTRACTS: FAIL " message); exit 1
+
+def nac_require (ok : Bool) (message : String) : IO Unit :=
+    if ok then io_unit else nac_fail message;
+
+private def nac_rejection (errors : String) : Bool :=
+    let prefix := "incomplete.ouro: structured analyzer could not build the unit: " in
+    match str_strip_prefix errors prefix with
+    | Nothing => False
+    | Just message => match str_strip_suffix message "\n" with
+      | Nothing => False
+      | Just reason =>
+          let word (part : String) := andb (notb (str_null part))
+              (all Nat (fun (b : Nat) => andb (leb_nat 97 b) (leb_nat b 122)) (str_codes part)) in
+          all Bool (fun (ok : Bool) => ok)
+            [notb (str_null reason), notb (str_starts reason "-"), notb (str_ends reason "-"),
+             notb (str_contains reason "--"), all String word (str_split reason 45)]
+      end
+    end;
+
+private def nac_flags (out : String) (row : AnalyzeContract) : List String :=
+    let options := nac_options out row in
+    if let AnalyzeRejected := row then options else ["--strict", "--include-fixtures", ..options];
+
+private def nac_child (folder : String) (row : AnalyzeContract) (options : List String) : IO ProcResult :=
+    let stop (message : String) : IO ProcResult :=
+        do nac_fail (str_cat3 (nac_name row) " " message); io_pure ProcResult (MkProcResult 127 "" "") in
+    if let AnalyzeRejected := row then
+      match! anip_capture folder NativeAnalyzeDriveWorker 120 options with
+      | Left cause => stop (match cause with
+          | NativeAnalyzeSiblingFailure error => native_sibling_error_message error
+          | NativeAnalyzeDirectoryFailure error => process_directory_error_message error
+          end)
+      | Right result => io_pure ProcResult result
+      end
+    else match! native_sibling_capture (native_sibling_limits (mul 300 1000)) "ouro-analyze.exe" options "" with
+      | Left error => stop (native_sibling_error_message error)
+      | Right result => io_pure ProcResult result
+      end;
+
+private def nac_verdict (row : AnalyzeContract) (body errors : String) : Bool :=
+    let lines := str_lines body in
+    let has (prefix : String) := any String (fun (line : String) => str_starts line prefix) lines in
+    let contains (code : String) := str_contains body (str_cat3 "[" code "]") in
+    let clean := andb (has "ANALYZE_OK ") (andb (has "ANALYZE_FACTS ") (notb (str_contains body "OURO-"))) in
+    let diagnostic := andb (notb (has "ANALYZE_OK ")) (all String contains (nac_expected row)) in
+    if let AnalyzeRejected := row then
+      andb (nac_rejection errors) (str_eq body "ANALYZE_DRIVE files=1 findings=0 rejected=1 families=contracts\n")
+    else andb (str_null errors)
+      (andb (andb (str_ends body "\n") (notb (has "ANALYZE_FAIL: ")))
+        (if let AnalyzeFacts := row then
+           andb clean (all String has ["FACT declaration ", "FACT constructor ", "FACT module ", "FACT branch ",
+             "FACT reference ", "FACT export ", "FACT_SUMMARY "])
+         else if eq_nat (nac_code row) 0 then clean else diagnostic));
+
+def nac_field : String -> Json -> Pair String Json := MkPair String Json;
+
+private def nac_measurement (row : AnalyzeContract) (duration : Duration) (code : Nat) : Pair String Json :=
+    nac_field (nac_name row) (JObj [nac_field "status" (JStr "passed"),
+      nac_field "expected_exit_code" (JNum (str_of_nat (nac_code row))),
+      nac_field "actual_exit_code" (JNum (str_of_nat code)),
+      nac_field "elapsed_ms" (JNum (str_of_nat (duration_ms duration)))]);
+
+def nac_observe (out folder : String) (done : List (Pair String Json)) (row : AnalyzeContract)
+    : IO (List (Pair String Json)) :=
+    let name := nac_name row in
+    let flags := nac_flags out row in
+    let path := fs_child out name in
+    let fixture := str_cat3 "tests/analyze/golden/" name ".txt" in
+    let compare := if let AnalyzeGolden _ _ _ _ := row then True else False in
+    do let! golden := (if compare then anip_read fixture else io_pure String "");
+       anip_write (str_concat path ".args.json") (str_concat (json_print (JArr (map String Json JStr flags))) "\n");
+       let! observed := time_elapsed ProcResult (nac_child folder row flags);
+       let (MkPair duration child) := observed in
+       let code := proc_code child in
+       let stdout := proc_stdout child in
+       let stderr := proc_stderr child in
+       do anip_write (str_concat path ".out") stdout;
+          anip_write (str_concat path ".err") stderr;
+          anip_write (str_concat path ".code") (str_concat (str_of_nat code) "\n");
+          nac_require (eq_nat code (nac_code row)) (str_cat3 name " exit=" (str_of_nat code));
+          nac_require (nac_verdict row stdout stderr) (str_concat name " report or diagnostic mismatch");
+          if compare then
+            do anip_expect fixture golden;
+               nac_require (prim_string_eq stdout golden) (str_concat name " golden mismatch")
+          else io_unit;
+          println (str_concat "NATIVE_ANALYZE_CONTRACT_OK " name);
+          io_pure (List (Pair String Json)) (Cons (Pair String Json) (nac_measurement row duration code) done)

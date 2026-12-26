@@ -474,6 +474,65 @@ class BoundedProtocol(unittest.TestCase):
             observer.bounded_verify_report(dict(report, complete=True), receipt, output, probe, calls)
         return row
 
+    def test_locked_file_closes_before_after_hash_on_success_and_timeout(self):
+        for timeout in (False, True):
+            with self.subTest(timeout=timeout):
+                self._check_locked_file_observation(timeout)
+
+    def _check_locked_file_observation(self, timeout):
+        with tempfile.TemporaryDirectory(prefix="bounded-lock-") as work:
+            root = Path(work)
+            receipt = self._receipt(root)
+            inputs, output = root / "inputs.json", root / "runtime"
+            inputs.write_text(json.dumps(receipt), encoding="utf-8")
+            probe, calls = root / "probe.exe", root / "calls.exe"
+            spec = next(row for row in observer.bounded_case_specs(output, probe, calls)
+                        if row["name"] == "locked-file")
+            events = []
+            real_hash = observer.sha256_file
+
+            def acquire(path, access, share, *_args):
+                self.assertEqual((path, access, share), (str(spec["path"]), 0x80000000, 0))
+                events.append("open")
+                return 17
+
+            def child(argv, **_options):
+                self.assertEqual(events, ["open"])
+                events.append("child")
+                if timeout:
+                    raise subprocess.TimeoutExpired(argv, 30, output=b"", stderr=b"partial")
+                return subprocess.CompletedProcess(argv, spec["code"], spec["out"], spec["err"])
+
+            def close(handle):
+                self.assertEqual(handle, 17)
+                events.append("close")
+                return True
+
+            def digest(path):
+                if path == spec["path"]:
+                    self.assertEqual(events, ["open", "child", "close"])
+                    events.append("hash")
+                return real_hash(path)
+
+            platform = SimpleNamespace(name="nt", environ=observer.os.environ)
+            windows = SimpleNamespace(open=acquire, close=close)
+            with (patch.object(observer, "os", platform), patch.object(observer, "WindowsMetadata", return_value=windows),
+                  patch.object(observer, "bounded_verify_receipt"),
+                  patch.object(observer, "bounded_case_specs", return_value=(spec,)),
+                  patch.object(observer, "bounded_large_case_specs", return_value=()),
+                  patch.object(observer, "sha256_file", side_effect=digest),
+                  patch.object(observer.subprocess, "run", side_effect=child)):
+                if timeout:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        observer.run_bounded_suite(probe, calls, output, inputs)
+                else:
+                    observer.run_bounded_suite(probe, calls, output, inputs)
+            self.assertEqual(events, ["open", "child", "close", "hash"])
+            report = json.loads((output / "report.json").read_bytes())
+            self.assertIs(report["complete"], not timeout)
+            self.assertEqual(report["checks"][0]["input_sha256_after"], real_hash(spec["path"]))
+            self.assertEqual(report["checks"][0]["status"], "timeout" if timeout else "pass")
+
     def test_bounded_run_detects_receipt_replaced_after_initial_read(self):
         with tempfile.TemporaryDirectory(prefix="bounded-run-receipt-") as temporary:
             root = Path(temporary)

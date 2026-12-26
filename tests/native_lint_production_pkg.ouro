@@ -1,0 +1,130 @@
+-- Preserve the app's relative imports without linking entire source trees.
+-- The checkout and the existing result directory stay immutable to outsiders.
+import "native_lint_suite_support.ouro", "../tools/enum_list/snapshot.ouro",
+  "../tools/native_release_io.ouro", "../tools/native_release_pack_io.ouro",
+  "../tools/native_sibling.ouro", "../tools/native_sibling_model.ouro", "../tools/enum_list/snapshot_limits.ouro",
+  "../std/fs_bounded.ouro", "../std/fs.ouro", "../std/process.ouro", "../std/listx.ouro",
+  "../std/collections.ouro", "../std/fs_walk.ouro", "../std/pathx.ouro",
+  "../std/executable.ouro", "../std/processx.ouro";
+import "../tools/pkg/model.ouro" as PackageModel exposing (lock_render, Locked, MkLocked);
+import "../tools/pkg/security.ouro" as Registry exposing (pkg_existing_dir_real);
+
+private def nlp_install_seconds : Nat := 300;
+private def nlp_ms_per_second : Nat := 1000;
+private def nlp_limits : ProcessCaptureLimits :=
+    native_sibling_limits (mul nlp_install_seconds nlp_ms_per_second);
+
+private def nlp_entry : String := "samples/pkg/app/src/main.ouro";
+
+private def nlp_libraries : List String :=
+    ["greet/Ouro.seal", "greet/src/lib.ouro", "hello/Ouro.seal", "hello/src/lib.ouro"];
+
+private def nlp_directory (path : String) : IO String :=
+    match! Registry.pkg_existing_dir_real path with
+    | Left reason => do nlint_fail reason; io_pure String ""
+    | Right resolved => do nlint_expect (str_concat "package directory " path)
+        (process_directory_valid resolved); io_pure String resolved
+    end;
+
+private def nlp_inventory (root : String) (names : List String) : IO Unit :=
+    do let! walked := fs_walk_checked root;
+       if let FsWalkComplete files := walked then
+         nlint_expect (str_concat "package inventory " root)
+           (list_eq String str_eq files (map String String (fs_child root) names))
+       else nlint_fail (fs_walk_message walked);
+
+private def nlp_write (path content : String) : IO Unit :=
+    match! native_release_pack_write (path_dirname path) (path_basename path) content with
+    | Left reason => nlint_fail reason
+    | Right _ => io_unit
+    end;
+
+private def nlp_read (path : String) : IO String :=
+    match! fs_read_bounded_checked enum_list_byte_limit path with
+    | Left cause => do nlint_fail (fs_bounded_read_error_message cause); io_pure String ""
+    | Right raw => io_pure String raw
+    end;
+
+private def nlp_source (limit : Nat) (path : String) : IO (Either String String) :=
+    if any String (str_starts path) ["samples/pkg/", "std/", "runtime/"] then
+      match! fs_read_bounded_checked limit path with
+      | Left cause => release_fail String (fs_bounded_read_error_message cause)
+      | Right raw => release_ok String raw
+      end
+    else release_fail String (str_concat "unexpected production package import " path);
+
+-- The app imports both registry modules. A changed package layout or a
+-- module outside the captured graph must fail before invoking the installer.
+private def nlp_snapshot (production : String) : IO Unit :=
+    let names := append String ["app/Ouro.seal", "app/src/main.ouro"]
+      (map String String (fs_child "registry") nlp_libraries) in
+    do let! root := nlp_directory ".";
+       let! samples := nlp_directory "samples";
+       nlint_expect "samples directory" (str_eq samples (fs_child root "samples"));
+       nlp_inventory "samples/pkg" names;
+       match! enum_list_snapshot_with nlp_source nlp_entry with
+       | Left reason => nlint_fail reason
+       | Right files =>
+         do io_foreach (Pair String String) (fun (item : Pair String String) =>
+              let (MkPair path raw) := item in nlp_write (fs_child production path) raw) files;
+            io_foreach String (fun (name : String) =>
+              let path := fs_child "samples/pkg" name in
+              do let! raw := nlp_read path; nlp_write (fs_child production path) raw)
+              (filter String (fun (name : String) => str_ends name "/Ouro.seal") names);
+            nlp_inventory (fs_child production "samples/pkg") names
+       end;
+
+private def nlp_check_install (sample : String) : IO Unit :=
+    let registry := fs_child sample "registry" in
+    let vendor := fs_child sample "app/_ouro_pkgs" in
+    do nlp_inventory (fs_child sample "app") (append String ["Ouro.lock", "Ouro.seal"]
+         (append String (map String String (fs_child "_ouro_pkgs") nlp_libraries) ["src/main.ouro"]));
+       io_foreach String (fun (name : String) =>
+         do let! source := nlp_read (fs_child "samples/pkg/registry" name);
+            let! installed := nlp_read (fs_child vendor name);
+            nlint_expect (str_concat "installed package " name) (str_eq installed source)) nlp_libraries;
+       let! greet := nlp_directory (fs_child registry "greet");
+       let! hello := nlp_directory (fs_child registry "hello");
+       let! lock := nlp_read (fs_child sample "app/Ouro.lock");
+       nlint_expect "production package lock" (str_eq lock (PackageModel.lock_render
+           [PackageModel.MkLocked "greet" "0.1.0" greet "files=2,bytes=500,mix=608087",
+            PackageModel.MkLocked "hello" "0.1.0" hello "files=2,bytes=281,mix=5777677"]));
+
+private def nlp_install (out project : String) : IO Unit :=
+    let prefix := fs_child out "production-package" in
+    do let! location := executable_path_checked;
+       match native_sibling_command_checked location "ouro-pkg.exe" ["install"] with
+       | Left cause => nlint_fail (native_sibling_error_message cause)
+       | Right command => match! process_run_spec_captured_bounded_at nlp_limits project command with
+         | Left cause => nlint_fail (process_directory_error_message cause)
+         | Right capture =>
+           let result := process_capture_proc_result capture in
+           let status := str_of_nat (proc_code result) in
+           do nlp_write (str_concat prefix ".log") (proc_stdout result);
+              nlp_write (str_concat prefix ".err") (proc_stderr result);
+              nlp_write (str_concat prefix ".status") status;
+              nlint_expect (str_concat "production package install exit=" status) (eq_nat (proc_code result) 0);
+              nlint_expect "production package install stderr" (str_null (proc_stderr result));
+              nlint_expect "production package install stdout" (str_eq (proc_stdout result)
+                "installed greet 0.1.0\ninstalled hello 0.1.0\nwrote Ouro.lock\n")
+         end
+       end;
+
+def nlint_prepare_pkg (out : String) : IO Unit :=
+    let production := fs_child out "production" in
+    let sample := fs_child production "samples/pkg" in
+    let app := fs_child sample "app" in
+    if notb (native_release_pack_output_valid out) then nlint_fail "invalid production output"
+    else match! native_hosted_compiler_wrapper with
+    | Just _ => nlint_fail "hosted compiler wrapper is forbidden"
+    | Nothing => match! native_release_pack_prepare production with
+      | Left reason => nlint_fail reason
+      | Right _ =>
+        do nlp_snapshot production;
+           let! root := nlp_directory ".";
+           let! project := nlp_directory app;
+           nlint_expect "production package directory" (str_eq project (fs_child root app));
+           nlp_install out project;
+           nlp_check_install sample
+      end
+    end;

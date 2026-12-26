@@ -1,0 +1,195 @@
+-- At the opening delimiter, a top-level 'for' distinguishes a comprehension
+-- from an ordinary group, display or call. Nested delimiters belong to the child
+-- expression. In particular a conditional before 'for' is part of the
+-- element, but an ungrouped 'if' after the iterable starts a filter.
+import "python_ast.ouro", "python_split.ouro", "python_primary.ouro", "python_scan.ouro", "lex.ouro",
+  "../../std/collections.ouro", "../../std/json.ouro", "../../std/listx.ouro", "../../std/stringx.ouro";
+
+inductive STPyGeneratorStep : Type :=
+  | STGenPlain : STPyGeneratorStep
+  | STGenInvalid : STPyGeneratorStep
+  | STGenRead : STPyPrimaryHead -> List STTok -> STPyGeneratorStep;
+
+private inductive STGenPiece : Type :=
+  | STGenSlice : String -> List STTok -> STGenPiece;
+
+private def stgen_field : String -> STPythonValue -> Pair String STPythonValue :=
+    MkPair String STPythonValue;
+
+-- Parse binding lists directly. A comma fixes the tuple context, while
+-- a bare pair of parentheses around a single name preserves its span.
+-- Unlike a name, a starred target extends over the closing delimiter of
+-- its operand. No child of these bindings is evaluated in Load context.
+private inductive STGenBinding : Type :=
+  | STGenPending : STGenBinding
+  | STGenUnpack : Nat -> STGenBinding
+  | STGenBound : STPythonValue -> STGenBinding;
+
+private inductive STGenFrame : Type :=
+  | STGenScope : Nat -> String -> List STPythonValue -> STGenBinding -> STGenFrame;
+
+private def stgen_store : Pair String STPythonValue := stgen_field "ctx" (STPyNode "Store" []);
+
+private def stgen_bind (part : STGenBinding) (stop : Nat) (node : STPythonValue) : STGenBinding :=
+    if let STGenUnpack start := part then
+      STGenBound (STPyLocated start stop "Starred" [stgen_field "value" node,stgen_store])
+    else STGenBound node;
+
+private def stgen_bound_group (scope : STGenFrame) (stop : Nat) : Maybe STPythonValue :=
+    let (STGenScope start opener rev part) := scope in
+    let reject := Nothing STPythonValue in
+    let square := str_eq opener "[" in
+    let build (values : List STPythonValue) := Just STPythonValue
+      (STPyLocated start stop (if square then "List" else "Tuple")
+        [stgen_field "elts" (STPyList (reverse_lin STPythonValue values)),stgen_store]) in
+    match part with
+    | STGenUnpack _ => reject
+    | STGenPending => if str_null opener && nullb STPythonValue rev then reject else build rev
+    | STGenBound node =>
+      if square || notb (nullb STPythonValue rev) then build (Cons STPythonValue node rev)
+      else if str_eq opener "(" && stpa_is node "Starred" then reject
+      else Just STPythonValue node
+    end;
+
+private def stgen_target (items : List STTok) : Maybe STPythonValue :=
+    let reject := Nothing STPythonValue in
+    if let Cons first more := items then
+      let stop := st_tok_line (last STTok first more) in
+      (fix names (pending : List STTok) (scope : STGenFrame) (stack : List STGenFrame) : Maybe STPythonValue :=
+        match pending with
+        | Nil => if nullb STGenFrame stack then stgen_bound_group scope stop else reject
+        | Cons item rest =>
+          let (STGenScope start opener rev part) := scope in
+          let word := st_tok_value item in
+          let line := st_tok_line item in
+          let update := STGenScope start opener rev in
+          if str_eq word "," then
+            if let STGenBound value := part then
+              names rest (STGenScope start opener (Cons STPythonValue value rev) STGenPending) stack
+            else reject
+          else if elem String str_eq word [")","]"] then
+            if let Cons frame parents := stack then
+              if notb (str_eq word (if str_eq opener "(" then ")" else "]")) then reject else
+              if let Just node := stgen_bound_group scope line then
+                let (STGenScope row outer values prior) := frame in
+                names rest (STGenScope row outer values (stgen_bind prior line node)) parents
+              else reject
+            else reject
+          else if let STGenBound _ := part then reject
+          else if str_eq word "*" then
+            if let STGenPending := part then names rest (update (STGenUnpack line)) stack else reject
+          else if elem String str_eq word ["(","["] then
+            if json_max_depth <= length STGenFrame stack then reject else
+            names rest (STGenScope line word [] STGenPending) (Cons STGenFrame scope stack)
+          else if st_python_name word then
+            let node := STPyLocated line line "Name" [stgen_field "id" (STPyString word),stgen_store] in
+            names rest (update (stgen_bind part line node)) stack
+          else reject
+        end) items (STGenScope (st_tok_line first) "" [] STGenPending) []
+    else reject;
+
+-- Walk the slices backwards. Each iterable receives its filters in
+-- original order, and exactly one preceding target. The comprehension
+-- records have no locations of their own in the Python AST.
+private def stgen_clauses (parse : List STTok -> Either STPythonScanError STPythonValue)
+    (pieces : List STGenPiece) : Maybe (Pair (List STTok) (List STPythonValue)) :=
+    let reject := Nothing (Pair (List STTok) (List STPythonValue)) in
+    (fix scan (pending : List STGenPiece) (filters clauses : List STPythonValue)
+        : Maybe (Pair (List STTok) (List STPythonValue)) :=
+      match pending with
+      | Nil => reject
+      | Cons part rest =>
+        let (STGenSlice mark tokens) := part in
+        let first := if let Cons token _ := tokens then st_tok_value token else "" in
+        if elem String str_eq mark ["if","in"] && str_eq first "lambda" then reject else
+        if str_eq mark "if" then
+          if let Right value := parse tokens then scan rest (Cons STPythonValue value filters) clauses else reject
+        else if str_eq mark "in" then
+          if let Cons prior more := rest then
+            let (STGenSlice keyword left) := prior in
+            if notb (elem String str_eq keyword ["for","async"]) then reject else
+            if let Just target := stgen_target left then
+              if let Right source := parse tokens then
+                let flag := if str_eq keyword "async" then "1" else "0" in
+                let node := STPyNode "comprehension" [stgen_field "target" target,stgen_field "iter" source,
+                    stgen_field "ifs" (STPyList filters),stgen_field "is_async" (STPyNumber flag)] in
+                scan more [] (Cons STPythonValue node clauses)
+              else reject
+            else reject
+          else reject
+        else if str_null mark && nullb STGenPiece rest && nullb STPythonValue filters && notb (nullb STPythonValue clauses) then
+          Just (Pair (List STTok) (List STPythonValue)) (MkPair (List STTok) (List STPythonValue) tokens clauses)
+        else reject
+      end) pieces [] [];
+
+-- Only an outer colon separates a dict key and value. Colons inside
+-- a slice, a nested dictionary or a quoted token belong to that operand.
+private def stgen_element (parse : List STTok -> Either STPythonScanError STPythonValue)
+    (open_word : String) (start stop : Nat) (body : List STTok)
+    (clauses : List STPythonValue) : Maybe STPythonValue :=
+    let reject := Nothing STPythonValue in
+    let field := stgen_field "generators" (STPyList clauses) in
+    let build := STPyLocated start stop in
+    let simple (tag : String) :=
+      if let Right element := parse body then
+        Just STPythonValue (build tag [stgen_field "elt" element,field])
+      else reject in
+    if str_eq open_word "(" then simple "GeneratorExp" else
+    if str_eq open_word "[" then simple "ListComp" else
+    let (MkPair left remaining) := st_python_top_split [":"] body in
+    if let Cons _ rest := remaining then
+      if let Right key := parse left then
+        if let Right value := parse rest then
+          Just STPythonValue (build "DictComp" [stgen_field "key" key,stgen_field "value" value,field])
+        else reject
+      else reject
+    else simple "SetComp";
+
+private def stgen_finish (parse : List STTok -> Either STPythonScanError STPythonValue)
+    (item : STTok) (stop : Nat) (term : STPyPrimaryHead) (pieces : List STGenPiece)
+    (remaining : List STTok) : STPyGeneratorStep :=
+    if let Just parts := stgen_clauses parse pieces then
+      let (MkPair body clauses) := parts in
+      let start := st_tok_line item in
+      if let Just node := stgen_element parse (st_tok_value item) start stop body clauses then
+        match term with
+        | STPriEmpty => STGenRead (STPriHead start stop node) remaining
+        | STPriHead line _ fn =>
+          let call := STPyLocated line stop "Call" [stgen_field "func" fn,
+            stgen_field "args" (STPyList [node]),stgen_field "keywords" (STPyList [])] in
+          STGenRead (STPriHead line stop call) remaining
+        end
+      else STGenInvalid
+    else STGenInvalid;
+
+-- A generator may occupy the entire argument list without additional
+-- parentheses. Leave ordinary argument lists to the primary parser.
+def st_python_generator (parse : List STTok -> Either STPythonScanError STPythonValue)
+    (item : STTok) (rest : List STTok) (term : STPyPrimaryHead) : STPyGeneratorStep :=
+    let open_word := st_tok_value item in
+    let parens := str_eq open_word "(" in
+    let empty := if let STPriEmpty := term then True else False in
+    if notb (parens || empty) then STGenPlain else
+    let close_word := if parens then ")" else if str_eq open_word "[" then "]" else "}" in
+    (fix scan (pending rev : List STTok) (depth : Nat) (mark : String) (pieces : List STGenPiece) : STPyGeneratorStep :=
+      match pending with
+      | Nil => STGenInvalid
+      | Cons current more =>
+        let word := st_tok_value current in
+        let closing := elem String str_eq word [")","]","}"] in
+        let split := closing || elem String str_eq word ["for","async"] ||
+          (str_eq word "in" && elem String str_eq mark ["for","async"]) ||
+          (str_eq word "if" && notb (str_null mark)) in
+        if notb (eq_nat depth 0 && split) then
+          scan more (Cons STTok current rev) (st_py_depth word depth) mark pieces
+        else let next := Cons STGenPiece (STGenSlice mark (reverse_lin STTok rev)) pieces in
+        if closing then
+          if notb (str_eq word close_word) then STGenInvalid else
+          if str_null mark then STGenPlain else
+          stgen_finish parse item (st_tok_line current) term next more
+        else if str_eq word "async" then
+          if let Cons keyword tail_items := more then
+            if str_eq (st_tok_value keyword) "for" then scan tail_items [] 0 word next else STGenInvalid
+          else STGenInvalid
+        else scan more [] 0 word next
+      end) rest [] 0 "" [];

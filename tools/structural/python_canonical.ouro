@@ -1,0 +1,102 @@
+-- Produce the same compact, ASCII-escaped tuple accepted by the Python
+-- fingerprint projection. Keep field order and emit each fragment once.
+import "python_ast.ouro", "../quality/text.ouro",
+  "../../std/collections.ouro", "../../std/json.ouro", "../../std/stringx.ouro";
+
+-- The reader and writer use the same unescaped subset. The first
+-- exceptional byte belongs to the checked parser or the full encoder.
+def st_python_tuple_end (text : String) (start size : Nat) : Nat :=
+    (fix scan (left offset : Nat) : Nat := match left with
+      | Z => offset
+      | S rest =>
+          let byte := prim_string_byte_at text offset in
+          let plain := if 92 < byte then byte <= 126
+            else if 34 < byte then byte < 92 else 32 <= byte && byte < 34 in
+          if plain then scan rest (S offset) else offset
+      end) (sub size start) start;
+
+def st_python_tuple_escape (text : String) : String :=
+    let size := str_len text in
+    if eq_nat (st_python_tuple_end text 0 size) size then str_cat3 "\"" text "\""
+    else qt_py_escape text;
+
+private def stpc_start (first : Bool) (rev : List String) : List String :=
+    if first then rev else Cons String "," rev;
+
+private def stpc_items (visit : STPythonValue -> List String -> Maybe (List String))
+    (items : List STPythonValue) (rev : List String) : Maybe (List String) :=
+    (fix scan (pending : List STPythonValue) (first : Bool) (acc : List String)
+        : Maybe (List String) := match pending with
+      | Nil => Just (List String) (Cons String "]" acc)
+      | Cons item rest => if stpa_doc item then scan rest first acc else
+        if let Just next := visit item (stpc_start first acc) then scan rest False next
+        else Nothing (List String)
+      end) items True (Cons String "[" rev);
+
+private def stpc_substitute (replace : String -> String) (key : String) (value : STPythonValue)
+    : STPythonValue :=
+    if notb (elem String prim_string_eq key ["id", "arg", "name"]) then value else
+    if let STPyString word := value then STPyString (replace word) else value;
+
+private def stpc_fields (visit : STPythonValue -> List String -> Maybe (List String))
+    (replace : String -> String) (tag : String) (items : List (Pair String STPythonValue))
+    (rev : List String) : Maybe (List String) :=
+    let prefix := str_cat3 "[" (st_python_tuple_escape tag) ",[" in
+    (fix scan (pending : List (Pair String STPythonValue)) (first : Bool) (acc : List String)
+        : Maybe (List String) := match pending with
+      | Nil => Just (List String) (Cons String "]]" acc)
+      | Cons pair rest =>
+        let (MkPair key value) := pair in
+        if prim_string_eq key "type_comment" then scan rest first acc else
+        let label := str_cat3 "[" (st_python_tuple_escape key) "," in
+        let start := Cons String label (stpc_start first acc) in
+        if let Just next := visit (stpc_substitute replace key value) start
+        then scan rest False (Cons String "]" next) else Nothing (List String)
+      end) items True (Cons String prefix rev);
+
+-- Match the checked JSON consumer's nesting budget even when a node
+-- renders as a node tuple containing a field list of key/value tuples.
+private def stpc_visit (replace : String -> String)
+    : Nat -> STPythonValue -> List String -> Maybe (List String) :=
+  fix visit (depth : Nat) (item : STPythonValue) (rev : List String) : Maybe (List String) :=
+    let none := Nothing (List String) in
+    let emit (text : String) := Just (List String) (Cons String text rev) in
+    match depth with
+    | Z => none
+    | S remaining =>
+      let special (tag text : String) := if eq_nat remaining 0 then none
+        else emit (str_join "" ["[",st_python_tuple_escape tag,",",st_python_tuple_escape text,"]"]) in
+      match stpa_plain item with
+      | STPyMissing | STPyLocated _ _ _ _ => none
+      | STPyNone => emit "null"
+      | STPyBoolean value => emit (if value then "true" else "false")
+      | STPyString text => emit (st_python_tuple_escape text)
+      | STPyCodepoints codes =>
+        if notb (stpa_valid_codepoints codes) then none else
+        let chars := foldl Nat (List Nat)
+          (fun (acc : List Nat) (cp : Nat) => rev_append Nat (qt_py_escape_cp cp) acc) [34] codes in
+        emit (str_of_codes (reverse_lin Nat (Cons Nat 34 chars)))
+      | STPyNumber raw => if json_number_valid raw then emit raw else none
+      | STPyComplex raw => special "complex" raw
+      | STPyBytes raw => special "bytes" raw
+      | STPyEllipsis => special "ellipsis" "Ellipsis"
+      | STPyList items => stpc_items (fun value acc => visit remaining value acc) items rev
+      | STPyNode tag fields =>
+        match remaining with
+        | Z => none
+        | S field_depth =>
+          if nullb (Pair String STPythonValue) fields then emit (str_cat3 "[" (st_python_tuple_escape tag) ",[]]") else
+          match field_depth with
+          | Z => none
+          | S child_depth => stpc_fields (fun value acc => visit child_depth value acc) replace tag fields rev
+          end
+        end
+      end
+    end;
+
+def st_python_canonical (replace : String -> String) (fn : STPythonValue) : Maybe String :=
+    let field := stpa_field fn in
+    let parts : List STPythonValue :=
+      [STPyString (stpa_tag fn), field "args", field "returns", field "body", field "decorator_list"] in
+    if let Just rev := stpc_visit replace json_max_depth (STPyList parts) []
+    then Just String (str_join "" (reverse_lin String rev)) else Nothing String;

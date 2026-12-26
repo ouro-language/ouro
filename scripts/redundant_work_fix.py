@@ -303,15 +303,11 @@ def apply_python_fixes(path: Path, root: Path, expected_sha: str, findings: list
     finally:
         if fd is not None:
             os.close(fd)
-        if staged is not None:
+        for temporary in (staged, None if retain_recovery else recovery):
+            if temporary is None:
+                continue
             try:
-                staged.unlink(missing_ok=True)
-            except OSError as cleanup:
-                result["status"] = "error"
-                result["issues"].append({"file": relative, "phase": "fix-cleanup", "message": str(cleanup)})
-        if recovery is not None and not retain_recovery:
-            try:
-                recovery.unlink(missing_ok=True)
+                temporary.unlink(missing_ok=True)
             except OSError as cleanup:
                 result["status"] = "error"
                 result["issues"].append({"file": relative, "phase": "fix-cleanup", "message": str(cleanup)})

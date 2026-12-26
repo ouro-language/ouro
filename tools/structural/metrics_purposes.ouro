@@ -1,0 +1,94 @@
+-- Candidate evidence uses an operation vocabulary and a separate name
+-- vocabulary. Matching a name by itself never establishes responsibility.
+import "metrics_finding.ouro", "symbols.ouro", "../../std/collections.ouro",
+  "../../std/char.ouro", "../../std/text.ouro";
+
+private inductive STMFamily : Type :=
+  | STMFamilyOf : String -> String -> List String -> List String -> STMFamily;
+
+private def stm_families : List STMFamily :=
+    [ STMFamilyOf "path" "STRUCT_DUPLICATE_PATH_POLICY"
+        ["path", "canon", "canonical", "normalize", "confinement", "realpath"]
+        ["path", "resolve", "realpath", "relative", "is_absolute", "normpath", "prim_fs_realpath", "path_normalize"]
+    , STMFamilyOf "walk" "STRUCT_DUPLICATE_FS_WALK"
+        ["walk", "files", "sources", "collect", "traverse"]
+        ["rglob", "glob", "listdir", "walk", "iterdir", "prim_fs_list_dir", "fs_list_dir", "readdir"]
+    , STMFamilyOf "parser" "STRUCT_DUPLICATE_PARSER"
+        ["parse", "parser", "manifest", "seal", "semver", "grammar", "decode"]
+        ["split", "loads", "parse", "lex_all", "token_tag", "parse_import_line", "str_split_lines", "str_trim"]
+    , STMFamilyOf "graph" "STRUCT_DUPLICATE_GRAPH_ALGORITHM"
+        ["dfs", "bfs", "cycle", "topological", "reachability", "reachable", "closure", "traversal", "collect"]
+        ["seen", "visited", "pending", "edges", "stack", "queue", "work", "append", "add", "mem"]
+    , STMFamilyOf "process" "STRUCT_DUPLICATE_PROCESS_POLICY"
+        ["run", "exec", "process", "spawn", "command", "timeout", "returncode"]
+        ["run", "Popen", "returncode", "stdout", "stderr", "wait", "prim_proc_exec", "proc_exec"]
+    , STMFamilyOf "config" "STRUCT_DUPLICATE_CONFIG"
+        ["config", "option", "options", "env", "setting", "defaults", "knob"]
+        ["environ", "getenv", "prim_env_get", "get", "add_argument", "default", "lookup", "config_get"]
+    , STMFamilyOf "report" "STRUCT_DUPLICATE_REPORT_MODEL"
+        ["report", "json", "sarif", "diagnostic", "envelope", "status"]
+        ["dumps", "write_text", "write_json_atomic", "kind", "pass", "findings",
+          "json_object", "json_string", "str_json_quote"]
+    ];
+
+-- Split only ASCII lowercase-to-uppercase transitions in declaration names.
+-- In a lowercased string U+212A becomes k and U+0130 becomes i plus a
+-- combining mark. Other non-ASCII bytes separate the [a-z]+ runs.
+private def stm_name_breaks (name : String) : String :=
+    str_of_codes ((fix scan (bytes : List Nat) (lower : Bool) : List Nat := match bytes with
+      | Nil => []
+      | Cons byte rest =>
+        let tail_bytes := Cons Nat byte (scan rest (is_lower byte)) in
+        if lower && is_upper byte then Cons Nat 32 tail_bytes else tail_bytes
+      end) (str_codes name) False);
+
+private def stm_words (camel : Bool) (text : String) : List String :=
+    let separated := if camel then stm_name_breaks text else text in
+    let folded := str_replace (str_replace separated "K" "k") "İ" "i " in
+    let letter (byte : Nat) := if is_alpha byte then to_lower byte else 32 in
+    str_tokens (str_map letter folded);
+
+private def stm_aliases (operation : String) : List String :=
+    let parts := stm_words False operation in
+    let has (word : String) := elem String prim_string_eq word parts in
+    let add_if (condition : Bool) (name : String) (items : List String) :=
+      if condition then Cons String name items else items in
+    let paths := add_if (any String has ["realpath", "normalize", "normpath", "canonicalize"]) "resolve" parts in
+    let absolute := add_if (has "is" && has "absolute") "is_absolute" paths in
+    let walk := add_if (any String has ["listdir", "iterdir", "readdir", "rglob"] ||
+      (has "list" && has "dir")) "walk" absolute in
+    let seen := add_if (has "visited" || has "seen") "seen" walk in
+    Cons String operation (add_if (any String has ["proc", "subprocess", "spawn", "exec"]) "run" seen);
+
+private def stm_invokes_process (call : String) : Bool :=
+    let process (part : String) := elem String prim_string_eq part ["run", "Popen", "exec", "spawn", "execve", "fork"] in
+    any String process (str_split (str_replace call "." "_") 95);
+
+inductive STPurpose : Type :=
+  | STPurposeOf : String -> String -> List String -> STPurpose;
+
+def st_purposes (symbol : STSymbol) (ast_operations : List String) : List STPurpose :=
+    let words := stm_words True (STSymbol_name symbol) in
+    let named (family : STMFamily) : Bool :=
+      let (STMFamilyOf _ _ names _) := family in
+      any String (fun (word : String) => elem String prim_string_eq word words) names in
+    let families := filter STMFamily named stm_families in
+    if nullb STMFamily families then Nil STPurpose else
+    let calls := STSymbol_calls symbol in
+    let split (name : String) := str_split name 46 in
+    let input := append String (STSymbol_tokens symbol) (append String ast_operations
+      (append String calls (concat_map String String split calls))) in
+    let evidence := concat_map String String stm_aliases (st_sorted_unique input) in
+    let match_family (family : STMFamily) : List STPurpose :=
+      let (STMFamilyOf name rule _ primitives) := family in
+      if str_eq name "process" && notb (any String stm_invokes_process calls) then Nil STPurpose else
+      let found := filter String (fun (word : String) => elem String prim_string_eq word evidence) primitives in
+      if nullb String found then [] else [STPurposeOf name rule (st_sorted_unique found)] in
+    concat_map STMFamily STPurpose match_family families;
+
+def stm_subject (purpose : String) (symbol : STSymbol) : String :=
+    if notb (str_eq purpose "parser") then "" else
+    let context := stm_words False (str_cat3 (STSymbol_path symbol) " " (STSymbol_name symbol)) in
+    let topic (word : String) := elem String prim_string_eq word context in
+    fromMaybe String "syntax" (find String topic
+      ["seal", "semver", "json", "csv", "http", "workflow", "manifest", "args", "source", "unit", "lexer"]);

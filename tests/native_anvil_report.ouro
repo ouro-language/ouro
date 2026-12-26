@@ -1,0 +1,104 @@
+-- Recompute Report.passed and summarize_line from a recorded Anvil run.
+-- The observer owns the report fingerprint, producer and input evidence.
+import "../tools/quality/json_report.ouro", "../std/text.ouro", "../std/jsonx.ouro", "../std/natx.ouro";
+
+inductive AnvilReportIssue : Type :=
+  | AnvilReportInvalid : String -> AnvilReportIssue
+  | AnvilReportMismatch : AnvilReportIssue;
+
+def nav_message (issue : AnvilReportIssue) : String :=
+    match issue with
+    | AnvilReportInvalid field => str_concat "invalid Anvil report " field
+    | AnvilReportMismatch => "Anvil report pass disagrees with findings, skips, gaps or layer counts"
+    end;
+
+record AnvilVerdict : Type where
+    passed : Bool;
+    line : String;
+end;
+
+-- Reject duplicate keys before a field projection can discard them.
+def nav_parse (raw : String) : Either AnvilReportIssue Json :=
+    let limits := MkJsonCodecLimits (pow_nat 2 22) 64 (pow_nat 2 18) (pow_nat 2 20) 128
+      (pow_nat 2 14) (pow_nat 2 28) in
+    match parse_json_checked limits raw with
+    | Left _ => Left AnvilReportIssue Json (AnvilReportInvalid "JSON")
+    | Right doc => Right AnvilReportIssue Json doc
+    end;
+
+private def nav_text (item : Json) (name : String) : Bool :=
+    if let Just _ := jsonx_get_string item name then True else False;
+
+private def nav_array (item : Json) (name : String) : Bool :=
+    if let Just _ := jsonx_get_array item name then True else False;
+
+private def nav_count (value : Json) : Bool :=
+    if let JNum digits := value then str_is_digits digits else False;
+
+private def nav_number (item : Json) (name : String) : String :=
+    json_print (qr_get_or item name JNull);
+
+private def nav_reason (skip : Json) : Bool := nav_text skip "what" && nav_text skip "why";
+
+private def nav_gap (gap : Json) : Bool :=
+    nav_reason gap && nav_text gap "layer" &&
+      (if let Just _ := jsonx_get_bool gap "blocking" then True else False);
+
+private def nav_header (report : Json) : Bool :=
+    str_eq (qr_str_or report "kind" "") "ouro.smith-report.v1" &&
+      notb (str_null (qr_str_or report "profile" "")) && nav_text report "generator_hash" &&
+      nav_text report "command" && qr_is_obj (qr_get_or report "sections" JNull) &&
+      all String (nav_array report) ["seeds","findings","skips","gaps"] &&
+      all Json nav_reason (qr_arr report "skips") && all Json nav_gap (qr_arr report "gaps") &&
+      (if let Just _ := jsonx_get_bool report "pass" then True else False);
+
+private def nav_layer (findings : List Json) (row : Pair String Json) : Bool :=
+    let (MkPair name layer) := row in
+    let owns (finding : Json) := str_eq (qr_str_or finding "layer" "") name in
+    let count (key : String) := nav_count (qr_get_or layer key JNull) in
+    let abstentions := qr_get_or layer "abstentions" JNull in
+    let reason (item : Pair String Json) := nav_count (snd String Json item) in
+    let note (item : Json) := if let JStr _ := item then True else False in
+    notb (str_null name) && str_eq name (qr_str_or layer "layer" "") &&
+      all String count ["cases","positive_checks","negative_checks","property_checks"] &&
+      str_eq (nav_number layer "findings") (str_of_nat (length Json (filter Json owns findings))) &&
+      qr_is_obj abstentions && all (Pair String Json) reason (qr_pairs abstentions) &&
+      qr_is_obj (qr_get_or layer "coverage" JNull) && nav_array layer "notes" &&
+      all Json note (qr_arr layer "notes");
+
+private def nav_summary (report summary layers : Json) : Bool :=
+    let agrees (key : String) := str_eq (nav_number summary key) (str_of_nat (length Json (qr_arr report key))) in
+    let findings := qr_arr report "findings" in
+    let member (item : Json) := elem String str_eq (qr_str_or item "layer" "") (jsonx_object_keys layers) in
+    qr_is_obj layers && all String agrees ["findings","skips","gaps"] &&
+      all Json member findings && all (Pair String Json) (nav_layer findings) (qr_pairs layers);
+
+private def nav_passed (report : Json) (rows : List (Pair String Json)) : Bool :=
+    let ran (row : Pair String Json) := notb (str_eq (nav_number (snd String Json row) "cases") "0") in
+    let abstained (row : Pair String Json) :=
+      notb (nullb (Pair String Json) (qr_pairs (qr_obj (snd String Json row) "abstentions"))) in
+    let blocking (item : Json) := qr_bool_or item "blocking" True in
+    any (Pair String Json) ran rows && notb (any (Pair String Json) abstained rows) &&
+      nullb Json (qr_arr report "findings") && nullb Json (qr_arr report "skips") &&
+      notb (any Json blocking (qr_arr report "gaps"));
+
+private def nav_line (summary : Json) (rows : List (Pair String Json)) (passed : Bool) : String :=
+    let count (key : String) := str_cat3 key "=" (nav_number summary key) in
+    let render (row : Pair String Json) :=
+      let (MkPair name layer) := row in
+      str_join "" [name,"=",nav_number layer "cases","/",nav_number layer "findings"] in
+    str_join " " (append String ["OURO_SMITH:",if passed then "PASS" else "FAIL",
+      count "findings",count "skips",count "gaps"] (map (Pair String Json) String render (qr_sort_pairs rows)));
+
+def nav_verdict (report : Json) : Either AnvilReportIssue AnvilVerdict :=
+    let invalid (field : String) := Left AnvilReportIssue AnvilVerdict (AnvilReportInvalid field) in
+    let summary := qr_get_or report "summary" JNull in
+    let layers := qr_get_or summary "layers" JNull in
+    if notb (nav_header report) then invalid "header"
+    else if notb (nav_summary report summary layers) then invalid "summary"
+    else let rows := qr_pairs layers in
+      let passed := nav_passed report rows in
+      let declared := qr_bool_or report "pass" False in
+      if (if passed then declared else notb declared) then
+        Right AnvilReportIssue AnvilVerdict (MkAnvilVerdict passed (nav_line summary rows passed))
+      else Left AnvilReportIssue AnvilVerdict AnvilReportMismatch;

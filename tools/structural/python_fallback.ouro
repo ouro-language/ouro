@@ -1,0 +1,136 @@
+-- Ordered Python AST projection for the three exception fallback rules.
+-- For each ast.Try (not TryStar) in ast.walk order, take Call names in
+-- its body only. Handler calls and Raise nodes include descendants of
+-- its body, but the statement tags are immediate children only. Names
+-- use ast_name, including empty names for indirect calls. No rule IDs,
+-- sorted call sets or fallback classifications come from the producer.
+import "fallback.ouro", "symbols.ouro", "metrics_finding.ouro", "../quality/json_report.ouro",
+  "../../std/collections.ouro", "../../std/json.ouro", "../../std/text.ouro";
+
+record STTryHandler : Type where
+    line : Nat;
+    typed : Bool;
+    statements : List String;
+    calls : List String;
+    raises : Nat;
+end;
+
+record STPythonTry : Type where
+    line : Nat;
+    calls : List String;
+    handlers : List STTryHandler;
+end;
+
+record STPythonFallback : Type where
+    key : String;
+    line : Nat;
+    blocks : List STPythonTry;
+end;
+
+inductive STFallbackProblem : Type :=
+  | STFallbackFailure : STError -> STFallbackProblem
+  | STFallbackUnexpected : String -> STFallbackProblem
+  | STFallbackInvalid : String -> STFallbackProblem;
+
+def st_fallback_problem (cause : STFallbackProblem) : String :=
+    match cause with
+    | STFallbackFailure error => st_error_message error
+    | STFallbackUnexpected key => str_concat "unexpected Python fallback evidence for " key
+    | STFallbackInvalid key => str_concat "invalid Python fallback evidence for " key
+    end;
+
+private def stpf_historical (name : String) : Bool :=
+    let word (part : String) := elem String prim_string_eq part ["legacy", "compat", "fallback", "old"] in
+    any String word (str_split (str_lower (str_replace name "." "_")) 95);
+
+private def stpf_enumeration (name : String) : Bool :=
+    let member := last String "" (str_split name 46) in
+    elem String prim_string_eq member ["scandir", "listdir", "walk", "glob", "rglob", "iterdir"];
+
+private def stpf_pass_only (statements : List String) : Bool :=
+    all String (prim_string_eq "Pass") statements;
+
+private def stpf_handler (symbol : STSymbol) (calls walks : List String) (handler : STTryHandler) : Maybe Json :=
+    let (MkSTTryHandler line typed statements body raises) := handler in
+    let alternatives := st_sorted_unique body in
+    let historical := filter String stpf_historical alternatives in
+    let retry := filter String stpf_enumeration alternatives in
+    let finding (rule : String) (primary alternate : List String) (reason suggestion : String) :=
+      let extra : List (Pair String Json) := if nullb String alternate then []
+        else [st_finding_strings "fallback_calls" alternate] in
+      let evidence := JObj (append (Pair String Json)
+        [qr_jnum "line" line, st_finding_strings "primary_calls" primary] extra) in
+      Just Json (st_make_finding rule "fallback" symbol [] evidence reason suggestion "high" True) in
+    if notb (nullb String historical) then finding "STRUCT_LEGACY_FALLBACK" calls historical
+      "Failure switches to an implementation explicitly named as legacy/compatibility."
+      "Remove the alternate implementation or classify the exact platform/bootstrap boundary."
+    else if notb (nullb String walks || nullb String retry || list_eq String prim_string_eq walks retry) &&
+        eq_nat raises 0 then finding "STRUCT_PARALLEL_BACKEND_FALLBACK" walks retry
+      "A failed directory inventory is replaced by a different enumeration API; skipped inputs can look like an empty successful scan."
+      "Keep one inventory owner and propagate enumeration failure, or classify the exact platform boundary."
+    else if notb typed && stpf_pass_only statements then finding "STRUCT_SILENT_FALLBACK" calls []
+      "A bare exception handler silently discards every failure."
+      "Catch the supported failure explicitly and preserve error semantics."
+    else Nothing Json;
+
+private def stpf_block (symbol : STSymbol) (block : STPythonTry) : List Json :=
+    let calls := st_sorted_unique (STPythonTry_calls block) in
+    if nullb String calls then [] else
+    let walks := filter String stpf_enumeration calls in
+    filter_map STTryHandler Json (stpf_handler symbol calls walks) (STPythonTry_handlers block);
+
+private def stpf_valid_block (symbol : STSymbol) (block : STPythonTry) : Bool :=
+    let (MkSTPythonTry start calls handlers) := block in
+    let stop := STSymbol_last_line symbol in
+    let present (name : String) := elem String prim_string_eq name (STSymbol_calls symbol) in
+    let valid (item : STTryHandler) :=
+      let statements := STTryHandler_statements item in
+      let body := STTryHandler_calls item in
+      let clean := nullb String body && eq_nat (STTryHandler_raises item) 0 in
+      notb (nullb String statements) && (notb (stpf_pass_only statements) || clean) &&
+        all String present body in
+    let lines := map STTryHandler Nat STTryHandler_line handlers in
+    let increasing := zip_with Nat Nat Bool ltb_nat (Cons Nat start lines) lines in
+    leb_nat (STSymbol_line symbol) start && leb_nat (last Nat start lines) stop &&
+      all Bool (fun x => x) increasing && all String present calls && all STTryHandler valid handlers;
+
+private def stpf_valid (symbol : STSymbol) (blocks : List STPythonTry) : Bool :=
+    -- The synthetic module has no token sequence. TryStar contributes
+    -- ExceptHandler tags to the owner but never a Try block here.
+    let tokens := STSymbol_tokens symbol in
+    let count := length STTryHandler (concat_map STPythonTry STTryHandler STPythonTry_handlers blocks) in
+    let inventory := prim_string_eq (STSymbol_kind symbol) "module" ||
+      (eq_nat (list_count String prim_string_eq "Try" tokens) (length STPythonTry blocks) &&
+        (elem String prim_string_eq "TryStar" tokens ||
+         eq_nat (list_count String prim_string_eq "ExceptHandler" tokens) count)) in
+    inventory && all STPythonTry (stpf_valid_block symbol) blocks;
+
+def st_fallback_with_python (symbols : List STSymbol) (facts : List STPythonFallback)
+    : Either STFallbackProblem (List Json) :=
+    let fail := Left STFallbackProblem (List Json) in
+    (fix walk (items : List STSymbol) (pending : List STPythonFallback) (rev : List Json)
+        : Either STFallbackProblem (List Json) :=
+      match items with
+      | Nil => match pending with
+        | Nil => Right STFallbackProblem (List Json) (reverse_lin Json rev)
+        | Cons extra _ => fail (STFallbackUnexpected (STPythonFallback_key extra))
+        end
+      | Cons symbol rest =>
+        if notb (prim_string_eq (STSymbol_language symbol) "py") then
+          match st_fallback_findings [symbol] with
+          | Left cause => fail (STFallbackFailure cause)
+          | Right rows => walk rest pending (rev_append Json rows rev)
+          end
+        else if elem String prim_string_eq (STSymbol_kind symbol) ["config", "mode"] then walk rest pending rev
+        else
+          let owner := st_symbol_key symbol in
+          let missing := fail (STFallbackFailure (STMissingPythonFacts owner)) in
+          match pending with
+          | Nil => missing
+          | Cons fact more =>
+            let (MkSTPythonFallback key line blocks) := fact in
+            if notb (prim_string_eq owner key && eq_nat line (STSymbol_line symbol)) then missing
+            else if notb (stpf_valid symbol blocks) then fail (STFallbackInvalid owner)
+            else walk rest more (rev_append Json (concat_map STPythonTry Json (stpf_block symbol) blocks) rev)
+          end
+      end) symbols facts [];

@@ -1,0 +1,80 @@
+-- Preserve the scanner's words for source-based checks. For the Python
+-- grammar join adjacent punctuation and decimal components at byte offsets.
+import "python_scan.ouro", "python_number.ouro", "python_ast.ouro", "lex.ouro",
+  "../../std/char.ouro", "../../std/stringx.ouro", "../../std/collections.ouro";
+
+private def stlex_decimal (word : String) : Bool :=
+    is_digit (str_head word) && notb (elem String str_eq (str_lower (str_take word 2)) ["0x","0o","0b"]);
+
+private def stlex_numeric (word : String) : Bool :=
+    is_digit (str_head word) || (str_starts word "." && is_digit (prim_string_byte_at word 1));
+
+private def stlex_join (first last : STTok) : STTok :=
+    MkSTTok (str_concat (st_tok_value first) (st_tok_value last))
+      (st_tok_start first) (st_tok_end last) (st_tok_line first);
+
+private def stlex_follow (before : STTok) (after : List STTok) : String :=
+    if let Cons item _ := after then
+      if eq_nat (st_tok_end before) (st_tok_start item) then st_tok_value item else ""
+    else "";
+
+private def stlex_symbol (first : STTok) (rest : List STTok) : Pair STTok (List STTok) :=
+    let result := MkPair STTok (List STTok) in
+    let word := st_tok_value first in
+    if notb (eq_nat (str_len word) 1 && str_contains "+-*/%=!<>@&|^:." word) then result first rest
+    else match rest with
+    | Nil => result first []
+    | Cons second tail_items =>
+      let next := stlex_follow first rest in
+      if str_null next || notb (eq_nat (str_len next) 1) then result first rest else
+      let both := str_concat word next in
+      let extend := elem String str_eq both ["**","//","<<",">>",".."] in
+      if extend && str_eq (stlex_follow second tail_items) (if str_eq both ".." then "." else "=") then
+        result (stlex_join (stlex_join first second) (head STTok second tail_items)) (tail STTok tail_items)
+      else if elem String str_eq both ["==","!=","<=",">=","<<",">>","**","//","+=","-=","*=",
+          "/=","%=","@=","&=","|=","^=",":=","->"] then result (stlex_join first second) tail_items
+      else result first rest
+    end;
+
+private def stlex_power (first : STTok) (rest : List STTok) : Pair STTok (List STTok) :=
+    let result := MkPair STTok (List STTok) in
+    if notb (str_ends (str_lower (st_tok_value first)) "e") then result first rest else
+    if let Cons sign items := rest then
+      if elem String str_eq (stlex_follow first rest) ["+","-"] && is_digit (str_head (stlex_follow sign items)) then
+        result (stlex_join (stlex_join first sign) (head STTok sign items)) (tail STTok items)
+      else result first rest
+    else result first rest;
+
+private def stlex_next (first : STTok) (rest : List STTok) : Pair STTok (List STTok) :=
+    let word := st_tok_value first in
+    if str_eq word "." && is_digit (str_head (stlex_follow first rest)) then
+      stlex_power (stlex_join first (head STTok first rest)) (tail STTok rest)
+    else if notb (stlex_decimal word) then stlex_symbol first rest
+    else if str_contains (str_lower word) "e" || notb (str_eq (stlex_follow first rest) ".") then
+      stlex_power first rest
+    else let dot := head STTok first rest in
+      let dotted := stlex_join first dot in
+      let items := tail STTok rest in
+      let next := str_lower (stlex_follow dot items) in
+      if is_digit (str_head next) || str_starts next "e" then
+        stlex_power (stlex_join dotted (head STTok dot items)) (tail STTok items)
+      else MkPair STTok (List STTok) dotted items;
+
+def st_python_lexemes (tokens : List STTok) : Either STPythonScanError (List STTok) :=
+    (fix scan (fuel : Nat) (items rev : List STTok) : Either STPythonScanError (List STTok) :=
+       match items with
+       | Nil => Right STPythonScanError (List STTok) (reverse_lin STTok rev)
+       | Cons first rest =>
+         let fail (message : String) := Left STPythonScanError (List STTok)
+           (MkSTPythonScanError (st_tok_start first) message) in
+         match fuel with
+         | Z => fail "Python token budget exhausted"
+         | S pending =>
+           let (MkPair current remaining) := stlex_next first rest in
+           let word := st_tok_value current in
+           let valid := if stlex_numeric word then
+             (if let Just _ := st_python_number word then True else False) else True in
+           if valid then scan pending remaining (Cons STTok current rev)
+           else fail "invalid or unsupported Python number"
+         end
+       end) (length STTok tokens) tokens [];

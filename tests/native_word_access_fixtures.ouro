@@ -1,0 +1,143 @@
+-- These typed MIR fragments exercise the Win64 selector only. Real storage
+-- is exercised by the emitted GC fixtures and the native runtime itself.
+import "native_mir_validation_tests.ouro", "../compiler/native/codegen_word_access.ouro", "../compiler/native/codegen_model.ouro", "../compiler/native/mir_model.ouro",
+  "../compiler/native/x64.ouro", "../compiler/native/pe_model.ouro", "../std/test.ouro";
+
+private def access_test_typed (value : MirType) (target : Nat)
+    (write : Bool) (shift scaled displacement : Nat) (extra : List MirInstruction)
+    (base : MirType) (returned : Maybe MirValue) : MirFunction :=
+    let args : List MirLocal := [MirLocalDef 0 base, MirLocalDef 1 MirUSize] in
+    let word : List MirLocal := [MirLocalDef 2 value] in
+    let output : Maybe MirType := if write then Nothing MirType else Just MirType value in
+    let count := MirBits MirU32 (X64Words64 (pe_word32 shift) (pe_word32 0)) in
+    let access := if write then MirStore (MirUse target) (codegen_disp displacement) (MirUse 2)
+      else MirLoad 5 (MirUse target) (codegen_disp displacement) in
+    let instructions : List MirInstruction := [MirBinaryOp scaled MirShl (MirUse 1) count,
+      MirPointerAdd target (MirUse 0) (MirUse scaled), access] in
+    MirFunctionDef 17 [] (if write then append MirLocal args word else args)
+      [MirLocalDef 3 MirUSize, MirLocalDef 4 MirRawPtr, MirLocalDef 5 value] output 0
+      [MirBlockDef 0 (append MirInstruction extra instructions) (MirReturn returned)];
+
+private def access_test_body : Bool -> Nat -> Nat -> Nat -> List MirInstruction ->
+    MirType -> Maybe MirValue -> MirFunction := access_test_typed MirUSize 4;
+
+private def access_test_select (function : MirFunction) (expected : List Nat) : Bool :=
+    match codegen_word_access function with
+    | Nothing => nullb Nat expected
+    | Just operation => match x64_encode operation with
+        | Left _ => False | Right bytes => pe_bytes_equal bytes expected end
+    end;
+
+-- The caller owns an actual array and a managed slot. Exercise a high
+-- index whose scaled address wraps to the second word and a full-width
+-- payload, then check both neighbouring words and the caller's result.
+def word_access_program (gc : MirGc) : MirProgram :=
+    let callee (id : Nat) (name : List Nat) (write : Bool) (returned : Maybe MirValue) : MirFunction :=
+      let (MirFunctionDef _ _ args locals output entry blocks) :=
+        access_test_body write 3 3 0 [] MirRawPtr returned in
+      MirFunctionDef id name args locals output entry blocks in
+    let writer := callee 17 [119] True mir_fixture_no_value in
+    let reader := callee 18 [114] False (Just MirValue (MirUse 5)) in
+    let payload := mir_fixture_bits MirUSize (X64Bytes32 1 2 3 4) (X64Bytes32 5 6 7 255) in
+    let wrapped := mir_fixture_bits MirUSize (pe_word32 1) (X64Bytes32 0 0 0 32) in
+    let zero := mir_fixture_nat MirUSize 0 in
+    let check (offset : Nat) (expected : MirValue) : List MirInstruction :=
+      mir_fixture_assert_ops (MirCall gc (Just Nat 2) (MirDirect 18) [MirUse 0, mir_fixture_nat MirUSize offset])
+        2 expected in
+    let caller := mir_fixture_assert_function [MirLocalDef 0 MirRawPtr, MirLocalDef 1 MirManagedPtr,
+         MirLocalDef 2 MirUSize]
+       (flatten MirInstruction [[MirAddress 0 200, MirCall gc mir_fixture_no_dest (MirDirect 17) [MirUse 0, wrapped, payload]],
+         check 0 zero, check 1 payload, check 2 zero]) in
+    MirProgramDef [caller, writer, reader] [MirDataDef 200 True (pe_zeros 24)] [mir_fixture_kernel []] 1;
+
+-- Compare the selected operation, its neighbours and the exact boundary.
+-- Negative cases can also supply inconsistent atoms to the selector.
+private def access_test_site (callee : MirFunction) (startup : Nat) (instruction : MirInstruction)
+    (atom : CodegenAtom) (block site : Nat) (expected : List Nat) : Bool :=
+    let caller := MirFunctionDef 1 [] [] [] (Nothing MirType) 9
+      [MirBlockDef 9 [MirMove 1 (MirUse 1), instruction] (MirReturn (Nothing MirValue))] in
+    let table := codegen_word_targets (MirProgramDef [caller, callee] [] [] startup) in
+    let atoms := codegen_word_calls table caller [CodegenSymbolAddress 5 False, atom,
+      CodegenBoundary block site, CodegenInstruction X64Return] in
+    let same (actual : CodegenAtom) : Bool :=
+      match actual with
+      | CodegenDirectCall id => if let CodegenDirectCall target := atom then
+          nullb Nat expected && eq_nat target id else False
+      | CodegenImportCall id => if let CodegenImportCall target := atom then
+          nullb Nat expected && eq_nat target id else False
+      | CodegenInstruction op => match x64_encode op with
+          | Left _ => False | Right bytes => pe_bytes_equal bytes expected end
+      | CodegenMark _ | CodegenJump _ | CodegenJumpIf _ _ | CodegenSymbolAddress _ _ | CodegenBoundary _ _ => False
+      end in
+    let missing := CodegenDirectCall 0 in
+    if let CodegenSymbolAddress first external := nth CodegenAtom missing 0 atoms then
+      if let CodegenBoundary label index := nth CodegenAtom missing 2 atoms then
+        if let CodegenInstruction last := nth CodegenAtom missing 3 atoms then
+          if let X64Return := last then
+            eq_nat (length CodegenAtom atoms) 4 && eq_nat first 5 && notb external &&
+              same (nth CodegenAtom missing 1 atoms) && eq_nat label block && eq_nat index site
+          else False
+        else False
+      else False
+    else False;
+
+private def access_test_calls : List Test :=
+    let read := access_test_body False 3 3 0 [] MirRawPtr (Just MirValue (MirUse 5)) in
+    let write := access_test_body True 3 3 0 [] MirRawPtr (Nothing MirValue) in
+    let direct := CodegenDirectCall 17 in
+    let load (gc : MirGc) (target : MirCallTarget) : MirInstruction :=
+      MirCall gc (Just Nat 5) target [MirUse 0, MirUse 1] in
+    let ordinary := load MirNoGc (MirDirect 17) in
+    let invoke := access_test_site read 1 ordinary in
+    let unchanged (instruction : MirInstruction) : Bool := access_test_site read 1 instruction direct 9 1 [] in
+    [mir_test_accept "Checked direct word operations with a managed caller" (word_access_program MirNoGc),
+     mir_test_accept "Conservative word calls remain valid" (word_access_program MirMayGc),
+     assert_true "Direct NoGc reader preserves boundary and selects one load" (invoke direct 9 1 [72,139,4,209]),
+     assert_true "Direct NoGc writer preserves boundary and selects one store"
+       (access_test_site write 1 (MirCall MirNoGc (Nothing Nat) (MirDirect 17) [MirUse 0, MirUse 1, MirUse 2])
+         direct 9 1 [76,137,4,209]),
+     assert_true "Conservative MayGc remains a call" (unchanged (load MirMayGc (MirDirect 17))),
+     assert_true "Indirect MIR cannot authorize a direct substitution"
+       (unchanged (load MirNoGc (MirIndirect (MirSignatureOf [MirRawPtr, MirUSize] (Just MirType MirUSize)) (MirUse 6)))),
+     assert_true "A different callee does not authorize an accessor" (unchanged (load MirNoGc (MirDirect 3))),
+     assert_true "Other instructions cannot authorize access" (unchanged (MirMove 1 (MirUse 1))),
+     assert_true "An import atom remains an import" (invoke (CodegenImportCall 17) 9 1 []),
+     assert_true "An unrelated target remains a call" (invoke (CodegenDirectCall 18) 9 1 []),
+     assert_true "Different boundary keeps the call" (invoke direct 8 1 [] && invoke direct 9 0 []),
+     assert_true "Startup function never authorizes access" (access_test_site read 17 ordinary direct 9 1 []),
+     assert_true "Modified accessor cannot be selected at a call site"
+       (access_test_site (access_test_body False 3 3 8 [] MirRawPtr (Just MirValue (MirUse 5)))
+          1 ordinary direct 9 1 [])];
+
+def native_word_access_tests : List Test :=
+    let result := Just MirValue (MirUse 5) in
+    let done := Nothing MirValue in
+    let clean : List MirInstruction := [] in
+    let read := access_test_body False 3 3 0 clean MirRawPtr in
+    let change := MirMove 1 (MirUse 1) in
+    append Test access_test_calls [assert_true "Raw word reader selects MOV RAX, [RCX + RDX * 8]"
+       (access_test_select (read result) [72,139,4,209]),
+     assert_true "Raw word writer selects MOV [RCX + RDX * 8], R8"
+       (access_test_select (access_test_body True 3 3 0 clean MirRawPtr done) [76,137,4,209]),
+     assert_true "Raw pointer reader preserves every address bit"
+       (access_test_select (access_test_typed MirRawPtr 4 False 3 3 0 clean MirRawPtr result) [72,139,4,209]),
+     assert_true "Raw pointer writer stores R8 without changing ownership"
+       (access_test_select (access_test_typed MirRawPtr 4 True 3 3 0 clean MirRawPtr done) [76,137,4,209]),
+     assert_true "An address overwriting the pointer payload keeps its body"
+       (access_test_select (access_test_typed MirRawPtr 2 True 3 3 0 clean MirRawPtr done) []),
+     assert_true "A managed pointer payload cannot bypass the GC"
+       (access_test_select (access_test_typed MirManagedPtr 4 True 3 3 0 clean MirRawPtr done) []),
+     assert_true "A managed pointer result cannot bypass the GC"
+       (access_test_select (access_test_typed MirManagedPtr 4 False 3 3 0 clean MirRawPtr result) []),
+     assert_true "A shift clobbering the stored parameter keeps its body"
+       (access_test_select (access_test_body True 3 2 0 clean MirRawPtr done) []),
+     assert_true "A different index scale keeps its body"
+       (access_test_select (access_test_body False 2 3 0 clean MirRawPtr result) []),
+     assert_true "A displaced read keeps its body"
+       (access_test_select (access_test_body False 3 3 8 clean MirRawPtr result) []),
+     assert_true "An extra operation keeps the original body"
+       (access_test_select (access_test_body False 3 3 0 [change] MirRawPtr result) []),
+     assert_true "A different return operand keeps the original body"
+       (access_test_select (read (Just MirValue (MirUse 1))) []),
+     assert_true "A managed pointer never selects a rootless body"
+       (access_test_select (access_test_body False 3 3 0 clean MirManagedPtr result) [])];

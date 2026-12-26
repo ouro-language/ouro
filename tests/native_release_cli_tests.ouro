@@ -1,0 +1,152 @@
+-- Windows-native release checks, exercised from the repository root.
+import "../std/stringx.ouro", "analyze/precision/assertions.ouro", "native_pe_inspect_fixtures.ouro",
+  "../tools/native_release_cli.ouro", "../tools/native_release_hash_windows.ouro",
+  "../tools/native_build_args.ouro", "../tools/native_release_sum_error.ouro";
+
+private def release_test_empty : String := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+private def release_test_binary : String := "374931993cb155237a9900b3f6ed4b1640c047b2ddc89fff55954ac4b962fd23";
+
+private def release_test_args (words : List String) : Bool :=
+    match native_release_parse words with | Nothing => False | Just _ => True end;
+
+private def release_test_rejects (words : List String) : Bool := notb (release_test_args words);
+
+private def release_test_matches (required : List String) (expected actual : String) : Bool :=
+    match native_release_compare_sums required expected actual with | Left _ => False | Right _ => True end;
+
+private def release_test_sums (text : String) : Bool :=
+    match native_release_sums_checked ["a.exe", "b.exe"] text with | Left _ => False | Right _ => True end;
+
+private def release_test_metadata (seal package lock : String) : Bool :=
+    match native_release_versions seal package lock with | Left _ => False | Right _ => True end;
+
+private def release_test_version_laws : List (Pair String Bool) :=
+    let version := native_build_compiled_version in
+    let seal := str_cat3 "seal 1\nproject {\n  version = \"" version "\"\n}\n" in
+    let package := str_cat3 "{\"version\":\"" version "\"}" in
+    let lock := str_cat4 "{\"version\":\"" version "\",\"packages\":{\"\":" (str_concat package "}}") in
+    let stale := "{\"version\":\"stale\"}" in
+    let drift := str_replace lock package stale in
+    [ MkPair String Bool "native-release-cli/version-sync" (release_test_metadata seal package lock)
+    , MkPair String Bool "native-release-cli/duplicate-version-key"
+        (notb (release_test_metadata seal (str_concat "{\"version\":\"stale\"," (str_tail package)) lock))
+    , MkPair String Bool "native-release-cli/lock-root-mismatch" (match native_release_versions seal package drift with
+        | Left cause => str_eq (native_release_version_error_message cause) "invalid or stale editors/vscode/package-lock.json"
+        | Right _ => False
+        end)
+    , MkPair String Bool "native-release-cli/metadata-refusals"
+        (all String (fun (item : String) => notb (release_test_metadata seal item lock))
+          ["", "{}", "[]", "{\"version\":1}", stale, str_concat package "!", str_of_codes [255]])
+    , MkPair String Bool "native-release-cli/missing-lock-root"
+        (notb (release_test_metadata seal package package))
+    , MkPair String Bool "native-release-cli/seal-drift"
+        (notb (release_test_metadata (str_replace seal version "stale") package lock))
+    , MkPair String Bool "native-release-cli/malformed-seal"
+        (notb (release_test_metadata (str_concat seal "bad") package lock))
+    ];
+
+private def release_test_laws : List (Pair String Bool) :=
+    let first := native_release_sum_row "a.exe" release_test_empty in
+    let second := native_release_sum_row "b.exe" release_test_binary in
+    let sums := str_concat first second in
+    let image := native_pe_probe_patches native_pe_probe_image
+      [ MkPair Nat String 86 (str_of_codes [34])
+      , MkPair Nat String 104 (str_of_codes [0, 17])
+      , MkPair Nat String (add 256 111) (str_of_codes [32])
+      , MkPair Nat String (add (mul 2 256) 118) "ExitProcess" ] in
+    let changed (offset : Nat) (bytes : List Nat) : String :=
+      native_pe_probe_patch image offset (str_of_codes bytes) in
+    [ MkPair String Bool "native-release-cli/check-args" (release_test_args ["check", "--root", "."])
+    , MkPair String Bool "native-release-cli/generated-markers"
+        (andb (release_generated_shape ReleaseBackend "ouro_export_count")
+          (andb (release_generated_shape ReleaseDriver "/* Generated frontend pack */")
+            (release_generated_shape ReleaseDriver "static ouro_v *ouro_g123()")))
+    , MkPair String Bool "native-release-cli/generated-wrong-kind"
+        (andb (notb (release_generated_shape ReleaseBackend "Do not hand-edit"))
+          (notb (release_generated_shape ReleaseDriver "ouro_export_count")))
+    , MkPair String Bool "native-release-cli/generated-prefix"
+        (let line := str_concat (str_repeat "x" 98) "雪\r\n" in
+         let pad := str_repeat line 19 in
+         let mark := "ouro_export_count" in
+         let exact := str_concat pad (str_repeat "x" (sub 100 (str_len mark))) in
+         andb (release_generated_shape ReleaseBackend (str_concat exact mark))
+           (notb (release_generated_shape ReleaseBackend (str_cat3 exact "x" mark))))
+    , MkPair String Bool "native-release-cli/tag-validation"
+        (let tag := str_concat "v" native_build_compiled_version in
+          andb (release_test_args ["check", "--root", ".", "--tag", tag])
+            (andb (native_release_tag_valid tag)
+              (andb (native_release_tag_valid (str_concat "refs/tags/" tag))
+                (notb (native_release_tag_valid (str_concat tag "-stale"))))))
+    , MkPair String Bool "native-release-cli/archive-digest"
+        (andb (release_test_args ["archives", "--root", ".", "--sha256", release_test_binary])
+          (all String (fun (bad : String) =>
+            release_test_rejects ["archives", "--root", ".", "--sha256", bad])
+              ["", str_upper release_test_binary, str_tail release_test_binary, str_concat release_test_binary "0"]))
+    , MkPair String Bool "native-release-cli/archive-inventory"
+        (andb (eq_nat (length String native_release_published) 10)
+          (andb (eq_nat (length String native_release_archive_sums) 11)
+            (notb (native_release_archive_metadata "{}" ""))))
+    , MkPair String Bool "native-release-cli/sums-args" (release_test_args ["sums", "--root", "bin"])
+    , MkPair String Bool "native-release-cli/verify-args"
+        (release_test_args ["verify", "--root", "binary files", "--manifest", "雪.sha256"])
+    , MkPair String Bool "native-release-cli/exact-grammar"
+        (all (List String) release_test_rejects
+          [ [], ["check"], ["check", "--root", ""], ["check", "--root", "C:root"]
+          , ["verify", "--root", "."], ["verify", "--root", ".", "--manifest", "--root"]
+          , ["verify", "--root", ".", "--manifest", ""], ["sums", "--root", ".", "--root", "."]
+          , ["check", "--root", ".", "--manifest", "spoof"], ["stage", "--root", "."] ])
+    , MkPair String Bool "native-release-cli/ordered-inventory"
+        (release_test_matches ["a.exe", "b.exe"] sums sums)
+    , MkPair String Bool "native-release-cli/manifest-rejections"
+        (all String (fun (text : String) => notb (release_test_sums text))
+          [ "", first, second, str_concat first first, str_concat second first, str_concat sums second
+          , str_concat sums "\n", str_concat first (str_upper second), str_replace sums "a.exe" "A.exe"
+          , str_replace sums "a.exe" "../a.exe", str_replace sums "  " " ", str_replace sums "\n" "\r\n"
+          , str_concat sums (str_of_codes [0]), str_concat first (str_tail second) ])
+    , MkPair String Bool "native-release-cli/checksum-drift"
+        (match native_release_compare_sums ["a.exe", "b.exe"] sums
+            (str_replace sums release_test_empty release_test_binary) with
+        | Left cause => str_eq (native_release_sum_error_message cause) "SHA-256 mismatch"
+        | Right _ => False
+        end)
+    , MkPair String Bool "native-release-cli/generated-names"
+        (precision_strings native_release_generated_paths ["compiler/stage0/backend_u.c", "compiler/stage0/driver_u.c"])
+    , MkPair String Bool "native-release-cli/unsigned-PE-imports" (native_release_image_ok image)
+    , MkPair String Bool "native-release-cli/reject-PE-mutations"
+        (all String (fun (bytes : String) => notb (native_release_image_ok bytes))
+          [ "", str_take image 128, changed 68 [0], changed 232 [1]
+          , changed 86 [0], changed 87 [32], changed 104 [0, 0], changed (add 256 111) [0]
+          , changed (add (mul 2 256) 118) [65]
+          , changed (add 256 32) [1], changed (add 256 48) [1]
+          , changed (add 256 56) [1], native_pe_probe_duplicate_dll
+          , native_pe_probe_patch image (add (mul 2 256) 88) "msvcrt.dll\u{0}" ])
+    ];
+
+private def release_test_hash (path : String) (bytes limit : Nat) (digest : String) : IO Bool :=
+    let validate : Nat -> IO (Either String Unit) := fun (actual : Nat) =>
+      io_pure(Either String Unit, if eq_nat actual bytes then Right String Unit MkUnit
+        else Left String Unit "unexpected length") in
+    match! native_release_hash_file_windows path limit validate with
+    | Left _ => io_pure Bool (str_null digest)
+    | Right actual => io_pure Bool (str_eq actual digest)
+    end;
+
+-- @entry main
+def main : IO Unit :=
+    let path := "tests/native_managed/source_string_split_nul.data.input" in
+    do let! empty := release_test_hash "tests/native_stage_empty.golden" 0 0 release_test_empty;
+       let! binary := release_test_hash path 228 228 release_test_binary;
+       let! drift := release_test_hash path 228 228 release_test_empty;
+       let! cap := release_test_hash path 228 227 "";
+       let! size := release_test_hash path 229 229 "";
+       let! directory := release_test_hash "tests" 0 0 "";
+       let! invalid := release_test_hash (str_concat path (str_of_codes [0])) 228 228 "";
+       precision_run "native-release-cli"
+         (append (Pair String Bool) release_test_laws (append (Pair String Bool) release_test_version_laws
+           [ MkPair String Bool "native-release-cli/sha256-empty" empty
+           , MkPair String Bool "native-release-cli/sha256-binary" binary
+           , MkPair String Bool "native-release-cli/sha256-corrupt" (notb drift)
+           , MkPair String Bool "native-release-cli/reject-over-cap" cap
+           , MkPair String Bool "native-release-cli/reject-callback" size
+           , MkPair String Bool "native-release-cli/reject-directory" directory
+           , MkPair String Bool "native-release-cli/reject-path-nul" invalid ]));

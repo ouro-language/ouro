@@ -1,6 +1,6 @@
 -- Focused Ouro-native repository, documentation, project, and workflow checks.
 
-import "report.ouro", "policy.ouro", "workflow_surface.ouro", "paths.ouro",
+import "report.ouro", "policy.ouro", "workflow_surface.ouro", "paths.ouro", "markdown_path.ouro",
   "../../std/fs.ouro", "../../std/listx.ouro", "../../std/pathx.ouro", "../../std/stringx.ouro",
   "../../std/text.ouro", "../../std/natx.ouro", "../../std/json_types.ouro", "../quality/json_surface.ouro";
 
@@ -129,19 +129,158 @@ private def md_reference_destination (raw : String) : Maybe String :=
       else Just String target
     end;
 
+-- Match same-line code spans by the width of the whole opening tick run.
+-- A shorter or longer run inside the span does not terminate it.
+private def md_after_code (width : Nat) : List Nat -> Nat -> Maybe (List Nat) :=
+    fix seek (bytes : List Nat) (ticks : Nat) : Maybe (List Nat) :=
+      match bytes with
+      | Nil => if eq_nat ticks width then Just (List Nat) [] else Nothing (List Nat)
+      | Cons c rest =>
+        if eq_nat c ch_tick then seek rest (S ticks)
+        else if eq_nat ticks width then Just (List Nat) bytes else seek rest 0
+      end;
+
+private def md_inline_prose (line : String) : String :=
+    if notb (str_contains line "`") then line
+    else str_of_codes ((fix strip (fuel : Nat) (bytes : List Nat) : List Nat :=
+      match fuel with
+      | Z => bytes
+      | S next =>
+        let (MkPair prose suffix) := span Nat (fun c => notb (eq_nat c ch_tick)) bytes in
+        let (MkPair ticks rest) := span Nat (eq_nat ch_tick) suffix in
+        if nullb Nat ticks then prose
+        else append Nat prose
+          (match md_after_code (length Nat ticks) rest 0 with
+          | Nothing => append Nat ticks (strip next rest)
+          | Just more => strip next more
+          end)
+      end) (str_len line) (str_codes line));
+
+-- Python's destination pattern recognizes more separators than str_tokens.
+-- Normalize only for syntax and URI checks, never for filesystem lookups.
+private def md_destination_spaces (raw : String) : String :=
+    let separators : List String :=
+      ["\u{B}", "\u{C}", "\u{1C}", "\u{1D}", "\u{1E}", "\u{1F}", "\u{85}", "\u{A0}", "\u{1680}",
+       "\u{2000}", "\u{2001}", "\u{2002}", "\u{2003}", "\u{2004}", "\u{2005}", "\u{2006}", "\u{2007}",
+       "\u{2008}", "\u{2009}", "\u{200A}", "\u{2028}", "\u{2029}", "\u{202F}", "\u{205F}", "\u{3000}"] in
+    foldl String String (fun (text separator : String) =>
+      if str_contains text separator then str_replace text separator " " else text) raw separators;
+
+private def md_inline_spaced (raw : String) : Bool :=
+    let normalized := md_destination_spaces raw in
+    if str_eq normalized raw then False
+    else if let Just _ := md_reference_destination normalized then True else False;
+
+-- Match the hosted gate's supported URI forms without fetching a target.
+-- A colon in a fragment or query never introduces a scheme.
+private def md_uri_invalid (target : String) : Bool :=
+    let address := str_before (str_before target "#") "?" in
+    let authority (body : String) := str_before (str_drop body 2) "/" in
+    if str_starts address "//" then notb (str_null (authority address))
+    else if let Just parts := str_split_first address ":" then
+      let (MkPair name body) := parts in
+      let scheme := str_lower name in
+      if str_eq scheme "http" || str_eq scheme "https" then
+        let host := authority body in
+        notb (str_starts body "//") || str_null host ||
+          (if str_contains host "[" then notb (str_contains host "]") else str_contains host "]")
+      else if str_eq scheme "mailto" then
+        str_null body || (str_starts body "//" && notb (str_contains (str_drop body 2) "/"))
+      else True
+    else False;
+
+private def md_uri_issues (doc raw : String) (issues : List GateIssue) : List GateIssue :=
+    if notb (str_contains raw ":" || str_contains raw "//" || str_contains raw "\\") then issues
+    else match md_reference_destination (md_destination_spaces raw) with
+      | Nothing => issues
+      | Just target =>
+        if str_contains target "\\" then
+          issue_add (str_concat "unrecognized Markdown link destination: " target) doc issues
+        else if md_uri_invalid target then
+          issue_add (str_concat "unrecognized Markdown link scheme: " target) doc issues
+        else issues
+      end;
+
+-- The text gate ends an inline destination at the first ')'. A later
+-- close cannot repair it. Preserve an existing URI diagnostic on the
+-- prefix and otherwise report the rejected text, including its spaces.
+private def md_inner_issues (doc raw : String) (issues : List GateIssue) : List GateIssue :=
+    let reject := fun (_ : Unit) =>
+      issue_add (str_concat "unrecognized Markdown link destination: " raw) doc issues in
+    match str_tokens (md_destination_spaces raw) with
+    | Nil => reject MkUnit
+    | Cons first rest =>
+      let title := head String "" rest in
+      if notb (str_null title || any String (str_starts title) ["\"", "'", "("]) then reject MkUnit
+      else match md_uri_issues doc first [] with
+        | Nil => reject MkUnit
+        | Cons issue _ => snoc GateIssue issues issue
+        end
+    end;
+
+-- Keep diagnostics for a possible inner close in their original order
+-- among URI findings. Neither branch accepts an invalid destination.
+private def md_inline_inner_close (raw rest : String) : Bool :=
+    let suffix := str_before rest "](" in
+    str_contains suffix ")" &&
+      (str_contains raw "(" || str_ends raw "\\" ||
+        (str_contains raw "\"" && str_contains suffix "\"") ||
+        (str_contains raw "'" && str_contains suffix "'"));
+
+-- Keep the existing path and definition checks on the original line. Only
+-- diagnose additional syntax errors in prose, including after a code span.
+private def md_inline_syntax (doc line : String) (prior : List GateIssue) : List GateIssue :=
+    if notb (str_contains line "](" || str_contains line "]:") then prior
+    else let prose := md_inline_prose line in
+      -- Keep the original issue sequence before appending URI diagnostics.
+      let finish (issues uris : List GateIssue) :=
+        let checked := if nullb GateIssue uris then issues else append GateIssue issues uris in
+        if let Just raw := md_reference_value prose then md_uri_issues doc raw checked else checked in
+      (fix scan (fuel : Nat) (text : String) (issues uris : List GateIssue) : List GateIssue :=
+        match fuel with
+        | Z => finish (issue_add "Markdown link scan exhausted its input-length bound" doc issues) uris
+        | S next => match md_link_step text with
+          | Nothing =>
+            let checked := if str_contains text "](" then issue_add "unclosed inline Markdown link" doc issues else issues in
+            finish checked uris
+          | Just pair =>
+            let (MkPair raw rest) := pair in
+            match md_reference_destination raw with
+            | Just _ => scan next rest issues (md_uri_issues doc raw uris)
+            | Nothing =>
+              if md_inline_spaced raw then scan next rest issues (md_uri_issues doc raw uris)
+              else if md_inline_inner_close raw rest then scan next rest issues (md_inner_issues doc raw uris)
+              else scan next rest (issue_add (str_concat "unrecognized Markdown link destination: " raw) doc issues) uris
+            end
+          end
+        end) (S (str_len line)) prose prior [];
+
 private def markdown_link_target_issues (root doc raw : String) (issues : List GateIssue)
     : IO (List GateIssue) :=
     let target : String := link_path_part raw in
     if str_null target || link_external target then io_pure(List GateIssue, issues)
-    else let candidate : String := path_resolve_from_file doc target in
-      if link_escapes_repo candidate then io_pure (List GateIssue)
-        (issue_add (str_concat "relative Markdown link escapes repository: " target) doc issues)
-      else match! fs_exists (repo_join root candidate) with
-        | True => io_pure(List GateIssue, issues)
-        | False => io_pure (List GateIssue) (issue_add (str_concat "broken Markdown link: " target) doc issues)
-        end;
+    else let problem (message : String) :=
+      io_pure (List GateIssue) (issue_add (str_concat message target) doc issues) in
+      match md_local_path target with
+      | Nothing => problem "unrecognized Markdown link path: "
+      | Just decoded =>
+          let candidate := path_resolve_from_file doc decoded in
+          if link_escapes_repo candidate then problem "relative Markdown link escapes repository: "
+          else match! fs_exists (repo_join root candidate) with
+            | True =>
+                -- Resolve the original components. A directory link followed
+                -- by .. may have a different parent from its lexical spelling.
+                let path := fs_child (repo_join root (path_dirname doc)) (path_from_host decoded) in
+                do let! checkout := prim_fs_realpath root;
+                   let! actual := prim_fs_realpath path;
+                   if str_null actual then problem "broken Markdown link: "
+                   else if md_resolved_inside checkout actual then io_pure (List GateIssue) issues
+                   else problem "relative Markdown link escapes repository: "
+            | False => problem "broken Markdown link: "
+            end
+      end;
 
-def markdown_line_link_issues (root : String) (doc : String)
+private def md_line_target_issues (root : String) (doc : String)
     (initial_line : String) (initial_issues : List GateIssue) : IO (List GateIssue) :=
   (fix scan (fuel : Nat) (line : String) (issues : List GateIssue) : IO (List GateIssue) :=
     match fuel with
@@ -157,12 +296,21 @@ def markdown_line_link_issues (root : String) (doc : String)
           end
         end
       | Just pair => let (MkPair raw rest) := pair in
-        do let! checked := markdown_link_target_issues root doc raw issues;
+        -- Angle brackets and an optional title are Markdown syntax. Keep
+        -- checking the original path prefix on malformed destinations too.
+        let destination := match md_reference_destination raw with
+          | Just target => target | Nothing => raw end in
+        do let! checked := markdown_link_target_issues root doc destination issues;
            scan next rest checked
       end
     -- Each link consumes input, so the line length bounds recursion fuel.
     end) (S (str_len initial_line)) initial_line initial_issues;
 
+
+def markdown_line_link_issues (root : String) (doc : String)
+    (initial_line : String) (initial_issues : List GateIssue) : IO (List GateIssue) :=
+    do let! checked := md_line_target_issues root doc initial_line initial_issues;
+       io_pure (List GateIssue) (md_inline_syntax doc initial_line checked);
 
 def markdown_lines_link_issues (root : String) (doc : String)
     (lines : List String) (issues : List GateIssue) : IO (List GateIssue) :=

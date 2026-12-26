@@ -52,8 +52,7 @@ def verify_native_report(report, image_hash):
 
 
 def run_native_section(producer, work, run, build_timeout, verify_inputs, *, parse_bytes=None):
-    from frontend_native_process import inspect_image
-    from repo_support import write_json_atomic
+    from frontend_native_process import inspect_image, native_section_report
 
     if os.name != "nt":
         return dict(status="unavailable", reason="Windows x86-64 runtime required")
@@ -68,7 +67,7 @@ def run_native_section(producer, work, run, build_timeout, verify_inputs, *, par
         if source_snapshot(parse_bytes=parse_bytes) != before or file_hash(producer) != producer_hash:
             raise ValueError("source replacement inputs changed")
 
-    try:
+    with native_section_report(directory, report):
         unchanged()
         output = directory / "quality-source-write.exe"
         logical = output.relative_to(ROOT).as_posix()
@@ -94,11 +93,6 @@ def run_native_section(producer, work, run, build_timeout, verify_inputs, *, par
         if file_hash(output) != image["sha256"]:
             raise ValueError("source replacement image changed")
         report["status"] = "passed"
-    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
-        report.update(status="failed", error=str(error))
-        raise
-    finally:
-        write_json_atomic(directory / "report.json", report)
     return report
 
 

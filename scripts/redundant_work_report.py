@@ -1,14 +1,13 @@
 """Deterministic evidence normalization and reports for the work audit."""
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import tempfile
 from collections import Counter
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from repo_support import write_json_atomic
+from repo_support import sha256_bytes, write_json_atomic
 
 
 CONFIDENCE = ("PROVEN", "HIGH CONFIDENCE", "PROFILE REQUIRED", "REJECTED")
@@ -46,21 +45,19 @@ def normalize_findings(findings: list[dict]) -> list[dict]:
                     or any(not isinstance(edit.get(field), str) for field in ("expected", "replacement", "proof"))
                     or not edit["proof"].strip() or len(edit["expected"]) != edit["end"] - edit["start"]):
                 raise ValueError("malformed safe-fix certificate")
-        item = dict(source)
-        key = (item["rule_id"], item["file"], item["line"], item["end_line"], item.get("column", 0))
+        key = (source["rule_id"], filename, source["line"], source["end_line"], source.get("column", 0))
         if key in indexed:
             existing = indexed[key]
-            if any(existing[field] != item[field] for field in REQUIRED_TEXT if field != "confidence"):
+            if any(existing[field] != source[field] for field in REQUIRED_TEXT if field != "confidence"):
                 raise ValueError("conflicting evidence for the same rule and source location")
             for field in REQUIRED_LISTS:
-                existing[field] = sorted(set(existing[field]) | set(item[field]))
-            if existing.get("safe_fix") != item.get("safe_fix"):
-                existing.pop("safe_fix", None)
-            existing["confidence"] = max((existing["confidence"], item["confidence"]), key=CONFIDENCE.index)
-            if existing["confidence"] != "PROVEN":
+                existing[field] = sorted(set(existing[field]).union(source[field]))
+            existing["confidence"] = max((existing["confidence"], source["confidence"]), key=CONFIDENCE.index)
+            if existing["confidence"] != "PROVEN" or existing.get("safe_fix") != source.get("safe_fix"):
                 existing.pop("safe_fix", None)
             continue
-        item["finding_id"] = hashlib.sha256(json.dumps(key, ensure_ascii=False).encode()).hexdigest()[:20]
+        item = dict(source)
+        item["finding_id"] = sha256_bytes(json.dumps(key, ensure_ascii=False).encode())[:20]
         item["priority_basis"] = "Evidence class, source role, then potential scaling; no measured speedup is implied."
         indexed[key] = item
     return sorted(indexed.values(), key=lambda item: (
@@ -70,18 +67,23 @@ def normalize_findings(findings: list[dict]) -> list[dict]:
 
 
 def summary(inventory: list[dict], initial: list[dict], findings: list[dict], fixes: list[dict]) -> dict:
+    def breakdown(field: str, keys: tuple[str, ...]) -> dict[str, int]:
+        if not findings:
+            return dict.fromkeys(keys, 0)
+        counts = Counter(item[field] for item in findings)
+        return {key: counts[key] for key in keys}
+
+    analyzed = Counter(item["analysis"] for item in inventory if item["status"] == "analyzed")
     return {
         "inventoried_files": len(inventory),
         "languages": dict(sorted(Counter(item["language"] for item in inventory).items())),
-        "redundant_work_analyzed": sum(item["status"] == "analyzed" and item["analysis"] == "redundant-work"
-                                       for item in inventory),
-        "syntax_only_analyzed": sum(item["status"] == "analyzed" and item["analysis"] == "syntax-only"
-                                    for item in inventory),
+        "redundant_work_analyzed": analyzed["redundant-work"],
+        "syntax_only_analyzed": analyzed["syntax-only"],
         "partial_files": sum(item["status"] == "partial" for item in inventory),
         "unavailable_or_skipped": sum(item["status"] in {"unavailable", "skipped"} for item in inventory),
         "initial_findings": len(initial), "remaining_findings": len(findings),
-        "by_category": {name: sum(item["category"] == name for item in findings) for name in CATEGORIES},
-        "by_confidence": {name: sum(item["confidence"] == name for item in findings) for name in CONFIDENCE},
+        "by_category": breakdown("category", CATEGORIES),
+        "by_confidence": breakdown("confidence", CONFIDENCE),
         "applied_fixes": len(fixes),
         "by_role": dict(sorted(Counter(item.get("role", "production") for item in findings).items())),
     }
@@ -92,7 +94,7 @@ def _cell(value) -> str:
 
 
 def _code(text: str, language: str = "text") -> str:
-    fence = "````" if "```" in text else "```"
+    fence = "```"
     while fence in text:
         fence += "`"
     return fence + language + "\n" + text.rstrip() + "\n" + fence
@@ -112,11 +114,10 @@ def render_markdown(report: dict) -> str:
     lines.extend(f"| {_cell(name)} | {count} |" for name, count in stats["languages"].items())
     lines += ["", "## Findings", "",
               f"Initial: {stats['initial_findings']}. Remaining: {stats['remaining_findings']}. "
-              f"Automatic fixes applied and rechecked: {stats['applied_fixes']}.", "",
-              "| Confidence | Count |", "| --- | ---: |"]
-    lines.extend(f"| {name} | {count} |" for name, count in stats["by_confidence"].items())
-    lines += ["", "| Category | Count |", "| --- | ---: |"]
-    lines.extend(f"| {name} | {count} |" for name, count in stats["by_category"].items())
+              f"Automatic fixes applied and rechecked: {stats['applied_fixes']}."]
+    for title, field in (("Confidence", "by_confidence"), ("Category", "by_category")):
+        lines += ["", f"| {title} | Count |", "| --- | ---: |"]
+        lines.extend(f"| {name} | {count} |" for name, count in stats[field].items())
     lines += ["", "Findings are ordered by evidence, source role, and potential scaling. "
               "All performance effects are unmeasured. Native Ouro locations may be "
               "owning-definition anchors; the location precision is retained below.", ""]
@@ -147,8 +148,7 @@ def render_markdown(report: dict) -> str:
         lines += [f"- `{item['file']}:{item['line']}` — `{item['rule_id']}`; "
                   "candidate parsed and affected source reanalyzed; original snapshot checked before replacement."]
     lines += ["", "## Limits and incomplete operations", ""]
-    for note in report["limitations"]:
-        lines += [f"- {note}"]
+    lines.extend(f"- {note}" for note in report["limitations"])
     if report["issues"]:
         lines += ["", "| File | Phase | Issue |", "| --- | --- | --- |"]
         lines.extend(f"| {_cell(item.get('file', 'repository'))} | {_cell(item.get('phase', 'audit'))} | "

@@ -1,0 +1,88 @@
+-- Cold replies are the reference for warm source/proof/error frames.
+-- Exercise all three recycle cases from the independent session observer.
+import "native_lint_suite_frames.ouro", "../std/pathx.ouro";
+
+private def nlint_session_sources (root : String) : IO Unit :=
+    do nlint_create root;
+       nlint_write (fs_child root "dep.ouro") (str_concat
+         "inductive Nat : Type := | Z : Nat | S : Nat -> Nat;\n" "def shared (x : Nat) : Nat := x;\n");
+       nlint_write (fs_child root "a.ouro") (str_cat3 "import \"dep.ouro\";\n"
+         "inductive Pick : Type := | First : Pick | Second : Pick;\n"
+         "def a (p : Pick) (x : Nat) : Nat := match p with | First => x | Second => x end;\n");
+       nlint_write (fs_child root "b.ouro") "import \"dep.ouro\";\ndef b (x : Nat) : Nat := shared x;\n";
+       nlint_write (fs_child root "bad.ouro") "def broken : Nat := ;\n";
+
+private def nlint_repeat_session (out root : String) (frames : List NativeLintFrame)
+    (iteration : Nat) : IO Unit :=
+    let label := str_concat "session-" (str_of_nat iteration) in
+    do let! count := nlint_session out label root frames True;
+       nlint_expect label (eq_nat count 6);
+
+private def nlint_tiny_roots (out root : String) (frame : NativeLintFrame) : IO Unit :=
+    let many := replicate NativeLintFrame frame 130 in
+    do let! small := nlint_session out "stress-100" root (take NativeLintFrame 100 many) False;
+       nlint_expect "100 completions" (eq_nat small 100);
+       let! first := nlint_session out "stress-recycle" root many False;
+       nlint_expect "128-root recycle" (eq_nat first 128);
+       let! second := nlint_session out "stress-resume" root (drop NativeLintFrame first many) False;
+       nlint_expect "recycle suffix" (eq_nat second 2);
+
+private def nlint_replay (out label root : String)
+    : Nat -> List NativeLintFrame -> Nat -> Bool -> IO Bool :=
+    fix run (fuel : Nat) (frames : List NativeLintFrame) (start : Nat) (odd_seen : Bool)
+        : IO Bool := match fuel with
+      | Z => do nlint_fail "session made no progress"; io_pure Bool False
+      | S rest =>
+          do let! count := nlint_session out (str_concat label (str_of_nat start)) root frames False;
+             let remaining := drop NativeLintFrame count frames in
+             if nullb NativeLintFrame remaining then io_pure Bool odd_seen
+             else run rest remaining (add start count) (odd_seen || oddb count)
+      end;
+
+private def nlint_vocabulary_source (suffix : String) : String :=
+    let row := fun (item : Nat) => str_cat4 "def distinct_" suffix "_"
+      (str_concat (str_of_nat item) " (A : Type) (value : A) : A := value;\n") in
+    str_join "" (map Nat String row (nat_range_count 0 96));
+
+private def nlint_cold_root (out root : String) (previous : List NativeLintFrame)
+    (index : Nat) : IO (List NativeLintFrame) :=
+    let suffix := str_of_nat index in
+    let path := str_cat3 "root-" suffix ".ouro" in
+    do nlint_write (fs_child root path) (nlint_vocabulary_source suffix);
+       let! frame := nlint_single out (str_concat "vocabulary-cold-" suffix) root path True (Nothing String);
+       io_pure (List NativeLintFrame) (Cons NativeLintFrame frame previous);
+
+private def nlint_vocabulary (out : String) : IO Unit :=
+    let root := fs_child out "vocabulary" in
+    do nlint_create root;
+       let! cold := io_fold Nat (List NativeLintFrame) (nlint_cold_root out root)
+         (Nil NativeLintFrame) (nat_range_count 0 24);
+       let! recycled := nlint_replay out "vocabulary-warm-" root 24 (reverse_lin NativeLintFrame cold) 0 False;
+       nlint_expect "vocabulary must recycle within a two-root epoch" recycled;
+
+private def nlint_production (out : String) : IO Unit :=
+    do let! current := prim_fs_realpath ".";
+       let root := path_from_host current in
+       do nlint_expect "repo root" (notb (str_null root));
+          -- The metric and reference indexes must have distinct names in one import closure.
+          let! _structural := nlint_single out "cold-structural" root "tools/structural/analyze.ouro" True (Nothing String);
+          let! a := nlint_single out "cold-checks" root "tools/repo_gate/checks.ouro" True (Nothing String);
+          let! b := nlint_single out "cold-managed" root "compiler/native/managed_source.ouro" True (Nothing String);
+          let! c := nlint_single out "cold-hardening" root "tools/repo_gate/hardening.ouro" True (Nothing String);
+          let! _recycled := nlint_replay out "stress-production-" root 6 [a, b, a, b, c, c] 0 False;
+          io_unit;
+
+def nlint_session_parity (out root : String) : IO Unit :=
+    do nlint_frame_laws;
+       nlint_session_sources root;
+       let! a := nlint_single out "single-0" root "a.ouro" False (Nothing String);
+       let! b := nlint_single out "single-1" root "b.ouro" False (Nothing String);
+       let! c := nlint_single out "single-2" root "a.ouro" False (Nothing String);
+       let! d := nlint_single out "single-3" root "bad.ouro" False (Just String "");
+       let! e := nlint_single out "single-4" root "b.ouro" False (Nothing String);
+       let! f := nlint_single out "single-5" root "a.ouro" False (Nothing String);
+       io_foreach Nat (nlint_repeat_session out root [a, b, c, d, e, f]) (nat_range_count 0 10);
+       nlint_tiny_roots out root b;
+       nlint_vocabulary out;
+       nlint_production out;
+       nlint_ok "session-parity";

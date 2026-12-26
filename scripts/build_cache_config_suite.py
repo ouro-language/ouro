@@ -3371,7 +3371,7 @@ def test_frontend_native_toolchain_protocol(tmp: Path) -> None:
         raise AssertionError("incomplete native toolchain fixture receipt accepted")
 
     names = direct.toolchain_law_names()
-    assert [len(names[entry]) for entry, _label, _count in direct.TOOLCHAIN_LAWS] == [60, 18, 19]
+    assert [len(names[entry]) for entry, _label, _count in direct.TOOLCHAIN_LAWS] == [69, 18, 19]
     source_outputs = {}
     for entry, family, count in direct.TOOLCHAIN_LAWS:
         text = (ROOT / entry).read_text(encoding="utf-8")
@@ -3502,12 +3502,12 @@ def test_frontend_native_toolchain_protocol(tmp: Path) -> None:
                         return replace(result, status="timeout")
                     if failure == "wrong-footer":
                         stdout = result.stdout.replace(
-                            b"PRECISION_SUITE native-toolchain rows=60\n",
-                            b"PRECISION_SUITE native-toolchain-model rows=60\n")
+                            b"PRECISION_SUITE native-toolchain rows=69\n",
+                            b"PRECISION_SUITE native-toolchain-model rows=69\n")
                     elif failure == "wrong-count":
                         stdout = result.stdout.replace(
-                            b"PRECISION_SUITE native-toolchain rows=60\n",
-                            b"PRECISION_SUITE native-toolchain rows=59\n")
+                            b"PRECISION_SUITE native-toolchain rows=69\n",
+                            b"PRECISION_SUITE native-toolchain rows=68\n")
                     elif failure == "reordered-laws":
                         lines = result.stdout.splitlines(keepends=True)
                         stdout = b"".join([lines[1], lines[0], *lines[2:]])
@@ -4343,9 +4343,9 @@ def test_native_suite_tools_protocol(tmp: Path) -> None:
         (candidates / name).write_bytes(coil_image if name == "coil.exe" else tool_image)
     receipt = work / "observed.json"
 
-    def rejected(action):
+    def rejected(action, *args):
         try:
-            action()
+            action(*args)
         except (OSError, ValueError):
             return
         raise AssertionError("invalid native candidate observation was accepted")
@@ -4355,34 +4355,49 @@ def test_native_suite_tools_protocol(tmp: Path) -> None:
         assert observed["source_bound"] is False and observed["native_bootstrap"] is False
         assert tuple(observed["images"]) == ("coil.exe", "ouro-fmt.exe", "ouro-lsp.exe", "ouro-native-build.exe")
         assert native.observe(candidates, "lsp", receipt, True) == observed
-        assert tuple(native.snapshot(candidates, "test")["images"]) == ("coil.exe", "ouro-test.exe")
         worker = candidates / "ouro-native-build.exe"
+        changed = bytearray(tool_image)
+        changed[-1] = 1
+        malformed = bytearray(tool_image)
+        malformed[128] = 0
+        for suite, runner in (("pkg", "ouro-pkg.exe"), ("test", "ouro-test.exe"), ("samples", "ouro-test.exe")):
+            suite_receipt = work / (suite + "-observed.json")
+            before = native.observe(candidates, suite, suite_receipt, False)
+            assert tuple(before["images"]) == ("coil.exe", runner, "ouro-native-build.exe")
+            assert native.observe(candidates, suite, suite_receipt, True) == before
+            worker.write_bytes(changed)
+            rejected(native.observe, candidates, suite, suite_receipt, True)
+            worker.unlink()
+            rejected(native.snapshot, candidates, suite)
+            worker.write_bytes(malformed)
+            rejected(native.snapshot, candidates, suite)
+            worker.write_bytes(tool_image)
         worker.write_bytes(tool_image + b"changed")
-        rejected(lambda: native.observe(candidates, "lsp", receipt, True))
+        rejected(native.observe, candidates, "lsp", receipt, True)
         worker.unlink()
-        rejected(lambda: native.snapshot(candidates, "lsp"))
+        rejected(native.snapshot, candidates, "lsp")
         worker.write_bytes(coil_image)
-        rejected(lambda: native.snapshot(candidates, "lsp"))
+        rejected(native.snapshot, candidates, "lsp")
         worker.write_bytes(tool_image)
-        rejected(lambda: native.observe(candidates, "lsp", receipt, False))
-        rejected(lambda: native.observe(candidates, "pkg", receipt, True))
-        rejected(lambda: native.snapshot(work / "absent", "pkg"))
+        rejected(native.observe, candidates, "lsp", receipt, False)
+        rejected(native.observe, candidates, "pkg", receipt, True)
+        rejected(native.snapshot, work / "absent", "pkg")
         (candidates / "coil.exe").write_bytes(coil_image + b"changed")
-        rejected(lambda: native.observe(candidates, "lsp", receipt, True))
+        rejected(native.observe, candidates, "lsp", receipt, True)
         (candidates / "coil.exe").write_bytes(tool_image)
-        rejected(lambda: native.snapshot(candidates, "pkg"))
+        rejected(native.snapshot, candidates, "pkg")
         (candidates / "coil.exe").write_bytes(pe(["kernel32.dll", "ucrtbase.dll"]))
-        rejected(lambda: native.snapshot(candidates, "pkg"))
+        rejected(native.snapshot, candidates, "pkg")
         (candidates / "coil.exe").write_bytes(b"not a native image")
-        rejected(lambda: native.snapshot(candidates, "pkg"))
+        rejected(native.snapshot, candidates, "pkg")
         (candidates / "coil.exe").write_bytes(coil_image)
         receipt.write_text("not-json", encoding="utf-8")
-        rejected(lambda: native.observe(candidates, "lsp", receipt, True))
+        rejected(native.observe, candidates, "lsp", receipt, True)
         (candidates / "ouro-fmt.exe").unlink()
-        rejected(lambda: native.snapshot(candidates, "lsp"))
-        assert tuple(native.snapshot(candidates, "pkg")["images"]) == ("coil.exe", "ouro-pkg.exe")
+        rejected(native.snapshot, candidates, "lsp")
+        assert tuple(native.snapshot(candidates, "pkg")["images"]) == ("coil.exe", "ouro-pkg.exe", "ouro-native-build.exe")
     with patch.object(native.os, "name", "posix"):
-        rejected(lambda: native.snapshot(candidates, "pkg"))
+        rejected(native.snapshot, candidates, "pkg")
 
     repo = work / "launcher-repo"
     scripts = repo / "scripts"
@@ -4452,11 +4467,17 @@ def test_native_suite_tools_protocol(tmp: Path) -> None:
 
 
 def test_native_runtime_gc_imports() -> None:
-    """The retained IO sample needs one checked owner for each native runtime provider."""
+    """Full IO and output-only programs need one checked owner per native provider."""
     import frontend_regen as frontend
     from structural_quality import lex
 
     providers = {
+        ("def", "IO"): "std/output_prims.ouro",
+        ("def", "io_pure"): "std/output_prims.ouro",
+        ("def", "io_bind"): "std/output_prims.ouro",
+        ("intrinsic", "prim_stdout_write"): "std/output_prims.ouro",
+        ("intrinsic", "prim_stderr_write"): "std/output_prims.ouro",
+        ("intrinsic", "prim_exit"): "std/output_prims.ouro",
         ("def", "managed_allocate_raw"): "runtime/managed.ouro",
         ("def", "managed_collect"): "runtime/managed_collect.ouro",
         ("def", "managed_release_all"): "runtime/managed.ouro",
@@ -4475,13 +4496,22 @@ def test_native_runtime_gc_imports() -> None:
         return owners
 
     sample = "samples/examples/io_hello.ouro"
+    demo = "samples/examples/test_demo.ouro"
     with patch.object(frontend, "ROOT", ROOT):
         sample_units = frontend.collect_units(sample)
+        demo_units = frontend.collect_units(demo)
         runtime_units = frontend.collect_units("std/runtime.ouro")
         io_units = frontend.collect_units("std/io.ouro")
+        output_units = frontend.collect_units("std/output.ouro")
+        test_units = frontend.collect_units("std/test.ouro")
     assert "runtime/managed.ouro" in sample_units, (sample, sample_units)
-    assert set(io_units) == set(runtime_units) | {"std/io.ouro"}, (runtime_units, io_units)
-    for root, units in ((sample, sample_units), ("std/runtime.ouro", runtime_units), ("std/io.ouro", io_units)):
+    assert set(io_units) == set(runtime_units) | set(output_units) | {"std/io.ouro"}, (runtime_units, io_units)
+    assert set(output_units) < set(test_units) <= set(demo_units), demo_units
+    assert "runtime/platform/windows_stderr.ouro" in output_units, output_units
+    assert not {"std/io.ouro", "std/runtime.ouro", "runtime/platform/windows_temp.ouro"}.intersection(demo_units)
+    assert not any(unit.startswith("runtime/platform/windows_process") for unit in demo_units), demo_units
+    for root, units in ((sample, sample_units), (demo, demo_units), ("std/runtime.ouro", runtime_units),
+                        ("std/io.ouro", io_units), ("std/output.ouro", output_units), ("std/test.ouro", test_units)):
         assert units[-1] == root and len(units) == len(set(units)), (root, units)
         owners = provider_owners(units)
         for key, owner in providers.items():
@@ -6520,7 +6550,7 @@ def test_runtime_io_host_selection(tmp: Path) -> None:
         '        return 0;\n'
         '    }\n'
         '    if (argc == 2 && strcmp(argv[1], "--invalid-u32") == 0) return 70;\n'
-        '    if (argc == 2 && strcmp(argv[1], "--stdin-read-error") == 0) {\n'
+        '    if (argc == 2 && (strcmp(argv[1], "--stdin-read-error") == 0 || strcmp(argv[1], "--stdin-heap-error") == 0)) {\n'
         '        fputs("ouro run: stdin_read_bytes: read failed\\n", stderr);\n'
         '        return 73;\n'
         '    }\n'

@@ -71,6 +71,12 @@ into static definitions. It composes byte ranges between passes so errors
 can refer to the original directive. Expansion reads the current source
 unit and emits ordinary source. It cannot provide an accepted Core term.
 
+[Directive expansion](../compiler/meta_model.ouro) reuses the lexer's
+keyword spellings and keeps common source fragments in named byte lists.
+This lets the checker process their list constructors once per definition.
+The [reflection tests](../tests/compiler_reflect_tests.ouro) compare the
+generated source byte for byte and check reserved names.
+
 The [incremental driver](../compiler/incremental_units.ouro) retains the
 previous batch of prepared and parsed modules in memory. Start a session
 with `empty_source_unit_cache` and pass the first result of
@@ -118,6 +124,9 @@ when a selective import is reached. [Name resolution](../compiler/module_names.o
 respects lexical binders. A selective import filters the target's direct
 declarations. A plain import inherits the target's visible names. Private
 members remain local to the defining file, including generated record members.
+When merging common and exported names, the registry indexes numeric export
+keys in a right-to-left pass. Each key keeps its last position. The ordered
+exports still determine symbol identity and ambiguity.
 
 Visibility controls which names a file can use. The
 [import traversal](../compiler/import_resolve.ouro) still includes every
@@ -144,6 +153,14 @@ type when lowering a definition body to `Surface`. The
 [elaborator](../compiler/surface_elaboration.ouro) converts local references
 to de Bruijn indices in `CoreTerm`. Both representations live in
 [`core.ouro`](../compiler/core.ouro).
+
+Multi-file lowering indexes constructors by name and groups them by family.
+A name lookup returns the first matching declaration. The family list retains
+every row in its original order, including shadowed names and duplicate
+indices. Matches use the name index to resolve each arm and the family list to
+reconstruct the arities. Conditional matches use the selected family's
+signatures for the motive and alternatives. The subject, hints and branch
+bodies still see the full environment.
 
 The [plan builder](../compiler/pipeline_check.ouro) pairs bodies with their
 signatures and adds the other declarations, including inductives, axioms,
@@ -327,6 +344,12 @@ collection effects and checks call annotations. The
 [validation contract](tcb.md#mir-budgets-and-validation-order) defines the
 limits and failure order.
 
+Strictly increasing IDs prove uniqueness in a single pass. Other input keeps
+the merge order used to select duplicate errors. [Read-only lookups](../compiler/native/mir_lookup.ouro)
+build trees directly from ordered rows for locals, blocks, liveness facts
+and frame slots. Unordered and repeated keys use the original insertion
+order, retaining the first matching row.
+
 After validating the entire program, the Windows backend can inline a direct
 `MirNoGc` call with up to four integer arguments and an integer result.
 The callee must have one block and at most one local besides its parameters.
@@ -427,6 +450,13 @@ scratch-buffer entry point keep their list scans. Full checks before and after
 collection and cleanup after failed release remain. Unrepresentable scratch
 sizes or failed reservations report failure before changing the heap.
 
+The [allocation index](../runtime/managed_index.ouro) mixes aligned heap
+addresses in units of 16 bytes. Each probe checks the complete address.
+For shadow frames, the [descriptor lookup](../runtime/managed_layout.ouro)
+probes the ordered table and checks the address and role together. A miss
+runs the full scan, including in hand-built contexts with unsorted or
+repeated entries.
+
 Allocation sites retain their `MayGc` effect and clear dead roots before
 checking a runtime budget. A due allocation calls the existing collector and
 requires exactly `True` before entering the allocator. Direct `managed_collect`
@@ -460,6 +490,94 @@ signatures, rechecked, and passed through ordinary managed closure conversion.
 Partial applications use those closures. Saturated calls keep direct intrinsic
 lowering. The compiler selects operations by registered identity.
 
+Each callable retains one traced environment pointer. When lowering a
+single global in isolation, a source lambda has an explicit environment
+even for zero or one capture. A reference to another data function goes
+through its ordinary getter and unary closure. When the compiler traverses
+the complete set of requested globals, it can emit both ends of a direct
+call and compact the environments. A closed lambda then uses null. A single
+capture goes directly in the slot, including a recursive closure's self
+reference. Larger environments retain their descriptor and field order.
+The [capture scan](../compiler/native/managed_capture.ouro) visits the
+body, including annotations and case branches. It skips unused outer
+values while retaining the position of each slot. The decoder counts
+the same live captures and preserves the positions of erased binders.
+An incomplete scan keeps the entire incoming environment.
+
+The [managed call selector](../compiler/native/managed_arity.ouro) recognizes
+one to eight literal data parameters with up to two leading type parameters.
+For a callback it can inspect one transparent function-type alias ending
+in a data type. The Win64 ABI puts the first four values in registers and
+the remaining values on the stack.
+It preserves each erased slot in the callee and checks both type arguments
+at a saturated call. For a concrete inductive result it can select a
+constructor or a global call with an application as an argument. An
+immediately applied local fixpoint must have exactly its declared number
+of arguments. The selector inspects at most eight arguments in these
+bodies. It can also select a three-way case returning one of its two
+operands. The worker lowers the entire original expression.
+Saturated applications evaluate operands in source order and call a worker.
+Escaping and partial applications retain their unary closures and enter the
+same worker after receiving the last argument. The global still undergoes
+constructor closure, checking and execution erasure. Raw contracts and
+specialized arithmetic paths retain their calling conventions. Static byte
+readers and constant record projections see the original arguments before
+a saturated call can select a worker.
+
+A closed recursive definition can use the same path for two through eight
+data binders. The selector checks the fixpoint signature and arity, allowing
+one transparent function-type alias on either side of the comparison. After
+replay and erasure, substitution replaces the self binder with the original
+global at the correct depth, including under nested binders. Direct recursive
+calls can then use the existing checked MIR tail loop transformation.
+
+Managed lowering derives label and raw contract lookups from the original
+ordered tables. Both keep the first row for a repeated numeric ID. The
+[runtime name index](../compiler/native/managed_symbol_index.ouro) selects
+an unqualified helper only if the program contains exactly one matching
+definition and spelling. Qualified queries, collisions and missing rows go
+through the ordered lookup. A helper still needs its checked body and
+normalized signature. Globals share the environment's erasure markers and
+type lookup, with fresh checks and the original fuel for each body.
+
+Exact checked list bodies have bounded recognition rules for
+[length](../compiler/native/managed_list_length.ouro),
+[append](../compiler/native/managed_list_append.ouro) and
+[member](../compiler/native/managed_list_member.ouro). Their loops check
+each visited constructor. Append links only freshly allocated cells and
+shares the right operand. Membership requires the checked equality
+dependency and stops at the first match. A missed pattern leaves the
+ordinary closure path available. A list fixpoint that returns its accumulator
+on the empty list and calls itself on the tail can loop in its second closure.
+The update must be independent of the recursive binding. The first closure,
+self reference and original operand depths are retained.
+
+A [byte list literal](../compiler/native/managed_byte_list.ouro) with 6 to
+64 closed byte values can use a read-only payload. The recognizer checks
+the List and Nat roles, all constructors and the terminating Nil within
+the original traversal budget. The shared loop rebuilds ordinary Cons
+cells and Nat values in order. Partial, open and wider terms keep the
+ordinary constructor path.
+
+For [string-to-list conversion](../compiler/native/managed_string_lists.ouro)
+of at least 1024 bytes, one conversion builds a traced table of the 256
+immutable Nat values. Each slot is stored before the initialized prefix
+grows. The original managed owner stays live through the last lookup.
+Every byte still gets its own Cons cell. Shorter strings continue to box
+each byte as it is read.
+
+A case over a recognized Nat comparison or equality can branch on the
+validated limb comparison result directly. It must match the result family,
+number of branches and nullary constructor arities. An
+[order predicate](../compiler/native/managed_order.ouro) also needs the
+original checked comparison, its exact operand order and a nonconstant
+table of three nullary Boolean constructors. A
+[closed byte operand](../compiler/native/managed_immediate.ouro) can stay
+unboxed. Named constants still enter the checked global queue. A dynamic
+operand always undergoes the descriptor, extent and high-limb checks before
+the comparison. Other consumers get the boxed result through the original
+worker.
+
 The registered `Nat` representation stores variable-length unsigned limbs.
 Successor, predecessor, machine-word conversions and decimal rendering retain
 values beyond 64 bits. Native addition with either operand zero and subtraction
@@ -473,7 +591,19 @@ ordinary lowering. See [binary literal lowering](../compiler/native/lower_binary
 Machine-word arithmetic keeps its separate width and overflow contracts.
 Exact checked Nat addition, subtraction, equality, and comparison bodies can
 select operations over complete limb values. Selection is independent of
-display names.
+display names. Saturated calls can pass the two managed values directly
+to the arithmetic worker. A partial application retains the ordinary unary
+closure interface. Selected two-argument predicates use that same calling
+convention and lower the complete checked case expression.
+
+[Scalar lowering](../compiler/native/lower_types.ouro) derives the ordered
+primitive and role bindings once per body or contract. Global lookup and
+normalization use the full indexed environment. After MIR validation, a
+[straight-line word accessor](../compiler/native/codegen_word_access.ouro)
+can use an indexed Win64 load or store. The selector checks the complete
+body, argument types and return value. A word can contain a `USize` or
+a raw pointer. A store must preserve its payload through address calculation.
+The frame, unwind record and single memory access are preserved.
 
 Multiplication has a bounded machine-word path when the checked body and its
 addition dependency match their Core templates. If both operands fit in `U32`,
@@ -551,8 +681,10 @@ inherited streams, capture and bounded capture. Support depends on the
 target. For example, [HTTP POST](effects_design.md#networking) uses WinHTTP
 on Windows and reports transport unavailability on the C host. The
 [inbound loopback service](effects_design.md#inbound-loopback-service)
-requires a C host built with `OURO_ENABLE_LOOPBACK`. Managed Windows lowering
-rejects it with `LowerUnsupportedPrimitive`.
+uses `OURO_ENABLE_LOOPBACK` on the C host and a
+[Winsock adapter](../runtime/platform/windows_loopback.ouro) on native
+Windows x64. Managed lowering requires the ordinary adapter body and its
+full checked type before routing the primitive through a managed closure.
 
 The raw Windows adapters provide page ownership, UTF-8/UTF-16 conversion,
 files, directory enumeration, command-line arguments, environment, current
@@ -939,6 +1071,13 @@ for its lowercase name. After MIR validation, x64 shifts with a literal
 count use a width-masked immediate count. A masked count of zero needs no shift instruction. Dynamic
 counts use the count register. Right shifts copy the sign bit for signed types.
 [x64 instruction selection](../compiler/native/codegen_ops.ouro)
+
+The [Windows acceptance suite](ci.md#native-tool-acceptance) exercises
+these operations with runtime operands. It checks wrapping results,
+overflow at signed and unsigned boundaries, and division by zero.
+Signed division truncates toward zero and a nonzero remainder takes
+the sign of the dividend. Checked signed division and remainder both
+return `Nothing` for the minimum value divided by `-1`.
 
 The C host implements the registered integer truncations, extensions,
 reinterpretations and checked conversions. A checked conversion returns

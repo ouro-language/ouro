@@ -1,0 +1,85 @@
+-- Exact fallback for the recognized Nat multiplication body. Each operand
+-- has already been evaluated. Validate both before using their limb counts.
+import "managed_nat.ouro", "managed_nat_binary.ouro", "managed_model.ouro",
+  "mir_model.ouro", "lower_model.ouro", "lower_loop.ouro";
+
+private def product_then (step : Either NativeLowerError ManagedResult)
+    (next : MirValue -> ManagedState -> Either NativeLowerError ManagedState)
+    : Either NativeLowerError ManagedState :=
+    lower_bind ManagedResult ManagedState step (fun (result : ManagedResult) =>
+      let (ManagedResultOf value after) := result in next value after);
+
+private def product_each (limit : MirValue)
+    (visit : MirValue -> ManagedState -> Either NativeLowerError ManagedState)
+    (state : ManagedState) : Either NativeLowerError ManagedState :=
+    lower_bind (Pair Nat ManagedState) ManagedState (managed_fresh_local MirUSize state)
+      (fun (position : Pair Nat ManagedState) => let (MkPair index next) := position in
+        lower_bind LowerLoopBlocks ManagedState (lower_loop_blocks (managed_flow next))
+          (fun (labels : LowerLoopBlocks) => let (LowerLoopAt header body finish flow) := labels in
+            let start := managed_emit (MirMove index (managed_bits MirUSize 0)) (managed_with_flow next flow) in
+            product_then (managed_compare MirLess (MirUse index) limit (managed_switch_block header (MirJump header) start))
+              (fun running checked =>
+                lower_map ManagedState ManagedState (fun (done : ManagedState) =>
+                  managed_switch_block finish (MirJump header)
+                    (managed_emit (MirBinaryOp index MirAdd (MirUse index) (managed_bits MirUSize 1)) done))
+                  (visit (MirUse index) (managed_switch_block body (MirBranch running body finish) checked)))));
+
+private def product_limb (number index : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    managed_then (managed_nat_load_limb number index state) (fun digit after =>
+      managed_convert MirU64 MirZeroExtend digit after);
+
+-- B = 2^32. The maximum running total is (B-1)^2 + (B-1) + (B-1)
+-- = 2^64-1. Thus the product and both additions fit, and the next carry
+-- fits one limb. The low digit is written before the next iteration.
+private def product_digit (target index factor digit : MirValue) (carry : Nat)
+    (state : ManagedState) : Either NativeLowerError ManagedState :=
+    product_then (product_limb target index state) (fun prior loaded =>
+      product_then (managed_binary MirU64 MirMul factor digit loaded) (fun term multiplied =>
+        product_then (managed_binary MirU64 MirAdd term prior multiplied) (fun subtotal added =>
+          product_then (managed_binary MirU64 MirAdd subtotal (MirUse carry) added) (fun total full =>
+            product_then (managed_binary MirU64 MirShr total (managed_bits MirU32 32) full) (fun high shifted =>
+              product_then (managed_convert MirU32 MirNarrow total (managed_emit (MirMove carry high) shifted))
+                (fun low ready => managed_nat_store_limb target index low ready))))));
+
+-- Row i consumes digits i through i+m-1. Earlier rows stop before i+m,
+-- so its last carry can be stored there without another addition.
+private def product_row (target left right width index : MirValue) (state : ManagedState)
+    : Either NativeLowerError ManagedState :=
+    product_then (product_limb left index state) (fun factor loaded =>
+      lower_bind (Pair Nat ManagedState) ManagedState (managed_fresh_local MirU64 loaded)
+        (fun (fresh : Pair Nat ManagedState) => let (MkPair carry next) := fresh in
+          let column (j : MirValue) (start : ManagedState) :=
+            product_then (product_limb right j start) (fun digit read =>
+              product_then (managed_binary MirUSize MirAdd index j read) (fun offset after =>
+                product_digit target offset factor digit carry after)) in
+          let initial := managed_emit (MirMove carry (managed_bits MirU64 0)) next in
+          lower_bind ManagedState ManagedState (product_each width column initial)
+            (fun (finished : ManagedState) =>
+              product_then (managed_binary MirUSize MirAdd index width finished) (fun last after =>
+                product_then (managed_convert MirU32 MirNarrow (MirUse carry) after) (fun high ready =>
+                  managed_nat_store_limb target last high ready)))));
+
+-- The validated counts each fit (allocation_bytes - 40) / 4. Their sum
+-- fits USize. managed_nat_allocate checks header, payload and rounding.
+-- Initialize all digits explicitly. No call or safepoint occurs between
+-- allocation and normalization, and only the fresh target is written.
+private def product_body (compiler : ManagedCompiler) (state : ManagedState)
+    : Either NativeLowerError ManagedResult :=
+    let left := MirUse 0 in
+    let right := MirUse 1 in
+    managed_then (managed_nat_count compiler left state) (fun n checked =>
+      managed_then (managed_nat_count compiler right checked) (fun m valid =>
+        managed_then (managed_binary MirUSize MirAdd n m valid) (fun capacity sized =>
+          managed_then (managed_nat_allocate compiler capacity sized) (fun target allocated =>
+            let clear (index : MirValue) := managed_nat_store_limb target index (managed_bits MirU32 0) in
+            lower_bind ManagedState ManagedResult (product_each capacity clear allocated)
+              (fun (empty : ManagedState) =>
+                lower_bind ManagedState ManagedResult (product_each n (product_row target left right m) empty)
+                  (fun (filled : ManagedState) =>
+                    lower_map ManagedState ManagedResult (ManagedResultOf target)
+                      (managed_nat_trim_result target capacity filled)))))));
+
+def managed_nat_product (compiler : ManagedCompiler) (left right : MirValue) (state : ManagedState)
+    : Either NativeLowerError ManagedResult :=
+    managed_nat_helper b"ouro_nat_product" [MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirManagedPtr]
+      [left, right] MirManagedPtr (product_body compiler) state;

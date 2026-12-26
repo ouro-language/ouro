@@ -74,6 +74,12 @@ python3 scripts/ci_gate.py --profile pr --out _build/ci/release-pr
 Require `RELEASE_PACKAGE: PASS` and passing CI results before continuing.
 Review the PR profile reports under `_build/ci/release-pr/`.
 
+On Windows x86-64, use the [native release preflight](tooling.md#native-release-checks)
+to produce the source manifest from a Git checkout. Its read-only
+`--verify-source` mode compares the complete saved inventory, report and
+checksums with the expected clean revision. The release workflow also
+requires the platform jobs and the [candidate checks](#candidate-validation).
+
 Add the `kernel` compatibility profile for compiler-checking changes.
 
 ```sh
@@ -157,6 +163,8 @@ SHA-256 digest of its coverage manifest.
 
 For both scheduled and manually published snapshots, assembly checks the latest
 [CI](../.github/workflows/ouro-pr.yml) push run on `main` for that exact SHA.
+The triggering repository, CI run and head repository must all name
+`ouro-language/ouro`. Repository redirects do not grant release authority.
 The run, its `Kernel` job and the step that verifies all selected jobs must
 have succeeded on the same attempt. Missing or incomplete evidence blocks
 publication. The release manifest records the workflow, run, attempt and job.
@@ -250,8 +258,8 @@ download directory and replace the example filename with the archive for
 your version and platform. Stop before extraction if verification fails.
 
 ```sh
-gh attestation verify ouro-0.1.0-linux.tar.zst --repo eluvane/ouro \
-  --signer-workflow eluvane/ouro/.github/workflows/ouro-release.yml
+gh attestation verify ouro-0.1.0-linux.tar.zst --repo ouro-language/ouro \
+  --signer-workflow ouro-language/ouro/.github/workflows/ouro-release.yml
 ```
 
 To require a particular source commit, add `--source-digest` with its full

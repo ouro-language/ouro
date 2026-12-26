@@ -18,17 +18,18 @@ from argparse import Namespace
 import ci_gate
 import ci_prepared_tools as prepared
 import native_tool_build as native
-from repo_support import hash_json, sha256_bytes, sha256_file
+from repo_support import hash_json, sha256_bytes, sha256_file, write_source_fixture
 
 
 class PreparedToolTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.job_env = self.root / "job-env"
         self.env = {"GITHUB_ACTIONS": "true", "GITHUB_RUN_ID": "10", "GITHUB_REPOSITORY_ID": "20",
                     "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": "a" * 40, "GITHUB_WORKFLOW_SHA": "b" * 40,
                     "GITHUB_REF": "refs/pull/41/merge",
                     "GITHUB_WORKFLOW_REF": "owner/repo/.github/workflows/ouro-pr.yml@refs/heads/main",
-                    "GITHUB_ENV": str(self.root / "job-env"), "ImageOS": "ubuntu26", "ImageVersion": "20261129.15.1"}
+                    "GITHUB_ENV": str(self.job_env), "ImageOS": "ubuntu26", "ImageVersion": "20261129.15.1"}
         self.enterContext(patch.dict(os.environ, self.env))
         self.enterContext(patch.object(prepared, "ROOT", self.root))
         self.enterContext(patch.object(ci_gate, "ROOT", self.root))
@@ -64,9 +65,7 @@ class PreparedToolTests(unittest.TestCase):
 
         entries = {entry for family in prepared.FAMILIES for entry, _ in prepared.family_entries(family)}
         for entry in entries | {task.name for task, _, _ in scheduled_tool_builds()}:
-            path = self.root / entry
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(entry, encoding="utf-8")
+            write_source_fixture(self.root, entry, entry)
         self.output = self.root / "outputs"
         self.packet = self.root / "_build/ci/prepared/test.zip"
 
@@ -91,9 +90,7 @@ class PreparedToolTests(unittest.TestCase):
         return receipt
 
     def build_family(self, args, **_kwargs):
-        entry = self.root / args.entry
-        entry.parent.mkdir(parents=True, exist_ok=True)
-        entry.write_text(args.entry, encoding="utf-8")
+        write_source_fixture(self.root, args.entry, args.entry)
         for companion, name in native.tool_companions(args.entry):
             self.build_family(prepared.tool_request(companion, args.output.parent / name, self.compiler))
         return self.build(args)
@@ -106,9 +103,12 @@ class PreparedToolTests(unittest.TestCase):
         if message:
             self.assertIn(message, error.getvalue())
 
-    def export(self):
-        self.cli("export", "--github-output", str(self.output))
+    def export(self, *options) -> str:
+        self.cli("export", "--github-output", str(self.output), *options)
         return sha256_file(self.packet)
+
+    def reject_export(self, message: str, *options) -> None:
+        self.cli("export", "--github-output", str(self.output), *options, expected=1, message=message)
 
     def consume(self, *, digest=None, gates='["test"]', **kwargs):
         self.cli("import", "--sha256", sha256_file(self.packet) if digest is None else digest,
@@ -118,11 +118,19 @@ class PreparedToolTests(unittest.TestCase):
         with zipfile.ZipFile(self.packet) as bundle:
             return [(info, bundle.read(info)) for info in bundle.infolist()]
 
+    def member_bytes(self):
+        return {info.filename: data for info, data in self.members()}
+
     def replace_members(self, members):
         with zipfile.ZipFile(self.packet, "w") as bundle, warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="Duplicate name:", category=UserWarning)
             for name, data in members:
                 bundle.writestr(name, data)
+
+    def replace_hashed_member(self, members, name, data):
+        metadata = json.loads(members[prepared.METADATA])
+        metadata["files"][name] = sha256_bytes(data)
+        self.replace_members({**members, name: data, prepared.METADATA: json.dumps(metadata).encode()}.items())
 
     def test_composite_consumes_only_this_run_and_publishes_the_verified_family(self):
         source = Path(__file__).resolve().parents[1] / ".github/actions/prepare-tools/action.yml"
@@ -233,7 +241,7 @@ class PreparedToolTests(unittest.TestCase):
         self.assertEqual(self.output.read_text().splitlines(), ["sha256=" + digest, "artifact=prepared-test-10-1"])
         with patch.dict(os.environ, {"GITHUB_RUN_ATTEMPT": "2"}):
             self.consume(gates='["runtime-io","test","parity"]')
-        self.assertEqual((self.root / "job-env").read_text().splitlines(),
+        self.assertEqual(self.job_env.read_text().splitlines(),
                          [f"OURO_CI_PREPARED_TEST_SHA256={digest}", "OURO_CI_PREPARED_TEST=1"])
         entry, name = prepared.family_tool("test")
         for filename in prepared.payload_files(entry, name):
@@ -279,7 +287,7 @@ class PreparedToolTests(unittest.TestCase):
         original_outputs = self.output.read_bytes()
         with (patch.dict(os.environ, {"GITHUB_RUN_ATTEMPT": "2"}), patch.object(host, "prepare_tools", side_effect=produce),
               patch.object(prepared, "write_json_atomic", side_effect=OSError("fingerprint write failed"))):
-            self.cli("export", "--github-output", str(self.output), expected=1, message="fingerprint write failed")
+            self.reject_export("fingerprint write failed")
         self.assertEqual(sha256_file(self.packet), digest)
         self.assertEqual(self.output.read_bytes(), original_outputs)
         self.enterContext(patch.dict(os.environ, {"OURO_SMITH_TOOL_ARCHIVE_SHA256": digest}))
@@ -381,7 +389,7 @@ class PreparedToolTests(unittest.TestCase):
         path.parent.mkdir(parents=True)
         path.write_text("{}")
         with patch.object(prepared, "compiler_origin", side_effect=ValueError("wrong compiler")):
-            self.cli("export", "--github-output", str(self.output), expected=1, message="wrong compiler")
+            self.reject_export("wrong compiler")
         self.assertFalse(path.exists())
         self.assertFalse(self.output.exists())
 
@@ -389,7 +397,7 @@ class PreparedToolTests(unittest.TestCase):
         self.export()
         with patch.object(prepared, "MAX_ARCHIVE_BYTES", self.packet.stat().st_size - 1):
             self.consume(expected=1, message="size limit")
-        self.assertFalse((self.root / "job-env").exists())
+        self.assertFalse(self.job_env.exists())
 
     def test_collector_and_repo_gate_use_the_compiler_directory(self):
         fingerprints = []
@@ -402,7 +410,7 @@ class PreparedToolTests(unittest.TestCase):
                 entry, name = prepared.family_tool(family)
                 self.assertTrue(all((self.compiler.parent / filename).is_file()
                                     for filename in prepared.payload_files(entry, name)))
-        self.assertEqual((self.root / "job-env").read_text().splitlines(), fingerprints)
+        self.assertEqual(self.job_env.read_text().splitlines(), fingerprints)
 
     def test_memory_preparation_verifies_only_imports_for_its_compiler_directory(self):
         import memory_budget_suite as memory
@@ -412,7 +420,7 @@ class PreparedToolTests(unittest.TestCase):
             digest = self.export()
             options = ["--shared"] if family == "analyzer-drive" else []
             self.cli("import", "--gates-json", '["memory-budget"]', "--sha256", digest, *options)
-        flags = dict(line.split("=", 1) for line in (self.root / "job-env").read_text().splitlines())
+        flags = dict(line.split("=", 1) for line in self.job_env.read_text().splitlines())
         cases = [case for case in memory.CASES if case.label in {
             "native-check-fmt", "analyzer-drive-largest-file", "docs-examples-gate", "tool-emission-analyze"}]
         result = Namespace(stdout="", stderr="", ok=True, classify=lambda: "pass", returncode=0, elapsed_s=0)
@@ -432,35 +440,34 @@ class PreparedToolTests(unittest.TestCase):
 
     def test_optional_suite_packets_verify_the_whole_tool_before_enabling_consumers(self):
         self.builder.side_effect = self.build_family
-        environment = self.root / "job-env"
         for family, gate, flag in (("lint", "lint-fixtures", "OURO_PR_LINT_TOOLS"),
                                    ("analyzer-drive", "analyze-precision-affected", "OURO_PR_ANALYZER_DRIVE")):
             with self.subTest(family=family), patch.object(ci_gate, "gates", return_value=[
                     ci_gate.Gate("lint-fixtures", [], ("pr",)), ci_gate.Gate("compiler-checking-1", [], ("pr",))]):
-                environment.unlink(missing_ok=True)
+                self.job_env.unlink(missing_ok=True)
                 self.packet = self.packet.with_name(family + ".zip")
                 digest = self.export()
                 self.consume(gates='["compiler-checking-1"]', expected=1, message="no selected gate")
                 self.consume(gates=json.dumps([gate]), digest="0" * 64, expected=1, message="producer output")
-                self.assertFalse(environment.exists())
+                self.assertFalse(self.job_env.exists())
                 original = self.packet.read_bytes()
-                members = {info.filename: data for info, data in self.members()}
+                members = self.member_bytes()
                 entry, name = prepared.family_tool(family)
                 companion = next(reversed(prepared.payload_files(entry, name)))
                 del members[companion]
                 self.replace_members(members.items())
                 self.consume(gates=json.dumps([gate]), expected=1)
-                self.assertFalse(environment.exists())
+                self.assertFalse(self.job_env.exists())
                 self.packet.write_bytes(original)
                 self.consume(gates=json.dumps([gate]), digest=digest)
-                self.assertEqual(environment.read_text().splitlines(), [flag + "=" + self.compiler.parent.as_posix()])
-                environment.unlink()
+                self.assertEqual(self.job_env.read_text().splitlines(), [flag + "=" + self.compiler.parent.as_posix()])
+                self.job_env.unlink()
                 self.cli("import", "--gates-json", json.dumps([gate]), "--sha256", "0" * 64, "--shared",
                          expected=1, message="producer output")
-                self.assertFalse(environment.exists())
+                self.assertFalse(self.job_env.exists())
                 self.cli("import", "--gates-json", json.dumps([gate]), "--sha256", digest, "--shared")
-                self.assertEqual(environment.read_text().splitlines(), [flag + "=" + self.compiler.parent.as_posix(),
-                                                                         prepared.PREPARED_ENV[family] + "=" + digest])
+                self.assertEqual(self.job_env.read_text().splitlines(), [flag + "=" + self.compiler.parent.as_posix(),
+                                                                       prepared.PREPARED_ENV[family] + "=" + digest])
                 self.assertTrue(all((self.compiler.parent / member).is_file() for member in prepared.payload_files(entry, name)))
         self.assertEqual(self.builder.call_count, 2)
 
@@ -482,7 +489,7 @@ class PreparedToolTests(unittest.TestCase):
         self.assertEqual(roots, [("tools/lint.ouro", "ouro-lint"), ("tools/pkg/main.ouro", "ouro-pkg")])
         suffix = ".exe" if os.name == "nt" else ""
         names = ("ouro-lint", "ouro-lint-style", "ouro-clippy-grade-firewall", "ouro-clippy-structural", "ouro-pkg")
-        members = {info.filename: data for info, data in self.members()}
+        members = self.member_bytes()
         self.assertEqual(set(members), {prepared.METADATA} | {
             name + extension for name in names for extension in (suffix, ".sources", ".build.json")})
         workflow = json.loads(members[prepared.METADATA])["origin"]["workflow"]
@@ -498,19 +505,18 @@ class PreparedToolTests(unittest.TestCase):
                 self.assertFalse((directory / name).exists())
         self.assertFalse((self.compiler.parent / ("ouro-pkg" + suffix)).exists())
         self.assertFalse((self.root / "_build/lint_suite-production-1").exists())
-        self.assertEqual((self.root / "job-env").read_text().splitlines(),
+        self.assertEqual(self.job_env.read_text().splitlines(),
                          [f"OURO_CI_PREPARED_PRODUCTION_LINT_SHA256={digest}", "OURO_CI_PREPARED_LINT=1"])
         self.assertEqual(self.builder.call_count, 2)
 
     def test_production_lint_appends_flags_without_changing_existing_env_bytes(self):
         _out, gates = self.production_lint_packet()
         digest = self.export()
-        environment = self.root / "job-env"
         existing = b"FIRST=keep\r\nSECOND=keep\nLAST=keep"
-        environment.write_bytes(existing)
+        self.job_env.write_bytes(existing)
         self.consume(digest=digest, gates=gates)
         flags = f"OURO_CI_PREPARED_PRODUCTION_LINT_SHA256={digest}\nOURO_CI_PREPARED_LINT=1\n"
-        self.assertEqual(environment.read_bytes(), existing + b"\n" + flags.encode("ascii"))
+        self.assertEqual(self.job_env.read_bytes(), existing + b"\n" + flags.encode("ascii"))
 
     def test_production_lint_seals_explicit_tested_commit_and_workflow_origin(self):
         _out, gates = self.production_lint_packet()
@@ -524,9 +530,8 @@ class PreparedToolTests(unittest.TestCase):
             return f"{checkout}\n{resolved}\n"
 
         with patch("ci_plan.subprocess.check_output", side_effect=revision):
-            self.cli("export", "--github-output", str(self.output), "--tested-sha", tested_commit)
-            digest = sha256_file(self.packet)
-            record = json.loads({info.filename: data for info, data in self.members()}[prepared.METADATA])
+            digest = self.export("--tested-sha", tested_commit)
+            record = json.loads(self.member_bytes()[prepared.METADATA])
             self.assertEqual(record["origin"]["workflow"]["tested_sha"], tested_commit)
             self.assertEqual(record["origin"]["workflow"]["GITHUB_SHA"], event_sha)
             for wrong_sha in (other_commit, other_tag, event_sha):
@@ -537,25 +542,22 @@ class PreparedToolTests(unittest.TestCase):
                 self.cli("import", "--sha256", digest, "--gates-json", gates, "--tested-sha", tested_commit,
                          expected=1, message="workflow or family differs")
             checkout = other_commit
-            self.cli("export", "--github-output", str(self.output), "--tested-sha", other_commit,
-                     expected=1, message="checked-out commit differs from the event commit")
+            self.reject_export("checked-out commit differs from the event commit", "--tested-sha", other_commit)
             self.cli("import", "--sha256", digest, "--gates-json", gates, "--tested-sha", other_commit,
                      expected=1, message="checked-out commit differs from the event commit")
             self.assertEqual(sha256_file(self.packet), digest)
-            self.assertFalse((self.root / "job-env").exists())
+            self.assertFalse(self.job_env.exists())
             checkout = tested_commit
             self.consume(digest=digest, gates=gates)
             self.packet = self.packet.with_name("test.zip")
-            self.cli("export", "--github-output", str(self.output), expected=1,
-                     message="checked out revision differs from the workflow SHA")
-            self.cli("export", "--github-output", str(self.output), "--tested-sha", tested_commit,
-                     expected=1, message="only supported by production-lint")
+            self.reject_export("checked out revision differs from the workflow SHA")
+            self.reject_export("only supported by production-lint", "--tested-sha", tested_commit)
         self.assertEqual(self.builder.call_count, 2)
 
     def test_production_lint_refuses_tampering_and_rolls_back_both_install_targets(self):
         out, gates = self.production_lint_packet()
         digest = self.export()
-        members = {info.filename: data for info, data in self.members()}
+        members = self.member_bytes()
         previous = {}
         for name in members.keys() - {prepared.METADATA}:
             directory = self.root / out if name.startswith("ouro-pkg") else self.compiler.parent
@@ -563,8 +565,7 @@ class PreparedToolTests(unittest.TestCase):
             path = directory / name
             previous[path] = ("previous " + name).encode()
             path.write_bytes(previous[path])
-        environment = self.root / "job-env"
-        environment.write_text("OTHER=kept\n", encoding="utf-8")
+        self.job_env.write_text("OTHER=kept\n", encoding="utf-8")
         self.consume(digest="bad", gates=gates, expected=1, message="invalid prepared tool producer SHA-256")
         self.consume(digest=digest, gates='["test"]', expected=1, message="no selected gate")
         with patch.dict(self.target, {"platform": "win32"}):
@@ -572,12 +573,7 @@ class PreparedToolTests(unittest.TestCase):
         with patch.dict(self.identity, {"receipt_sha256": "9" * 64}):
             self.consume(digest=digest, gates=gates, expected=1, message="compiler inputs, binary or receipt differ")
         raw = self.packet.read_bytes()
-        metadata = json.loads(members[prepared.METADATA])
-        name = "ouro-pkg.sources"
-        members[name] = b"wrong package closure\n"
-        metadata["files"][name] = sha256_bytes(members[name])
-        members[prepared.METADATA] = json.dumps(metadata).encode()
-        self.replace_members(members.items())
+        self.replace_hashed_member(members, "ouro-pkg.sources", b"wrong package closure\n")
         self.consume(gates=gates, expected=1, message="prepared tool receipt differs")
         self.packet.write_bytes(raw)
         verify = native.verify_published_tool
@@ -593,14 +589,14 @@ class PreparedToolTests(unittest.TestCase):
         replace = Path.replace
 
         def fail_on_env_replace(path, target):
-            if target == environment:
+            if target == self.job_env:
                 raise OSError("job environment write failed")
             return replace(path, target)
 
         with patch.object(Path, "replace", fail_on_env_replace):
             self.consume(digest=digest, gates=gates, expected=1, message="job environment write failed")
         self.assertEqual({path: path.read_bytes() for path in previous}, previous)
-        self.assertEqual(environment.read_text(), "OTHER=kept\n")
+        self.assertEqual(self.job_env.read_text(), "OTHER=kept\n")
         self.assertEqual(self.builder.call_count, 2)
 
     def test_foreign_revision_run_host_and_digest_cannot_install_or_rebuild(self):
@@ -616,7 +612,7 @@ class PreparedToolTests(unittest.TestCase):
         self.consume(digest="0" * 64, expected=1, message="producer output")
         self.consume(digest="", expected=1, message="invalid prepared tool producer")
         self.consume(gates='["parity"]', expected=1, message="no selected gate")
-        original = {info.filename: value for info, value in self.members()}
+        original = self.member_bytes()
         metadata = {**json.loads(original[prepared.METADATA]), "attempt": 2}
         self.replace_members({**original, prepared.METADATA: json.dumps(metadata).encode()}.items())
         self.consume(expected=1, message="manifest differs")
@@ -640,7 +636,7 @@ class PreparedToolTests(unittest.TestCase):
                 self.consume(digest=digest, expected=1, message="C runtime version")
             with patch.object(self, "cc_sha256", "9" * 64):
                 self.consume(digest=digest, expected=1, message="receipt differs")
-            self.assertFalse((self.root / "job-env").exists())
+            self.assertFalse(self.job_env.exists())
             self.consume(digest=digest)
             self.packet = self.packet.with_name("collector.zip")
             collector_digest = self.export()
@@ -650,7 +646,7 @@ class PreparedToolTests(unittest.TestCase):
     def test_producer_host_evidence_must_be_complete_and_stable_during_export(self):
         digest = self.export()
         original = self.packet.read_bytes()
-        metadata = {info.filename: data for info, data in self.members()}
+        metadata = self.member_bytes()
         row = json.loads(metadata[prepared.METADATA])
         del row["producer_host"]["tools"]["as"]
         self.replace_members({**metadata, prepared.METADATA: json.dumps(row).encode()}.items())
@@ -661,9 +657,9 @@ class PreparedToolTests(unittest.TestCase):
         self.packet.write_bytes(original)
         output = self.output.read_bytes()
         with patch.object(prepared, "host_identity", side_effect=[self.host, {**self.host, "image": "changed"}]):
-            self.cli("export", "--github-output", str(self.output), expected=1, message="host changed")
+            self.reject_export("host changed")
         self.assertEqual(self.output.read_bytes(), output)
-        self.assertFalse((self.root / "job-env").exists())
+        self.assertFalse(self.job_env.exists())
         self.assertEqual(sha256_file(self.packet), digest)
 
     def test_exact_members_reject_missing_extra_duplicate_alias_and_symlink(self):
@@ -697,22 +693,14 @@ class PreparedToolTests(unittest.TestCase):
             with self.subTest(field=field):
                 receipt = json.loads(original[receipt_name])
                 receipt[field] = {} if field == "inputs" else "wrong"
-                changed = json.dumps(receipt).encode()
-                metadata = json.loads(original[prepared.METADATA])
-                metadata["files"][receipt_name] = sha256_bytes(changed)
-                self.replace_members({**original, receipt_name: changed,
-                                      prepared.METADATA: json.dumps(metadata).encode()}.items())
+                self.replace_hashed_member(original, receipt_name, json.dumps(receipt).encode())
                 self.consume(expected=1, message="receipt differs")
-        source_manifest = "ouro-test-suite.sources"
-        changed = b"tools/unrelated.ouro\n"
-        metadata = json.loads(original[prepared.METADATA])
-        metadata["files"][source_manifest] = sha256_bytes(changed)
-        self.replace_members({**original, source_manifest: changed, prepared.METADATA: json.dumps(metadata).encode()}.items())
+        self.replace_hashed_member(original, "ouro-test-suite.sources", b"tools/unrelated.ouro\n")
         self.consume(expected=1, message="receipt differs")
         self.replace_members(members)
         self.compiler.write_bytes(b"different compiler")
         self.consume(expected=1, message="receipt differs")
-        self.assertFalse((self.root / "job-env").exists())
+        self.assertFalse(self.job_env.exists())
 
     def test_source_change_during_export_preserves_original_archive_and_outputs(self):
         digest = self.export()
@@ -725,7 +713,7 @@ class PreparedToolTests(unittest.TestCase):
             return result
 
         with patch.object(prepared, "write_packet", side_effect=change_source):
-            self.cli("export", "--github-output", str(self.output), expected=1, message="receipt differs")
+            self.reject_export("receipt differs")
         self.assertEqual(sha256_file(self.packet), digest)
         self.assertEqual(self.output.read_bytes(), old_output)
 
@@ -740,7 +728,7 @@ class PreparedToolTests(unittest.TestCase):
             return write_packet(packet, source, *args, **kwargs)
 
         with patch.object(prepared, "write_packet", side_effect=change_receipt):
-            self.cli("export", "--github-output", str(self.output), expected=1, message="receipt changed")
+            self.reject_export("receipt changed")
         self.assertEqual(sha256_file(self.packet), digest)
 
     def test_failed_install_restores_the_original_executable(self):
@@ -751,7 +739,7 @@ class PreparedToolTests(unittest.TestCase):
         (target / name).write_bytes(b"original")
         self.consume(expected=1, message="not a regular file")
         self.assertEqual((target / name).read_bytes(), b"original")
-        self.assertFalse((self.root / "job-env").exists())
+        self.assertFalse(self.job_env.exists())
 
 
 if __name__ == "__main__":

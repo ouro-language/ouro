@@ -2,6 +2,8 @@
 -- Absolute 64-bit address fields produce IMAGE_REL_BASED_DIR64 relocations.
 
 import "pe_imports.ouro", "../../std/types.ouro", "pe_model.ouro", "x64.ouro";
+import "../../std/string_prims.ouro" exposing (prim_string_length, prim_string_of_char_codes, prim_string_slice,
+  prim_string_to_char_codes);
 
 inductive PePatch : Type :=
   | PePatchAt : PeSection -> Nat -> List Nat -> Bool -> PePatch;
@@ -20,7 +22,8 @@ def pe_symbol_index_height (tree : PeSymbolIndex) : Nat :=
 
 def pe_symbol_index_node (key : Nat) (value : PeSymbol) (left : PeSymbolIndex) (right : PeSymbolIndex)
     : PeSymbolIndex :=
-    PeSymbolIndexNode (S (maxNat(pe_symbol_index_height left, pe_symbol_index_height right))) key value left right;
+    let height : Nat := S (maxNat(pe_symbol_index_height left, pe_symbol_index_height right)) in
+    PeSymbolIndexNode height key value left right;
 
 def pe_symbol_index_left_heavy (key : Nat) (value : PeSymbol)
     (left : PeSymbolIndex) (right : PeSymbolIndex) : PeSymbolIndex :=
@@ -52,11 +55,15 @@ def pe_symbol_index_right_heavy (key : Nat) (value : PeSymbol)
 
 def pe_symbol_index_balance (key : Nat) (value : PeSymbol)
     (left : PeSymbolIndex) (right : PeSymbolIndex) : PeSymbolIndex :=
-    if ltb_nat(S (pe_symbol_index_height right), pe_symbol_index_height left) then
-      pe_symbol_index_left_heavy key value left right
-    else if ltb_nat(S (pe_symbol_index_height left), pe_symbol_index_height right) then
-      pe_symbol_index_right_heavy key value left right
-    else pe_symbol_index_node key value left right;
+    let lh : Nat := pe_symbol_index_height left in
+    let rh : Nat := pe_symbol_index_height right in
+    match compareNat lh rh with
+    | EQ => PeSymbolIndexNode (S lh) key value left right
+    | GT => if ltb_nat (S rh) lh then pe_symbol_index_left_heavy key value left right
+            else PeSymbolIndexNode (S lh) key value left right
+    | LT => if ltb_nat (S lh) rh then pe_symbol_index_right_heavy key value left right
+            else PeSymbolIndexNode (S rh) key value left right
+    end;
 
 -- Normalize a possibly Peano-built ID once, so comparisons inside the tree
 -- do not repeatedly decode its unary prefix in the extracted runtime.
@@ -311,19 +318,39 @@ def pe_patch_prefix (count : Nat) : List Nat -> Pair (List Nat) (List Nat) :=
         end end
       end) count count;
 
+-- Keep arbitrary Nats on the list path. For multiple patches on a byte
+-- section, slice one buffer instead of materializing a list per prefix.
+private def pe_patch_reader (bytes : List Nat) (more : List PePatch) : Nat -> Nat -> List Nat -> List Nat :=
+    let fallback (_ count : Nat) (source : List Nat) : List Nat :=
+      fst (List Nat) (List Nat) (pe_patch_prefix count source) in
+    match more with | Nil => fallback | Cons _ _ =>
+    match pe_check_bytes bytes with
+    | Left _ => fallback
+    | Right valid =>
+      let buffer := prim_string_of_char_codes valid in
+      let size : Nat := prim_string_length buffer in
+      if eq_nat size (length Nat valid) then
+        fun (start count : Nat) (_ : List Nat) =>
+          prim_string_to_char_codes (prim_string_slice buffer (minNat start size) (minNat count size))
+      else fallback
+    end end;
+
 def pe_apply_section_patches (kind : PeSection) (bytes : List Nat) (patches : List PePatch) : List Nat :=
     let local_patches : List PePatch := filter PePatch
       (fun (patch : PePatch) => match patch with | PePatchAt section _ _ _ => pe_section_equal section kind end) patches in
-    (fix go (rest : List PePatch) (source : List Nat) (cursor : Nat) : List Nat :=
+    match local_patches with | Nil => bytes | Cons _ more =>
+    let read := pe_patch_reader bytes more in
+    -- The public helper also accepts overlapping offsets. Only the logical
+    -- cursor can move backwards. Used counts bytes consumed from the source.
+    (fix go (rest : List PePatch) (source : List Nat) (cursor used : Nat) : List Nat :=
       match rest with | Nil => source
       | Cons patch tail => match patch with | PePatchAt _ offset replacement _ =>
           let prefix_size : Nat := sub offset cursor in
           let replacement_size : Nat := length Nat replacement in
-          match pe_patch_prefix prefix_size source with | MkPair prefix suffix =>
-            pe_join ([prefix, replacement,
-              go(tail, drop Nat replacement_size suffix, add offset replacement_size)] : List (List Nat))
-          end
-      end end) local_patches bytes 0;
+          let step : Nat := add prefix_size replacement_size in
+          append Nat (read used prefix_size source) (append Nat replacement
+            (go tail (drop Nat step source) (add offset replacement_size) (add used step)))
+      end end) local_patches bytes 0 0 end;
 
 def pe_apply_patches (layout : PeLayout) (patches : List PePatch) : PeLayout :=
     match layout with | PeLayoutAt rva file sections => PeLayoutAt rva file
@@ -350,7 +377,7 @@ def pe_page_offset (rva : Nat) : Nat :=
 def pe_relocation_block (page : Nat) (entries : List Nat) : List Nat :=
     match entries with | Nil => ([] : List Nat)
     | Cons _ _ =>
-      let encoded : List (List Nat) := map(Nat, List Nat, pe_le16, reverse Nat entries) in
+      let encoded : List (List Nat) := map(Nat, List Nat, pe_le16, reverse_lin Nat entries) in
       let data : List Nat := pe_pad(4, pe_join encoded) in
       let header : List Nat := pe_le32 (add(8, length Nat data)) in
       pe_join ([pe_le32 page, header, data] : List (List Nat)) end;
@@ -358,7 +385,7 @@ def pe_relocation_block (page : Nat) (entries : List Nat) : List Nat :=
 def pe_encode_relocations (addresses : List Nat) : List Nat :=
     (fix go (rest : List Nat) (page : Nat) (entries : List Nat) (blocks : List (List Nat)) : List Nat :=
       match rest with
-      | Nil => pe_join (reverse(List Nat, Cons(List Nat, pe_relocation_block page entries, blocks)))
+      | Nil => pe_join (reverse_lin(List Nat, Cons(List Nat, pe_relocation_block page entries, blocks)))
       | Cons rva tail => let offset : Nat := pe_page_offset rva in
         let next_page : Nat := sub rva offset in
         let entry : Nat := add(mul 160 native_byte_base, offset) in

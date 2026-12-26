@@ -1641,6 +1641,18 @@ static int process_capture_pair_check(const char *executable)
 		    !host_bytes_eq(OURO_F(streams, 1), "capture-err", 11))
 			return fail("checked process capture stream pair");
 	}
+	action = ouro_apply(capture, ouro_str(executable));
+	action = ouro_apply(action, string_list_one("--binary-capture-child"));
+	result = ouro_apply(action, ouro_ctor(0, 0, 0));
+	if (result == 0 || result->tag != 0 || result->n != 2 ||
+	    OURO_F(result, 0) == 0 || OURO_F(result, 0)->tag != OURO_TAG_NAT ||
+	    OURO_F(result, 0)->n != 0)
+		return fail("binary process capture status");
+	streams = OURO_F(result, 1);
+	if (streams == 0 || streams->tag != 0 || streams->n != 2 ||
+	    !host_bytes_eq(OURO_F(streams, 0), "a.md\0b.md\0", 10) ||
+	    !host_bytes_eq(OURO_F(streams, 1), "\0e\0r", 4))
+		return fail("binary process capture stream pair");
 	action = ouro_apply(capture, ouro_str(""));
 	action = ouro_apply(action, ouro_ctor(0, 0, 0));
 	result = ouro_apply(action, ouro_ctor(0, 0, 0));
@@ -2315,6 +2327,10 @@ int main(int argc, char **argv)
 		}
 		return 0;
 	}
+	if (argc == 2 && strcmp(argv[1], "--binary-capture-child") == 0) {
+		return fwrite("a.md\0b.md\0", 1, 10, stdout) == 10 &&
+		       fwrite("\0e\0r", 1, 4, stderr) == 4 ? 0 : 1;
+	}
 	if (argc == 2 && strcmp(argv[1], "--capture-child") == 0) {
 		fputs("capture-out", stdout);
 		fputs("capture-err", stderr);
@@ -2369,8 +2385,10 @@ int main(int argc, char **argv)
 	}
 #endif
 	if (argc == 2 && (strcmp(argv[1], "--stdin-over-limit") == 0 ||
-	                  strcmp(argv[1], "--stdin-read-error") == 0)) {
-		unsigned long want = strcmp(argv[1], "--stdin-over-limit") == 0 ? (unsigned long)INT_MAX + 1UL : 1UL;
+	                  strcmp(argv[1], "--stdin-read-error") == 0 ||
+	                  strcmp(argv[1], "--stdin-heap-error") == 0)) {
+		unsigned long want = strcmp(argv[1], "--stdin-over-limit") == 0 ? (unsigned long)INT_MAX + 1UL :
+		                     strcmp(argv[1], "--stdin-heap-error") == 0 ? 8UL : 1UL;
 		ouro_v *action = ouro_apply(ouro_io_prim_req("prim_stdin_read_bytes"), ouro_nat(want));
 		ouro_apply(action, ouro_ctor(0, 0, 0));
 		return fail("invalid stdin read returned a value");

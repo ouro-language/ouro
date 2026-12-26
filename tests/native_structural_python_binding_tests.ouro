@@ -1,0 +1,95 @@
+-- Parse original Python text. The only external fact is whether a candidate
+-- belongs to the source inventory supplied to owned_fingerprints.
+import "../tools/structural/python_bindings.ouro", "../tools/structural/python_imports.ouro",
+  "../std/collections.ouro";
+
+private def spbi_bindings (source : String) (present expected : List String) : Bool :=
+    match st_python_owner_bindings "p/a.py" source with
+    | Left _ => False
+    | Right bindings =>
+      let format (b : STPythonBinding) :=
+        str_cat3 (STPythonBinding_name b) "=" (st_python_binding_owner
+          (fun path => elem String str_eq path present) b) in
+      list_eq String str_eq expected (map STPythonBinding String format bindings)
+    end;
+
+private def spbi_reject (path source : String) (offset : Nat) (reason : String) : Bool :=
+    match st_python_owner_bindings path source with
+    | Left cause => eq_nat (STPythonScanError_offset cause) offset &&
+        str_eq (STPythonScanError_reason cause) reason
+    | Right _ => False
+    end;
+
+private def spbi_ref (scope : STPythonOwnership) (name expected dep : String) : Bool :=
+    let redirect (key : String) := if str_eq key "sibling.py#leaf" then "first.py#same" else key in
+    let (MkPair value original) := st_python_owned_id scope redirect name in
+    str_eq value expected && str_eq (fromMaybe String "" original) dep;
+
+private def spbi_scope : Bool :=
+    let source := str_join "\n" ["from sibling import leaf as helper","def helper(): pass",
+      "def caller(): return helper()", "class C:", " def method(self): pass"] in
+    match st_python_ownership "a.py" source (str_eq "sibling.py") with
+    | Left _ => False
+    | Right scope =>
+      spbi_ref scope "helper" "@first.py#same" "sibling.py#leaf" &&
+        spbi_ref scope "caller" "@a.py#caller" "a.py#caller" &&
+        spbi_ref scope "C.method" "@a.py#C.method" "a.py#C.method" &&
+        spbi_ref scope "external" "external" ""
+    end;
+
+private def spbi_locals (source : String) (names : List String) : Bool :=
+    let local (name : String) := str_join "" [name,"=p/a.py#",name] in
+    spbi_bindings source [] (map String String local names);
+
+def st_python_binding_laws : List (Pair String Bool) :=
+    let law (name : String) := MkPair String Bool (str_concat "structural/python-binding-" name) in
+    let invalid (source : String) := spbi_reject "a.py" source 0 "invalid or unsupported Python binding" in
+    [ law "dotted" (spbi_bindings "import pkg.io, os.path as alias" []
+        ["alias=import:os.path:os.path","pkg=import:pkg.io:pkg.io"])
+    , law "missing" (spbi_bindings "from other import f as g" ["other.py"] ["g=import:other:f"])
+    , law "siblings" (spbi_bindings "from ..other.tools import (\r\n f, # one\r\n x as y,\r\n)"
+        ["p/other/tools.py"] ["f=p/other/tools.py#f","y=p/other/tools.py#x"])
+    , law "empty-module" (spbi_bindings "from . import value" ["p/.py"] ["value=p/.py#value"])
+    , law "star" (spbi_bindings "from sibling import *" [] ["*=import:sibling:*"])
+    , law "replace" (spbi_locals "import pkg as a; from b import leaf as c\na = 1\nc: object" ["a","c"])
+    , law "class" (spbi_locals "from lib import T\nclass T:\n import hidden" ["T"])
+    , law "last" (spbi_bindings "import a as v; v = 1; import z as v" [] ["v=import:z:z"])
+    , law "augmented" (spbi_bindings "import a as v\nv += 1\nobj.v = 1\nv[key] = value"
+        [] ["v=import:a:a"])
+    , law "nested" (spbi_locals "def f(): import x; y = 1\nif on: from q import name\nfor a in seq: pass" [])
+    , law "destructuring" (spbi_locals "a = b = 1\n[first, *rest] = seq\nx, (y,z) = data"
+        ["a","b","first","rest","x","y","z"])
+    , law "comprehension" (spbi_locals "m = {k:v for k,(_,v) in items if (ok := use(v))}" ["_","k","m","ok","v"])
+    , law "f-field" (spbi_locals "s = f'no for q in text {[a for a in xs]}'" ["a","s"])
+    , law "scope" spbi_scope
+    , law "unknown-path" (spbi_reject "../a.py" "import x" 0 "invalid Python source path")
+    , law "missing-name" (invalid "from x import")
+    , law "malformed-rename" (invalid "import x as")
+    , law "dotted-member" (invalid "from x import a.b")
+    , law "missing-module" (invalid "from import x")
+    , law "star-mixed" (invalid "from x import *, a")
+    , law "trailing-comma" (invalid "import x,")
+    , law "assignment" (invalid "name =")
+    , law "bad-target" (invalid "a+b = value")
+    , law "coordinate" (spbi_reject "a.py" "x = 1\r\nimport bad..name" 7 "invalid or unsupported Python binding")
+    , law "typed-targets" (spbi_locals "x: dict[str, int] = {}\nobj.attr: T\nseq[0]: T" ["x"])
+    , law "empty-initializer" (invalid "x: int =")
+    , law "missing-type" (invalid "x: = value")
+    , law "typed-tuple" (invalid "(x,y): int = value")
+    , law "typed-list" (invalid "[x]: int")
+    , law "duplicate-type" (invalid "v: object: unknown")
+    , law "typed-chain" (invalid "x: T = y = value")
+    , law "empty-lambda" (invalid "v = lambda:")
+    , law "nested-string" (spbi_locals "x = f\"{f'{v}'}\"" ["x"])
+    , law "nested-store" (spbi_locals "x = f\"{f'{(value:=get())}'}\"" ["value","x"])
+    , law "same-quote" (spbi_locals "x = f\"{f\"{[v for v in rows]}\"}\"" ["v","x"])
+    , law "nested-format" (spbi_locals "x = f'{v:{width:{(places:=p)}}}'" ["places","x"])
+    , law "escaped-store" (spbi_locals "x = f\"{f'{{(v:=3)}} {y:=03}'}\"" ["x"])
+    , law "bad-conversion" (spbi_reject "a.py" "x = f'{f\"{y!z}\"}'" 4 "invalid formatted string")
+    , law "empty-field" (spbi_reject "a.py" "x = f'{f\"{}\"}'" 4 "invalid formatted string")
+    , law "too-deep" (spbi_reject "a.py" "x = f'{x:{y:{z:{w}}}}'" 4 "invalid formatted string")
+    , law "missing-walrus" (spbi_reject "a.py" "x = f'{f\"{(x:=)}\"}'" 4 "invalid formatted string")
+    , law "missing-rhs" (spbi_reject "a.py" "x = f'{f\"{read(x+)}\"}'" 4 "invalid formatted string")
+    , law "adjacent-names" (spbi_reject "a.py" "x = f'{f\"{x y}\"}'" 4 "invalid formatted string")
+    , law "nested-raw" (spbi_locals "x = f'{rf\"\\xZZ {(slot:=1)}\"}'" ["slot","x"])
+    ];

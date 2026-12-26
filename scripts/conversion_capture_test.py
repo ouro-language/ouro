@@ -1,6 +1,5 @@
 
 import argparse
-from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -10,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import conversion_trace as trace
-from conversion_trace_selftest import jsonl, synthetic_records
+from conversion_trace_selftest import SourceFixture, jsonl, synthetic_records
 from redundant_work_support import run_bounded
 
 
@@ -51,24 +50,10 @@ def coverage_stats(full, recorded, selection, declarations=1):
     }
 
 
-class CaptureTests(unittest.TestCase):
+class CaptureTests(SourceFixture):
     def setUp(self):
-        resources = ExitStack()
-        self.addCleanup(resources.close)
-        self.work = Path(resources.enter_context(TemporaryDirectory(prefix="ouro-conversion-capture-test-"))).resolve()
-        self.repo = self.work / "repo"
+        resources = self.setup_sources("ouro-conversion-capture-test-")
         self.output = self.work / "output"
-        self.root = "src/main.ouro"
-        self.imported = "lib/types.ouro"
-        self.sources = {
-            self.imported: b"-- Dependency with CRLF\r\n",
-            self.root: b'import r#"../lib\\types.ouro"#;\r\n-- Root with CRLF\r\n',
-        }
-        for name, data in self.sources.items():
-            path = self.repo / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
-        (self.repo / "unused.ouro").write_bytes(b"-- Outside the import closure\n")
         self.baseline = self.work / "baseline"
         self.instrumented = self.work / "instrumented"
         for binary in (self.baseline, self.instrumented):

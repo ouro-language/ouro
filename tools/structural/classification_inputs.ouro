@@ -1,0 +1,84 @@
+-- Read owners only from the file inventory after validating it against Git.
+-- A classification cannot nominate a different checkout path or a fixture.
+import "../../std/json_types.ouro",
+  "classify.ouro", "encoding.ouro", "symbols.ouro", "references.ouro", "../quality/json_report.ouro",
+  "../../std/collections.ouro", "../../std/jsonx.ouro",
+  "../../std/pathx.ouro", "../../std/text.ouro";
+
+def st_owner_paths (owners : List Json) : List String :=
+    map Json String (fun (item : Json) => qr_str_or item "path" "") owners;
+
+def st_owner_rows (doc : Json) : Either STError (List Json) :=
+    let annotated (row : Json) := qr_is_obj (qr_get_or row "classification" JNull) in
+    let path (row : Json) :=
+      let key := qr_str_or (qr_obj row "classification") "at" "" in
+      match str_split_last key "#" with | Nothing => "" | Just pair => fst String String pair end in
+    let expected := nub String prim_string_eq (map Json String path (filter Json annotated (qr_arr doc "findings"))) in
+    let selected (row : Json) :=
+      if let JNull := qr_get_or row "boundary" (JObj []) then
+        elem String prim_string_eq (qr_str_or row "path" "") expected
+      else False in
+    let owners := filter Json selected (qr_arr doc "files") in
+    if eq_nat (length String expected) (length Json owners) then Right STError (List Json) owners
+    else Left STError (List Json) STMissingOwner;
+
+private def st_owner_marks (row : Json) (text : String) : Either STError (List STSymbol) :=
+    let path := qr_str_or row "path" "" in
+    let invalid := Left STError (List STSymbol) (STOwnerMismatch path) in
+    if notb (st_source_utf8_valid text) then invalid else
+    if let Just count := jsonx_get_nat row "symbols" then
+      match st_lexical_byte_symbols path text with
+      | Left cause => Left STError (List STSymbol) cause
+      | Right lexed =>
+        let symbols := STLexicalSymbols_symbols lexed in
+        let marked (s : STSymbol) := notb (nullb Json (STSymbol_classifications s)) in
+        if eq_nat count (length STSymbol symbols) && st_annotations_attached lexed then
+          Right STError (List STSymbol) (filter STSymbol marked symbols)
+        else invalid
+      end
+    else invalid;
+
+private def st_owner_load : List Json -> List String -> Either STError (List STSymbol) :=
+  fix load (rows : List Json) (sources : List String) : Either STError (List STSymbol) :=
+    let mismatch := Left STError (List STSymbol) STOwnerCountMismatch in
+    match rows, sources with
+    | Nil, Nil => Right STError (List STSymbol) []
+    | Cons row rest, Cons text more => match st_owner_marks row text with
+      | Left cause => Left STError (List STSymbol) cause
+      | Right found => match load rest more with
+        | Left cause => Left STError (List STSymbol) cause
+        | Right tail => Right STError (List STSymbol) (append STSymbol found tail)
+        end
+      end
+    | Nil, Cons _ _ => mismatch | Cons _ _, Nil => mismatch
+    end;
+
+def st_clear_class (finding : Json) : Json :=
+    let clear (field : Pair String Json) :=
+      if str_eq (fst String Json field) "classification" then qr_jnull "classification" else field in
+    JObj (map (Pair String Json) (Pair String Json) clear (qr_pairs finding));
+
+private def st_same_class (expected actual : Json) : Bool :=
+    let value (doc : Json) := qr_get_or doc "classification" JNull in
+    if let JNull := value expected then
+      if let JNull := value actual then True else False
+    else
+      let same (key : String) :=
+        prim_string_eq (qr_str_or (value expected) key "") (qr_str_or (value actual) key "") in
+      eq_nat (length String (jsonx_object_keys (value expected))) 3 &&
+        all String same ["category", "at", "reason"];
+
+-- Clear every reported exemption before applying the source annotations.
+-- Comparing in report order keeps repeated member sets distinct.
+def st_replay_classifications (rows : List Json) (sources : List String)
+    (findings : List Json) : Either STError Unit :=
+    match st_owner_load rows sources with
+    | Left cause => Left STError Unit cause
+    | Right symbols =>
+      let (MkPair computed issues) := st_classify (map Json Json st_clear_class findings) symbols in
+      match issues with
+      | Cons first _ => Left STError Unit (STClassificationIssue first)
+      | Nil => if list_eq Json st_same_class findings computed then Right STError Unit MkUnit
+          else Left STError Unit STDirectiveMismatch
+      end
+    end;

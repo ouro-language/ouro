@@ -1,0 +1,95 @@
+-- Only scanner-recognized fields introduce nested expression tokens. Keep
+-- the outermost f-string for the visible-text check on a proposed edit.
+import "python_ast.ouro", "python_formatted.ouro", "python_expression.ouro", "python_primary.ouro",
+  "python_scan.ouro", "lex.ouro", "../../std/collections.ouro", "../../std/json.ouro",
+  "../../std/listx.ouro", "../../std/stringx.ouro";
+
+record STWorkTokens : Type where
+    code : List STTok;
+    outer : Maybe STTok;
+end;
+
+private def stwi_fields (item : STTok) : Maybe (List (List STTok)) :=
+    let word := st_tok_value item in
+    let bad := Nothing (List (List STTok)) in
+    if let Just marks := st_python_format_ranges word then
+      (fix scan (pending : List STPyFormatField) (rev : List (List STTok)) : Maybe (List (List STTok)) :=
+        match pending with
+        | Nil => Just (List (List STTok)) (reverse_lin (List STTok) rev)
+        | Cons mark more =>
+          let (STPFField left cut _) := mark in
+          let prefix := MkSTTok (str_take word left) 0 left (st_tok_line item) in
+          let body := str_slice word (S left) (cut - (S left)) in
+          if let Just tokens := stfmt_tokens body (st_tok_start item + left) (st_python_token_end_line prefix)
+          then scan more (Cons (List STTok) tokens rev) else bad
+        end) (STPythonFormatRanges_fields marks) []
+    else bad;
+
+private def stwi_nested (row : STWorkTokens) : Maybe (List STWorkTokens) :=
+    let fail := Nothing (List STWorkTokens) in
+    (fix scan (tokens : List STTok) (rev : List STWorkTokens) : Maybe (List STWorkTokens) :=
+      match tokens with
+      | Nil => Just (List STWorkTokens) (reverse_lin STWorkTokens rev)
+      | Cons item rest =>
+        if notb (st_python_fstring (st_tok_value item)) then scan rest rev else
+        let outer := Just STTok (fromMaybe STTok item (STWorkTokens_outer row)) in
+        if let Just fields := stwi_fields item then
+          let add (acc : List STWorkTokens) (items : List STTok) :=
+            Cons STWorkTokens (MkSTWorkTokens items outer) acc in
+          scan rest (foldl (List STTok) (List STWorkTokens) add rev fields)
+        else fail
+      end) (STWorkTokens_code row) [];
+
+private def stwi_level (level : List STWorkTokens) : Maybe (List STWorkTokens) :=
+    (fix scan (pending rev : List STWorkTokens) : Maybe (List STWorkTokens) :=
+      match pending with
+      | Nil => Just (List STWorkTokens) rev
+      | Cons row more => if let Just fields := stwi_nested row then
+          scan more (rev_append STWorkTokens fields rev)
+        else Nothing (List STWorkTokens)
+      end) level (Nil STWorkTokens);
+
+def st_python_work_fields (tokens : List STTok) : Maybe (List STWorkTokens) :=
+    let fail := Nothing (List STWorkTokens) in
+    (fix walk (depth : Nat) (pending rev : List STWorkTokens) : Maybe (List STWorkTokens) :=
+      if nullb STWorkTokens pending then Just (List STWorkTokens) rev else
+      match depth with
+      | Z => fail
+      | S rest => if let Just fields := stwi_level pending then
+          walk rest fields (rev_append STWorkTokens pending rev)
+        else fail
+      end) json_max_depth [MkSTWorkTokens tokens (Nothing STTok)] (Nil STWorkTokens);
+
+private def stwi_parts (word : String) : Maybe (List (List STPythonValue)) :=
+    let fail := Nothing (List (List STPythonValue)) in
+    let parts (node : STPythonValue) :=
+      let literal (item : STPythonValue) := stpa_is item "Constant" in
+      let value (item : STPythonValue) := stpa_field item "value" in
+      map STPythonValue STPythonValue value (filter STPythonValue literal (stpa_list node "values")) in
+    if let Right tree := st_python_expression [MkSTTok word 0 (str_len word) 1] then
+      if let Just nodes := stpa_walk [tree] then
+        let joined := filter STPythonValue (fun item => stpa_is item "JoinedStr") nodes in
+        if nullb STPythonValue joined then fail else
+          Just (List (List STPythonValue)) (map STPythonValue (List STPythonValue) parts joined)
+      else fail
+    else fail;
+
+-- A debug field can display the spelling of an inner expression, including
+-- a nested f-string. Parse the edit and compare every literal component.
+def st_python_work_visible (outer : Maybe STTok) (start stop : Nat) (replacement : String) : Bool :=
+    if let Just item := outer then
+      let left := st_tok_start item in
+      let right := st_tok_end item in
+      if str_null replacement || notb (left <= start && start < stop && stop <= right) then False else
+      let word := st_tok_value item in
+      let candidate := str_cat3 (str_take word (start - left)) replacement (str_slice word (stop - left) (right - stop)) in
+      let same (a b : STPythonValue) :=
+        if let STPyString x := a then (if let STPyString y := b then str_eq x y else False)
+        else if let STPyCodepoints x := a then (if let STPyCodepoints y := b then list_eq Nat eq_nat x y else False)
+        else False in
+      if let Just original := stwi_parts word then
+        if let Just updated := stwi_parts candidate then
+          list_eq (List STPythonValue) (list_eq STPythonValue same) original updated
+        else False
+      else False
+    else True;

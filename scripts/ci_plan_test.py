@@ -749,6 +749,7 @@ def hosted_plan_contract_failures(ci) -> list[str]:
         if (changed.lint_sources != (path,) or "lint-changed-fast" not in changed.gates or not shards.isdisjoint(changed.gates)
                 or not shards.issubset(complete.gates) or "lint-changed-fast" in complete.gates or complete.lint_sources):
             failures.append("explicit full and known production inputs must each run a single production lint selection")
+    failures.extend(hosted_oversized_diff_failures(ci, base, tested, source))
     failures.extend(hosted_quality_contract_failures(ci))
     failures.extend(hosted_docs_provenance_failures(ci, base, tested, source))
     failures.extend(hosted_docs_result_failures(ci, base, tested, source))
@@ -819,6 +820,41 @@ def hosted_plan_contract_failures(ci) -> list[str]:
         except ValueError:
             continue
         failures.append("invalid gate or fixture ownership passed plan validation")
+    return failures
+
+
+def hosted_oversized_diff_failures(ci, base: str, tested: str, source: str) -> list[str]:
+    from quality_shadow import ANALYZER_CORES
+
+    failures = []
+    # 1,024 unique 28-character paths plus JSON delimiters fit exactly.
+    limit = [f"tools/fixtures/item{index:04}.ouro" for index in range(1024)]
+    large = [*limit[:-1], limit[-1] + "x"]
+    with patch.object(ci, "changed_paths", side_effect=[(limit, ""), (large, "")]):
+        paths, reason, review = ci.hosted_diff(base, tested, source)
+        if paths != limit or not reason or reason == ci.HOSTED_OVERSIZED or not review:
+            failures.append("an oversized source-head diff displaced an in-budget tested diff")
+    with (patch.object(ci, "changed_paths", return_value=(large, "")),
+          patch.dict(os.environ, {"GITHUB_EVENT_NAME": "pull_request", "OURO_CI_PREPARED_TOOLS": "with-smith"})):
+        selected, review, _ = ci.hosted_selection(base, tested, source)
+        plan, outputs = ci.hosted_job_plan(selected, base, tested, pr_head=source, dependency_review=review, pull_request=True)
+        gates = set(plan["selected_gate_ids"])
+        required = {*ci.PR_FALLBACK_LINT_GROUPS, "analyze-precision", "analyze-precision-affected", "parity-smoke"}
+        if (not review or plan["profile"] != "expanded-pr" or outputs["full"] or outputs["prepared_nightly_required"]
+                or not outputs["prepare_production_lint"] or not required <= gates or outputs["changed_paths"]
+                or gates.intersection({"lint-changed-fast", "lint-semantic-contracts", "ouro-smith-nightly"})
+                or selected.analyzer_families != ("all",) or set(selected.analyzer_cores) != set(ANALYZER_CORES)):
+            failures.append("oversized tested diff narrowed PR coverage or requested a manual-only job")
+        args = ["--profile", "pr", "--hosted-plan", "--changed-paths-json", json.dumps(outputs["changed_paths"]), "--list"]
+        with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            if ci.main([*args, "--group", "lint-production-1", "--selection-key", outputs["selection_key"]]):
+                failures.append("oversized PR worker rejected its own plan")
+            try:
+                ci.main([*args, "--group", "fast-host", "--selection-key", "0" * 64])
+                failures.append("oversized PR worker accepted the wrong selection key")
+            except SystemExit as exc:
+                if exc.code != 2:
+                    raise
     return failures
 
 

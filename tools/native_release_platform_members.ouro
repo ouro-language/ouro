@@ -1,0 +1,105 @@
+-- Compare the two observed archive streams to one independent inventory.
+-- The observer preserves duplicate headers, the exact archive prefix and
+-- names, regular-file classification and stat.S_IMODE bits for each entry.
+import "../std/json_types.ouro",
+  "native_release_sum_error.ouro", "native_release_platform_model.ouro", "native_release_sources.ouro",
+  "native_release_check_model.ouro", "native_release_cli.ouro", "native_release_model.ouro",
+  "native_build_args.ouro", "quality/json_report.ouro", "quality/order.ouro",
+  "../std/stringx.ouro", "../std/listx.ouro", "../std/collections.ouro";
+
+inductive PlatformArchiveError : Type :=
+  | PlatformSourceInventory : PlatformArchiveError
+  | PlatformArchiveCount : PlatformArchiveError
+  | PlatformArchiveMismatch : PlatformArchiveError
+  | PlatformArchiveSums : NativeReleaseSumError -> PlatformArchiveError;
+
+def platform_archive_error_message (cause : PlatformArchiveError) : String := match cause with
+    | PlatformSourceInventory => "source inventory differs from checkout"
+    | PlatformArchiveCount => "expected two platform archives"
+    | PlatformArchiveMismatch => "archive checksum, name, regular member, size, mode or digest mismatch"
+    | PlatformArchiveSums reason => native_release_sum_error_message reason
+    end;
+
+private def platform_member_name (item : Json) : String := platform_text item "name";
+
+private def platform_sort_members : List Json -> List Json :=
+    quality_sort Json (fun (a b : Json) => prim_string_le (platform_member_name a) (platform_member_name b));
+
+-- POSIX permission bits and the measured lengths of the two launchers.
+private def platform_file_mode : Nat := 420;
+private def platform_executable_mode : Nat := 493;
+private def platform_cmd_bytes : Nat := 371;
+private def platform_shell_bytes : Nat := 397;
+
+-- release_package.tar_info keeps executable permissions, and assigns
+-- 0644 to every non-executable. Source sizes are independently measured.
+private def platform_source_valid (item : Json) : Bool :=
+    let name := platform_member_name item in
+    let mode := platform_nat item "mode" in
+    let exec_bit (place : Nat) := eq_nat (mod_nat (div_nat mode place) 2) 1 in
+    let reserved : List String := ["bin/ouro", "bin/ouro.cmd", "bin/ouro1", "bin/ouro1.exe"] in
+    all Bool (fun (ok : Bool) => ok)
+      [ platform_count item 5, qr_bool_or item "regular" False, native_release_path_valid name
+      , native_release_source_selected name, notb (any String (native_release_path_conflict name) reserved)
+      , ltb_nat mode (pow_nat 2 12), orb (eq_nat mode platform_file_mode) (any Nat exec_bit [1,8,64])
+      , ltb_nat (platform_nat item "size") native_release_sha256_limit, native_release_digest_valid (platform_text item "sha256") ];
+
+private def platform_manifest_files (manifest : Json) (files : List Json) : Bool :=
+    let names := map Json String platform_member_name files in
+    let count := length Json files in
+    let recorded := map Json String (fun (item : Json) => if let JStr value := item then value else "") (qr_arr manifest "files") in
+    let keys := quality_sort String prim_string_le
+      (map String String (fun (name : String) => str_concat (str_lower name) "/") names) in
+    let clashes := zip_with String String Bool (fun (a b : String) => str_starts b a) keys (tail String keys) in
+    all Bool (fun (ok : Bool) => ok)
+      [ notb (nullb Json files), leb_nat count (pow_nat 2 13)
+      , eq_nat (platform_nat manifest "file_count") count, list_eq String str_eq names recorded
+      , list_eq String str_eq names (quality_sort String prim_string_le names), all Bool notb clashes
+      , all Json platform_source_valid files ];
+
+-- These two SHA-256 values bind the exact checked-in wrapper contracts in
+-- release_package.py, including the native CRLF in windows_wrapper_text().
+private def platform_executables (host : String) (compiler : Json) : List Json :=
+    let executable (name : String) (bytes : Nat) (digest : String) :=
+      JObj [qr_jstr "name" name,qr_jnum "size" bytes,qr_jnum "mode" platform_executable_mode,qr_jstr "sha256" digest] in
+    let cmd := if str_eq host "windows" then
+        [executable "bin/ouro.cmd" platform_cmd_bytes "e416430443aeffa95f96867c830eee8bf124cfb7e3ab5e1d7a5bf66552d06cc7"]
+      else Nil Json in
+    let shell := executable "bin/ouro" platform_shell_bytes "141b8a58fe4b988a3fd854258b548b0ffd34627f8648d23f6264274a77b7aa1f" in
+    let binary := executable (platform_binary_path host) (platform_nat compiler "bytes") (platform_text compiler "sha256") in
+    Cons Json binary (Cons Json shell cmd);
+
+private def platform_member_matches (prefix : String) (expected actual : Json) : Bool :=
+    let equals (key : String) := eq_nat (platform_nat expected key) (platform_nat actual key) in
+    all Bool (fun (ok : Bool) => ok)
+      [ platform_count actual 5, qr_bool_or actual "regular" False, equals "mode", equals "size"
+      , str_eq (str_cat3 prefix "/" (platform_member_name expected)) (platform_member_name actual)
+      , str_eq (platform_text expected "sha256") (platform_text actual "sha256") ];
+
+def platform_archives_checked (host : String) (doc : Json) : Either PlatformArchiveError Json :=
+    let bad := Left PlatformArchiveError Json in
+    let files := qr_arr doc "sources" in
+    let archives := qr_obj doc "archives" in
+    let prefix := str_cat4 "ouro-" native_build_compiled_version "-" host in
+    let names : List String := [str_concat prefix ".tar.zst",str_concat prefix ".zip"] in
+    let required := quality_sort String prim_string_le
+      (append String names [native_release_check_manifest_name,native_release_check_report_name]) in
+    let sums := platform_text doc "sums" in
+    if notb (platform_manifest_files (qr_obj doc "manifest") files) then bad PlatformSourceInventory
+    else if notb (platform_count archives 2) then bad PlatformArchiveCount
+    else match native_release_sums_checked required sums with
+      | Left cause => bad (PlatformArchiveSums cause)
+      | Right _ =>
+        let extras := platform_executables host (qr_obj doc "compiler") in
+        let expected := platform_sort_members (append Json files extras) in
+        let digest (name : String) := platform_text (qr_obj archives name) "sha256" in
+        let matches (name : String) :=
+          let measured := qr_obj archives name in
+          all Bool (fun (ok : Bool) => ok)
+            [ platform_count measured 2, native_release_digest_valid (digest name)
+            , str_contains sums (native_release_sum_row name (digest name))
+            , list_eq Json (platform_member_matches prefix) expected (platform_sort_members (qr_arr measured "members")) ] in
+        if all String matches names then Right PlatformArchiveError Json
+          (JObj (map String (Pair String Json) (fun (name : String) => qr_jstr name (digest name)) names))
+        else bad PlatformArchiveMismatch
+      end;

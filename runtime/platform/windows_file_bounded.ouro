@@ -1,4 +1,4 @@
-import "windows_file_managed.ouro", "../../std/io.ouro", "../../std/fs_bounded_model.ouro";
+import "../managed_memory.ouro", "windows_file_managed.ouro", "../../std/io.ouro", "../../std/fs_bounded_model.ouro";
 
 intrinsic bounded_file_usize_to_nat : USize -> Nat := "ouro.usize.to_nat.bits";
 intrinsic bounded_file_u32_to_nat : U32 -> Nat := "ouro.u32.to_nat.bits";
@@ -20,14 +20,34 @@ def windows_bounded_read_close (close : RawPtr U8 -> IO U32) (file_handle : RawP
        io_pure WindowsBoundedReadOutcome (if u32_equal(status, u32_literal 0)
          then outcome else WindowsBoundedReadGuard);
 
--- These raw bytes are owned, fully initialized and already within the cap.
-def windows_bounded_read_bytes (base : RawPtr U8) (one : USize) : Nat -> USize -> List Nat -> IO String :=
-  fix read (remaining : Nat) (offset : USize) (bytes : List Nat) : IO String :=
-    match remaining with
-    | Z => io_pure(String, str_of_codes (reverse_lin Nat bytes))
-    | S rest => do let! address := raw_add U8 base offset;
-                   let! byte := raw_load_u8 address;
-                   read(rest, usize_add offset one, Cons Nat (bounded_file_u8_to_nat byte) bytes)
+-- The native lowerer recognizes this entire checked body. The ordinary
+-- implementation describes the order, stride and byte-to-String conversion.
+-- No read occurs until the caller executes the Runtime action.
+private def windows_copy_bytes : Nat -> RawPtr U8 -> Runtime String :=
+  fix copy (count : Nat) (source : RawPtr U8) : Runtime String :=
+    match count with
+    | Z => runtime_pure String (prim_string_of_char_codes (Nil Nat))
+    | S rest =>
+      runtime_bind U8 String (raw_load_u8 source) (fun (byte : U8) =>
+        runtime_bind (RawPtr U8) String (raw_add U8 source (usize_literal 1)) (fun (next : RawPtr U8) =>
+          runtime_bind String String (copy rest next) (fun (suffix : String) =>
+            runtime_pure String (prim_string_concat (prim_string_of_char_codes [bounded_file_u8_to_nat byte]) suffix))))
+    end;
+
+-- The caller owns [offset, offset + count) throughout execution. A
+-- nonempty accumulator contains preceding bytes in reverse order.
+def windows_bounded_read_bytes (base : RawPtr U8) (one : USize) (count : Nat)
+    (offset : USize) (bytes : List Nat) : IO String :=
+    match usize_from_nat count with
+    | Nothing => do exit 73; io_pure String ""
+    | Just size =>
+      if usize_equal one (usize_literal 1) && notb (usize_less (usize_add offset size) offset) then
+        do let! start := raw_add U8 base offset;
+           let! text := windows_copy_bytes count start;
+           io_pure String (match bytes with
+             | Nil => text
+             | Cons _ _ => str_concat (str_of_codes (reverse_lin Nat bytes)) text end)
+      else do exit 73; io_pure String ""
     end;
 
 -- The same handle is used for sizing, all transfers, the EOF probe and resizing.
@@ -81,7 +101,7 @@ def windows_bounded_read_contents_with
     (measure : RawPtr U8 -> RawPtr USize -> IO U32)
     (read : RawPtr U8 -> RawPtr U8 -> USize -> RawPtr U32 -> IO U32) (close : RawPtr U8 -> IO U32)
     (file_handle : RawPtr U8) (scratch : RawPtr U8) (one : USize) (cap : Nat) : IO WindowsBoundedReadOutcome :=
-    -- Only bounded leaves form byte lists; packed halves retain byte order.
+    -- Bound the recursive reference implementation even without native fusion.
     let pack (leaf_bytes : Nat) : Nat -> RawPtr U8 -> Nat -> USize -> IO WindowsBoundedReadOutcome :=
       fix pack (fuel : Nat) (base : RawPtr U8) (remaining : Nat) (offset : USize) : IO WindowsBoundedReadOutcome :=
         match fuel with
@@ -139,7 +159,7 @@ def windows_bounded_read_contents_with
                                 | WindowsBoundedReadGuard => io_pure(WindowsBoundedReadOutcome, outcome)
                                 | WindowsBoundedReadValue result => match result with
                                   | Left _ => io_pure(WindowsBoundedReadOutcome, outcome)
-                                  | Right _ => pack 65536 (S bytes) base bytes (usize_literal 0)
+                                  | Right _ => pack 1024 (S bytes) base bytes (usize_literal 0)
                                   end end;
                               let! closed := windows_bounded_read_close close file_handle value;
                               let! released := release base;

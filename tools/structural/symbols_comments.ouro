@@ -1,0 +1,99 @@
+-- Only declarations after an explicit root directive gain public visibility.
+-- Decode classifications on the immediately preceding line in source order.
+import "errors.ouro", "../quality/order.ouro", "../quality/text.ouro", "../quality/byte_space.ouro",
+  "../../std/json.ouro", "../../std/text.ouro", "../../std/collections.ouro";
+
+-- An identifier starting before stop belongs to this range in full. Return
+-- its actual end so the next range never splits or duplicates a word.
+private def st_word_range (text : String) (start stop : Nat) : Pair Nat (List String) :=
+    let done := MkPair Nat (List String) in
+    (fix scan (fuel pos : Nat) (rev : List String) : Pair Nat (List String) := match fuel with
+      | Z => done pos rev
+      | S more => if ltb_nat pos stop then
+          match qt_ident_at text pos with
+          | Nothing => scan more (pos + 1) rev
+          | Just word => scan more (pos + str_len word) (Cons String word rev)
+          end
+        else done pos rev
+      end) (stop - start) start [];
+
+def st_symbol_words (text : String) : List String :=
+    reverse_lin String (snd Nat (List String) (st_word_range text 0 (str_len text)));
+
+-- Only the file reference index ignores multiplicity and source order.
+-- Reduce each small range before merging it with its sibling.
+def st_reference_words (text : String) : List String :=
+    let unique := dedup_adjacent String prim_string_eq in
+    let pair := MkPair Nat (List String) in
+    let run (start stop : Nat) :=
+      let (MkPair next words) := st_word_range text start stop in
+      pair next (unique (quality_sort String prim_string_le words)) in
+    let size := str_len text in
+    let result := (fix split (fuel start stop : Nat) : Pair Nat (List String) := match fuel with
+      | Z => run start stop
+      | S rest => if stop <= start + qt_n256 then run start stop else
+          let middle := start + div_nat (stop - start) 2 in
+          let (MkPair next left) := split rest start middle in
+          let (MkPair finish right) := split rest next stop in
+          pair finish (unique (quality_merge_sorted String prim_string_le left right))
+      end) size 0 size in
+    snd Nat (List String) result;
+
+-- Each scalar in the sorted UTF-8 table starts an inclusive run of width
+-- code points. Only the table is scanned, never the source text.
+def st_unicode_series (code width : Nat) (starts : String) : Bool :=
+    let limit := str_len starts in
+    (fix scan (fuel index : Nat) : Bool := match fuel with
+      | Z => False
+      | S next => if notb (ltb_nat index limit) then False else
+          let first := qt_utf8_decode_at starts index in
+          if ltb_nat code first then False else
+          if ltb_nat code (first + width) then True else
+            scan next (index + qt_utf8_len (prim_string_byte_at starts index))
+      end) limit 0;
+
+private def st_comment_spaces : String :=
+    "\u{85}\u{A0}\u{1680}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}";
+
+def st_comment_space (text : String) (index : Nat) : Bool :=
+    if notb (ltb_nat index (str_len text)) then False else
+    let code := qt_utf8_decode_at text index in
+    byte_is_space code || (leb_nat 128 code &&
+      (st_unicode_series code 1 st_comment_spaces || st_unicode_series code 11 "\u{2000}"));
+
+private def st_export_names (fragment : String) : List String :=
+    let directive (name : String) := str_starts fragment name && st_comment_space fragment (str_len name) in
+    match find String directive ["entry", "export", "api"] with
+    | Nothing => []
+    | Just name => st_symbol_words (str_before (str_drop fragment (str_len name)) ";")
+    end;
+
+record STSymbolNotes : Type where
+    exports : List (Pair String Nat);
+    marks : List (Pair Nat String);
+end;
+
+def st_symbol_notes (comments : List (Pair Nat String)) : STSymbolNotes :=
+    let index (comment : Pair Nat String) (notes : STSymbolNotes) :=
+      let (MkPair line text) := comment in
+      let mark := if str_contains text "ouro-structural:" then
+        Cons (Pair Nat String) comment (STSymbolNotes_marks notes) else (STSymbolNotes_marks notes) in
+      let names := if str_contains text "@" then
+        concat_map String String st_export_names (tail String (str_split text 64)) else [] in
+      let row (name : String) := MkPair String Nat name line in
+      MkSTSymbolNotes (append (Pair String Nat) (map String (Pair String Nat) row names) (STSymbolNotes_exports notes)) mark in
+    foldr (Pair Nat String) STSymbolNotes index (MkSTSymbolNotes [] []) comments;
+
+def st_has_export (notes : STSymbolNotes) (name : String) (line : Nat) : Bool :=
+    ltb_nat (fromMaybe Nat line (lookup String Nat str_eq name (STSymbolNotes_exports notes))) line;
+
+def st_classifications (notes : STSymbolNotes) (line : Nat) : Either STError (List Json) :=
+    let adjacent (item : Pair Nat String) := eq_nat (S (fst Nat String item)) line in
+    let read (item : Pair Nat String) : Either STError Json :=
+      let raw := str_after (snd Nat String item) "ouro-structural:" in
+      let body := qt_strip (str_drop_suffix_or (str_drop_suffix_or raw "*/") "*)") in
+      match parse_json body with
+      | Just parsed => Right STError Json parsed
+      | Nothing => Left STError Json (STInvalidClassification (fst Nat String item))
+      end in
+    list_traverse_result STError (Pair Nat String) Json read (filter (Pair Nat String) adjacent (STSymbolNotes_marks notes));

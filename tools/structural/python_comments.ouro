@@ -1,0 +1,62 @@
+-- The scanner owns comment boundaries, including comments inside formatted
+-- string expressions. Python tokenize reports one-based lines and zero-based
+-- Unicode scalar columns. Keep byte offsets for indexing the original source.
+import "python_scan.ouro", "../quality/text.ouro",
+  "../../std/collections.ouro", "../../std/stringx.ouro";
+
+record STPythonComment : Type where
+    line : Nat;
+    column : Nat;
+    start : Nat;
+    stop : Nat;
+    text : String;
+end;
+
+private def stpy_comment_end (source : String) (start : Nat) : Nat :=
+    (fix scan (fuel offset : Nat) : Nat := match fuel with
+      | Z => offset
+      | S rest =>
+        let byte := prim_string_byte_at source offset in
+        if eq_nat byte 10 || eq_nat byte 13 then offset else scan rest (S offset)
+      end) (str_len source - start) start;
+
+private def stpy_comment_rows (source : String) (offsets : List Nat)
+    : Either STPythonScanError (List STPythonComment) :=
+    let fail (at : Nat) (reason : String) := Left STPythonScanError (List STPythonComment)
+      (MkSTPythonScanError at reason) in
+    let size := str_len source in
+    let byte := prim_string_byte_at source in
+    (fix scan (fuel offset line column : Nat) (pending : List Nat) (rev : List STPythonComment)
+        : Either STPythonScanError (List STPythonComment) :=
+      match pending with
+      | Nil => Right STPythonScanError (List STPythonComment) (reverse_lin STPythonComment rev)
+      | Cons start more => match fuel with
+        | Z => fail offset "Python comment scanner exhausted"
+        | S rest =>
+          if start < offset || size <= start then fail start "invalid Python comment offset" else
+          let code := byte offset in
+          if eq_nat offset start then
+            if notb (eq_nat code 35) then fail start "invalid Python comment start" else
+            let stop := stpy_comment_end source start in
+            let row := MkSTPythonComment line column start stop (str_slice source start (stop - start)) in
+            scan rest stop line 0 more (Cons STPythonComment row rev)
+          else if eq_nat code 10 then scan rest (S offset) (S line) 0 pending rev
+          else if eq_nat code 13 then
+            if eq_nat (byte (S offset)) 10 then scan rest (offset + 2) (S line) 0 pending rev
+            else fail offset "bare CR before Python comment"
+          else scan rest (offset + qt_utf8_len code) line (S column) pending rev
+        end
+      end) (S size) 0 1 0 offsets [];
+
+-- Offsets come from the scanner for these exact source bytes.
+def st_python_scanned_comments (source : String) (scan : STPythonInventory)
+    : Either STPythonScanError (List STPythonComment) :=
+    stpy_comment_rows source (STPythonInventory_comment_starts scan);
+
+-- StringIO.readline does not split a bare CR. Its tokenizer can consume
+-- the following hash as part of an operator. Decline ambiguous sources.
+def st_python_comments (source : String) : Either STPythonScanError (List STPythonComment) :=
+    match st_python_inventory source with
+    | Left cause => Left STPythonScanError (List STPythonComment) cause
+    | Right result => st_python_scanned_comments source result
+    end;
