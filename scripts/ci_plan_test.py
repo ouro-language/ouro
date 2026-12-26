@@ -601,6 +601,11 @@ def suite_cache_files_failures(ci) -> list[str]:
 def native_image_group_failures(ci) -> list[str]:
     github = ci.ROOT / ".github"
     workflow = (github / "workflows/ouro-native-tools.yml").read_text(encoding="utf-8")
+    for name in ("rebuild-2", "rebuild-3", "bootstrap", "tools"):
+        job = ci.workflow_job(workflow, name)
+        if ("actions/checkout@" in job or "name: native-source-inputs" not in job or
+                any(f"needs.seed.outputs.{pin}" not in job for pin in ("manifest", "units", "observer"))):
+            return [f"Windows {name} must use the sealed native inputs without a checkout"]
     matrix = ci.workflow_job(workflow, "dev-images").partition("    steps:")[0]
     assembly = ci.workflow_job(workflow, "assembly")
     catalog = (github / "scripts/native-groups.ps1").read_text(encoding="utf-8")
