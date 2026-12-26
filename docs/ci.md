@@ -699,9 +699,14 @@ The observer and its receipts remain
 outside the source root. The Windows runner may still have installed build
 tools. Isolated-host release acceptance remains a separate requirement.
 
-On Windows, N3 builds `coil.exe` and `ouro-tools.exe` using its internal
-source collector. Eight [tool groups](../.github/scripts/native-groups.ps1)
-run `coil toolchain tools`. Twenty client groups run `ouro-tools --only`.
+On Windows, N3 builds `coil.exe` and `ouro-tools.exe` from the sealed
+source tree using its internal source collector. Eight
+[tool groups](../.github/scripts/native-groups.ps1) run
+`coil toolchain tools` against the same tree. These jobs run without a
+checkout and verify the source manifest, compiler and every input before
+and after compilation. The snapshot observers and two formatter fixtures
+arrive in a separate archive with a digest from the seed job.
+Twenty client groups use a checkout to build tests with `ouro-tools --only`.
 Each [group](../.github/scripts/native-snapshots.ps1) launches up to four drivers
 with an empty PATH, distinct processor masks and fresh destinations. Each
 driver passes its mask to its bounded compiler child. The formatter smoke

@@ -280,6 +280,13 @@ class RebuildTransferTests(unittest.TestCase):
                 order.write_bytes(b"tools/other.ouro\n")
             elif case == "stale image":
                 (root / "N2.exe").write_bytes(seed.read_bytes())
+            if case in {"valid", "extra directory", "unknown fragment", "untrusted order"}:
+                probe = subprocess.run(["pwsh", "-NoProfile", "-File", str(observer), "-Stage", "Inputs"],
+                                       env=env, capture_output=True, timeout=60, text=True)
+                self.assertEqual(probe.returncode == 0, case == "valid", probe.stderr)
+                if case == "valid":
+                    self.assertEqual(probe.stdout.strip(), f"NATIVE_INPUTS_OK files={len(names) + 1}")
+                self.assertFalse((root / "Inputs.exe").exists() or (root / "Inputs.json").exists())
             for name in ("N2", "N3"):
                 result = subprocess.run(["pwsh", "-NoProfile", "-File", str(observer), "-Stage", name],
                                         env=env, capture_output=True, timeout=60, text=True)

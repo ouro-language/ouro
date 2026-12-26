@@ -1301,9 +1301,10 @@ requires an exact inventory and a single verified seed. It refuses extra
 files outside the ordinary `_build` output directory, indirect paths and
 digest changes. It scans the inputs twice.
 
-In a full checkout, use `--git` with an absolute Git executable to select
-the tracked native sources. Keep the approved `seed/ouro-native-build.exe`
-beside them. The separate `check-hosted` command checks the generated C
+In a full checkout, use `--git` with an absolute Git executable. It selects
+native sources from tracked files and untracked files that Git does not
+ignore. Keep the approved `seed/ouro-native-build.exe` beside them.
+The separate `check-hosted` command checks the generated C
 files and the project, compiler and editor versions. Adding `--git` to
 that command also checks the historical package documents and index.
 

@@ -1,11 +1,11 @@
 # The CI observer and stage images stay outside the source directory.
 # Each Windows job receives only the declared sources, predecessor and pins.
-param([Parameter(Mandatory)][ValidateSet("N2", "N3")][string]$Stage)
+param([Parameter(Mandatory)][ValidateSet("Inputs", "N2", "N3")][string]$Stage)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = Join-Path $PSScriptRoot 'source'
 $seed = Join-Path $PSScriptRoot 'N1.exe'
-$previous = if ($Stage -ceq 'N2') { $seed } else { Join-Path $PSScriptRoot 'N2.exe' }
+$previous = if ($Stage -ceq 'N3') { Join-Path $PSScriptRoot 'N2.exe' } else { $seed }
 $target = Join-Path $PSScriptRoot "$Stage.exe"
 $receipt = Join-Path $PSScriptRoot "$Stage.json"
 $manifest = Join-Path $root 'docs/native_source.tsv'
@@ -100,6 +100,10 @@ foreach ($file in $target, $receipt) {
     if (Test-Path -LiteralPath $file) { throw "Stale output $file" }
 }
 $sourceCount = Assert-Inputs
+if ($Stage -ceq 'Inputs') {
+    Write-Host "NATIVE_INPUTS_OK files=$sourceCount"
+    return
+}
 $start = [Diagnostics.ProcessStartInfo]::new()
 $start.FileName = $previous
 $start.WorkingDirectory = $root
