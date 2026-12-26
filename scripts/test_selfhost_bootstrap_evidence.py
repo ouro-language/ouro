@@ -49,6 +49,8 @@ def native_fixture(root: Path) -> dict:
         write("_build/seed-work/o/" + name, data)
     write("compiler/native_wire.ouro")
     write(evidence.NATIVE_ENTRY, b'import "../compiler/native_wire.ouro";\n')
+    write("compiler/checked_program_c.ouro")
+    write("tools/hosted/native_build.ouro", b'import "../native_build.ouro", "../../compiler/checked_program_c.ouro";\n')
     units = evidence.native_units(root, evidence.NATIVE_ENTRY)
     inputs = {"entry": evidence.NATIVE_ENTRY, "units": units, "sources": inventory(units),
               "config": dict(evidence.NATIVE_CONFIG)}

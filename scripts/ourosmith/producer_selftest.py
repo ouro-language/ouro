@@ -312,6 +312,8 @@ class ProducerTests(unittest.TestCase):
             shared: b"def shared_value : Nat := 0;\r\n",
             "tools/lint_style.ouro": b'import "shared.ouro";\n',
             "tools/clippy/main.ouro": b'import "../shared.ouro";\n',
+            "tools/hosted/lint.ouro": b'import "../lint.ouro";\n',
+            "tools/hosted/clippy.ouro": b'import "../clippy/main.ouro";\n',
             "tools/clippy/structural_main.ouro": b'import "../shared.ouro";\n',
             "scripts/helper.py": b"# Build helper\n",
             "runtime/fixture.c": b'#include "fixture.h"\n',

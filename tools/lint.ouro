@@ -2,7 +2,7 @@
 
 -- @entry main
 
-import "lint_worker.ouro", "lint_changed.ouro", "lint_shard.ouro", "selftest_fs.ouro", "native_path.ouro", "../compiler/base.ouro",
+import "lint_worker.ouro", "lint_changed.ouro", "lint_shard.ouro", "selftest_fs.ouro", "native_sibling.ouro", "../compiler/base.ouro",
   "../std/collections.ouro", "../std/text.ouro";
 
 -- Native lint already blocks on every emitted finding. --deny makes that
@@ -95,15 +95,6 @@ def lint_local_inventory (parent : Maybe LintShard) (subshard : Maybe String)
           end
         end
       end
-    end;
-
-def lint_local_subshard : IO (Maybe String) := match! prim_env_get "OURO_CI_LINT_STAGE" with
-    | Nothing => io_pure(Maybe String, Nothing String)
-    | Just stage => if str_eq stage "worker" then match! prim_env_get "OURO_CI_LINT_SUBSHARD" with
-        | Nothing => io_pure(Maybe String, Just String "")
-        | Just part => io_pure(Maybe String, Just String part)
-        end
-      else io_pure(Maybe String, Nothing String)
     end;
 
 inductive LintRequest : Type :=
@@ -213,47 +204,6 @@ def lint_parse_args (words : List String) : Either LintArgError LintRequest :=
                   else go rest profile explicit families (Cons String arg rev) shard subshard
     end) words "project" False (Nil LintFamily) (Nil String) (Nothing LintShard) (Nothing LintShard);
 
-def lint_dirname (path : String) : String := native_path_dirname path;
-
-def lint_join (dir name : String) : String := native_path_join dir name;
-
-def lint_choose_exe (windows base : String) (win posix : Bool) : Maybe String :=
-    if win then Just String windows else if posix then Just String base else Nothing String;
-
-def lint_pick_exe (base : String) : IO (Maybe String) :=
-    let windows : String := concat base ".exe" in
-    do let! win := prim_fs_exists windows;
-       let! posix := prim_fs_exists base;
-       io_pure(Maybe String, lint_choose_exe windows base win posix)
-
-def lint_env_exe (name : String) : IO (Either String (Maybe String)) := match! prim_env_get name with
-    | Nothing => io_pure (Either(String, Maybe String)) (Right(String, Maybe String, Nothing String))
-    | Just path => match prim_string_length path with
-        | Z => io_pure (Either(String, Maybe String)) (Right(String, Maybe String, Nothing String))
-        | S _ =>
-            do let! exists := prim_fs_exists path;
-               io_pure (Either(String, Maybe String))
-                 (if exists then Right(String, Maybe String, Just String path)
-                   else Left String (Maybe String) (concat(name, concat " is not an executable: " path)))
-        end
-    end
-
-def lint_locate_companion (env_name sibling : String)
-    (argv0 : String) : IO (Either String (Maybe String)) := match! lint_env_exe env_name with
-    | Left msg => io_pure (Either(String, Maybe String))
-        (Left(String, Maybe String, concat "LINT_FAIL: " msg))
-    | Right found => match found with
-      | Just path => io_pure (Either(String, Maybe String)) (Right(String, Maybe String, Just String path))
-      | Nothing =>
-          do let! sibling_exe := lint_pick_exe (lint_join(lint_dirname argv0, sibling));
-             io_pure (Either(String, Maybe String)) (Right String (Maybe String) sibling_exe)
-      end
-    end
-
-def lint_missing_companion (label sibling env_name : String) : String :=
-    lint_cat4 "LINT_FAIL: " label " companion unavailable: expected "
-      (lint_cat4 sibling " next to the lint image or " env_name " pointing at a built executable");
-
 private def lint_emit_child (result : ProcResult) : IO Nat :=
     do print (proc_stdout result);
        eprint (proc_stderr result);
@@ -261,11 +211,6 @@ private def lint_emit_child (result : ProcResult) : IO Nat :=
 
 def lint_run_child (exe : String) (args : List String) : IO Nat :=
     io_bind ProcResult Nat (process_run_spec (command_spec exe args)) lint_emit_child;
-
-def lint_companion_paths (exe : String) (args_of : String -> List String) (paths : List String) : IO Nat :=
-    io_fold String Nat (fun (status : Nat) (path : String) =>
-        io_bind Nat Nat (lint_run_child(exe, args_of path))
-          (fun (next : Nat) => io_pure(Nat, lint_join_status status next))) Z paths;
 
 def lint_style_args (profile path : String) : List String :=
     (["--profile", profile, "--single-file", path] : List String);
@@ -345,34 +290,50 @@ def lint_semantic_companion_paths (exe profile : String) (paths : List String) :
         end
       end) (length String paths) paths Z;
 
-def lint_require_companion (wanted : Bool) (label sibling : String)
-    (env_name : String) (argv0 : String) : IO (Either String (Maybe String)) :=
-    (if wanted then
-      do let! located := lint_locate_companion env_name sibling argv0;
-         io_pure (Either(String, Maybe String)) (match located with
-            | Left msg => Left String (Maybe String) msg
-            | Right found => match found with
-              | Nothing => Left String (Maybe String) (lint_missing_companion label sibling env_name)
-              | Just path => Right(String, Maybe String, Just String path)
-              end
-            end)
-    else io_pure (Either(String, Maybe String)) (Right(String, Maybe String, Nothing String)));
+record LintWorkers : Type where
+    image : String;
+    style : IO (Either String String);
+    semantic : IO (Either String String);
+    run_style : String -> String -> List String -> IO Nat;
+    subshard : Maybe String;
+end;
+
+private def lint_native_worker (image label : String) (worker : NativeToolWorker) : IO (Either String String) :=
+    let unavailable (detail : String) : IO (Either String String) :=
+      io_pure (Either String String) (Left String String
+        (lint_cat4 "LINT_FAIL: " label " companion unavailable: " detail)) in
+    match native_worker_path (Right ExecutablePathError String image) worker with
+    | Left cause => unavailable (native_sibling_error_message cause)
+    | Right path => match! fs_check_file path with
+      | Left cause => unavailable (fs_error_message cause)
+      | Right _ => io_pure (Either String String) (Right String String path)
+      end
+    end;
+
+private def lint_require_companion (wanted : Bool) (locate : IO (Either String String))
+    : IO (Either String (Maybe String)) :=
+    if wanted then
+      do let! located := locate;
+         io_pure (Either String (Maybe String)) (match located with
+         | Left msg => Left String (Maybe String) msg
+         | Right path => Right String (Maybe String) (Just String path)
+         end)
+    else io_pure (Either String (Maybe String)) (Right String (Maybe String) (Nothing String));
 
 def lint_family_language (wanted : Bool) (exe : String) (files : List String) : IO Nat :=
     if wanted then lint_series exe "language" 8 (fun (path : String) => ["--single-file", path])
       ["--batch-files"] files
     else io_pure Nat Z;
 
-def lint_family_companion (wanted : Bool) (exe : Maybe String)
+def lint_style_series (path profile : String) (files : List String) : IO Nat :=
+    lint_series path "style" 16 (lint_style_args profile)
+      ["--profile", profile, "--series-files"] files;
+
+def lint_family_companion (workers : LintWorkers) (wanted : Bool) (exe : Maybe String)
     (profile : String) (files : List String) : IO Nat :=
     if wanted then match exe with
       | Nothing => io_pure Nat 1
-      | Just path => match! prim_env_get "OURO_LINT_STYLE_EXE" with
-        -- A hosted override only promises the original single-file ABI.
-        | Just _ => lint_companion_paths path (lint_style_args profile) files
-        | Nothing => lint_series path "style" 16 (lint_style_args profile)
-            ["--profile", profile, "--series-files"] files
-        end
+      | Just path => LintWorkers_run_style workers path profile files
       end
     else io_pure Nat Z;
 
@@ -384,8 +345,8 @@ def lint_family_semantic (wanted : Bool) (exe : Maybe String)
       end
     else io_pure Nat Z;
 
-def start (argv : List String) : IO Unit :=
-    match lint_parse_args (tail String argv) with
+private def lint_start (workers : LintWorkers) (words : List String) : IO Unit :=
+    match lint_parse_args words with
     | Left e =>
         do eprintln (lint_arg_error_message e); exit 2
     | Right req =>
@@ -397,23 +358,20 @@ def start (argv : List String) : IO Unit :=
         let want_style : Bool := lint_has_family families LintFamStyle in
         let want_semantic : Bool := lint_has_family families LintFamSemantic in
         do let! inventory := gather roots;
-            let! local_subshard := lint_local_subshard;
-            match lint_request_inventory req local_subshard inventory with
+           match lint_request_inventory req (LintWorkers_subshard workers) inventory with
            | Left e =>
                do eprintln (quality_input_message e); exit 2
-           | Right files => let argv0 : String := nth String "" Z argv in
-               match! lint_require_companion want_style "style"
-                 "ouro-lint-style" "OURO_LINT_STYLE_EXE" argv0 with
+           | Right files =>
+               match! lint_require_companion want_style (LintWorkers_style workers) with
                | Left msg =>
                    do eprintln msg; exit (S Z)
                | Right style_exe =>
-                   match! lint_require_companion want_semantic "semantic" "ouro-clippy-grade-firewall"
-                     "OURO_LINT_SEMANTIC_EXE" argv0 with
+                   match! lint_require_companion want_semantic (LintWorkers_semantic workers) with
                    | Left msg =>
                        do eprintln msg; exit (S Z)
                    | Right semantic_exe =>
-                       do let! language_status := lint_family_language want_language argv0 files;
-                          let! style_status := lint_family_companion
+                       do let! language_status := lint_family_language want_language (LintWorkers_image workers) files;
+                          let! style_status := lint_family_companion workers
                             want_style style_exe profile files;
                           let! semantic_status := lint_family_semantic
                             want_semantic semantic_exe profile files;
@@ -948,8 +906,7 @@ private def lint_initial_facts_contract : IO Bool :=
            | Right result => let (MkPair found _) := result in matches pair && matches found end
          end);
 
-def run_lint_selftest (argv : List String) : IO Unit :=
-    let exe : String := nth String "" Z argv in
+def run_lint_selftest (exe : String) (argv : List String) : IO Unit :=
     let out : String := lint_arg_value "--out=" "_build/tmp/lint_suite" argv in
     let bad_root : String :=
       lint_arg_value "--bad-root=" "_build/smith/fixtures/lint/bad" argv in
@@ -975,7 +932,7 @@ def run_lint_selftest (argv : List String) : IO Unit :=
 
 -- Only explicit changed paths can reach this branch. An empty inventory
 -- must never fall back to the ordinary no-arguments production sweep.
-private def lint_changed_start (exe : String) (words : List String) : IO Unit :=
+private def lint_changed_start (workers : LintWorkers) (words : List String) : IO Unit :=
     let listing := prim_string_eq (head String "" words) "--list" in
     let args := if listing then tail String words else words in
     let paths := tail String args in
@@ -986,18 +943,30 @@ private def lint_changed_start (exe : String) (words : List String) : IO Unit :=
       | Right files =>
         if listing then io_foreach String println files
         else if nullb String files then do eprintln (quality_input_message QualityNoSources); exit 2
-        else start (append String [exe, "--deny", "--"] files)
+        else lint_start workers (append String ["--deny", "--"] files)
       end;
 
+def lint_cli (workers : LintWorkers) (words : List String) : IO Unit :=
+    match words with
+    | Nil => lint_start workers words
+    | Cons first rest =>
+        if prim_string_eq first "--changed" then lint_changed_start workers rest
+        else if prim_string_eq first "--single-file" then lint_single_file rest
+        else if prim_string_eq first "--batch-files" then lint_batch_files rest
+        else if prim_string_eq first "--selftest" then run_lint_selftest (LintWorkers_image workers) words
+        else lint_start workers words
+    end;
+
+private def lint_native : IO Unit :=
+    match! executable_path_checked with
+    | Left cause => do eprintln (concat "LINT_FAIL: " (executable_path_error_message cause)); exit 1
+    | Right image =>
+        do let! argv := prim_argv;
+           lint_cli (MkLintWorkers image
+             (lint_native_worker image "style" NativeStyleWorker)
+             (lint_native_worker image "semantic" NativeSemanticWorker)
+             lint_style_series (Nothing String)) (tail String argv)
+    end;
+
 def main : IO Unit :=
-    do let! argv := prim_argv;
-       match tail String argv with
-       | Nil => start argv
-       | Cons first rest =>
-           if prim_string_eq first "--changed" then lint_changed_start (head String "" argv) rest
-           else if prim_string_eq first "--single-file" then lint_single_file rest
-           else
-             if prim_string_eq first "--batch-files" then lint_batch_files rest
-             else
-               if prim_string_eq first "--selftest" then run_lint_selftest argv else start argv
-       end
+    native_sibling_guard native_lint_overrides "LINT_FAIL: native lint refuses override: " lint_native;
