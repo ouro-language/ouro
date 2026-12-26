@@ -235,7 +235,16 @@ class HostedPrResourceTests(unittest.TestCase):
             with self.subTest(job=name):
                 job = ci_gate.workflow_job(workflow, name)
                 self.assertEqual(ci_gate.workflow_field(job, "runs-on", 4), "ubuntu-latest")
-                self.assertEqual(job.split("      - name: ")[2].splitlines()[0], "Select Linux worker budget")
+                # Only a verified background transfer may overlap budget selection.
+                steps = [step.splitlines()[0] for step in job.split("      - name: ")[1:]]
+                before_budget = ["Checkout"]
+                if name in ("kernel-validation", "docs"):
+                    before_budget.append("Download host compiler")
+                    download = ci_gate.workflow_step(job, "Download host compiler")
+                    self.assertEqual(ci_gate.workflow_field(download, "background", 8), "true")
+                    self.assertLess(steps.index("Select Linux worker budget"), steps.index("Wait for host compiler"))
+                    self.assertLess(steps.index("Wait for host compiler"), steps.index("Verify and install host compiler"))
+                self.assertEqual(steps[:len(before_budget) + 1], [*before_budget, "Select Linux worker budget"])
                 budget = ci_gate.workflow_step(job, "Select Linux worker budget")
                 self.assertEqual(ci_gate.workflow_field(budget, "OURO_JOBS", 10), "${{ vars.OURO_PR_JOBS || 'auto' }}")
                 self.assertEqual(ci_gate.workflow_field(budget, "run", 8), 'python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"')

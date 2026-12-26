@@ -612,7 +612,7 @@ def native_image_group_failures(ci) -> list[str]:
     if not groups or sorted(groups) != sorted(inventory) or len(set(groups)) != len(groups):
         return ["Windows assembly must check each development image group once"]
     sources = {}
-    for group, row in zip(groups, rows[1::2]):
+    for group, row in zip(groups, rows[1::2], strict=True):
         for name, path in re.findall(r"([\w-]+)=([\w/.-]+\.ouro)", row):
             if name in sources:
                 return [f"duplicate development image: {name}"]

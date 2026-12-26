@@ -2,7 +2,7 @@
 
 Extra list algorithms stay outside prelude to keep bootstrap cones small.
 
-[Module index](README.md) · 34 declarations
+[Module index](README.md) · 38 declarations
 
 ## def concat_map
 
@@ -132,6 +132,39 @@ def insert_sorted (A : Type) (le : A -> A -> Bool) (x : A) : List A -> List A
 ```ouro
 def sort_insert (A : Type) (le : A -> A -> Bool) : List A -> List A
 ```
+
+## def stable_merge_sorted
+
+```ouro
+def stable_merge_sorted (A : Type) (le : A -> A -> Bool) : List A -> List A -> List A
+```
+
+Merge two sorted lists. Equal items from the left list come first.
+
+## def stable_sort_push
+
+```ouro
+def stable_sort_push (A : Type) (le : A -> A -> Bool)
+    : List (Maybe (List A)) -> List A -> List (Maybe (List A))
+```
+
+Add one sorted run. Slot i holds the result of merging 2^i runs. The run already in a slot precedes the incoming run in the input.
+
+## def stable_sort_finish
+
+```ouro
+def stable_sort_finish (A : Type) (le : A -> A -> Bool) : List (Maybe (List A)) -> List A -> List A
+```
+
+The sorted tail follows every run supplied to stable_sort_push.
+
+## def stable_sort
+
+```ouro
+def stable_sort (A : Type) (le : A -> A -> Bool) (xs : List A) : List A
+```
+
+A total preorder preserves the input order of ties. Sorting takes O(n log n) comparisons.
 
 ## def is_prefix
 
