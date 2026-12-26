@@ -3,9 +3,10 @@
 
 import "../std/string_prims.ouro", "../std/listx.ouro", "../std/collections.ouro", "../std/natx.ouro",
   "../compiler/lint.ouro", "../compiler/lexer.ouro", "../compiler/lexer_intern.ouro",
-  "../compiler/source_name_index.ouro", "quality/order.ouro",
+  "../compiler/source_name_index.ouro", "quality/intern_index.ouro", "quality/order.ouro",
   "../compiler/parser.ouro", "../compiler/semantic_scope.ouro", "../compiler/preprocess_import.ouro",
-  "../compiler/preprocess_record.ouro", "lint_names.ouro", "quality/diagnostic.ouro", "quality/input_error.ouro";
+  "../compiler/preprocess_record.ouro", "lint_names.ouro", "quality/plain_source.ouro",
+  "quality/diagnostic.ouro", "quality/input_error.ouro";
 
 -- Extra parse steps only. A 100k Peano addend is copied through parser
 -- closures and turns a 10k-byte file into multi-gigabyte RSS.
@@ -165,8 +166,6 @@ def collect_sigs (ds : List Decl) : List Sig :=
   concat_map Decl Sig (fun (d : Decl) =>
       if let DInductive ind ps _ cs _ := d then ctor_sigs ind (length(Pair Nat Expr, ps)) cs else Nil Sig) ds;
 
--- Direct walk of the intern alist: this runs several times per warning, and
--- a generic find pays a closure call per entry.
 def name_codes_go : List (Pair (List Nat) Nat) -> Nat -> List Nat :=
   fix go (xs : List (Pair (List Nat) Nat)) (id : Nat) : List Nat := match xs with
     | Nil => Nil Nat
@@ -176,8 +175,15 @@ def name_codes_go : List (Pair (List Nat) Nat) -> Nat -> List Nat :=
 def name_codes_of (st : InternState) (id : Nat) : List Nat :=
     if eqNat id Z then lint_nat1 ch_under else name_codes_go(unit_intern_ids st, id);
 
-def lint_display_name (st : InternState) (id : Nat) : String :=
-    nstr (map Nat Nat (fun (c : Nat) => if eqNat c 64 then 46 else c) (name_codes_of st id));
+private def lint_name_lookup (st : InternState) : Nat -> List Nat :=
+    let names := quality_intern_index (unit_intern_ids st) in
+    fun (id : Nat) => if eqNat id Z then lint_nat1 ch_under
+      else fromMaybe (List Nat) [] (nat_index_lookup (List Nat) names id);
+
+private def lint_display_codes (codes : List Nat) : String :=
+    nstr (map Nat Nat (fun (c : Nat) => if eqNat c 64 then 46 else c) codes);
+
+def lint_display_name (st : InternState) (id : Nat) : String := lint_display_codes (name_codes_of st id);
 
 def starts_uscore (cs : List Nat) : Bool := match cs with | Nil => False | Cons c _ => eqNat c ch_under end;
 
@@ -185,22 +191,57 @@ def is_discard (st : InternState) (id : Nat) : Bool := orb(eqNat id Z, starts_us
 
 -- An unbound name is imported when the cone knows it and this file does not
 -- declare it.
-def keep_warn (st : InternState) (fields : List String)
-    (known : List String) (local_names : List String) (w : Warning) : Bool := match w with
-    | WUnbound n => let cs : List Nat := name_codes_of st n in
-        if orb(eqNat n Z, starts_uscore cs) then False
+private def lint_keep_warning (codes_of : Nat -> List Nat) (fields : List String)
+    (known declared : String -> Bool) (w : Warning) : Bool := match w with
+    | WUnbound n => let cs := codes_of n in
+        if starts_uscore cs then False
         else
-          let name : String := nstr cs in if mem_str name known then mem_str name local_names else True
-    | WUnused n => let cs : List Nat := name_codes_of st n in
-        if orb(eqNat n Z, starts_uscore cs) then False else notb (mem_str(nstr cs, fields))
-    | WShadow n => notb (is_discard st n) | WDupBinder n => notb (is_discard st n)
-    | WShadowCtor n => notb (is_discard st n)
+          let name : String := nstr cs in if known name then declared name else True
+    | WUnused n => let cs := codes_of n in
+        if starts_uscore cs then False else notb (mem_str(nstr cs, fields))
+    | WShadow n => notb (starts_uscore (codes_of n)) | WDupBinder n => notb (starts_uscore (codes_of n))
+    | WShadowCtor n => notb (starts_uscore (codes_of n))
     | WHole _ | WCtorArity _ | WRedundantBranch _ | WPartialMatch _ => True
     | WUnreachableArm _ | WNonRecFix _ | WUnknownCtor _ | WMixedCtors _ => True
     | WEmptyMatch _ | WCtorAppArity _ => True
     | WMatchOnHole _ | WMatchOnLit _ | WMatchOnSort _ => True
     | WEmptyTelescope _ | WUnusedDef _ | WUnusedCtor _ | WUnusedInd _ => True
     end;
+
+def keep_warn (st : InternState) (fields known local_names : List String) (w : Warning) : Bool :=
+    lint_keep_warning (name_codes_of st) fields (fun (name : String) => mem_str name known)
+      (fun (name : String) => mem_str name local_names) w;
+
+-- Length only narrows the search. Paths and identifiers still require exact spelling.
+private def lint_spellings_of_size (tree : NatIndex (List String)) (size : Nat) : List String :=
+    fromMaybe (List String) [] (nat_index_lookup (List String) tree size);
+
+def lint_add_spelling (tree : NatIndex (List String)) (name : String) : NatIndex (List String) :=
+    let size := prim_string_length name in
+    nat_index_set (List String) size (Cons String name (lint_spellings_of_size tree size)) tree;
+
+def lint_spelling_index (names : List String) : NatIndex (List String) :=
+    foldl String (NatIndex (List String)) lint_add_spelling (NatIndexEmpty (List String)) names;
+
+def lint_has_spelling (tree : NatIndex (List String)) (name : String) : Bool :=
+    mem_str name (lint_spellings_of_size tree (prim_string_length name));
+
+private def lint_lookup_threshold : Nat := 64;
+
+-- Only unbound names query the import and declaration indexes.
+private def lint_lookup_budget (warnings : List Warning) : Nat :=
+    (fix scan (pending : List Warning) (left : Nat) : Nat := match pending with
+      | Nil => left
+      | Cons w tail => match left with
+        | Z => Z
+        | S rest => scan tail (if let WUnbound _ := w then rest else left)
+        end
+      end) warnings lint_lookup_threshold;
+
+private def lint_known_names (many : Bool) (names : List String) : String -> Bool :=
+    if notb many || nullb String (drop String (pred lint_lookup_threshold) names) then
+      fun (name : String) => mem_str name names
+    else lint_has_spelling (lint_spelling_index names);
 
 inductive WarnText : Type :=
   | MkWarnText : String -> String -> String -> WarnText;
@@ -263,10 +304,7 @@ def boundary_at (src : String) (idx : Nat) : Bool :=
 def word_start (src : String) (idx : Nat) : Bool :=
     match idx with | Z => True | S prev => boundary_at src prev end;
 
--- Find the first whole-word match at or after the starting byte offset.
--- Scan source bytes directly to avoid allocating a temporary list at each
--- candidate position.
-def find_word : Nat -> String -> String -> Nat -> Maybe Nat :=
+private def lint_find_word (check_start : Bool) : Nat -> String -> String -> Nat -> Maybe Nat :=
   fix go (fuel : Nat) (src : String) (needle : String) (off : Nat) : Maybe Nat := match fuel with
     | Z => Nothing Nat
     | S fuel2 =>
@@ -276,32 +314,40 @@ def find_word : Nat -> String -> String -> Nat -> Maybe Nat :=
         match prim_string_index rest needle with
         | Nothing => Nothing Nat
         | Just k => let i : Nat := add off k in
-            if word_start src i then
+            if notb check_start || word_start src i then
               if boundary_at(src, add(i, prim_string_length needle)) then Just Nat i
               else go fuel2 src needle (S i)
             else go fuel2 src needle (S i)
         end
     end;
 
+def find_word : Nat -> String -> String -> Nat -> Maybe Nat := lint_find_word True;
+
+-- A digit can precede a keyword in the preprocessor. Only test the right boundary.
+def lint_may_have_keyword (src : String) (keyword : List Nat) : Bool :=
+    if let Just _ := lint_find_word False (prim_string_length src) src (nstr keyword) Z then True else False;
+
 -- One-based line and column of byte idx, from a host split of the prefix.
 def line_col_of (src : String) (idx : Nat) : Pair Nat Nat :=
     let before : List String := prim_string_split(prim_string_slice src Z idx, ch_lf) in
     MkPair Nat Nat (length String before) (S (prim_string_length (last String "" before)));
 
-def warn_needle (st : InternState) (w : Warning) : String := match w with
-    | WHole n => if eqNat n Z then "_" else prim_string_concat("?", lint_display_name st n)
-    | WMatchOnHole n => if eqNat n Z then "_" else lint_display_name st n
+private def lint_warning_needle (display : Nat -> String) (w : Warning) : String := match w with
+    | WHole n => if eqNat n Z then "_" else prim_string_concat("?", display n)
+    | WMatchOnHole n => if eqNat n Z then "_" else display n
     | WMatchOnLit _ | WMatchOnSort _ => "match"
-    | WUnbound n => lint_display_name st n | WUnused n => lint_display_name st n
-    | WShadow n => lint_display_name st n | WCtorArity n => lint_display_name st n
-    | WRedundantBranch n => lint_display_name st n | WPartialMatch n => lint_display_name st n
-    | WUnreachableArm n => lint_display_name st n | WDupBinder n => lint_display_name st n
-    | WNonRecFix n => lint_display_name st n | WUnknownCtor n => lint_display_name st n
-    | WMixedCtors n => lint_display_name st n | WEmptyMatch n => lint_display_name st n
-    | WShadowCtor n => lint_display_name st n | WCtorAppArity n => lint_display_name st n
-    | WEmptyTelescope n => lint_display_name st n | WUnusedDef n => lint_display_name st n
-    | WUnusedCtor n => lint_display_name st n | WUnusedInd n => lint_display_name st n
+    | WUnbound n => display n | WUnused n => display n
+    | WShadow n => display n | WCtorArity n => display n
+    | WRedundantBranch n => display n | WPartialMatch n => display n
+    | WUnreachableArm n => display n | WDupBinder n => display n
+    | WNonRecFix n => display n | WUnknownCtor n => display n
+    | WMixedCtors n => display n | WEmptyMatch n => display n
+    | WShadowCtor n => display n | WCtorAppArity n => display n
+    | WEmptyTelescope n => display n | WUnusedDef n => display n
+    | WUnusedCtor n => display n | WUnusedInd n => display n
     end;
+
+def warn_needle (st : InternState) (w : Warning) : String := lint_warning_needle (lint_display_name st) w;
 
 def span_of (src : String) (needle : String) : Pair Nat Nat := match prim_string_length needle with
     | Z => MkPair(Nat, Nat, S Z, S Z)
@@ -321,10 +367,13 @@ private def warn_diagnostic_with_needle (path : String) (src : String) (needle :
 def warn_diagnostic (path : String) (src : String) (st : InternState) (w : Warning) : QualityDiagnostic :=
     warn_diagnostic_with_needle path src (warn_needle st w) w;
 
-def show_warn (path : String) (src : String) (st : InternState) (w : Warning) : String :=
-    let needle : String := warn_needle st w in
+private def lint_render_warning (path src : String) (display : Nat -> String) (w : Warning) : String :=
+    let needle := lint_warning_needle display w in
     let rendered : String := quality_text_head("warning", warn_diagnostic_with_needle path src needle w) in
     if let WUnbound _ := w then prim_string_concat(rendered, prim_string_concat(": ", needle)) else rendered;
+
+def show_warn (path : String) (src : String) (st : InternState) (w : Warning) : String :=
+    lint_render_warning path src (lint_display_name st) w;
 
 def lint_one (scope : Scope) (ctx : List Nat) (e : Expr) : List Warning := lintCtx (adapt e) scope ctx False;
 
@@ -339,9 +388,9 @@ private def file_scope (ds : List Decl) (imported : List Nat) : Scope :=
     let sigs : List Sig := collect_sigs ds in
     MkScope sigs (append Nat (collectCtorIds sigs) imported) (notb (file_has_import ds));
 
-def keep_type_warn (st : InternState) (w : Warning) : Bool := match w with
+private def lint_type_warning (discard : Nat -> Bool) (w : Warning) : Bool := match w with
     | WHole _ => True
-    | WUnbound n => notb (is_discard st n)
+    | WUnbound n => notb (discard n)
     | WMatchOnHole _ | WMatchOnLit _ | WMatchOnSort _ | WCtorAppArity _ => True
     | WUnused _ | WShadow _ | WCtorArity _ => False
     | WRedundantBranch _ | WPartialMatch _ | WUnreachableArm _ => False
@@ -349,6 +398,8 @@ def keep_type_warn (st : InternState) (w : Warning) : Bool := match w with
     | WMixedCtors _ | WEmptyMatch _ | WShadowCtor _ => False
     | WEmptyTelescope _ | WUnusedDef _ | WUnusedCtor _ | WUnusedInd _ => False
     end;
+
+def keep_type_warn (st : InternState) (w : Warning) : Bool := lint_type_warning (is_discard st) w;
 
 def decl_bind_ids (d : Decl) : List Nat := match d with
     | DDef n _ _ _ _ => lint_nat1 n | DAxiom n _ => lint_nat1 n
@@ -380,12 +431,13 @@ private def lint_filter_body_warnings (type_ast : Ast) : List Warning -> List Wa
         else wcons warning (walk rest)
     end;
 
-def lint_decl (st : InternState) (scope : Scope) (ctx : List Nat) (d : Decl) : List Warning := match d with
+private def lint_decl_with (keep_type : Warning -> Bool) (scope : Scope) (ctx : List Nat) (d : Decl)
+    : List Warning := match d with
     | DDef _ ty body _ metadata =>
         -- An omitted static type has a parser placeholder with no source expression.
         if static_def_infers_type metadata then lint_one scope ctx body
         else let type_ast : Ast := adapt ty in
-          append Warning (filter(Warning, keep_type_warn st, lintCtx type_ast scope ctx False))
+          append Warning (filter(Warning, keep_type, lintCtx type_ast scope ctx False))
             (lint_filter_body_warnings type_ast (lint_one scope ctx body))
     | DAxiom _ ty => lint_one scope ctx ty
     | DInductive n ps ty cs _ => let pctx : List Nat := Cons Nat n (append Nat (param_ids ps) ctx) in
@@ -402,12 +454,19 @@ def lint_decl (st : InternState) (scope : Scope) (ctx : List Nat) (d : Decl) : L
     | DRepresentation target _ => lint_one scope ctx (EVar target)
     end;
 
-def lint_decls (st : InternState) (scope : Scope) (ctx0 : List Nat) (ds : List Decl) : List Warning :=
+def lint_decl (st : InternState) (scope : Scope) (ctx : List Nat) (d : Decl) : List Warning :=
+    lint_decl_with (keep_type_warn st) scope ctx d;
+
+private def lint_decls_with (keep_type : Warning -> Bool) (scope : Scope) (ctx0 : List Nat)
+    (ds : List Decl) : List Warning :=
   (fix go (xs : List Decl) (ctx : List Nat) : List Warning := match xs with
     | Nil => wnil
-    | Cons d rest => let ws : List Warning := lint_decl st scope ctx d in
+    | Cons d rest => let ws : List Warning := lint_decl_with keep_type scope ctx d in
         let ctx2 : List Nat := append Nat (decl_bind_ids d) ctx in append Warning ws (go rest ctx2)
     end) ds ctx0;
+
+def lint_decls (st : InternState) (scope : Scope) (ctx0 : List Nat) (ds : List Decl) : List Warning :=
+    lint_decls_with (keep_type_warn st) scope ctx0 ds;
 
 inductive LintPrep : Type :=
   | LintPrepOk : List Nat -> LintPrep
@@ -436,10 +495,16 @@ def prep_codes_with_imports (src : List Nat) : Pair ImpReg LintPrep :=
 
 def prep_codes (src : List Nat) : LintPrep := snd ImpReg LintPrep (prep_codes_with_imports src);
 
+def lint_prepare_source (src : String) : Pair ImpReg LintPrep :=
+    let codes := ncodes src in
+    if quality_plain_source (S (prim_string_length src)) codes then
+      MkPair ImpReg LintPrep empty_imp_reg (LintPrepOk (expand_module_text src codes))
+    else prep_codes_with_imports codes;
+
 def lint_import_symbols (path src : String) : Either QualityInputError (Pair (List String) (List String)) :=
     let collect := fun (text : String) =>
       Right QualityInputError (Pair (List String) (List String)) (harvest_public_symbols text) in
-    if prim_string_contains src "record" then
+    if lint_may_have_keyword src w_record then
       let (MkPair _ result) := expand_record_decls empty_rec_reg [] empty_imp_reg [] (ncodes src) in
       match result with
       | PrepOk expanded => collect (nstr expanded)
@@ -448,28 +513,32 @@ def lint_import_symbols (path src : String) : Either QualityInputError (Pair (Li
       end
     else collect src;
 
--- Within one file, every WUnbound for the same ID has the same verdict.
--- Cache only rejected IDs so repeated diagnostics keep their original order.
-private def lint_filter_warnings (keep : Warning -> Bool) (warnings : List Warning) : List Warning :=
-  (fix walk (pending : List Warning) (hidden : List Nat) : List Warning := match pending with
-    | Nil => wnil
+-- WUnbound carries only an ID. Within one file its verdict and first-word
+-- location are constant. Emit the same line at each original occurrence.
+private def lint_messages (keep : Warning -> Bool) (render : Warning -> String)
+    (warnings : List Warning) : List String :=
+  (fix walk (pending : List Warning) (seen : NatIndex (Maybe String)) : List String := match pending with
+    | Nil => Nil String
     | Cons warning rest =>
-        if let WUnbound id := warning then
-          if memIds hidden id then walk rest hidden
-          else if keep warning then wcons warning (walk rest hidden)
-          else walk rest (ncons id hidden)
-        else if keep warning then wcons warning (walk rest hidden)
-        else walk rest hidden
-    end) warnings (Nil Nat);
+        if let WUnbound id := warning then match nat_index_lookup (Maybe String) seen id with
+          | Just cached => if let Just line := cached then Cons String line (walk rest seen) else walk rest seen
+          | Nothing =>
+              let line := if keep warning then Just String (render warning) else Nothing String in
+              let next := nat_index_set (Maybe String) id line seen in
+              if let Just text := line then Cons String text (walk rest next) else walk rest next
+          end
+        else if keep warning then Cons String (render warning) (walk rest seen)
+        else walk rest seen
+    end) warnings (NatIndexEmpty (Maybe String));
 
 -- known: bare names from the import cone and exact qualified names from each
 -- direct alias target. ctor_names follows the same identity distinction.
--- Constructors are not `def` names, so keep_warn must see them as imported
+-- Constructors are not `def` names, so the filter must see them as imported
 -- or the cone lights up OURO-LINT002 on every `| Ctor =>` use.
-def lint_lines (path : String) (src : String) (known : List String)
+def lint_lines_with (path src : String) (known : Unit -> List String)
     (ctor_names : List String) (codes : List Nat) : List String :=
     let fuel : Nat := lint_fuel (prim_string_length src) in
-    match lex_go_carried_with next_import_token_indexed fuel codes
+    match lex_go_carried_with lexer_import_indexed fuel codes
       (lexer_intern_from empty_intern) (Nil Token) with
     | IndexedLexMalformed _ => str1 (prim_string_concat path ": lex-malformed")
     | IndexedLexExhausted _ => str1 (prim_string_concat path ": lex-exhausted")
@@ -477,10 +546,26 @@ def lint_lines (path : String) (src : String) (known : List String)
         | PErr _ => str1 (prim_string_concat path ": parse-fail")
         | POk ds _ _ => let (LexerInternOf st identifiers _) := indexed in
             let scope : Scope := file_scope ds (imported_ctor_ids identifiers ctor_names) in
+            let codes_of := lint_name_lookup st in
+            let keep_type := lint_type_warning (fun (id : Nat) => starts_uscore (codes_of id)) in
+            let warnings := lint_decls_with keep_type scope (Nil Nat) ds in
+            if nullb Warning warnings then Nil String else
             let (MkLintLocalSymbols local_names rec_fields local_ctors) := harvest_local_symbols src in
-            let imported : List String := append String known (append String ctor_names local_ctors) in
-            map Warning String (show_warn path src st)
-              (lint_filter_warnings (keep_warn st rec_fields imported local_names)
-                (lint_decls st scope (Nil Nat) ds))
+            let keep := lint_keep_warning codes_of rec_fields in
+            let budget := lint_lookup_budget warnings in
+            let check := if eq_nat budget lint_lookup_threshold then
+                let none := fun (_ : String) => False in keep none none
+              else
+                let lookup := lint_known_names (eq_nat budget Z) in
+                let listed := lookup (known MkUnit) in
+                let imported (name : String) :=
+                  listed name || mem_str name ctor_names || mem_str name local_ctors in
+                keep imported (lookup local_names) in
+            let display (id : Nat) := lint_display_codes (codes_of id) in
+            lint_messages check (lint_render_warning path src display) warnings
         end
     end;
+
+def lint_lines (path : String) (src : String) (known : List String)
+    (ctor_names : List String) (codes : List Nat) : List String :=
+    lint_lines_with path src (fun (_ : Unit) => known) ctor_names codes;

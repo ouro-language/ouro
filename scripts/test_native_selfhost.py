@@ -144,6 +144,36 @@ class SeedTests(unittest.TestCase):
 
 
 class PlanTests(unittest.TestCase):
+    def test_hosted_regressions_cover_each_suite_once(self):
+        workflow = (ROOT / ".github/workflows/ouro-native-selfhost.yml").read_text(encoding="utf-8")
+        job = workflow.split("\n  regressions:\n", 1)[1].split("\n  observer:\n", 1)[0]
+        groups = re.findall(r"^          - group: (\d+)\n            suites: (.+)$", job, re.MULTILINE)
+        self.assertEqual([group for group, _ in groups], ["1", "2", "3", "4"])
+        expected = (
+            "native_managed_workers native_fast_nat native_lower native_mir native_gc native_codegen_phase "
+            "native_managed_split compiler_structural compiler_incremental_units compiler_native_syntax "
+            "native_string_intrinsic_value compiler_module_names compiler_startup_helper compiler_driver "
+            "native_live native_pe compiler_scale_structure compiler_primitive_registry native_managed_phase"
+        ).split()
+        self.assertCountEqual([suite for _, row in groups for suite in row.split()], expected)
+        self.assertTrue(all(4 <= len(row.split()) <= 5 for _, row in groups))
+        self.assertIn("    needs: producer\n", job)
+        self.assertIn("      fail-fast: false\n", job)
+        self.assertNotIn("continue-on-error:", job)
+        self.assertIn("          SUITES: ${{ matrix.suites }}", job)
+        self.assertIn(r"$suites = $env:SUITES -split '\s+'", job)
+        self.assertEqual(job.count("foreach ($suite in $suites) {"), 2)
+        self.assertIn("        id: seed\n        background: true", job)
+        steps = ["id: seed", "Set up host Python", "Verify Windows gcc", "wait: seed",
+                 "python scripts/native_tool_build.py @buildArgs", "if ($LASTEXITCODE -ne 0) { throw \"Build failed",
+                 "& (Resolve-Path $exe).Path", "if ($LASTEXITCODE -ne 0) { throw \"Tests failed"]
+        positions = [job.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("'--compiler', '_build/c/ouro1', '--fuel', '60000', '--cache'", job)
+        self.assertIn("""@('--tool', "tests/${suite}_tests.ouro", "_build/p7/laws/$suite.exe")""", job)
+        verify = workflow.split("\n  verify:\n", 1)[1]
+        self.assertRegex(verify, r"(?m)^    needs: \[ [^\n]*\bregressions\b")
+
     def test_runtime_read_fixture_has_exact_byte_budget(self):
         plan, fixtures = stage.behavior_plan("runtime", stage.DIR / "N2-runtime")
         self.assertIn(stage.READ_AT_CAP, fixtures)

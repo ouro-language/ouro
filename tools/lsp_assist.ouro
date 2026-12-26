@@ -1,0 +1,237 @@
+import "lsp_model.ouro", "lsp_synthesis_request.ouro";
+import "strict/literals.ouro" as Groups;
+import "../compiler/token.ouro" as AssistTokens exposing (token_keyword_table);
+import "../compiler/source_suggestions.ouro" as Suggestions exposing (source_one_edit);
+
+-- A bracket or match saves the enclosing application. Only a call accepts labels and commas.
+private inductive AssistCall : Type :=
+  | AssistCallAt : FxTok -> Nat -> String -> Bool -> AssistCall;
+
+private def assist_argument (stack : List AssistCall) (comma : Bool) (label : String) : List AssistCall :=
+    if let Cons frame rest := stack then
+      let (AssistCallAt name index _ active) := frame in
+      if active then Cons AssistCall (AssistCallAt name (if comma then S index else index) label True) rest
+      else stack
+    else [];
+
+private def assist_current (stack : List AssistCall) (callee previous : FxTok) (supplied offset : Nat)
+    : Maybe AssistCall :=
+    let gap := fx_tok_end previous < offset in
+    let argument := 0 < supplied && notb (fx_has_code previous fx_c_close) in
+    if fx_is_ident callee && (argument || (gap && nullb AssistCall stack)) then
+      Just AssistCall (AssistCallAt callee (if gap then supplied else pred supplied) "" True)
+    else find AssistCall (fun (item : AssistCall) => let (AssistCallAt _ _ _ active) := item in active) stack;
+
+private def assist_keywords : List String :=
+    ["let", "let!", "in", "do", "if", "then", "else", "with", "fun", "fix", "perform"];
+
+private def assist_binders : List String :=
+    append String doc_kinds ["let", "let!", "fix", "fun", "macro"];
+
+private def assist_call (text : String) (offset : Nat) : Maybe AssistCall :=
+    -- The probe is a separate token only outside comments and quoted literals.
+    let probe := str_concat (str_take text offset) " lsp_cursor" in
+    (fix scan (pending : List FxTok) (previous callee : FxTok) (supplied : Nat) (stack : List AssistCall)
+        : Maybe AssistCall := match pending with
+      | Nil => Nothing AssistCall
+      | Cons token rest =>
+          if offset < fx_tok_start token then assist_current stack callee previous supplied offset
+          else if fx_has_code token fx_c_open || fx_has_code token fx_c_block then
+            let active := fx_is_ident callee && fx_is_word token "(" in
+            scan rest token fx_no_tok 0 (Cons AssistCall (AssistCallAt callee supplied "" active) stack)
+          else if fx_has_code token fx_c_close || fx_has_code token fx_c_end then match stack with
+            | Nil => scan rest token fx_no_tok 0 []
+            | Cons frame outer => let (AssistCallAt name index _ _) := frame in
+                scan rest token name (S index) outer
+            end
+          else if fx_has_code token fx_c_comma then scan rest token fx_no_tok 0 (assist_argument stack True "")
+          else if fx_is_word token ":=" && supplied == 0 && fx_is_ident callee then
+            scan rest token fx_no_tok 0 (assist_argument stack False (fx_tok_text callee))
+          else if str_set_mem (fx_tok_text token) doc_kinds then scan rest token fx_no_tok 0 []
+          else if fx_is_kind token fx_k_sym || str_set_mem (fx_tok_text token) assist_keywords then
+            scan rest token fx_no_tok 0 stack
+          else if fx_is_ident callee then scan rest token callee (S supplied) stack
+          else if fx_is_ident token && notb (str_set_mem (fx_tok_text previous) assist_binders) then
+            scan rest token token 0 stack
+          else scan rest token fx_no_tok 0 stack
+      end) (fx_lex probe) fx_no_tok fx_no_tok 0 [];
+
+private def assist_labels (decl : DocDecl) : List String :=
+    let signature := decl_sig decl in
+    let tokens := fx_lex signature in
+    if str_eq (decl_kind decl) "macro" then
+      map FxTok String fx_tok_text (filter FxTok fx_is_ident (drop FxTok 3 tokens))
+    else
+      (fix scan (pending : List FxTok) (depth : Nat) (names : Bool) (result : Maybe Nat)
+          (found : List String) : List String := match pending with
+        | Nil => reverse_lin String found
+        | Cons token rest =>
+            if fx_has_code token fx_c_open then scan rest (S depth) (depth == 0 && fx_is_word token "(") result found
+            else if fx_has_code token fx_c_close then scan rest (pred depth) False result found
+            else if let Just first := result then
+              if depth == 0 && fx_is_word token "->" then
+                let domain := str_trim (str_slice signature first (fx_tok_start token - first)) in
+                scan rest depth False (Just Nat (fx_tok_end token)) (Cons String domain found)
+              else scan rest depth False result found
+            else if depth == 0 && fx_is_word token ":" then scan rest depth False (Just Nat (fx_tok_end token)) found
+            else if names && fx_is_ident token then scan rest depth True result (Cons String (fx_tok_text token) found)
+            else scan rest depth False result found
+        end) tokens 0 False (Nothing Nat) [];
+
+private def assist_signature (decl : DocDecl) (index : Nat) (label : String) : Json :=
+    let labels := assist_labels decl in
+    let count := length String labels in
+    let active := if str_null label then index else (index_of String str_eq label labels ?? count) in
+    if active < count then
+      let parameter (name : String) := JObj [MkPair String Json "label" (JStr name)] in
+      let item := JObj
+        [ MkPair String Json "label" (JStr (decl_sig decl))
+        , MkPair String Json "documentation" (JStr (str_join " " (decl_docs decl)))
+        , MkPair String Json "parameters" (JArr (map String Json parameter labels)) ] in
+      JObj [ MkPair String Json "signatures" (JArr [item])
+           , MkPair String Json "activeSignature" (json_num 0)
+           , MkPair String Json "activeParameter" (json_num active) ]
+    else JNull;
+
+private def assist_position (point : Json) : Maybe (Pair Nat Nat) :=
+    if let Just row := lsp_goal_number (json_field point "line") then
+      mapMaybe Nat (Pair Nat Nat) (MkPair Nat Nat row) (lsp_goal_number (json_field point "character"))
+    else Nothing (Pair Nat Nat);
+
+def lsp_signature_call (text : String) (params : Json) : Maybe (Pair LspCursor (Sym -> Json)) :=
+    let? (Nothing, Just) : Maybe (Pair LspCursor (Sym -> Json)) do
+      let point : Pair Nat Nat := (assist_position (json_field params "position"))?;
+      let prefix : LspGoalRange := LspGoalRangeOf 0 0 (fst Nat Nat point) (snd Nat Nat point);
+      let bytes : Pair Nat Nat := (lsp_goal_bytes text prefix)?;
+      let call : AssistCall := (assist_call text (snd Nat Nat bytes))?;
+      (let (AssistCallAt callee index label _) := call in
+       let row := fx_tok_line callee in
+       let source := lsp_line_at (str_lines text) (pred row) in
+       let cursor := LspCursorOf source row (fx_tok_col callee + str_len (fx_tok_text callee)) in
+       MkPair LspCursor (Sym -> Json) cursor (fun (symbol : Sym) => assist_signature (sym_decl symbol) index label))
+    end;
+
+def lsp_signature_help (text : String) (params : Json) (syms : List Sym) : Json :=
+    if let Just call := lsp_signature_call text params then
+      let (MkPair cursor render) := call in
+      let owner := uri_file_path "" (lsp_doc_uri params) ?? "" in
+      let local := lsp_cursor_word cursor in
+      let name := if let Just prefix := lsp_qualifier_at cursor then str_cat3 prefix "." local else local in
+      maybe Sym Json JNull render (lsp_cursor_symbol owner text cursor name syms)
+    else JNull;
+
+private inductive AssistFix : Type :=
+  | AssistFixAt : FxTok -> String -> String -> AssistFix;
+
+private def assist_name_fix (token : FxTok) (message : String) : Maybe AssistFix :=
+    let name := fx_tok_text token in
+    let prefix := str_cat3 "unknown name " name ". Did you mean '" in
+    let suggestion := str_strip_suffix (str_strip_prefix message prefix ?? "") "'?" ?? "" in
+    let bytes := str_codes suggestion in
+    if fx_is_ident token && Suggestions.source_one_edit (str_codes name) bytes &&
+        source_is_ident_start (str_head suggestion) && all Nat source_is_ident_char bytes &&
+        notb (str_set_mem suggestion ["_", "open"]) &&
+        notb (str_starts suggestion "Type" && all Nat source_is_digit (drop Nat 4 bytes)) then
+      if let Just _ := source_lookup_id AssistTokens.token_keyword_table bytes then Nothing AssistFix
+      else Just AssistFix (AssistFixAt token suggestion (str_cat4 "Replace '" name "' with '" (str_concat suggestion "'")))
+    else Nothing AssistFix;
+
+private def assist_list_fix (opening : FxTok) (tail : List FxTok) : Maybe AssistFix :=
+    if let Just parsed := Groups.st_group_go tail 0 [opening] then
+      let (MkPair group _) := parsed in
+      if fx_is_word (Groups.st_last_tok group) "]" then
+        (fix scan (pending : List FxTok) (depth : Nat) (comma : Bool) : Maybe AssistFix :=
+          match pending with
+          | Nil => Nothing AssistFix
+          | Cons token rest =>
+              if fx_has_code token fx_c_open then scan rest (S depth) False
+              else if fx_has_code token fx_c_close then scan rest (pred depth) False
+              else let separator := depth == 1 && fx_has_code token fx_c_comma in
+                if comma && separator then Just AssistFix (AssistFixAt token "" "Remove extra list comma")
+                else scan rest depth separator
+          end) group 0 False
+      else Nothing AssistFix
+    else Nothing AssistFix;
+
+private def assist_eval_fix (hash : FxTok) (tail : List FxTok) : Maybe AssistFix :=
+    let marker := head FxTok fx_no_tok tail in
+    let value := nth FxTok fx_no_tok 1 tail in
+    let stop := nth FxTok fx_no_tok 2 tail in
+    let number := fx_tok_text value in
+    if fx_is_word marker "eval" && fx_tok_end hash == fx_tok_start marker &&
+        fx_is_kind value fx_k_num && all Nat source_is_digit (str_codes number) && fx_has_code stop fx_c_semi then
+      Just AssistFix (AssistFixAt value (str_cat3 "(" number ")") "Parenthesize the #eval argument")
+    else Nothing AssistFix;
+
+private def assist_fix (code message : String) (token : FxTok) (tail : List FxTok) : Maybe AssistFix :=
+    if str_eq code "CHECK_FAIL" then assist_name_fix token message
+    else if str_eq code "OURO-LIST-002" && fx_is_word token "[" then assist_list_fix token tail
+    else if str_eq code "OURO-META-005" && fx_is_word token "#" then assist_eval_fix token tail
+    else if str_eq code "OURO-PIPE-001" && fx_is_word token "|>" &&
+        str_set_mem (fx_tok_text (head FxTok fx_no_tok tail)) ["", ";", ")", "]", ","] then
+      Just AssistFix (AssistFixAt token "" "Remove dangling pipe")
+    else Nothing AssistFix;
+
+private def assist_edit (uri : String) (diagnostic : Json) (lines : List String) (fixup : AssistFix) : List Json :=
+    let (AssistFixAt token replacement title) := fixup in
+    let line := pred (fx_tok_line token) in
+    if let Just start := lsp_utf16_column (lsp_line_at lines line) (fx_tok_col token) False then
+      -- All editable tokens are ASCII, even after a non-ASCII prefix.
+      let range := lsp_range line start line (start + str_len (fx_tok_text token)) in
+      let edit := JObj [MkPair String Json "range" range, MkPair String Json "newText" (JStr replacement)] in
+      let changes := JObj [MkPair String Json uri (JArr [edit])] in
+      [ JObj [ MkPair String Json "title" (JStr title)
+             , MkPair String Json "kind" (JStr "quickfix")
+             , MkPair String Json "diagnostics" (JArr [diagnostic])
+             , MkPair String Json "edit" (JObj [MkPair String Json "changes" changes]) ] ]
+    else [];
+
+private def assist_intersects (requested : LspGoalRange) (row start past : Nat) : Bool :=
+    let (LspGoalRangeOf first column last finish) := requested in
+    if first == last && column == finish then row == first && start <= column && column <= past
+    else (first < row || (first == row && column < past)) && (row < last || (row == last && start < finish));
+
+private def assist_diagnostic (uri : String) (lines : List String) (tokens : List FxTok)
+    (requested : LspGoalRange) (diagnostic : Json) : List Json :=
+    let code := json_field_str diagnostic "code" "" in
+    if notb (str_eq (json_field_str diagnostic "source" "") "ouro1") ||
+        notb (str_set_mem code ["CHECK_FAIL", "OURO-LIST-002", "OURO-META-005", "OURO-PIPE-001"]) then []
+    else if let Just span := lsp_goal_range (json_field diagnostic "range") then
+      let (LspGoalRangeOf row start last past) := span in
+      if row == last && assist_intersects requested row start past then
+        if let Just column := lsp_byte_column (lsp_line_at lines row) start then
+          let earlier (token : FxTok) : Bool :=
+            let current := fx_tok_line token in current < S row || (current == S row && fx_tok_col token < column) in
+          if let Cons token tail := drop_while FxTok earlier tokens then
+            let width := if str_eq code "CHECK_FAIL" then str_len (fx_tok_text token) else 1 in
+            if fx_tok_line token == S row && fx_tok_col token == column && start + width == past then
+              maybe AssistFix (List Json) [] (assist_edit uri diagnostic lines)
+                (assist_fix code (json_field_str diagnostic "message" "") token tail)
+            else []
+          else []
+        else []
+      else []
+    else [];
+
+private def assist_requested_range (text : String) (range : Json) : Maybe LspGoalRange :=
+    let? (Nothing, Just) : Maybe LspGoalRange do
+      let start : Pair Nat Nat := (assist_position (json_field range "start"))?;
+      let finish : Pair Nat Nat := (assist_position (json_field range "end"))?;
+      let requested : LspGoalRange := LspGoalRangeOf
+        (fst Nat Nat start) (snd Nat Nat start) (fst Nat Nat finish) (snd Nat Nat finish);
+      let offsets : Pair Nat Nat := (lsp_goal_bytes text requested)?;
+      (if fst Nat Nat offsets <= snd Nat Nat offsets then Just LspGoalRange requested else Nothing LspGoalRange)?
+    end;
+
+def lsp_code_actions (text : String) (params : Json) : Json :=
+    let context := json_field params "context" in
+    let wanted := match json_obj_get context "only" with
+      | Nothing => True
+      | Just kinds => any Json (fun (item : Json) => str_eq (json_str_or item "") "quickfix") (json_items kinds)
+      end in
+    let uri := lsp_doc_uri params in
+    let diagnostics := json_items (json_field context "diagnostics") in
+    if notb wanted || str_null uri || nullb Json diagnostics then JArr []
+    else if let Just range := assist_requested_range text (json_field params "range") then
+      JArr (concat_map Json Json (assist_diagnostic uri (str_lines text) (fx_lex text) range) (take Json 64 diagnostics))
+    else JArr [];

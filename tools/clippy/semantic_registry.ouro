@@ -3,7 +3,7 @@
 -- Unknown higher-order callees are effect barriers, not assumed pure.
 import "semantic_contract_model.ouro", "semantic_unit.ouro", "../../std/listx.ouro", "../../std/natx.ouro",
   "../../compiler/path.ouro", "../../compiler/semantic_scope.ouro", "../../compiler/source_name_index.ouro",
-  "structural_model.ouro";
+  "../../compiler/native/nat_index.ouro", "structural_model.ouro";
 
 -- Roles: 0 ordinary; 1 raw read; 2 raw write; 3 raw process; 4 exit;
 -- 5 stdout; 6 stderr; 7 exists; 8 checked overwrite;
@@ -198,7 +198,11 @@ def cm_contracts : List CmContract :=
       CmContractOf "std/prelude.ouro" "foldr" 19 False 1 False
     ];
 
-def cm_result_contract_role (role : Nat) : Bool := andb(leb_nat 200 role, leb_nat role 216);
+private def cm_result_first_role : Nat := 200;
+private def cm_result_last_role : Nat := 216;
+
+def cm_result_contract_role (role : Nat) : Bool :=
+    leb_nat cm_result_first_role role && leb_nat role cm_result_last_role;
 
 def cm_contract_key (row : CmContract) : String :=
     prim_string_concat (cm_contract_module row) (prim_string_concat("#", cm_contract_name row));
@@ -321,7 +325,14 @@ def cm_validate_contract_bindings (unit : ClippySemanticUnit) (rows : List CmCon
 -- Numeric identities are local to the current intern pools. Intrinsics use
 -- single-ID keys and named entries use owner/name keys. Keep registry order.
 private inductive CmNumericContracts : Type :=
-  | CmNumericContractsOf : SourceNameIndex -> List Nat -> CmNumericContracts;
+  | CmNumericContractsOf : SourceNameIndex -> List Nat -> NatIndex CmContract -> CmNumericContracts;
+
+private def cm_contracts_by_rank : NatIndex CmContract :=
+    (fix build (rows : List CmContract) (rank : Nat) (index : NatIndex CmContract) : NatIndex CmContract :=
+      match rows with
+      | Nil => index
+      | Cons row rest => build rest (S rank) (nat_index_set CmContract rank row index)
+      end) cm_contracts 0 (NatIndexEmpty CmContract);
 
 private def cm_bind_numeric_contracts (names : SourceNameIndex) (values : SourceNameIndex) : CmNumericContracts :=
     let providers : List Nat := foldl String (List Nat)
@@ -347,18 +358,15 @@ private def cm_bind_numeric_contracts (names : SourceNameIndex) (values : Source
                 end in
             go rest (S position) next
         end) cm_contracts 0 SourceNameIndexEmpty in
-    CmNumericContractsOf matches providers;
-
-private def cm_candidate_contracts : List (Maybe CmContract) :=
-    map CmContract (Maybe CmContract) (fun (row : CmContract) => Just CmContract row) cm_contracts;
+    CmNumericContractsOf matches providers cm_contracts_by_rank;
 
 private def cm_numeric_contract (bindings : CmNumericContracts) (decl : ScDecl) : Maybe CmContract :=
-    let (CmNumericContractsOf matches providers) := bindings in
+    let (CmNumericContractsOf matches providers contracts) := bindings in
     let owner : Nat := sc_decl_module decl in
     let named : Maybe Nat := source_name_index_lookup [owner, sc_decl_name decl] matches in
     let position : Maybe Nat := match sc_decl_intrinsic decl with
       | Nothing => named
-      | Just intrinsic_id => if elem Nat eq_nat owner providers then
+      | Just intrinsic_id => if memNat owner providers then
           match source_name_index_lookup [intrinsic_id] matches with
           | Nothing => named
           | Just abi_rank => match named with
@@ -368,7 +376,7 @@ private def cm_numeric_contract (bindings : CmNumericContracts) (decl : ScDecl) 
       end in
     match position with
     | Nothing => Nothing CmContract
-    | Just rank => nth (Maybe CmContract) (Nothing CmContract) rank cm_candidate_contracts
+    | Just rank => nat_index_lookup CmContract contracts rank
     end;
 
 -- Explicit owner classifications, not basenames or directory-prefix exemptions.
@@ -414,7 +422,8 @@ private def cm_classify_type_decl (fuel : Nat) (decl : ScDecl) (role : Nat)
 -- Follow only type-level aliases, with a closed budget. A local type parameter
 -- is never resolved as a same-spelled global type.
 private def cm_type_class_with_roles (unit : ClippySemanticUnit) (role_for : ScDecl -> Nat)
-    : Nat -> List Nat -> Expr -> Either QualityInputError Nat :=
+    (outer : Nat -> Bool) : Nat -> List Nat -> Expr -> Either QualityInputError Nat :=
+  let bound (name : Nat) (locals : List Nat) : Bool := any Nat (eq_nat name) locals || outer name in
   fix go (fuel : Nat) (locals : List Nat) (term : Expr) : Either QualityInputError Nat := match fuel with
     | Z => Left QualityInputError Nat (QualityInvalidInput "semantic type-alias traversal exhausted")
     | S remaining => match term with
@@ -422,7 +431,7 @@ private def cm_type_class_with_roles (unit : ClippySemanticUnit) (role_for : ScD
       | ELam name _ body => go remaining (Cons Nat name locals) body
       | EEffectRow result _ => go remaining locals result
       | EAscribe value _ => go remaining locals value
-      | EVar name => if elem Nat eq_nat name locals then Right QualityInputError Nat 0
+      | EVar name => if bound name locals then Right QualityInputError Nat 0
         else match cm_global_decl unit name with
           | Nothing => Left QualityInputError Nat (QualityInvalidInput (prim_string_concat "unresolved result type: "
               (cm_unit_name unit name)))
@@ -431,7 +440,7 @@ private def cm_type_class_with_roles (unit : ClippySemanticUnit) (role_for : ScD
           end
       | EApp _ _ => let (MkPair head arguments) := sc_spine term [] in
         if let EVar name := (head : Expr) then
-          if elem Nat eq_nat name locals then Right QualityInputError Nat 0
+          if bound name locals then Right QualityInputError Nat 0
           else match cm_global_decl unit name with
             | Nothing => Left QualityInputError Nat (QualityInvalidInput (prim_string_concat "unresolved applied result type: "
                 (cm_unit_name unit name)))
@@ -469,8 +478,12 @@ private def cm_type_class_with_roles (unit : ClippySemanticUnit) (role_for : ScD
       end
     end;
 
+def cm_type_class_in_scope (unit : ClippySemanticUnit) (outer : Nat -> Bool)
+    : Nat -> List Nat -> Expr -> Either QualityInputError Nat :=
+    cm_type_class_with_roles unit (fun (decl : ScDecl) => cm_contract_role (cm_contract_for unit decl)) outer;
+
 def cm_type_class (unit : ClippySemanticUnit) : Nat -> List Nat -> Expr -> Either QualityInputError Nat :=
-    cm_type_class_with_roles unit (fun (decl : ScDecl) => cm_contract_role (cm_contract_for unit decl));
+    cm_type_class_in_scope unit (fun (_ : Nat) => False);
 
 inductive CmApi : Type :=
   | CmApiOf : ScDecl -> CmContract -> Nat -> Nat -> CsFunctionContract -> CmApi;
@@ -548,7 +561,8 @@ private def cm_build_api_tree_with_indexes (unit : ClippySemanticUnit) (names : 
   fix go (index : ScIndex) : Either QualityInputError CmApiIndex := match index with
     | ScEmpty => Right QualityInputError CmApiIndex CmApiEmpty
     | ScNode decl left right =>
-      let result : Nat := match cm_type_class_with_roles unit role_for cm_type_alias_fuel [] (sc_decl_type decl) with
+      let result : Nat := match cm_type_class_with_roles unit role_for (fun (_ : Nat) => False)
+          cm_type_alias_fuel [] (sc_decl_type decl) with
         | Right class => class | Left _ => 0 end in
       let? (Left, Right) : Either QualityInputError CmApiIndex do
         let left_apis : CmApiIndex := (go left)?;

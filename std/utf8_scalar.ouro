@@ -1,15 +1,12 @@
--- Pure UTF-8 scalar encoding and byte-prefix validation.
+-- Checked UTF-8 encoding, decoding and scalar indexing on byte lists.
 
-import "natx.ouro";
+import "listx.ouro";
 
 -- Unicode scalars exclude surrogate code points and values above U+10FFFF.
 def utf8_scalar_valid (value : Nat) : Bool :=
-    let byte_group : Nat := mul 16 16 in
-    let word_group : Nat := mul 16 byte_group in
-    let plane : Nat := mul 16 word_group in
-    let surrogate_start : Nat := add(mul 13 word_group, mul 8 byte_group) in
-    let surrogate_end : Nat := mul 14 word_group in
-    andb(ltb_nat value (mul 17 plane), orb(ltb_nat value surrogate_start, leb_nat surrogate_end value));
+    let page := mul 16 16 in
+    let plane := mul page page in
+    ltb_nat value (mul 17 plane) && (ltb_nat value (mul 0xD8 page) || leb_nat (mul 0xE0 page) value);
 
 -- The caller must first establish utf8_scalar_valid value.
 def utf8_scalar_bytes (value : Nat) : List Nat :=
@@ -17,17 +14,13 @@ def utf8_scalar_bytes (value : Nat) : List Nat :=
     else if ltb_nat(value, mul 32 64) then
       let (MkPair high low) := divmod_nat value 64 in [add 192 high, add 128 low]
     else
-      let group : Nat := mul 64 64 in
-      if ltb_nat(value, mul 16 group) then
-        let (MkPair high rest) := divmod_nat value group in
-        let (MkPair middle low) := divmod_nat rest 64 in
-        [add 224 high, add 128 middle, add 128 low]
+      let (MkPair high rest) := divmod_nat value (mul 64 64) in
+      let (MkPair middle low) := divmod_nat rest 64 in
+      let suffix : List Nat := [add 128 middle, add 128 low] in
+      if ltb_nat high 16 then Cons Nat (add 224 high) suffix
       else
-        let wide_group : Nat := mul 64 group in
-        let (MkPair high rest) := divmod_nat value wide_group in
-        let (MkPair middle low) := divmod_nat rest group in
-        let (MkPair third last) := divmod_nat low 64 in
-        [add 240 high, add 128 middle, add 128 third, add 128 last];
+        let (MkPair first second) := divmod_nat high 64 in
+        Cons Nat (add 240 first) (Cons Nat (add 128 second) suffix);
 
 -- Reject invalid scalars instead of encoding an out-of-range byte sequence.
 def utf8_scalar_checked (value : Nat) : Maybe (List Nat) :=
@@ -41,6 +34,77 @@ def utf8_prefix_width (first second : Nat) : Nat :=
     else
       let low : Nat := if eq_nat first 224 then 160 else if eq_nat first 240 then 144 else 128 in
       let high : Nat := if eq_nat first 237 then 159 else if eq_nat first 244 then 143 else 191 in
-      if andb (leb_nat low second) (leb_nat second high) then
+      if between low high second then
         if ltb_nat first 224 then 2 else if ltb_nat first 240 then 3 else 4
       else 0;
+
+private def utf8_fold (A : Type) (step : A -> Nat -> A) (initial : A) (bytes : List Nat) : Maybe A :=
+    (fix scan (input : List Nat) (left value : Nat) (acc : A) : Maybe A := match input with
+      | Nil => if eq_nat left 0 then Just A acc else Nothing A
+      | Cons byte rest => match left with
+          | Z =>
+              if ltb_nat byte 128 then scan rest 0 0 (step acc byte)
+              else
+                let width : Nat := utf8_prefix_width byte (head Nat 0 rest) in
+                if eq_nat width 0 then Nothing A else
+                  let base : Nat := if eq_nat width 2 then 192 else if eq_nat width 3 then 224 else 240 in
+                  scan rest (pred width) (sub byte base) acc
+          | S next =>
+              if between 128 191 byte then
+                let decoded : Nat := add (mul value 64) (sub byte 128) in
+                if eq_nat next 0 then scan rest 0 0 (step acc decoded)
+                else scan rest next decoded acc
+              else Nothing A
+          end
+      end) bytes 0 0 initial;
+
+-- Return Unicode scalars. Reject invalid, overlong and truncated sequences.
+def utf8_decode (bytes : List Nat) : Maybe (List Nat) :=
+    mapMaybe (List Nat) (List Nat) (reverse_lin Nat)
+      (utf8_fold (List Nat) (fun (acc : List Nat) (value : Nat) => Cons Nat value acc) [] bytes);
+
+-- Return canonical UTF-8 bytes. Reject the entire input on any invalid scalar.
+def utf8_encode (scalars : List Nat) : Maybe (List Nat) :=
+    (fix encode (rest : List Nat) (acc : List Nat) : Maybe (List Nat) := match rest with
+      | Nil => Just (List Nat) (reverse_lin Nat acc)
+      | Cons value tail => match utf8_scalar_checked value with
+          | Nothing => Nothing (List Nat)
+          | Just bytes => encode tail (rev_append Nat bytes acc)
+          end
+      end) scalars [];
+
+-- Count scalars, including combining marks. Return Nothing on malformed UTF-8.
+def utf8_length (bytes : List Nat) : Maybe Nat :=
+    utf8_fold Nat (fun (count : Nat) (_ : Nat) => S count) 0 bytes;
+
+private inductive Utf8Range (A : Type) : Type :=
+  | Utf8RangeOf : Nat -> Nat -> A -> Utf8Range A;
+
+private def utf8_fold_range (A : Type) (step : A -> Nat -> A) (initial : A)
+    (bytes : List Nat) (start count : Nat) : Maybe A :=
+    let select (state : Utf8Range A) (value : Nat) : Utf8Range A :=
+      let (Utf8RangeOf skip left acc) := state in
+      match skip with
+      | S rest => Utf8RangeOf A rest left acc
+      | Z => match left with
+        -- The decoder must still validate the suffix after the range is complete.
+        | Z => state
+        | S rest => Utf8RangeOf A Z rest (step acc value)
+        end
+      end in
+    match utf8_fold (Utf8Range A) select (Utf8RangeOf A start count initial) bytes with
+    | Nothing => Nothing A
+    | Just state =>
+        let (Utf8RangeOf skip left result) := state in
+        if eq_nat skip 0 && eq_nat left 0 then Just A result else Nothing A
+    end;
+
+-- Use a zero-based scalar index. Reject malformed UTF-8 anywhere or an absent index.
+def utf8_at (bytes : List Nat) (index : Nat) : Maybe Nat :=
+    utf8_fold_range Nat (fun (_ : Nat) (value : Nat) => value) 0 bytes index 1;
+
+-- Return UTF-8 bytes for count scalars from zero-based start.
+-- Reject malformed input or a range past the end. An empty slice at the end is valid.
+def utf8_slice (bytes : List Nat) (start count : Nat) : Maybe (List Nat) :=
+    let push (acc : List Nat) (value : Nat) := rev_append Nat (utf8_scalar_bytes value) acc in
+    mapMaybe (List Nat) (List Nat) (reverse_lin Nat) (utf8_fold_range (List Nat) push [] bytes start count);

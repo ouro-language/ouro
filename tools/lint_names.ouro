@@ -79,6 +79,33 @@ def kw_end : List Nat := ncodes "end";
 
 def harvest_kws : List (List Nat) := [ kw_def, kw_axiom, kw_ind, kw_rec, kw_intrinsic, kw_extern ];
 
+-- harvest_text handles def separately.
+-- The second byte separates inductive and intrinsic from import, and extern from end.
+private def harvest_candidate (line : String) (pos c : Nat) : Bool :=
+    if c == ch_bar then True
+    else if c == 105 then prim_string_byte_at line (S pos) == ch_n
+    else if c == 101 then prim_string_byte_at line (S pos) == 120
+    else if c == ch_a then True
+    else orb (c == ch_r) (c == 112);
+
+-- A blank or comment preserves a pending private modifier. Other skipped lines clear it.
+private def harvest_text (line : String) (active : Bool) : Maybe (List Nat) :=
+    let full := fun (_ : Unit) => Just (List Nat) (skip_ws_n (line_codes line)) in
+    if active then full MkUnit else
+    (fix scan (fuel pos : Nat) : Maybe (List Nat) := match fuel with
+      | Z => Just (List Nat) []
+      | S remaining =>
+          let c := prim_string_byte_at line pos in
+          if source_is_ws c then scan remaining (S pos)
+          else if c == ch_dash && prim_string_byte_at line (S pos) == ch_dash then Just (List Nat) []
+          -- Only def starts with d. Its name cannot extend past the first colon.
+          else if c == 100 then match prim_string_index line ":" with
+            | Nothing => full MkUnit
+            | Just stop => Just (List Nat) (line_codes (prim_string_slice line pos (sub stop pos)))
+            end
+          else if harvest_candidate line pos c then full MkUnit else Nothing (List Nat)
+      end) (prim_string_length line) 0;
+
 def harvest_from_kw (t : List Nat) (kw : List Nat) (acc : List String) : List String :=
   let (MkPair name _) := take_ident_n (skip_ws_n (drop_n kw t)) in
   match name with | Nil => acc | Cons _ _ => Cons String (nstr name) acc end;
@@ -108,10 +135,14 @@ def harvest_bars : List Nat -> List String -> List String :=
     end;
 
 def harvest_kw_line (t : List Nat) (acc : List String) : List String :=
-  match find (List Nat) (fun (kw : List Nat) => source_word_at kw t) harvest_kws with
-  | Nothing => harvest_ctor t acc
-  | Just kw =>
-      if starts_n kw_ind t then harvest_bars(t, harvest_from_kw t kw acc) else harvest_from_kw t kw acc
+  match t with
+  | Nil => acc
+  | Cons c _ => if c == ch_bar then harvest_ctor t acc else
+      match find (List Nat) (fun (kw : List Nat) => source_word_at kw t) harvest_kws with
+      | Nothing => acc
+      | Just kw =>
+          if starts_n kw_ind t then harvest_bars(t, harvest_from_kw t kw acc) else harvest_from_kw t kw acc
+      end
   end;
 
 def harvest_line (ln : String) (acc : List String) : List String :=
@@ -121,7 +152,7 @@ def harvest_names (src : String) : List String :=
   foldl String (List String) (fun (acc : List String) (ln : String) => harvest_line ln acc)
     (Nil String) (src_lines src);
 
-def has_semi (t : List Nat) : Bool := elem Nat eqNat ch_semi t;
+def has_semi (t : List Nat) : Bool := any Nat (eqNat ch_semi) t;
 
 -- Inside an `inductive` declaration until its closing `;`. Effect operations
 -- and record fields also use `| name :` / `name :` lines and must stay out.
@@ -144,15 +175,19 @@ def harvest_public_symbols (src : String) : Pair (List String) (List String) :=
       (hidden_ind : Bool) (names : List String) (ctors : List String) : Pair (List String) (List String) :=
     match lines with
     | Nil => MkPair (List String) (List String) names ctors
-    | Cons line rest => let (MkPair next entry) := public_declaration_line (line_codes line) pending in
-        let (MkPair hidden body) := entry in
-        let begins_ind : Bool := starts_n kw_ind body in
-        let ctor_hidden : Bool := if begins_ind then hidden else andb in_ind hidden_ind in
-        let next_names : List String :=
-          if orb hidden ctor_hidden then names else harvest_kw_line body names in
-        if orb in_ind begins_ind then go rest next (notb (has_semi body)) ctor_hidden next_names
-            (if ctor_hidden then ctors else harvest_bars body ctors)
-        else go rest next False False next_names ctors
+    | Cons line rest => match harvest_text line in_ind with
+        | Nothing => go rest False False False names ctors
+        | Just text =>
+          let (MkPair next entry) := public_declaration_line text pending in
+          let (MkPair hidden body) := entry in
+          let begins_ind : Bool := starts_n kw_ind body in
+          let ctor_hidden : Bool := if begins_ind then hidden else andb in_ind hidden_ind in
+          let next_names : List String :=
+            if orb hidden ctor_hidden then names else harvest_kw_line body names in
+          if orb in_ind begins_ind then go rest next (notb (has_semi body)) ctor_hidden next_names
+              (if ctor_hidden then ctors else harvest_bars body ctors)
+          else go rest next False False next_names ctors
+        end
     end) (src_lines src) False False False [] [];
 
 def harvest_public_names (src : String) : List String :=
@@ -163,9 +198,9 @@ def harvest_public_ctor_names (src : String) : List String :=
 
 def harvest_rec_step (t : List Nat) (in_rec : Bool) (acc : List String) : Pair Bool (List String) :=
     if source_word_at kw_rec t then MkPair Bool (List String) True acc
-    else if andb(in_rec, source_word_at kw_end t) then MkPair Bool (List String) False acc
-      else if in_rec then MkPair(Bool, List String, True, harvest_colon_name t acc)
-        else MkPair Bool (List String) False acc;
+    else if notb in_rec then MkPair Bool (List String) False acc
+    else if source_word_at kw_end t then MkPair Bool (List String) False acc
+    else MkPair Bool (List String) True (harvest_colon_name t acc);
 
 -- Field names from `record R where x : T; ... end`. Record expand emits
 -- accessors that bind every field and use one; those unused binders are
@@ -187,10 +222,14 @@ def harvest_local_symbols (src : String) : LintLocalSymbols :=
       (names : List String) (fields : List String) (ctors : List String) : LintLocalSymbols :=
     match lines with
     | Nil => MkLintLocalSymbols names fields ctors
-    | Cons line rest => let body : List Nat := declaration_line (skip_ws_n (line_codes line)) in
-        let (MkPair next_rec next_fields) := harvest_rec_step body in_rec fields in
-        let (MkPair next_ind next_ctors) := harvest_ctor_step body in_ind ctors in
-        go rest next_rec next_ind (harvest_kw_line body names) next_fields next_ctors
+    | Cons line rest => match harvest_text line (orb in_rec in_ind) with
+        | Nothing => go rest False False names fields ctors
+        | Just text =>
+          let body := declaration_line text in
+          let (MkPair next_rec next_fields) := harvest_rec_step body in_rec fields in
+          let (MkPair next_ind next_ctors) := harvest_ctor_step body in_ind ctors in
+          go rest next_rec next_ind (harvest_kw_line body names) next_fields next_ctors
+        end
     end) (src_lines src) False False [] [] [];
 
 def harvest_import_paths (rows : List ScannedImport) : List String :=
@@ -215,10 +254,10 @@ def dirname (p : String) : String := match last_slash (ncodes p) with
     | Just i => match i with | Z => "/" | S _ => prim_string_slice p Z i end
     end;
 
-def lint_import_is_relative (spell : String) : Bool := match ncodes spell with
-    | Nil => False
-    | Cons first rest => if orb(eqNat first ch_slash, eqNat first ch_bs) then False
-      else match rest with | Cons second _ => notb (eqNat second ch_colon) | Nil => True end
+def lint_import_is_relative (spell : String) : Bool := match prim_string_length spell with
+    | Z => False
+    | S _ => let first := prim_string_byte_at spell 0 in
+        if first == ch_slash || first == ch_bs then False else notb (prim_string_byte_at spell 1 == ch_colon)
     end;
 
 def resolve_import (from_file spell : String) : String :=
@@ -294,8 +333,9 @@ def join_lines (rev_lines : List (List Nat)) : List Nat :=
 
 -- module Name where ... end;  -> prefix inner def/axiom names with Name_
 -- Files without the keyword anywhere (the common case) pass through untouched.
-def expand_modules (src : List Nat) : List Nat :=
-    let text : String := nstr src in
+def expand_module_text (text : String) (src : List Nat) : List Nat :=
     if prim_string_contains text module_kw_text then
       join_lines (expand_module_lines(src_lines text, Nil Nat, Nil (List Nat)))
     else src;
+
+def expand_modules (src : List Nat) : List Nat := expand_module_text (nstr src) src;

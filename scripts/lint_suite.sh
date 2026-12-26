@@ -374,6 +374,11 @@ grep -F 'missing.ouro' "$out/batch-series.err" >/dev/null
 grep -F 'last.ouro:3:' "$out/batch-series.out" >/dev/null
 cmp "$out/single-series.out" "$out/batch-series.out"
 cmp "$out/single-series.err" "$out/batch-series.err"
+st=0
+"$BIN" --deny --family language -- "$@" >"$out/language-series.out" 2>"$out/language-series.err" || st=$?
+test "$st" -eq 1
+cmp "$out/single-series.out" "$out/language-series.out"
+cmp "$out/single-series.err" "$out/language-series.err"
 
 # Directory inventory, child argv and diagnostic locations must all retain
 # UTF-8; renaming the same source cannot erase an unbound-name finding.

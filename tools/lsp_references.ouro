@@ -1,0 +1,548 @@
+import "lsp_model.ouro", "../compiler/ast.ouro", "../compiler/token.ouro";
+import "../compiler/pipeline_abi.ouro" as RefAbi exposing
+  (InternState, MkIntern, LexOk, LexMalformed, LexExhausted, POk, PErr, MkParsedFile, ImpErr, ImpOk);
+import "lsp_synthesis_request.ouro" as RefRequest exposing (lsp_goal_number);
+import "../compiler/lexer.ouro" as RefLexer exposing (lex_all_import);
+import "../compiler/preprocess_import.ouro" as RefImports exposing
+  (preprocess_imports_reg, empty_imp_reg, import_path_spelling);
+import "../compiler/parser_file.ouro" as RefFile exposing (parse_file_visibility);
+import "../compiler/parser_parse.ouro" as RefParser exposing (parse);
+import "../compiler/native/nat_index.ouro" as RefIndex exposing (nat_index_lookup_from);
+import "../std/collections.ouro" as RefLists exposing (filter_map, find_map, list_traverse_maybe, dedup_adjacent);
+
+private inductive RefRole : Type :=
+  | RefHead : Bool -> RefRole
+  | RefBinder : RefRole
+  | RefUse : RefRole
+  | RefSelector : String -> RefRole
+  | RefProtected : RefRole;
+
+private inductive RefSite : Type :=
+  | RefSiteOf : Nat -> RefRole -> List Nat -> List Nat -> RefSite;
+
+private def ref_id (site : RefSite) : Nat := let (RefSiteOf id _ _ _) := site in id;
+
+private def ref_binders (names scope : List Nat) (tail : List RefSite) : List RefSite :=
+    let active := append Nat names scope in
+    foldr Nat (List RefSite) (fun (id : Nat) (rest : List RefSite) =>
+      if eq_nat id Z then rest else Cons RefSite (RefSiteOf id RefBinder active []) rest) tail names;
+
+private def ref_global_use (id : Nat) (opens : List Nat) (rest : List RefSite) : List RefSite :=
+    if eq_nat id Z then rest else Cons RefSite (RefSiteOf id RefUse [] opens) rest;
+
+private def ref_guard (id : Nat) (rest : List RefSite) : List RefSite :=
+    Cons RefSite (RefSiteOf id RefProtected [] []) rest;
+
+private def ref_arm (scope opens : List Nat) (visit : List Nat -> Expr -> List RefSite -> List RefSite)
+    (patterns : List (Pair Nat (List Nat))) (body : Expr) (tail : List RefSite) : List RefSite :=
+    let names := concat_map (Pair Nat (List Nat)) Nat (snd Nat (List Nat)) patterns in
+    let result := visit (append Nat names scope) body tail in
+    foldr (Pair Nat (List Nat)) (List RefSite) (fun (pattern : Pair Nat (List Nat)) =>
+      ref_global_use (fst Nat (List Nat) pattern) opens) (ref_binders names scope result) patterns;
+
+private def ref_fix (scope : List Nat) (visit : List Nat -> Expr -> List RefSite -> List RefSite)
+    (self : Nat) (params result body : Expr) (tail : List RefSite) : List RefSite :=
+    (fix telescope (remaining : Expr) (bound : List Nat) : List RefSite :=
+      if let EBinder name typ more := remaining then
+        visit bound typ (ref_binders [name] bound (telescope more (Cons Nat name bound)))
+      else visit bound result (ref_binders [self] bound (visit (Cons Nat self bound) body tail)))
+      params scope;
+
+private def ref_do (scope : List Nat) (visit : List Nat -> Expr -> List RefSite -> List RefSite)
+    (items : List Expr) (tail : List RefSite) : List RefSite :=
+    (fix actions (remaining : List Expr) (bound : List Nat) : List RefSite := match remaining with
+      | Nil => tail
+      | Cons item rest => if let EDoBind name value := (item : Expr) then
+          visit bound value (ref_binders [name] bound (actions rest (Cons Nat name bound)))
+        else visit bound item (actions rest bound)
+      end) items scope;
+
+private def ref_expr : Nat -> List Nat -> List Nat -> Expr -> List RefSite -> List RefSite :=
+  fix walk (fuel : Nat) (opens scope : List Nat) (expr : Expr) (tail : List RefSite) : List RefSite :=
+    match fuel with | Z => ref_guard Z tail
+    | S next =>
+      let visit (bound : List Nat) (term : Expr) (rest : List RefSite) := walk next opens bound term rest in
+      let scan := visit scope in
+      let both (a b : Expr) := scan a (scan b tail) in
+      let many := foldr Expr (List RefSite) scan in
+      let annotation (typ : Maybe Expr) (rest : List RefSite) :=
+        match typ with | Nothing => rest | Just t => scan t rest end in
+      let binding (name : Nat) (body : Expr) := ref_binders [name] scope (visit (Cons Nat name scope) body tail) in
+      let branch (pattern : List Nat) (body : Expr) (rest : List RefSite) := match pattern with
+        | Nil => ref_guard Z rest
+        | Cons head fields => ref_arm scope opens visit [MkPair Nat (List Nat) head fields] body rest end in
+      match expr with
+      | EVar id => Cons RefSite (RefSiteOf id RefUse scope opens) tail
+      | EHole _ | ESort _ | ENat _ | EStr _ | ERange _ _ _ | EOperator _ _ | ENumeric _ _ _
+      | ENoBranch | ENoBinder => tail
+      | ELam name typ body => annotation typ (binding name body)
+      | EPi name typ body => scan typ (binding name body)
+      | ELet name typ value body => annotation typ (scan value (binding name body))
+      | EApp fn arg => both fn arg
+      | EAscribe value typ => both value typ
+      | ECoalesce lhs rhs => both lhs rhs
+      | EIf test yes no => scan test (both yes no)
+      | EIfLet pattern subject yes no => scan subject (branch pattern yes (scan no tail))
+      | EMatch subject branches => both subject branches
+      | EBranch pattern body more => branch pattern body (scan more tail)
+      | EFix self params result body => ref_fix scope visit self params result body tail
+      | EDo items => ref_do scope visit items tail
+      | EList items => many tail items
+      | EListSpread items rest => many (scan rest tail) items
+      | ESpan _ _ body => scan body tail
+      | EOpen alias body => walk next (Cons Nat alias opens) scope body tail
+      | EEffectRow typ operations => scan typ (foldr Nat (List RefSite)
+          (fun (id : Nat) => ref_global_use id opens) tail operations)
+      | EPerform operation args => ref_global_use operation opens (many tail args)
+      | EFallible container failure success body =>
+          ref_global_use failure opens (ref_global_use success opens (both container body))
+      | EHandle input clauses => scan input (foldr (Pair Nat (Pair (List Nat) Expr)) (List RefSite)
+          (fun (row : Pair Nat (Pair (List Nat) Expr)) (rest : List RefSite) =>
+            let (MkPair op arm) := row in let (MkPair names body) := arm in
+            ref_arm scope opens visit [MkPair Nat (List Nat) op names] body rest) tail clauses)
+      | EMultiMatch subjects rows => many (foldr (Pair (List (Pair Nat (List Nat))) Expr) (List RefSite)
+          (fun (row : Pair (List (Pair Nat (List Nat))) Expr) (rest : List RefSite) =>
+            let (MkPair patterns body) := row in ref_arm scope opens visit patterns body rest) tail rows) subjects
+      | ENamedCall fn args => scan fn (foldr (Pair Nat Expr) (List RefSite)
+          (fun (row : Pair Nat Expr) (rest : List RefSite) => let (MkPair label value) := row in
+            scan value (if eq_nat label Z then rest else ref_guard label rest)) tail args)
+      | EInterpolate _ _ _ | EBinder _ _ _ | EDoBind _ _ => ref_guard Z tail
+      end
+    end;
+
+private def ref_decl (hidden : List Nat) (decl : Decl) (tail : List RefSite) : List RefSite :=
+    let head (id : Nat) (rest : List RefSite) :=
+      Cons RefSite (RefSiteOf id (RefHead (notb (elem Nat eq_nat id hidden))) [] []) rest in
+    let visit := ref_expr fx_fuel_stmt [] in
+    let scan := visit [] in
+    let family (params : List (Pair Nat Expr)) (sort : Maybe Expr) (members : List (Pair Nat Expr)) :=
+      (fix telescope (items : List (Pair Nat Expr)) (scope : List Nat) : List RefSite := match items with
+        | Nil =>
+            let rows := foldr (Pair Nat Expr) (List RefSite)
+              (fun (item : Pair Nat Expr) (rest : List RefSite) => let (MkPair name typ) := item in
+                head name (visit scope typ rest)) tail members in
+            match sort with | Nothing => rows | Just typ => visit scope typ rows end
+        | Cons param rest => let (MkPair name typ) := param in
+            visit scope typ (ref_binders [name] scope (telescope rest (Cons Nat name scope)))
+        end) params [] in
+    match decl with
+    | DDef name typ body _ _ => head name (scan typ (scan body tail))
+    | DAxiom name typ => head name (scan typ tail)
+    | DInductive name params sort members _ => head name (family params (Just Expr sort) members)
+    | DEffect name params operations => head name (family params (Nothing Expr) operations)
+    | DIntrinsic name typ _ fallback => head name (scan typ
+        (match fallback with | Nothing => tail | Just body => scan body tail end))
+    | DExtern name typ _ => head name (scan typ tail)
+    | DRepresentation name _ => ref_global_use name [] tail
+    | DImport _ => tail
+    end;
+
+private def ref_key (token : FxTok) : Nat := S (fx_tok_start token);
+
+private def ref_word (token : Token) : Bool :=
+    if let TKeyword _ := token then True else if let TType _ := token then True
+    else if let THole hole := token then match hole with | Nothing => True | Just _ => False end
+    else False;
+
+-- A source position identifies each occurrence in the editor's parse.
+-- Zero stays reserved for parser-generated names. Check every source
+-- spelling before replacing its intern ID.
+private def ref_stamp (state : InternState) (tokens : List Token) (words : List FxTok) : Maybe (List Token) :=
+    let (MkIntern ids _ _ _) := state in
+    let lookup := RefIndex.nat_index_lookup_from (Pair (List Nat) Nat) (snd (List Nat) Nat) ids in
+    let missing := Nothing (List Token) in
+    (fix stamp (pending : List Token) (names : List FxTok) (acc : List Token) : Maybe (List Token) :=
+      match pending with
+      | Nil => if nullb FxTok names then Just (List Token) (reverse_lin Token acc) else missing
+      | Cons token rest =>
+          if let TIdent id := (token : Token) then match names with
+            | Nil => missing
+            | Cons name more => match lookup id with
+              | Nothing => missing
+              | Just row => let (MkPair spelling _) := row in
+                  if fx_is_word name (str_replace (str_of_codes spelling) "@" ".") then
+                    stamp rest more (Cons Token (TIdent (ref_key name)) acc)
+                  else missing
+              end
+            end
+          else if ref_word token then match names with
+            | Nil => missing
+            | Cons _ more => stamp rest more (Cons Token token acc)
+            end
+          else stamp rest names (Cons Token token acc)
+      end) tokens words [];
+
+private inductive RefImport : Type :=
+  | RefImportOf : String -> String -> Maybe (List (Pair FxTok FxTok)) -> RefImport;
+
+private def ref_first : List FxTok -> FxTok := head FxTok fx_no_tok;
+
+private def ref_selectors (input : List FxTok) : List (Pair FxTok FxTok) :=
+    (fix scan (pending : List FxTok) (skip : Bool) : List (Pair FxTok FxTok) :=
+      match pending with | Nil => []
+      | Cons token rest =>
+          if fx_is_word token ")" then []
+          else if fx_has_code token fx_c_comma then scan rest False
+          else if skip then scan rest True
+          else let local := if fx_is_word (ref_first rest) "as" then nth FxTok fx_no_tok 1 rest else token in
+            Cons (Pair FxTok FxTok) (MkPair FxTok FxTok token local) (scan rest True)
+      end) input False;
+
+private def ref_imports (origin : String) (tokens : List FxTok) : List RefImport :=
+    (fix scan (pending : List FxTok) (in_group : Bool) : List RefImport := match pending with
+      | Nil => []
+      | Cons token rest =>
+          if in_group && fx_is_kind token fx_k_str then
+            match RefImports.import_path_spelling (str_codes (fx_tok_text token)) with
+            | Nothing => scan rest False
+            | Just bytes =>
+                let path := lsp_resolve_import_path origin (str_of_codes bytes) in
+                let aliased := fx_is_word (ref_first rest) "as" in
+                let alias := if aliased then fx_tok_text (nth FxTok fx_no_tok 1 rest) else "" in
+                let clause := if aliased then drop FxTok 2 rest else rest in
+                let selectors := if fx_is_word (ref_first clause) "exposing" then
+                    Just (List (Pair FxTok FxTok)) (ref_selectors (drop FxTok 2 clause))
+                  else Nothing (List (Pair FxTok FxTok)) in
+                Cons RefImport (RefImportOf path alias selectors)
+                  (scan rest (fx_has_code (ref_first rest) fx_c_comma))
+            end
+          else scan rest (fx_has_code token fx_c_import || (in_group && fx_has_code token fx_c_comma))
+      end) tokens False;
+
+private def ref_selector_sites (item : RefImport) : List RefSite :=
+    let (RefImportOf path _ selectors) := item in
+    map (Pair FxTok FxTok) RefSite (fun (row : Pair FxTok FxTok) =>
+        RefSiteOf (ref_key (fst FxTok FxTok row)) (RefSelector path) [] []) (selectors ?? Nil (Pair FxTok FxTok));
+
+private inductive RefDoc : Type :=
+  | RefDocOf : String -> String -> String -> List RefImport -> (Nat -> FxTok) ->
+      List RefSite -> List RefSite -> RefDoc;
+
+private def ref_path (doc : RefDoc) : String := let (RefDocOf _ path _ _ _ _ _) := doc in path;
+
+private def ref_sites (doc : RefDoc) : List RefSite := let (RefDocOf _ _ _ _ _ sites _) := doc in sites;
+
+private def ref_token (doc : RefDoc) : Nat -> FxTok := let (RefDocOf _ _ _ _ name _ _) := doc in name;
+
+private def ref_source_sites (text : String) (words : List FxTok) : Maybe (List RefSite) :=
+    let failed := Nothing (List RefSite) in
+    let fuel := add (str_len text) fx_fuel_stmt in
+    let (MkPair _ prepared) := RefImports.preprocess_imports_reg RefImports.empty_imp_reg (str_codes text) in
+    match prepared with
+    | ImpErr _ _ => failed
+    | ImpOk bytes => match RefLexer.lex_all_import fuel bytes with
+      | LexMalformed _ | LexExhausted _ => failed
+      | LexOk tokens state =>
+        let parse := RefFile.parse_file_visibility RefParser.parse fx_fuel_stmt in
+        let masked := str_replace (str_of_codes bytes) "@" "." in
+        let visible := if str_eq masked text then words else filter FxTok fx_is_ident (fx_lex masked) in
+        -- Name equality matters for pattern checks. Parse the original IDs first.
+        match parse tokens Z with | RefAbi.PErr _ => failed
+        | RefAbi.POk _ _ _ => match ref_stamp state tokens visible with
+          | Nothing => failed
+          | Just marked => match parse marked Z with
+            | RefAbi.PErr _ => failed
+            | RefAbi.POk file _ _ => let (MkParsedFile decls hidden) := file in
+                Just (List RefSite) (foldr Decl (List RefSite) (ref_decl hidden) [] decls)
+            end
+          end
+        end
+      end
+    end;
+
+private def ref_document (root uri text : String) : Maybe RefDoc :=
+    match uri_file_path root uri with
+    | Nothing => Nothing RefDoc
+    | Just path =>
+        let tokens := fx_lex text in
+        let words := filter FxTok fx_is_ident tokens in
+        let lookup := RefIndex.nat_index_lookup_from FxTok ref_key words in
+        let name (id : Nat) : FxTok := lookup id ?? fx_no_tok in
+        let imports := ref_imports path tokens in
+        let sites := match ref_source_sites text words with
+          | Nothing => ref_guard Z []
+          | Just body => append RefSite (concat_map RefImport RefSite ref_selector_sites imports) body
+          end in
+        let heads := filter RefSite (fun (site : RefSite) =>
+          let (RefSiteOf _ role _ _) := site in if let RefHead _ := role then True else False) sites in
+        Just RefDoc (RefDocOf uri path text imports name sites heads)
+    end;
+
+private def ref_documents (st : Lsp) : List RefDoc :=
+    RefLists.filter_map (Pair String (Maybe String)) RefDoc (fun entry =>
+      let (MkPair uri source) := entry in maybe_bind String RefDoc source (ref_document (lsp_root st) uri))
+      (lsp_docs st);
+
+private inductive RefTarget : Type :=
+  | RefTargetOf : String -> Nat -> String -> Bool -> RefTarget;
+
+private def ref_known (target : RefTarget) : Bool := let (RefTargetOf _ id _ _) := target in Z < id;
+
+private def ref_same (a b : RefTarget) : Bool :=
+    let (RefTargetOf path id _ _) := a in let (RefTargetOf owner key _ _) := b in
+    eq_nat id key && str_eq path owner;
+
+private def ref_unique (candidates : List RefTarget) : Maybe RefTarget := match candidates with
+    | Nil => Nothing RefTarget
+    | Cons first rest => if all RefTarget (ref_same first) rest then Just RefTarget first else Nothing RefTarget
+    end;
+
+private def ref_heads (doc : RefDoc) (name : String) (public_only : Bool) : List RefTarget :=
+    let (RefDocOf _ path _ _ token _ heads) := doc in
+    RefLists.filter_map RefSite RefTarget (fun (site : RefSite) =>
+      let (RefSiteOf id role _ _) := site in
+      if let RefHead exported := role then
+        if (exported || notb public_only) && fx_is_word (token id) name then
+          Just RefTarget (RefTargetOf path id name True) else Nothing RefTarget
+      else Nothing RefTarget) heads;
+
+private def ref_lookup (docs : List RefDoc) (path : String) : Maybe RefDoc :=
+    let matches := filter RefDoc (fun doc => str_eq (ref_path doc) path) docs in
+    match matches with | Nil => Nothing RefDoc
+    | Cons doc rest => if nullb RefDoc rest then Just RefDoc doc else Nothing RefDoc end;
+
+-- A plain import inherits public names until another declaration hides them.
+-- Only a direct edge can supply an alias or the members of a local open.
+private def ref_edges (docs : List RefDoc) (imports : List RefImport) (name : String) : List RefImport :=
+    (fix reach (remaining : List RefDoc) (seen : List String) (edges : List RefImport) : List RefImport :=
+      match remaining with | Nil => edges
+      | Cons _ rest =>
+          let unseen (doc : RefDoc) :=
+            let path := ref_path doc in
+            notb (str_set_mem path seen) && any RefImport (fun (item : RefImport) =>
+              let (RefImportOf owner _ selectors) := item in
+              match selectors with | Just _ => False | Nothing => str_eq owner path end) edges in
+          match find RefDoc unseen docs with | Nothing => edges
+          | Just next =>
+              let (RefDocOf _ path _ more _ _ _) := next in
+              let follows := str_null name || nullb RefTarget (ref_heads next name True) in
+              reach rest (Cons String path seen) (if follows then append RefImport more edges else edges)
+          end
+      end) docs [] imports;
+
+private def ref_visible (docs : List RefDoc) (name alias : String) (qualified : Bool)
+    (item : RefImport) : List RefTarget :=
+    let (RefImportOf path owner selectors) := item in
+    if str_null alias || str_eq alias owner then
+      let original := match selectors with | Nothing => Just String name
+        | Just rows => RefLists.find_map (Pair FxTok FxTok) String (fun (row : Pair FxTok FxTok) =>
+            let (MkPair head local) := row in
+            if fx_is_word (if qualified then head else local) name then Just String (fx_tok_text head)
+            else Nothing String) rows end in
+      match original with | Nothing => []
+      | Just key => match ref_lookup docs path with
+        | Nothing => [RefTargetOf path Z key True]
+        | Just source => match ref_sites source with
+          | Cons first rest => if eq_nat (ref_id first) Z && nullb RefSite rest then
+              [RefTargetOf path Z key True] else ref_heads source key True
+          | Nil => [] end
+        end
+      end
+    else [];
+
+private def ref_bound (token : Nat -> FxTok) (name : String) (scope : List Nat) : Maybe Nat :=
+    find Nat (fun (id : Nat) => fx_is_word (token id) name) scope;
+
+private def ref_resolution (docs : List RefDoc) (doc : RefDoc) (site : RefSite) : Maybe RefTarget :=
+    let (RefDocOf _ path _ imports token _ _) := doc in
+    let (RefSiteOf id role scope opens) := site in
+    let word := fx_tok_text (token id) in
+    let local (key : Nat) := Just RefTarget (RefTargetOf path key word False) in
+    let imported (name alias : String) (qualified : Bool) :=
+      concat_map RefImport RefTarget (ref_visible docs name alias qualified)
+        (if str_null alias then ref_edges docs imports name else imports) in
+    match role with
+    | RefProtected => Nothing RefTarget
+    | RefBinder => local id
+    | RefHead _ => ref_unique (ref_heads doc word False)
+    | RefSelector owner => match ref_lookup docs owner with
+        | Nothing => Nothing RefTarget | Just source => ref_unique (ref_heads source word True) end
+    | RefUse => match str_split_first word "." with
+      | Just pair => let (MkPair alias member) := pair in ref_unique (imported member alias True)
+      | Nothing => match ref_bound token word scope with
+        | Just key => local key
+        | Nothing => match ref_heads doc word False with
+          | Cons first rest => ref_unique (Cons RefTarget first rest)
+          | Nil => (fix search (aliases : List Nat) : Maybe RefTarget := match aliases with
+              | Nil => ref_unique (imported word "" False)
+              | Cons alias rest => match imported word (fx_tok_text (token alias)) False with
+                | Nil => search rest | Cons first more => ref_unique (Cons RefTarget first more) end
+              end) opens
+          end
+        end
+      end
+    end;
+
+private def ref_member (token : FxTok) : String :=
+    let word := fx_tok_text token in
+    match str_split_first word "." with | Nothing => word | Just pair => snd String String pair end;
+
+private def ref_start (token : FxTok) : Nat :=
+    add (fx_tok_col token) (sub (str_len (fx_tok_text token)) (str_len (ref_member token)));
+
+private def ref_range (text : String) (token : FxTok) : Maybe Json :=
+    let line := pred (fx_tok_line token) in
+    let start := ref_start token in
+    let prefix := str_slice text (fx_tok_line_start token) start in
+    mapMaybe Nat Json (fun (column : Nat) =>
+      lsp_range line column line (add column (str_len (ref_member token)))) (lsp_utf16_column prefix start False);
+
+private def ref_ident (word : String) : Bool :=
+    let bytes := str_codes word in
+    match bytes with | Nil => False
+    | Cons first rest => is_ident_start first && all Nat is_ident_cont rest &&
+        notb (str_set_mem word ["_", "as", "exposing"]) &&
+        notb (str_starts word "Type" && all Nat is_digit (drop Nat 4 bytes)) &&
+        (if let Just _ := source_lookup_id token_keyword_spellings bytes then False else True)
+    end;
+
+private def ref_site_at (doc : RefDoc) (line column : Nat) : Maybe RefSite :=
+    let (RefDocOf _ _ text _ token sites _) := doc in
+    let invalid := Nothing RefSite in
+    match lsp_cursor text line column with | Nothing => invalid
+    | Just cursor =>
+        let (LspCursorOf row number byte) := cursor in
+        let matches (item : RefSite) :=
+          let word := token (ref_id item) in
+          let start := ref_start word in
+          fx_tok_line word == number && start <= byte && byte <= add start (str_len (ref_member word)) in
+        match lsp_utf16_column row byte False with | Nothing => invalid
+        | Just actual => if actual == column then find RefSite matches sites else invalid end
+    end;
+
+private def ref_query (st : Lsp) (params fallback : Json)
+    (render : List RefDoc -> RefDoc -> FxTok -> RefTarget -> Json) : Json :=
+    let docs := ref_documents st in
+    let uri := lsp_doc_uri params in
+    let position := json_field params "position" in
+    let result := let? (Nothing, Just) : Maybe Json do
+      let line : Nat := (RefRequest.lsp_goal_number (json_field position "line"))?;
+      let column : Nat := (RefRequest.lsp_goal_number (json_field position "character"))?;
+      let doc : RefDoc := (find RefDoc (fun (item : RefDoc) =>
+        let (RefDocOf source _ _ _ _ _ _) := item in str_eq source uri) docs)?;
+      let unique : RefDoc := (ref_lookup docs (ref_path doc))?;
+      let site : RefSite := (ref_site_at unique line column)?;
+      let target : RefTarget := (ref_resolution docs unique site)?;
+      if ref_known target then render docs unique (ref_token unique (ref_id site)) target else fallback
+    end in result ?? fallback;
+
+private def ref_imports_path (docs : List RefDoc) (doc : RefDoc) (owner : String) : Bool :=
+    let (RefDocOf _ _ _ imports _ _ _) := doc in
+    any RefImport (fun (item : RefImport) => let (RefImportOf dependency _ _) := item in
+      str_eq owner dependency) (ref_edges docs imports "");
+
+private def ref_relevant (docs : List RefDoc) (target : RefTarget) (doc : RefDoc) : Bool :=
+    let (RefTargetOf owner _ name global) := target in
+    if str_eq owner (ref_path doc) then True
+    else if global && ref_imports_path docs doc owner then match ref_lookup docs owner with
+      | Nothing => False
+      | Just source => any RefTarget (ref_same target) (ref_heads source name True) end
+    else False;
+
+private def ref_conflict (docs : List RefDoc) (target : RefTarget) (replacement : String)
+    (doc : RefDoc) (site : RefSite) : Bool :=
+    let (RefTargetOf _ key old global) := target in
+    let (RefSiteOf id role scope _) := site in
+    let token := ref_token doc in
+    let word := token id in
+    let member := ref_member word in
+    let here := elem Nat eq_nat key scope in
+    let shadows (name : String) := if let Just _ := ref_bound token name scope then True else False in
+    if let RefProtected := role then eq_nat id Z || str_eq member old || str_eq member replacement
+    else if str_eq member replacement then
+      if global then notb (shadows replacement) else here
+    else if str_eq member old then
+      match ref_resolution docs doc site with
+      | Nothing => global
+      | Just bound => ref_same bound target && fx_is_word word old && shadows replacement
+      end
+    else False;
+
+private def ref_can_edit (docs : List RefDoc) (target : RefTarget) (replacement : String) : Bool :=
+    let (RefTargetOf owner _ old global) := target in
+    let collision (item : RefImport) :=
+      let (RefImportOf _ _ selectors) := item in
+      let named := any (Pair FxTok FxTok) (fun (row : Pair FxTok FxTok) =>
+        let (MkPair original local) := row in
+        fx_is_word local replacement || (fx_is_word original old && fx_is_word local old &&
+          notb (eq_nat (ref_key original) (ref_key local)))) (selectors ?? Nil (Pair FxTok FxTok)) in
+      named || any RefTarget ref_known (ref_visible docs replacement "" False item) in
+    let valid (doc : RefDoc) := if ref_relevant docs target doc then
+      let (RefDocOf _ path _ imports _ sites _) := doc in
+      notb (global && any RefImport collision (ref_edges docs imports replacement)) &&
+        (if let Just _ := ref_lookup docs path then True else False) &&
+        notb (any RefSite (ref_conflict docs target replacement doc) sites)
+      else if notb global && ref_imports_path docs doc owner then
+        notb (any RefSite (fun (site : RefSite) => let (RefSiteOf id role _ _) := site in
+          if let RefProtected := role then fx_is_word (ref_token doc id) old else False) (ref_sites doc))
+      else True in
+    notb (str_eq old replacement) && all RefDoc valid docs;
+
+private def ref_collect (docs : List RefDoc) (target : RefTarget) (declarations editing : Bool)
+    (doc : RefDoc) : List FxTok :=
+    let (RefTargetOf path _ old global) := target in
+    let (RefDocOf _ _ _ imports token _ _) := doc in
+    let alias_names (item : RefImport) :=
+      let (RefImportOf owner _ selectors) := item in
+      if str_eq owner path then RefLists.filter_map (Pair FxTok FxTok) String
+        (fun (row : Pair FxTok FxTok) => let (MkPair head local) := row in
+          if fx_is_word head old then Just String (fx_tok_text local) else Nothing String)
+          (selectors ?? Nil (Pair FxTok FxTok))
+      else Nil String in
+    let aliases := if global && notb editing then
+        concat_map RefImport String alias_names (ref_edges docs imports "") else Nil String in
+    let matching_id (site : RefSite) : Maybe Nat :=
+      let (RefSiteOf id role _ _) := site in
+      let definition := match role with | RefHead _ | RefBinder => True
+        | RefUse | RefSelector _ | RefProtected => False end in
+      let word := token id in
+      if Z < id && (declarations || notb definition) &&
+          (str_eq old (ref_member word) || str_set_mem (fx_tok_text word) aliases) &&
+          maybe RefTarget Bool False (ref_same target) (ref_resolution docs doc site)
+        then Just Nat id else Nothing Nat in
+    -- The parser copies a parameter into both the type and the lambda.
+    -- A workspace edit must cover its source span only once.
+    let ids := RefLists.filter_map RefSite Nat matching_id (ref_sites doc) in
+    map Nat FxTok token (RefLists.dedup_adjacent Nat eq_nat (stable_sort Nat leb_nat ids));
+
+private def ref_results (docs : List RefDoc) (target : RefTarget) (declarations : Bool)
+    (replacement : String) : Json :=
+    let editing := notb (str_null replacement) in
+    let render (doc : RefDoc) : Maybe (Pair String (List Json)) :=
+      let (RefDocOf uri _ text _ _ _ _) := doc in
+      let item (range : Json) := if editing then JObj [MkPair String Json "range" range,
+          MkPair String Json "newText" (JStr replacement)]
+        else JObj [MkPair String Json "uri" (JStr uri), MkPair String Json "range" range] in
+      let selected := ref_collect docs target declarations editing doc in
+      mapMaybe (List Json) (Pair String (List Json)) (fun ranges =>
+        MkPair String (List Json) uri (map Json Json item ranges))
+          (RefLists.list_traverse_maybe FxTok Json (ref_range text) selected) in
+    match RefLists.list_traverse_maybe RefDoc (Pair String (List Json)) render
+        (filter RefDoc (ref_relevant docs target) docs) with
+    | Nothing => if editing then JNull else JArr []
+    | Just groups =>
+        if editing then
+          let changes := map_filter (List Json) (fun _uri edits => notb (nullb Json edits)) groups in
+          if map_null (List Json) changes then JNull
+          else JObj [MkPair String Json "changes" (JObj (map_map (List Json) Json JArr changes))]
+        else JArr (concat_map (Pair String (List Json)) Json (snd String (List Json)) groups)
+    end;
+
+def lsp_references (st : Lsp) (params : Json) : Json :=
+    ref_query st params (JArr []) (fun docs _doc _token target =>
+      let include := json_field (json_field params "context") "includeDeclaration" in
+      ref_results docs target (if let JBool value := include then value else False) "");
+
+private def ref_rename (st : Lsp) (params : Json) (replacement : Maybe String) : Json :=
+    ref_query st params JNull (fun docs doc token target =>
+      let (RefTargetOf _ _ name _) := target in
+      if notb (str_eq name (ref_member token) && ref_ident name) then JNull
+      else match replacement with
+      | Nothing => let (RefDocOf _ _ text _ _ _ _) := doc in ref_range text token ?? JNull
+      | Just fresh => if ref_can_edit docs target fresh then ref_results docs target True fresh else JNull end);
+
+def lsp_prepare_rename (st : Lsp) (params : Json) : Json := ref_rename st params (Nothing String);
+
+def lsp_rename (st : Lsp) (params : Json) : Json :=
+    let replacement := json_field_str params "newName" "" in
+    if ref_ident replacement then ref_rename st params (Just String replacement) else JNull;

@@ -1,0 +1,117 @@
+import "../std/args.ouro", "../std/collections.ouro", "../std/config.ouro", "../std/map.ouro", "../std/report.ouro";
+
+private def bench_values (A : Type) (size : Nat) (value : Nat -> A) : List A :=
+    for i in size..0 with values := (Nil A) do Cons A (value (pred i)) values end;
+
+private def bench_repeat (work : Unit -> Bool) : Nat -> Bool :=
+    fix repeat (rounds : Nat) : Bool := if let S rest := rounds then work MkUnit && repeat rest else True;
+
+private def bench_case (size : Nat) (name : String) (work : Unit -> Bool) : IO Unit :=
+    -- Each timed batch covers 20,000 input items per list and checks every result.
+    let rounds : Nat := div_nat (mul 100 200) size in
+    let label : String := str_join "\t" [name, str_of_nat size, str_of_nat rounds] in
+    let fail (message : String) : IO Unit := do eprintln (str_cat3 label "\t" message); exit 1 in
+    let sample (number : Nat) : IO Unit :=
+      match! time_now_nat with
+      | Nothing => fail "invalid start time"
+      | Just start =>
+          if bench_repeat work rounds then
+            match! time_now_nat with
+            | Nothing => fail "invalid finish time"
+            | Just finish =>
+                if ltb_nat finish start then fail "clock moved backwards"
+                else println (str_join "\t" [label, str_of_nat number, str_of_nat (sub finish start)])
+            end
+          else fail "unexpected result"
+      end in
+    if work MkUnit then io_foreach Nat sample [1, 2, 3] else fail "unexpected warmup result";
+
+private def bench_sort (A : Type) (size width : Nat) (name : String) (value : Nat -> A)
+    (sort : List A -> List A) (same : List A -> List A -> Bool) : IO Unit :=
+    -- 37 is coprime to every tested size and half-size.
+    let input := bench_values A size (fun (i : Nat) => value (mod_nat (mul i 37) width)) in
+    let expected := bench_values A width value in
+    bench_case size name (fun (_ : Unit) => same (sort input) expected);
+
+private def bench_key (i : Nat) : String := pad_nat i 5;
+
+private def bench_pair (i : Nat) (value : Nat) : Pair String Nat :=
+    MkPair String Nat (bench_key i) value;
+
+private def bench_map_equal (V : Type) (eq : V -> V -> Bool) (actual expected : Map V) : Bool :=
+    list_eq (Pair String V) (fun (a b : Pair String V) =>
+        let (MkPair k x) := a in
+        let (MkPair j y) := b in str_eq k j && eq x y)
+      (map_pairs V actual) (map_pairs V expected);
+
+private def bench_map_build (size : Nat) : IO Unit :=
+    let width : Nat := half size in
+    let pairs : List (Pair String Nat) := bench_values (Pair String Nat) size
+      (fun (i : Nat) => bench_pair (sub (pred width) (mod_nat i width)) i) in
+    let expected : Map Nat := bench_values (Pair String Nat) width
+      (fun (i : Nat) => bench_pair i (sub (pred size) i)) in
+    bench_case size "map_from_pairs" (fun (_ : Unit) => bench_map_equal Nat eq_nat (map_from_pairs Nat pairs) expected);
+
+private def bench_map_union (size : Nat) : IO Unit :=
+    let shift : Nat := half size in
+    let base : Map Nat := bench_values (Pair String Nat) size (fun (i : Nat) => bench_pair i i) in
+    let updates : Map Nat := bench_values (Pair String Nat) size
+      (fun (i : Nat) => bench_pair (add shift i) i) in
+    let expected : Map Nat := bench_values (Pair String Nat) (add size shift)
+      (fun (i : Nat) => bench_pair i (if ltb_nat i shift then i else sub i shift)) in
+    bench_case size "map_union" (fun (_ : Unit) => bench_map_equal Nat eq_nat (map_union Nat base updates) expected);
+
+private def bench_groups (size : Nat) : IO Unit :=
+    let input : List Nat := bench_values Nat size (fun (i : Nat) => sub (pred size) i) in
+    let same (left : Pair Nat (List Nat)) (right : Pair Nat (List Nat)) : Bool :=
+      let (MkPair k xs) := left in
+      let (MkPair j ys) := right in eq_nat k j && eq_nat_list xs ys in
+    let check := list_eq (Pair Nat (List Nat)) same in
+    let run (suffix : String) (key : Nat -> Nat) (expected : List (Pair Nat (List Nat))) : IO Unit :=
+      do bench_case size (str_concat "list_group_by" suffix)
+           (fun (_ : Unit) => check (list_group_by Nat Nat eq_nat key input) expected);
+         bench_case size (str_concat "list_group_by_ordered" suffix)
+           (fun (_ : Unit) => check (list_group_by_ordered Nat Nat leb_nat key input) expected) in
+    let count : Nat := div_nat size 10 in
+    let runs : List (Pair Nat (List Nat)) := bench_values (Pair Nat (List Nat)) count
+      (fun (i : Nat) =>
+          let k : Nat := sub (pred count) i in
+          MkPair Nat (List Nat) k (bench_values Nat 10 (fun (j : Nat) => add (mul k 10) (sub 9 j)))) in
+    let cyclic : List (Pair Nat (List Nat)) := bench_values (Pair Nat (List Nat)) 10
+      (fun (i : Nat) =>
+          let first : Nat := sub (pred size) i in
+          MkPair Nat (List Nat) (sub 9 i) (bench_values Nat count (fun (j : Nat) => sub first (mul j 10)))) in
+    do run "" (fun (i : Nat) => div_nat i 10) runs;
+       run "_cyclic" (fun (i : Nat) => mod_nat i 10) cyclic
+
+private def bench_options (size : Nat) : IO Unit :=
+    let pairs : Map String := bench_values (Pair String String) size
+      (fun (i : Nat) => MkPair String String (bench_key i) (bench_key (sub size i))) in
+    let rows := map (Pair String String) String config_render_pair pairs in
+    let text := str_unlines rows in
+    let words := map String String (str_concat "--") rows in
+    let check := bench_map_equal String str_eq pairs in
+    do bench_case size "config_parse" (fun (_ : Unit) => check (config_parse text));
+       bench_case size "args_parse" (fun (_ : Unit) =>
+         let (MkArgs pos opts flags) := args_parse words in
+         nullb String pos && nullb String flags && check opts)
+
+private def bench_text (size : Nat) : IO Unit :=
+    let text := str_repeat "x::" size in
+    let parts := for _i in size..0 with xs := ([""] : List String) do Cons String "x" xs end in
+    let count := add size size in
+    do bench_case size "str_split_str" (fun (_ : Unit) => list_eq String str_eq (str_split_str text "::") parts);
+       bench_case size "str_count" (fun (_ : Unit) => eq_nat (str_count text ":") count)
+
+private def bench_size (size : Nat) : IO Unit :=
+    do bench_sort Nat size size "stable_sort" (fun (i : Nat) => i) (stable_sort Nat leb_nat) eq_nat_list;
+       bench_sort String size (half size) "str_sort_uniq" bench_key str_sort_uniq (list_eq String str_eq);
+       bench_map_build size;
+       bench_map_union size;
+       bench_groups size;
+       bench_options size;
+       bench_text size
+
+def main : IO Unit :=
+    do println "case\tsize\trounds\tsample\telapsed_ms";
+       io_foreach Nat bench_size [100, mul 10 100, mul 100 100]

@@ -129,7 +129,16 @@ private def lint_request_inventory (req : LintRequest) (worker : Maybe String)
     | Just child => match worker with
       | Just _ => Left QualityInputError (List String)
           (QualityInvalidInput "cannot combine --subshard with a local lint subshard")
-      | Nothing => lint_shard_inventory (Just LintShard child) (lint_shard_inventory parent inventory)
+      -- Both public selections reject an empty result. Their one-based
+      -- offsets compose after the full inventory has been checked.
+      | Nothing => let selected := match parent with
+          | Nothing => child
+          | Just outer =>
+              let (MkLintShard first stride) := outer in
+              let (MkLintShard index count) := child in
+              MkLintShard (add first (mul stride (sub index 1))) (mul stride count)
+          end in
+          lint_shard_inventory (Just LintShard selected) inventory
       end
     end;
 
@@ -245,11 +254,13 @@ def lint_missing_companion (label sibling env_name : String) : String :=
     lint_cat4 "LINT_FAIL: " label " companion unavailable: expected "
       (lint_cat4 sibling " next to the lint image or " env_name " pointing at a built executable");
 
-def lint_run_child (exe : String) (args : List String) : IO Nat :=
-    do let! result := process_run_spec (command_spec exe args);
-       print (proc_stdout result);
+private def lint_emit_child (result : ProcResult) : IO Nat :=
+    do print (proc_stdout result);
        eprint (proc_stderr result);
        io_pure(Nat, lint_child_status result)
+
+def lint_run_child (exe : String) (args : List String) : IO Nat :=
+    io_bind ProcResult Nat (process_run_spec (command_spec exe args)) lint_emit_child;
 
 def lint_companion_paths (exe : String) (args_of : String -> List String) (paths : List String) : IO Nat :=
     io_fold String Nat (fun (status : Nat) (path : String) =>
@@ -259,11 +270,32 @@ def lint_companion_paths (exe : String) (args_of : String -> List String) (paths
 def lint_style_args (profile path : String) : List String :=
     (["--profile", profile, "--single-file", path] : List String);
 
+-- A crashed child may have emitted a prefix. Retry each file to cover the
+-- unfinished tail. Keep the fatal status even if every retry succeeds.
+private def lint_retry_stream (failed repeated : String) : String :=
+    if prim_string_starts repeated failed then repeated
+    else if prim_string_starts failed repeated then failed
+    else concat failed repeated;
+
+private def lint_run_series (exe : String) (single : String -> List String)
+    (prefix chunk : List String) : IO Nat :=
+    do let! result := process_run_spec (command_spec exe (append String prefix chunk));
+       if leb_nat (proc_code result) 1 then lint_emit_child result
+       else
+         let retry (acc : ProcResult) (path : String) : IO ProcResult :=
+           do let! one := process_run_spec (command_spec exe (single path));
+              io_pure ProcResult (MkProcResult (lint_join_status (proc_code acc) (lint_child_status one))
+                (concat (proc_stdout acc) (proc_stdout one)) (concat (proc_stderr acc) (proc_stderr one))) in
+         do let! replay := io_fold String ProcResult retry (MkProcResult (proc_code result) "" "") chunk;
+            lint_emit_child (MkProcResult (proc_code replay)
+              (lint_retry_stream (proc_stdout result) (proc_stdout replay))
+              (lint_retry_stream (proc_stderr result) (proc_stderr replay)))
+
 -- Keep a hard cap on concurrent file state in the companion and reserve
 -- room for Win32 quoting. UTF-8 byte length bounds UTF-16 code units even
 -- for supplementary characters. A single oversized path keeps its original
 -- invocation and OS error semantics.
-private def lint_style_prefix : Nat -> Nat -> List String -> List String :=
+private def lint_series_prefix : Nat -> Nat -> List String -> List String :=
   fix go (slots : Nat) (budget : Nat) (paths : List String) : List String := match slots with
     | Z => Nil String
     | S remaining => match paths with
@@ -275,20 +307,21 @@ private def lint_style_prefix : Nat -> Nat -> List String -> List String :=
       end
     end;
 
-private def lint_style_series (exe profile : String) (paths : List String) : IO Nat :=
+private def lint_series (exe family : String) (limit : Nat) (single : String -> List String)
+    (prefix paths : List String) : IO Nat :=
     let budget := sub (8 * (32 * 32)) (prim_string_length exe) in
     (fix go (fuel : Nat) (pending : List String) (status : Nat) : IO Nat := match pending with
       | Nil => io_pure Nat status
       | Cons first rest => match fuel with
-        | Z => do let! _e := eprintln "LINT_FAIL: style supervisor made no progress"; io_pure Nat 2
+        | Z => do let! _e := eprintln (concat "LINT_FAIL: " (concat family " supervisor made no progress"));
+                  io_pure Nat 2
         | S remaining =>
-            let chunk := lint_style_prefix 16 budget pending in
+            let chunk := lint_series_prefix limit budget pending in
             if nullb String (tail String chunk) then
-              do let! next := lint_run_child exe (lint_style_args profile first);
+              do let! next := lint_run_child exe (single first);
                  go remaining rest (lint_join_status status next)
             else
-              let args := append String (["--profile", profile, "--series-files"] : List String) chunk in
-              do let! next := lint_run_child exe args;
+              do let! next := lint_run_series exe single prefix chunk;
                  go remaining (cg_session_drop (length String chunk) pending) (lint_join_status status next)
         end
       end) (length String paths) paths 0;
@@ -326,7 +359,9 @@ def lint_require_companion (wanted : Bool) (label sibling : String)
     else io_pure (Either(String, Maybe String)) (Right(String, Maybe String, Nothing String)));
 
 def lint_family_language (wanted : Bool) (exe : String) (files : List String) : IO Nat :=
-    if wanted then lint_paths exe files else io_pure Nat Z;
+    if wanted then lint_series exe "language" 8 (fun (path : String) => ["--single-file", path])
+      ["--batch-files"] files
+    else io_pure Nat Z;
 
 def lint_family_companion (wanted : Bool) (exe : Maybe String)
     (profile : String) (files : List String) : IO Nat :=
@@ -335,7 +370,8 @@ def lint_family_companion (wanted : Bool) (exe : Maybe String)
       | Just path => match! prim_env_get "OURO_LINT_STYLE_EXE" with
         -- A hosted override only promises the original single-file ABI.
         | Just _ => lint_companion_paths path (lint_style_args profile) files
-        | Nothing => lint_style_series path profile files
+        | Nothing => lint_series path "style" 16 (lint_style_args profile)
+            ["--profile", profile, "--series-files"] files
         end
       end
     else io_pure Nat Z;
@@ -478,6 +514,25 @@ def lint_arg_value (prefix fallback : String) : List String -> String :=
       else lint_arg_value rest
     end;
 
+private def lint_cache_refresh_contracts (canonical src other : String) (facts : LintConeFacts)
+    (cache : LintHarvestCache) : Bool :=
+    let remaining := pred cg_session_cache_rows in
+    let full := (fix fill (left : Nat) (acc : LintHarvestCache) : LintHarvestCache := match left with
+      | Z => acc
+      | S next => fill next (lint_cache_put acc (prim_string_of_nat left) src facts)
+      end) remaining cache in
+    let refreshed (input : LintHarvestCache) (kept : Nat) : Bool :=
+      match lint_cache_facts canonical "n.ouro" other (Nothing ImpReg) input with
+      | Left _ => False
+      | Right result =>
+          let (MkPair _ updated) := result in
+          let (MkLintHarvestCache count bytes rows) := updated in
+          eqNat count (S kept) && eqNat (length LintCachedFile rows) count &&
+            eqNat bytes (add (mul kept (prim_string_length src)) (prim_string_length other)) &&
+            (if let LintCacheHit _ := lint_cache_lookup updated canonical other then True else False)
+      end in
+    refreshed full remaining && refreshed (lint_cache_put cache canonical src facts) 0;
+
 def lint_cache_contracts : Bool :=
     let src : String := "def n : Nat := Z;" in
     let other : String := "def n : Nat := S Z;" in
@@ -513,6 +568,9 @@ def lint_cache_contracts : Bool :=
       | LintCacheMiss => True | LintCacheHit _ | LintCacheStale => False end in
     let local := nat_index_set LintLocalRow (prim_string_length src)
       (MkLintLocalRow canonical src (MkLintConeFacts [] [] ["cached"] [])) (NatIndexEmpty LintLocalRow) in
+    let bad_import := match lint_cache_facts canonical "sub/../n.ouro" "import nope;" (Nothing ImpReg) cache with
+      | Left error => prim_string_contains (quality_input_message error) "sub/../n.ouro:1:8 (malformed import)"
+      | Right _ => False end in
     let reused (key expected : String) : Bool := match lint_local_facts key "n.ouro" src local with
       | Left _ => False
       | Right entry => let (MkPair found _) := entry in let (MkLintConeFacts _ _ names _) := found in
@@ -520,7 +578,8 @@ def lint_cache_contracts : Bool :=
       end in
     all Bool (fun (ok : Bool) => ok)
       [prim_string_eq lint_facts_kind "ouro.quality-facts.v1", hit, miss, stale, reset, stale_bytes, stale_hash,
-       bounded 0 cg_session_cache_bytes, bounded cg_session_cache_rows 0,
+       bounded 0 cg_session_cache_bytes, bounded cg_session_cache_rows 0, bad_import,
+       lint_cache_refresh_contracts canonical src other facts cache,
        reused canonical "cached", reused "/tmp/other.ouro" "n"];
 
 def lint_selective_lines_ok (lines : List String) : Bool :=
@@ -537,9 +596,22 @@ def lint_selective_unbound_count (source : String) (known : List String)
         andb (lint_selective_lines_ok lines) (eqNat (length String unbound) want)
     end;
 
+private def lint_selection_probe_contracts : Bool :=
+    let plain := "import \"base.ouro\"; def as2 := exposing_name open' ask;" in
+    let rejected (src : String) : Bool := match lint_select_rules "x.ouro" src with
+      | Left _ => True | Right _ => False end in
+    notb (lint_may_rewrite_imports plain) && notb (imports_maybe_needed (ncodes plain)) &&
+      (match lint_select_rules "x.ouro" plain with
+       | Left _ => False | Right rules => nullb LintSelectFact rules end) &&
+      (match lint_select_rules "x.ouro" "import \"a\" exposing ();" with
+       | Left _ => False | Right rules => eq_nat (length LintSelectFact rules) 1 end) &&
+      all String rejected ["import \"base.ouro\" as;", "import \"a\" exposing (;",
+        "open Unknown;", "def x := raw@name;"] &&
+      all String lint_may_rewrite_imports ["as2 1as", "exposing' exposing(", "open_ open\tA;"];
+
 def lint_selective_contracts : Bool :=
     let (MkPair reg prepared) :=
-      prep_codes_with_imports (ncodes "import \"a.ouro\" as A exposing (Visible as Pick, Build as Make);") in
+      lint_prepare_source "import \"a.ouro\" as A exposing (Visible as Pick, Build as Make);" in
     match prepared with
   | LintPrepErr _ => False
   | LintPrepOk _ => let selected : List LintSelectFact := lint_import_selections "main.ouro" reg in
@@ -569,8 +641,10 @@ def lint_selective_contracts : Bool :=
         "import \"a.ouro\" as A exposing (Visible as Pick, Build as Make); def bad : Type := Missing;"
         known ctors (S Z) in
       all Bool (fun (passed : Bool) => passed)
-        [pick_known, make_ctor, hidden_unselected, visible_qualified,
-          hidden_unqualified, qualified_order, pick_clean, hidden_reported, missing_reported]
+        [lint_selection_probe_contracts, pick_known, make_ctor, hidden_unselected, visible_qualified,
+          hidden_unqualified, qualified_order, pick_clean, hidden_reported, missing_reported,
+          lint_selective_unbound_count
+            "def a : Type := Missing;\ndef b : Type := Missing;\ndef c : Type := Pick;" known ctors 2]
   end;
 
 def lint_selective_transitive_contracts : Bool :=
@@ -689,6 +763,10 @@ private def lint_subshard_contracts (paths : List String) : Bool :=
     all Bool (fun (passed : Bool) => passed)
       [ check ["--shard", "1/4", "--subshard", "1/2", "--", "std"] ["a", "i"]
       , check ["std", "--subshard", "2/2", "--deny", "--shard", "1/4"] ["e"]
+      , check ["std", "--shard", "2/3", "--subshard", "1/2"] ["b", "h"]
+      , check ["std", "--shard", "2/3", "--subshard", "2/2"] ["e"]
+      , check ["std", "--shard", "1/128", "--subshard", "1/128"] ["a"]
+      , check ["std", "--shard", "128/128", "--subshard", "128/128"] []
       , check ["--shard", "1/4", "--subshard", "4/4", "std"] []
       , lint_parse_err ["--subshard", "1/2"] "requires --shard"
       , lint_parse_err ["--shard", "1/2", "--subshard"] "missing value"
@@ -747,6 +825,10 @@ def lint_semantic_contracts : Bool :=
           ["std/data.ouro", "std/practical.ouro"]
       , list_eq String prim_string_eq (cg_session_drop 2 paths) ["compiler/parser_parse.ouro"]
       , eqNat cg_session_max_roots 128
+      , eqNat (cg_session_next_limit 1) 2
+      , eqNat (cg_session_next_limit 2) 4
+      , eqNat (cg_session_next_limit 65) cg_session_max_roots
+      , eqNat (cg_session_next_limit cg_session_max_roots) cg_session_max_roots
       , notb (cg_session_recycle 2 0 False 0)
       , cg_session_recycle cg_session_max_roots 0 False 0
       , cg_session_recycle 2 cg_session_cache_bytes False 0
@@ -756,8 +838,21 @@ def lint_semantic_contracts : Bool :=
 
 private def lint_resolution_contracts : Bool :=
     let pending : List String := ["tools/child.ouro", "next.ouro"] in
+    let seen := lint_spelling_index pending in
+    let added := lint_add_spelling seen "near.ouro" in
     all Bool (fun (passed : Bool) => passed)
-      [ list_eq String prim_string_eq
+      [ notb (lint_has_spelling seen "near.ouro")
+      , lint_has_spelling added "near.ouro"
+      , lint_has_spelling added "next.ouro"
+      , lint_has_spelling added "tools/child.ouro"
+      , notb (lint_has_spelling added "Next.ouro")
+      , notb (lint_has_spelling added "./next.ouro")
+      , notb (lint_keep_discovered [] "dir/04_holes.ouro")
+      , lint_keep_discovered ["dir/04_holes.ouro"] "dir/04_holes.ouro"
+      , lint_keep_discovered [] "dir/x04_holes.ouro"
+      , notb (lint_keep_discovered [] "dir\\bad_undeclared_perform.ouro")
+      , lint_import_is_relative "a"
+      , list_eq String prim_string_eq
           (snoc_resolved(acc := pending, from := "tools/main.ouro", xs := Nil String)) pending
       , list_eq String prim_string_eq
           (snoc_resolved "tools\\main.ouro" ["/rooted.ouro", "D:\\vendor.ouro"] pending)
@@ -769,6 +864,38 @@ private def lint_resolution_contracts : Bool :=
           ["", "/rooted.ouro", "\\rooted.ouro", "tools/../shared.ouro", "C:/vendor.ouro",
            "tools/child.ouro", "next.ouro"]
       ];
+
+private def lint_harvest_contracts : Bool :=
+    let src := lint_cat4
+      "private\n  -- keep private\n\t\ndef secret : Type := Type;\nprivate\nimport \"x.ouro\";\n"
+      "def visible : Type := Type;\nprivate inductive Hidden : Type := | H : Hidden;\n"
+      "inductive Color : Type :=\n  | Red : Color -- ;\n  | Blue : Color;\n"
+      "record Bag : Type where\n  item : Color;\nend;\naxiom x : Type;\nextern y : Type;\nintrinsic z : Type;\n" in
+    let (MkPair names ctors) := harvest_public_symbols src in
+    let (MkLintLocalSymbols local fields all_ctors) := harvest_local_symbols src in
+    let heads := lint_cat4
+      "\tdef visible' (x : Nat) : Nat := add x (add x (add x (add x x)));\ndef' ignored : Nat;\n"
+      "private def hidden : Nat := 0;\nprivate\n-- pending\ndef secret: Nat := 1;\n"
+      "def plain -- comment : Nat\ndef plain2\nrecord Box : Type where\n  delta : Nat;\nend;\n"
+      "inductive Tag : Type :=\n  | First :\n    domain -> Tag | Last : Tag;\n" in
+    let (MkPair visible exported) := harvest_public_symbols heads in
+    let (MkLintLocalSymbols locals members constructors) := harvest_local_symbols heads in
+    let same := list_eq String prim_string_eq in
+    same names ["z","y","x","Bag","Blue","Red","Color","visible"] &&
+      same ctors ["Blue","Red"] && same fields ["item"] && same all_ctors ["Blue","Red","H"] &&
+      same local ["z","y","x","Bag","Blue","Red","Color","H","Hidden","visible","secret"] &&
+      same visible ["First","Tag","Box","plain2","plain","visible'"] && same exported ["Last","First"] &&
+      same locals (harvest_names heads) && same members (harvest_record_fields heads) &&
+      same constructors (harvest_ctor_names heads);
+
+private def lint_row_contracts : Bool :=
+    let scope := MkScope [] [2] True in
+    let arm (slots : List Nat) := MkPair Nat (List Nat) 7 slots in
+    let covers := rowSubsumes scope in
+    covers [arm [1], arm [2]] [arm [2], arm [2]] &&
+      notb (covers [arm [2]] [arm [1]]) &&
+      notb (covers [arm []] [arm [1]]) && notb (covers [arm [1]] [arm []]) &&
+      notb (covers [arm [], arm []] [arm []]) && notb (covers [arm []] [arm [], arm []]);
 
 private def lint_changed_contracts : Bool :=
     let production : List String := [ "samples/bench/core_suite.ouro", "samples/examples/demo.ouro",
@@ -789,15 +916,37 @@ def lint_process_contracts : Bool :=
       , eqNat(lint_join_status(Z, S Z), S Z), eqNat(lint_join_status(S Z, Z), S Z)
       , eqNat(lint_join_status(S Z, 137), 137), eqNat(lint_join_status(137, S Z), 137)
       , eqNat(lint_join_status 137 139, 137)
-      , list_eq String prim_string_eq (lint_style_prefix 2 15 ["b", "a", "c"]) ["b", "a"]
-      , list_eq String prim_string_eq (lint_style_prefix 3 10 ["b", "a", "c"]) ["b", "a"]
-      , list_eq String prim_string_eq (lint_style_prefix 3 5 ["b", "a", "c"]) ["b"]
-      , nullb String (lint_style_prefix 3 4 ["b", "a", "c"])
-      , lint_resolution_contracts, lint_cache_contracts
+      , prim_string_eq (lint_retry_stream "a" "ab") "ab"
+      , prim_string_eq (lint_retry_stream "crash" "") "crash"
+      , prim_string_eq (lint_retry_stream "crash" "finding") "crashfinding"
+      , list_eq String prim_string_eq (lint_series_prefix 2 15 ["b", "a", "c"]) ["b", "a"]
+      , list_eq String prim_string_eq (lint_series_prefix 3 10 ["b", "a", "c"]) ["b", "a"]
+      , list_eq String prim_string_eq (lint_series_prefix 3 5 ["b", "a", "c"]) ["b"]
+      , nullb String (lint_series_prefix 3 4 ["b", "a", "c"])
+      , nullb String (lint_series_prefix 8 50 [])
+      , nullb String (lint_series_prefix 8 6 ["abc", "a"])
+      , eqNat (length String (lint_series_prefix 8 50 ["a","b","c","d","e","f","g","h","i"])) 8
+      , lint_resolution_contracts, lint_cache_contracts, lint_harvest_contracts, lint_row_contracts
       , lint_selective_contracts, lint_selective_transitive_contracts
       , lint_parse_contracts, lint_shard_contracts
       , lint_semantic_contracts, lint_changed_contracts
       ];
+
+private def lint_initial_facts_contract : IO Bool :=
+    let rules := [MkLintSelectFact "a.ouro" [MkImportSelector (ncodes "Build") (ncodes "Make")]] in
+    let facts := [MkLintNameFact "a.ouro" ["Visible", "Build"] ["Build"]] in
+    let matches (pair : Pair (List String) (List String)) : Bool :=
+      let (MkPair names ctors) := pair in
+      list_eq String prim_string_eq names ["Make", "Known"] &&
+        list_eq String prim_string_eq ctors ["Make", "Ctor"] in
+    do let! plain := known_go 0 [] [] rules facts [] [] ["Known"] ["Ctor"];
+       let! cached := known_go_cached 0 [] [] rules facts [] [] ["Known"] ["Ctor"] lint_cache0;
+       io_pure Bool (match plain with
+         | Left _ => False
+         | Right pair => match cached with
+           | Left _ => False
+           | Right result => let (MkPair found _) := result in matches pair && matches found end
+         end);
 
 def run_lint_selftest (argv : List String) : IO Unit :=
     let exe : String := nth String "" Z argv in
@@ -809,7 +958,8 @@ def run_lint_selftest (argv : List String) : IO Unit :=
     do prim_fs_mkdir out;
        let! listable := prim_fs_listable out;
        (if listable then
-         do (if lint_process_contracts then io_unit
+         do let! initial_ok := lint_initial_facts_contract;
+            (if lint_process_contracts && initial_ok then io_unit
            else
              do eprintln "LINT_SUITE: FAIL native process protocol";
                 exit (S Z));

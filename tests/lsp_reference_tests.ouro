@@ -1,0 +1,124 @@
+import "../tools/lsp_references.ouro";
+
+private def reference_a : String := "file:///workspace/a.ouro";
+
+private def reference_b : String := "file:///workspace/b.ouro";
+
+private def reference_put (st : Lsp) (uri source : String) : Lsp :=
+    lsp_put_checked st uri source (Nothing LspVersion) ?? st;
+
+private def reference_request (uri : String) (line column : Nat) (include : Bool) (name : String) : Json :=
+    JObj [ MkPair String Json "textDocument" (JObj [MkPair String Json "uri" (JStr uri)])
+         , MkPair String Json "position" (lsp_pos line column)
+         , MkPair String Json "context" (JObj [MkPair String Json "includeDeclaration" (JBool include)])
+         , MkPair String Json "newName" (JStr name) ];
+
+private def reference_same (actual expected : Json) : Bool :=
+    str_eq (json_print actual) (json_print expected);
+
+private def reference_location (uri : String) (line column size : Nat) : Json :=
+    JObj [MkPair String Json "uri" (JStr uri),
+      MkPair String Json "range" (lsp_range line column line (column + size))];
+
+private def reference_edit (line column size : Nat) (name : String) : Json :=
+    JObj [MkPair String Json "range" (lsp_range line column line (column + size)),
+      MkPair String Json "newText" (JStr name)];
+
+private def reference_changes (groups : List (Pair String Json)) : Json :=
+    JObj [MkPair String Json "changes" (JObj groups)];
+
+private def reference_scopes : Bool :=
+    let text := str_join "\r\n"
+      [ "def item : Nat := 7;"
+      , "def local (item : Nat) : Nat := let item := item in item;"
+      , "def pick (n : Nat) : Nat := match n with | Z => item | S item => item end;"
+      , "def use : Nat := let s : String := \"😀 item\" in item;"
+      , "-- item"
+      , "def nested (item : Nat) : Nat := (fun item => item) item;"
+      , "def act : IO Nat := do let! item := read item; pure item;"
+      , "def choice (item : Nat) : Nat := if let Just item := p then item else item;"
+      , "def pair (n : Nat) : Nat := let (MkPair item value) := t in add item value;" ] in
+    let st := reference_put lsp_empty reference_a text in
+    let request (line column : Nat) := reference_request reference_a line column True "updated" in
+    let at (line column : Nat) := reference_location reference_a line column 4 in
+    let check (line column : Nat) (expected : List Json) :=
+      reference_same (lsp_references st (request line column)) (JArr expected) in
+    let pair (line first second : Nat) := check line second [at line first, at line second] in
+    check 3 49 [at 0 4, at 2 48, at 3 48, at 6 41] &&
+      reference_same (lsp_prepare_rename st (request 3 50)) (lsp_range 3 48 3 52) &&
+      reference_same (lsp_references st (reference_request reference_a 1 11 False "")) (JArr [at 1 44]) &&
+      reference_same (lsp_rename st (request 1 45)) (reference_changes [MkPair String Json reference_a
+        (JArr [reference_edit 1 11 4 "updated", reference_edit 1 44 4 "updated"])]) &&
+      pair 1 36 52 && pair 2 57 65 && pair 5 38 46 && pair 5 12 52 && pair 6 28 52 &&
+      pair 7 45 60 && pair 7 12 70 && pair 8 40 64 &&
+      check 3 39 [] && check 4 3 [] && reference_same (lsp_rename st (request 3 39)) JNull &&
+      reference_same (lsp_prepare_rename st (request 4 3)) JNull;
+
+private def reference_capture : Bool :=
+    let text := str_join "\n"
+      [ "def capture (x : Nat) : Nat := let y := 0 in add x y;"
+      , "def outer (x : Nat) : Nat := add x y;"
+      , "def shadow (x y : Nat) : Nat := x;"
+      , "def one (x : Nat) : Nat := x;"
+      , "def two (y : Nat) : Nat := y;" ] in
+    let st := reference_put lsp_empty reference_a text in
+    let rename (line column : Nat) (replacement : String) :=
+      lsp_rename st (reference_request reference_a line column False replacement) in
+    let denied (line column : Nat) := reference_same (rename line column "y") JNull in
+    denied 0 13 && denied 1 11 && denied 2 12 &&
+      reference_same (rename 3 27 "y") (reference_changes [MkPair String Json reference_a
+        (JArr [reference_edit 3 9 1 "y", reference_edit 3 27 1 "y"])]) &&
+      reference_same (rename 3 4 "two") JNull &&
+      all String (fun name => reference_same (rename 3 9 name) JNull)
+        ["", "_", "Type", "Type1", "let", "x y", "A.x", "9name", "x;"] &&
+      reference_same (lsp_rename st (JObj [])) JNull;
+
+private def reference_imports : Bool :=
+    let library := reference_put lsp_empty reference_a "def item : Nat := 7;" in
+    let source := str_join "\n" ["import \"./a.ouro\" as A exposing (item as chosen);",
+      "def use : Nat := add A.item chosen;", "def shadow (chosen : Nat) : Nat := chosen;"] in
+    let user := reference_put library reference_b source in
+    let st := reference_put user "file:///workspace/other.ouro" "def item : Nat := 0;" in
+    let from_use := reference_request reference_b 1 24 True "amount" in
+    let origin := reference_location reference_a 0 4 4 in
+    let selection := reference_location reference_b 0 33 4 in
+    let member := reference_location reference_b 1 23 4 in
+    let alias := reference_location reference_b 1 28 6 in
+    let plain := reference_put library reference_b "import \"a.ouro\";\ndef use : Nat := item;" in
+    let hidden := reference_put plain reference_a "private def item : Nat := 7;" in
+    let unchanged_alias := reference_put library reference_b
+      "import \"a.ouro\" exposing (item as item);\ndef use : Nat := item;" in
+    let at_origin := reference_request reference_a 0 4 True "amount" in
+    let bare := reference_request reference_b 1 17 True "amount" in
+    reference_same (lsp_references st from_use) (JArr [origin, selection, member, alias]) &&
+      reference_same (lsp_prepare_rename st from_use) (lsp_range 1 23 1 27) &&
+      reference_same (lsp_rename st from_use) (reference_changes
+        [ MkPair String Json reference_a (JArr [reference_edit 0 4 4 "amount"])
+        , MkPair String Json reference_b (JArr [reference_edit 0 33 4 "amount", reference_edit 1 23 4 "amount"]) ]) &&
+      reference_same (lsp_references plain at_origin) (JArr [origin, reference_location reference_b 1 17 4]) &&
+      reference_same (lsp_references hidden bare) (JArr []) &&
+      reference_same (lsp_rename hidden (reference_request reference_a 0 12 True "amount"))
+        (reference_changes [MkPair String Json reference_a (JArr [reference_edit 0 12 4 "amount"])]) &&
+      reference_same (lsp_rename unchanged_alias at_origin) JNull &&
+      reference_same (lsp_rename (lsp_drop plain reference_a) bare) JNull;
+
+private def reference_visibility : Bool :=
+    let c := "file:///workspace/c.ouro" in
+    let library := reference_put lsp_empty reference_a "def item : Nat := 7;" in
+    let middle := reference_put library reference_b "import \"a.ouro\";" in
+    let chained := reference_put middle c "import \"b.ouro\";\ndef use : Nat := item;" in
+    let grouped := reference_put library c "import \"a.ouro\", \"b.ouro\";\ndef use : Nat := item;" in
+    let collision := reference_put grouped reference_b "def amount : Nat := 8;" in
+    let ambiguous := reference_put grouped reference_b "def item : Nat := 8;" in
+    let partial := reference_put library c "import \"a.ouro\";\ndef broken : Nat := item (" in
+    let use := reference_request c 1 17 True "amount" in
+    let origin := reference_request reference_a 0 4 True "amount" in
+    reference_same (lsp_references chained use)
+      (JArr [reference_location reference_a 0 4 4, reference_location c 1 17 4]) &&
+      reference_same (lsp_rename collision origin) JNull &&
+      reference_same (lsp_references ambiguous use) (JArr []) &&
+      reference_same (lsp_rename ambiguous origin) JNull &&
+      reference_same (lsp_rename partial origin) JNull;
+
+def reference_regressions : Bool :=
+    reference_scopes && reference_capture && reference_imports && reference_visibility;
