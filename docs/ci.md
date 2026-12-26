@@ -681,8 +681,10 @@ This does not promote a seed.
 The Linux transfer job first exercises the receiver with temporary
 [fixtures](../scripts/test_native_selfhost.py). It then independently
 resolves the compiler, every installed tool and every module under `std/`.
-It includes the lint registries and API baseline. Windows runs lint and
-strict analysis inside the export and checks that analysis used the baseline.
+It includes the lint registries, the API baseline and its fingerprint
+fragments. Windows runs lint and strict analysis inside the export and
+checks that analysis used the baseline. It also compares the API reports
+from the checkout and the exported tree byte for byte.
 The transfer job compares the path catalog and digest list and transfers the declared
 inputs in a fresh directory. Two Windows jobs run the
 [rebuild observer](../.github/scripts/native-rebuild.ps1)

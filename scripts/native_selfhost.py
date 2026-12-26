@@ -514,8 +514,17 @@ def assemble() -> None:
 # the already accepted N3. This independent CI observer never emits a compiler.
 SOURCE_MANIFEST = "docs/native_source.tsv"
 SOURCE_CATALOG = "tools/native_source_catalog.ouro"
+SOURCE_API_FRAGMENTS = {
+    "quality/api_surface/practical-capability.tsv",
+    "quality/api_surface/practical-workflow-config-data.tsv",
+    "quality/api_surface/practical-workflow-lines.tsv",
+    "quality/api_surface/practical-workflow-process-report.tsv",
+    "quality/api_surface/practical-workflow-tables-validation.tsv",
+    "quality/api_surface/practical-workflow-workspace.tsv",
+}
 SOURCE_METADATA = {"LICENSE", "Ouro.seal", "docs/native_seed.json", SOURCE_MANIFEST, "docs/tcb.md",
-                   "quality/api_surface.tsv", "quality/clippy_grade_rules.json", "quality/diagnostics.json"}
+                   "quality/api_surface.tsv", "quality/clippy_grade_rules.json", "quality/diagnostics.json",
+                   *SOURCE_API_FRAGMENTS}
 SOURCE_RETIRED = {"compiler/backend.ouro", "compiler/checked_program_c.ouro", "compiler/extract.ouro",
                   "compiler/jsir.ouro", "compiler/pipeline.ouro", "compiler/print_c.ouro"}
 
@@ -571,6 +580,10 @@ def source_inventory(root: Path) -> dict[str, str]:
     for entry in [evidence.NATIVE_ENTRY, *(name for _, name in entries), *library]:
         units.update(collect_units(entry, imports=imports, cycle_error=lambda path: f"cyclic source: {path}"))
     require(SOURCE_CATALOG in units and set(digests) == units, "incomplete native import capture")
+    folder = root / "quality/api_surface"
+    require(folder.is_dir() and folder.resolve() == folder, "missing or unsafe API fragment directory")
+    fragments = {path.relative_to(root).as_posix() for path in folder.iterdir() if path.name.endswith(".tsv")}
+    require(fragments == SOURCE_API_FRAGMENTS, "unexpected API fragment inventory")
     for item in SOURCE_METADATA:
         read(item)
     names = sorted(digests)

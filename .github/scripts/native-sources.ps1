@@ -9,7 +9,7 @@ $locks = [Collections.Generic.List[IO.FileStream]]::new()
 $programs = @('coil', 'ouro-toolchain', 'ouro-native-build', 'ouro-ci-check',
     'ouro-hygiene', 'ouro-release', 'ouro-release-check', 'ouro-synthesize',
     'ouro-lint', 'ouro-lint-style', 'ouro-clippy-grade-firewall', 'ouro-clippy-structural',
-    'ouro-analyze', 'ouro-analyze-base', 'ouro-analyze-drive') |
+    'ouro-analyze', 'ouro-analyze-base', 'ouro-analyze-drive', 'ouro-api-baseline') |
     ForEach-Object { "_build/bin/$_.exe" }
 $coil = (Resolve-Path '_build/bin/coil.exe').Path
 $git = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
@@ -112,6 +112,17 @@ function Test-NativeReceipt {
     if ((Invoke-Source $verify) -cne "NATIVE_RELEASE_SOURCE_OK revision=$env:GITHUB_SHA files=$($files.Count)`n") {
         throw 'Native source replay failed'
     }
+    # Keep a well-formed JSON document with the exact original byte count.
+    # A size check alone cannot distinguish this receipt from the original.
+    $path = "$out/$name"
+    $body = [IO.File]::ReadAllText($path, $encoding)
+    $changed = $body.Replace($env:GITHUB_SHA, ('0' * 40))
+    if ($changed -ceq $body) { throw 'Could not change the receipt revision' }
+    try {
+        [IO.File]::WriteAllText($path, $changed, $encoding)
+        $null = Invoke-Source -Words $verify -Status 1 -Failure "release replay mismatch: $name"
+        if ([IO.File]::ReadAllText($path, $encoding) -cne $changed) { throw 'Replay overwrote a changed receipt' }
+    } finally { [IO.File]::WriteAllText($path, $body, $encoding) }
 }
 
 function Test-StandaloneAnalysis {
@@ -126,6 +137,15 @@ function Test-StandaloneAnalysis {
     if (!$analysis.Contains('ANALYZE_OK profile=strict ') -or !$analysis.Contains(' api_surface=baseline ')) {
         throw "Missing strict API comparison in exported sources $analysis"
     }
+    # Counts alone cannot detect missing API fingerprint fragments.
+    $report = '_build/source-api.json'
+    $words = 'toolchain','api','--check','--report',$report
+    $checkout = Invoke-Source -Words $words
+    $standalone = Invoke-Source -Words $words -Working $clean
+    if (!$checkout.StartsWith('API_BASELINE: OK unchanged rows=') -or $checkout -cne $standalone) {
+        throw "Different API results in checkout and export $checkout $standalone"
+    }
+    Assert-Identical $report "$clean/$report"
 }
 
 function Test-Standalone {
@@ -160,6 +180,23 @@ def main : IO Unit :=
     $null = Invoke-Source -Words @('build',$sample,'--out',$image) -Working $clean
     $result = Invoke-Source -Words @() -Program (Resolve-Path "$clean/$image").Path -Working $clean
     if ($result -cne "source-only`n") { throw 'Native program failed in the standalone tree' }
+
+    # A larger checkout can contain other project files. Newly discovered
+    # std modules and API fragments must never disappear during export.
+    $out = "$prefix/rejected"
+    $export = 'toolchain','sources','--source',$clean,'--out',$out
+    $extra = @{
+        'quality/api_surface/unlisted.tsv' = 'unexpected API fragment inventory'
+        'std/unlisted.ouro' = 'unexpected standard library inventory'
+    }
+    foreach ($item in $extra.GetEnumerator()) {
+        $path = "$clean/$($item.Key)"
+        [IO.File]::WriteAllText($path, "`n", $encoding)
+        try {
+            $null = Invoke-Source -Words $export -Status 1 -Failure $item.Value
+            if (Test-Path $out) { throw "Published sources without $($item.Key)" }
+        } finally { [IO.File]::Delete($path) }
+    }
 
     $null = New-Item -ItemType Directory -Path "$clean/compiler/stage0"
     [IO.File]::WriteAllText("$clean/compiler/stage0/driver.c", 'extra')
