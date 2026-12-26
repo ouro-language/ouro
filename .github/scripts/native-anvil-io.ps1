@@ -112,7 +112,7 @@ function Invoke-AnvilIO($Inventory) {
     Confirm-Folder $out 2
     Confirm-Folder "$out/src" 2
     Confirm-Source "$out/inputs.json" $Inventory.io_inputs
-    Confirm-Source "$out/src/main.ouro" 'a54087fd1e005aa2745b9160f93b3e8da048444a652d0467795a2ada322e59e4'
+    Confirm-Source "$out/src/main.ouro" 'b71257f846cb27ebfa96b1d529ea12b2ccde9aa88039e089f8a7b194b4f75a89'
     Confirm-Source "$out/src/helper.ouro" 'e792227d0b28c90642f7d545f2b1a0c0e233cf68fa84789fd47255ed7d7a9ddc'
     $oracle = Get-Content -LiteralPath "$out/inputs.json" -Raw | ConvertFrom-Json -AsHashtable
     Move-Item -LiteralPath "$bundle/io" -Destination $bin

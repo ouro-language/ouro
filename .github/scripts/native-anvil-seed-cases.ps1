@@ -97,7 +97,7 @@ function Confirm-ReplayPrograms([string[]] $Sections) {
                 library {
                     $name = @('strings','paths','data','crypto','protocols','tables','helpers','workflow','application')[$i]
                     if ($items[$i].recipe -cne "stdlib_$name") { throw "Wrong library recipe at index $i" }
-                    @{ name = $name; seed = 1; units = @(71,68,71,72,82,76,68,98,100)[$i] }
+                    @{ name = $name; seed = 1; units = @(71,68,73,72,82,76,68,98,100)[$i] }
                 }
                 parity_runtime {
                     $name = $items[$i].name
