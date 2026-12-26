@@ -1,0 +1,298 @@
+-- Windows x64 transport for the checked, synchronous loopback exchange.
+-- Only this module owns SOCKETs, scratch storage and Winsock entry points.
+import "windows_x64.ouro", "windows_ticks.ouro", "../../std/io.ouro";
+
+private extern loopback_start : U32 -> RawPtr U8 -> Runtime U32 :=
+    "windows-x86_64" "win64" "ws2_32.dll" "WSAStartup" "nogc";
+private extern loopback_cleanup : Runtime U32 :=
+    "windows-x86_64" "win64" "ws2_32.dll" "WSACleanup" "nogc";
+private extern loopback_error : Runtime U32 :=
+    "windows-x86_64" "win64" "ws2_32.dll" "WSAGetLastError" "nogc";
+private extern loopback_socket : U32 -> U32 -> U32 -> RawPtr U8 -> U32 -> U32 -> Runtime USize :=
+    "windows-x86_64" "win64" "ws2_32.dll" "WSASocketW" "nogc";
+private extern loopback_close : USize -> Runtime U32 :=
+    "windows-x86_64" "win64" "ws2_32.dll" "closesocket" "nogc";
+private extern loopback_inherit : USize -> U32 -> U32 -> Runtime U32 :=
+    "windows-x86_64" "win64" "kernel32.dll" "SetHandleInformation" "nogc";
+private extern loopback_control : USize -> U32 -> RawPtr U32 -> Runtime U32 :=
+    "windows-x86_64" "win64" "ws2_32.dll" "ioctlsocket" "nogc";
+private extern loopback_option : USize -> U32 -> U32 -> RawPtr U8 -> U32 -> Runtime U32 :=
+    "windows-x86_64" "win64" "ws2_32.dll" "setsockopt" "nogc";
+private extern loopback_bind : USize -> RawPtr U8 -> U32 -> Runtime U32 :=
+    "windows-x86_64" "win64" "ws2_32.dll" "bind" "nogc";
+private extern loopback_listen : USize -> U32 -> Runtime U32 :=
+    "windows-x86_64" "win64" "ws2_32.dll" "listen" "nogc";
+private extern loopback_name : USize -> RawPtr U8 -> RawPtr U32 -> Runtime U32 :=
+    "windows-x86_64" "win64" "ws2_32.dll" "getsockname" "nogc";
+private extern loopback_accept : USize -> RawPtr U8 -> RawPtr U8 -> RawPtr U8 -> USize -> Runtime USize :=
+    "windows-x86_64" "win64" "ws2_32.dll" "WSAAccept" "nogc";
+private extern loopback_poll : RawPtr U8 -> U32 -> U32 -> Runtime U32 :=
+    "windows-x86_64" "win64" "ws2_32.dll" "WSAPoll" "nogc";
+private extern loopback_recv : USize -> RawPtr U8 -> U32 -> U32 -> Runtime U32 :=
+    "windows-x86_64" "win64" "ws2_32.dll" "recv" "nogc";
+private extern loopback_send : USize -> RawPtr U8 -> U32 -> U32 -> Runtime U32 :=
+    "windows-x86_64" "win64" "ws2_32.dll" "send" "nogc";
+
+private intrinsic loopback_shr : USize -> U32 -> USize := "ouro.usize.shr";
+private intrinsic loopback_nat : USize -> Nat := "ouro.usize.to_nat.bits";
+private intrinsic loopback_byte : U8 -> Nat := "ouro.u8.to_nat.bits";
+
+private def loopback_ok (status : U32) : Bool := u32_equal status (u32_literal 0);
+private def loopback_invalid_socket (socket : USize) : Bool :=
+    usize_equal socket (usize_sub (usize_literal 0) (usize_literal 1));
+
+private def loopback_port_mask : USize :=
+    usize_sub (usize_shift_left (usize_literal 1) (u32_literal 16)) (usize_literal 1);
+private def loopback_chunk : USize := usize_shift_left (usize_literal 1) (u32_literal 10);
+private def loopback_capacity : USize := usize_shift_left (usize_literal 1) (u32_literal 14);
+
+-- FIONBIO = 0x8004667e. Clear HANDLE_FLAG_INHERIT also on accepted sockets.
+private def loopback_configure (socket : USize) (cell : RawPtr U32) : IO Bool :=
+    let command := usize_add (usize_shift_left (usize_literal 128) (u32_literal 24))
+      (usize_add (usize_shift_left (usize_literal 4) (u32_literal 16))
+        (usize_add (usize_shift_left (usize_literal 102) (u32_literal 8)) (usize_literal 126))) in
+    do let! ok := loopback_inherit socket (u32_literal 1) (u32_literal 0);
+       if loopback_ok ok then io_pure Bool False else
+         do raw_store_u32 cell (u32_literal 1);
+            let! status := loopback_control socket (raw_size_to_u32 command) cell;
+            io_pure Bool (loopback_ok status);
+
+-- All retries use the original start time. A nonblocking operation can
+-- still race readiness, so retry WSAEINTR (10004) and WSAEWOULDBLOCK (10035).
+private inductive LoopbackStep : Type :=
+  | LoopbackRetry : LoopbackStep
+  | LoopbackDone : USize -> LoopbackStep
+  | LoopbackError : Nat -> LoopbackStep;
+
+private def loopback_failed (status : Nat) : IO LoopbackStep :=
+    io_pure LoopbackStep (LoopbackError status);
+
+private def loopback_retry : IO LoopbackStep :=
+    do let! code := loopback_error;
+       let base := usize_shift_left (usize_literal 39) (u32_literal 8) in
+       io_pure LoopbackStep (if orb (u32_equal code (raw_size_to_u32 (usize_add base (usize_literal 20))))
+         (u32_equal code (raw_size_to_u32 (usize_add base (usize_literal 51))))
+         then LoopbackRetry else LoopbackError 2);
+
+-- WSAPOLLFD is 16 bytes. fd at 0, events at 8 and revents at 10.
+-- POLLWRNORM = 0x10, POLLRDNORM = 0x100, POLLNVAL = 0x4.
+private def loopback_poll_once (scratch : RawPtr U8) (socket start budget : USize)
+    (writing : Bool) (attempt : IO LoopbackStep) : IO LoopbackStep :=
+    let events := if writing then u32_literal 16 else u32_shift_left (u32_literal 1) (u32_literal 8) in
+    do raw_store_size_at scratch (usize_literal 0) socket;
+       raw_store_word_at scratch (usize_literal 8) events;
+       let! now := windows_capture_ticks;
+       let elapsed := usize_sub (u64_to_usize now) start in
+       if notb (usize_less elapsed budget) then loopback_failed 3 else
+         do let! result := loopback_poll scratch (u32_literal 1) (raw_size_to_u32 (usize_sub budget elapsed));
+            if loopback_ok result then io_pure LoopbackStep LoopbackRetry else
+            if notb (u32_equal result (u32_literal 1)) then loopback_retry else
+              do let! flags := raw_load_word_at scratch (usize_literal 8);
+                 let! ready := windows_capture_ticks;
+                 let invalid := usize_and (raw_u32_to_size flags) (usize_shift_left (usize_literal 4) (u32_literal 16)) in
+                 if notb (usize_equal invalid (usize_literal 0)) then loopback_failed 2
+                 else if usize_less (usize_sub (u64_to_usize ready) start) budget then attempt
+                 else loopback_failed 3;
+
+private def loopback_wait (scratch : RawPtr U8) (socket start : USize)
+    (accepting writing : Bool) (attempt : IO LoopbackStep) : IO LoopbackStep :=
+    -- 5000 ms per accept, 2000 ms total per connection.
+    let second := usize_shift_left (usize_literal 125) (u32_literal 3) in
+    let budget := if accepting then usize_add second (usize_shift_left second (u32_literal 2))
+      else usize_add second second in
+    runtime_loop LoopbackStep LoopbackRetry
+      (fun (step : LoopbackStep) => io_pure U8 (match step with
+        | LoopbackRetry => u8_literal 1
+        | LoopbackDone _ | LoopbackError _ => u8_literal 0 end))
+      (fun (_ : LoopbackStep) => loopback_poll_once scratch socket start budget writing attempt);
+
+private def loopback_transfer (socket : USize) (data : RawPtr U8) (limit : USize)
+    (writing : Bool) : IO LoopbackStep :=
+    let bytes := raw_size_to_u32 limit in
+    do let! count := if writing then loopback_send socket data bytes (u32_literal 0)
+                     else loopback_recv socket data bytes (u32_literal 0);
+       if u32_equal count (u32_sub (u32_literal 0) (u32_literal 1)) then loopback_retry else
+       if loopback_ok count then loopback_failed (if writing then 2 else 4) else
+       if u32_less bytes count then loopback_failed 2
+       else io_pure LoopbackStep (LoopbackDone (raw_u32_to_size count));
+
+-- Copy at most 1024 bytes into a managed String before returning to Ouro.
+private def loopback_received (data : RawPtr U8) : Nat -> List Nat -> IO (Pair Nat String) :=
+    fix copy (left : Nat) (tail : List Nat) : IO (Pair Nat String) := match left with
+    | Z => io_pure (Pair Nat String) (MkPair Nat String 0 (prim_string_of_char_codes tail))
+    | S index => match usize_from_nat index with
+      | Nothing => io_pure (Pair Nat String) (MkPair Nat String 2 "")
+      | Just offset =>
+          do let! source := raw_add U8 data offset;
+             let! byte := raw_load_u8 source;
+             copy index (Cons Nat (loopback_byte byte) tail)
+      end
+    end;
+
+private def loopback_read (scratch data : RawPtr U8) (socket start : USize) : IO (Pair Nat String) :=
+    do let! result := loopback_wait scratch socket start False False
+         (loopback_transfer socket data loopback_chunk False);
+       match result with
+       | LoopbackDone count => loopback_received data (loopback_nat count) []
+       | LoopbackError status => io_pure (Pair Nat String) (MkPair Nat String status "")
+       | LoopbackRetry => io_pure (Pair Nat String) (MkPair Nat String 2 "")
+       end;
+
+private def loopback_encode (data : RawPtr U8) (response : String) (size : USize) : IO Bool :=
+    do let! copied := runtime_loop USize (usize_literal 0)
+         (fun (at : USize) => io_pure U8 (if usize_less at size then u8_literal 1 else u8_literal 0))
+         (fun (at : USize) => match u8_from_nat (prim_string_byte_at response (loopback_nat at)) with
+           | Nothing => io_pure USize (usize_add size (usize_literal 1))
+           | Just byte =>
+               do let! target := raw_add U8 data at;
+                  raw_store_u8 target byte;
+                  io_pure USize (usize_add at (usize_literal 1))
+           end);
+       io_pure Bool (usize_equal copied size);
+
+-- Send only the remaining suffix after a partial write.
+private def loopback_write (scratch data : RawPtr U8) (socket start size : USize) : IO Bool :=
+    do let! sent := runtime_loop USize (usize_literal 0)
+         (fun (at : USize) => io_pure U8 (if usize_less at size then u8_literal 1 else u8_literal 0))
+         (fun (at : USize) =>
+           let left := usize_sub size at in
+           do let! target := raw_add U8 data at;
+              let! result := loopback_wait scratch socket start False True
+                (loopback_transfer socket target left True);
+              io_pure USize (match result with
+                | LoopbackDone count => usize_add at count
+                | LoopbackError _ | LoopbackRetry => usize_add size (usize_literal 1)
+                end));
+       io_pure Bool (usize_equal sent size);
+
+-- The private read action is scoped to one synchronous exchange. Its only
+-- result channel is a byte string. No socket, callback or raw pointer is
+-- returned, and a fresh start time is sampled only after the next accept.
+private def loopback_exchange (scratch data : RawPtr U8) (socket start : USize)
+    (handler : IO (Pair Nat String) -> IO String) : IO Bool :=
+    do let! response := handler (loopback_read scratch data socket start);
+       match usize_from_nat (prim_string_length response) with
+       | Nothing => io_pure Bool False
+       | Just size => if usize_less loopback_capacity size then io_pure Bool False else
+           do let! copied := loopback_encode data response size;
+              if copied then loopback_write scratch data socket start size else io_pure Bool False
+       end;
+
+private def loopback_accept_once (listener : USize) : IO LoopbackStep :=
+    let null := raw_null U8 in
+    do let! socket := loopback_accept listener null null null (usize_literal 0);
+       if loopback_invalid_socket socket then loopback_retry
+       else io_pure LoopbackStep (LoopbackDone socket);
+
+private def loopback_connections (scratch data : RawPtr U8) (cell : RawPtr U32) (listener : USize)
+    (handler : IO (Pair Nat String) -> IO String) : Nat -> Nat -> IO Nat :=
+    fix serve (remaining : Nat) (status : Nat) : IO Nat := match remaining with
+    | Z => io_pure Nat status
+    | S rest =>
+      do let! now := windows_capture_ticks;
+         let! result := loopback_wait scratch listener (u64_to_usize now) True False (loopback_accept_once listener);
+         match result with
+         | LoopbackRetry => io_pure Nat 2
+         | LoopbackError error => io_pure Nat error
+         | LoopbackDone socket =>
+           do let! start := windows_capture_ticks;
+              let! configured := loopback_configure socket cell;
+              let! sent := if configured then loopback_exchange scratch data socket (u64_to_usize start) handler
+                           else io_pure Bool False;
+              let! closed := loopback_close socket;
+              if andb configured (loopback_ok closed) then serve rest (if sent then status else 2)
+              else io_pure Nat 2
+         end
+    end;
+
+-- The four sin_addr bytes are always 7f 00 00 01, independent of input.
+-- Ports are 16-bit integers stored in network byte order.
+private def loopback_address : U32 :=
+    raw_size_to_u32 (usize_add (usize_literal 127) (usize_shift_left (usize_literal 1) (u32_literal 24)));
+
+private def loopback_swap_port (port : USize) : USize :=
+    usize_add (usize_shift_left (usize_and port (usize_literal 255)) (u32_literal 8))
+      (loopback_shr port (u32_literal 8));
+
+private def loopback_get_port (scratch : RawPtr U8) (socket : USize) (cell : RawPtr U32) : IO Nat :=
+    do raw_store_u32 cell (u32_literal 16);
+       let! status := loopback_name socket scratch cell;
+       if notb (loopback_ok status) then io_pure Nat 0 else
+         do let! length := raw_load_u32 cell;
+            let! first := raw_load_word_at scratch (usize_literal 0);
+            let! address := raw_load_word_at scratch (usize_literal 4);
+            let word := raw_u32_to_size first in
+            let family := usize_and word loopback_port_mask in
+            let port := loopback_swap_port (loopback_shr word (u32_literal 16)) in
+            io_pure Nat (if andb (u32_equal length (u32_literal 16))
+              (andb (usize_equal family (usize_literal 2)) (u32_equal address loopback_address))
+              then loopback_nat port else 0);
+
+private def loopback_open (scratch : RawPtr U8) (socket port : USize) (cell : RawPtr U32) : IO Nat :=
+    let first := usize_add (usize_literal 2) (usize_shift_left (loopback_swap_port port) (u32_literal 16)) in
+    -- SOL_SOCKET, SO_EXCLUSIVEADDRUSE. Never fall back to a shared bind.
+    do raw_store_word_at scratch (usize_literal 0) (u32_literal 1);
+       let! option := loopback_option socket (raw_size_to_u32 loopback_port_mask)
+         (u32_sub (u32_literal 0) (u32_literal 5)) scratch (u32_literal 4);
+       if notb (loopback_ok option) then io_pure Nat 0 else
+         do let! configured := loopback_configure socket cell;
+            if notb configured then io_pure Nat 0 else
+              do raw_store_word_at scratch (usize_literal 0) (raw_size_to_u32 first);
+                 raw_store_word_at scratch (usize_literal 4) loopback_address;
+                 raw_store_size_at scratch (usize_literal 8) (usize_literal 0);
+                 let! status := loopback_bind socket scratch (u32_literal 16);
+                 if notb (loopback_ok status) then io_pure Nat 0 else
+                   do let! listening := loopback_listen socket (u32_literal 4);
+                      if loopback_ok listening then loopback_get_port scratch socket cell
+                      else io_pure Nat 0;
+
+private def loopback_serve_socket (scratch : RawPtr U8) (port : USize) (connections : Nat)
+    (bound : Nat -> IO Unit) (handler : IO (Pair Nat String) -> IO String) : IO Nat :=
+    -- AF_INET, SOCK_STREAM, IPPROTO_TCP, WSA_FLAG_NO_HANDLE_INHERIT.
+    do let! listener := loopback_socket (u32_literal 2) (u32_literal 1) (u32_literal 6)
+         (raw_null U8) (u32_literal 0) (u32_literal 128);
+       if loopback_invalid_socket listener then io_pure Nat 2 else
+         do let! data := raw_add U8 scratch (usize_literal 16);
+            let! cell := raw_cast U8 U32 data;
+            let! actual := loopback_open scratch listener port cell;
+            let! result := match actual with
+              | Z => io_pure Nat 2
+              | S _ => do bound actual; loopback_connections scratch data cell listener handler connections 0
+              end;
+            let! closed := loopback_close listener;
+            io_pure Nat (if loopback_ok closed then result else 2);
+
+-- One live allocation, used first for WSADATA and then for a 16-byte
+-- sockaddr_in / WSAPOLLFD and 16384-byte payload. The option/size cell
+-- uses the first four payload bytes only during setup, before any reads.
+private def loopback_run (port : USize) (connections : Nat) (bound : Nat -> IO Unit)
+    (handler : IO (Pair Nat String) -> IO String) : IO Nat :=
+    let bytes := usize_add loopback_capacity (usize_literal 16) in
+    let version := usize_add (usize_shift_left (usize_literal 2) (u32_literal 8)) (usize_literal 2) in
+    do let! scratch := raw_pages_allocate bytes (usize_literal 8);
+       let! bits := raw_to_bits U8 scratch;
+       if usize_equal bits (usize_literal 0) then io_pure Nat 2 else
+         do let! started := loopback_start (raw_size_to_u32 version) scratch;
+            let! status := if notb (loopback_ok started) then io_pure Nat 2 else
+              (do let! actual := raw_load_word_at scratch (usize_literal 0);
+                 let! result := if usize_equal (usize_and (raw_u32_to_size actual) loopback_port_mask) version
+                   then loopback_serve_socket scratch port connections bound handler else io_pure Nat 2;
+                 let! stopped := loopback_cleanup;
+                 io_pure Nat (if loopback_ok stopped then result else 2));
+            let! released := raw_pages_release scratch;
+            if released then io_pure Nat status else do exit 73; io_pure Nat 2;
+
+-- Status codes match ouro.loopback.serve. Invalid configuration never
+-- initializes Winsock, binds a listener or calls user code.
+def windows_loopback_serve (port connections : Nat) (bound : Nat -> IO Unit)
+    (handler : IO (Pair Nat String) -> IO String) : IO Nat :=
+    match usize_from_nat port with
+    | Nothing => io_pure Nat 1
+    | Just requested => match usize_from_nat connections with
+      | Nothing => io_pure Nat 1
+      | Just count =>
+          if orb (usize_less loopback_port_mask requested)
+              (orb (usize_equal count (usize_literal 0)) (usize_less loopback_chunk count))
+          then io_pure Nat 1 else loopback_run requested connections bound handler
+      end
+    end;

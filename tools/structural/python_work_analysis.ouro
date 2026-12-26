@@ -1,0 +1,130 @@
+-- Derive the advisory rows from an owner-parsed module and the exact source
+-- it came from. An absent span or an unsupported field rejects the batch.
+import "python_ast.ouro", "python_scan.ouro", "python_comments.ouro", "python_work.ouro", "python_work_scope.ouro",
+  "python_work_detect.ouro", "python_work_fields.ouro", "python_work_span.ouro", "python_work_text.ouro", "lex.ouro",
+  "../quality/json_report.ouro", "../quality/order.ouro",
+  "../../std/collections.ouro", "../../std/crypto.ouro", "../../std/json.ouro",
+  "../../std/listx.ouro", "../../std/stringx.ouro";
+
+private def stwr_before (a b : STWorkSpan) : Bool :=
+    let x := STWorkSpan_start a in
+    let y := STWorkSpan_start b in
+    x < y || (eq_nat x y && prim_string_le
+      (STWorkSite_rule (STWorkSpan_site a)) (STWorkSite_rule (STWorkSpan_site b)));
+
+-- A closed literal concatenation has only list leaves and scalar constants.
+-- Keep original token spellings, including adjacent string literals, while
+-- removing grouping parentheses around each scalar.
+private def stwr_literals (source : String) (items : List STTok) : String :=
+    let emit (first stop : Nat) (rev : List String) :=
+      if first < stop then Cons String (str_slice source first (stop - first)) rev else rev in
+    let elements :=
+      (fix scan (pending : List STTok) (first stop : Nat) (rev : List String) : List String :=
+        match pending with
+        | Nil => reverse_lin String (emit first stop rev)
+        | Cons item rest =>
+          let word := st_tok_value item in
+          if elem String str_eq word [",","]"] then scan rest 0 0 (emit first stop rev) else
+          if elem String str_eq word ["[","+","(",")"] then scan rest first stop rev else
+          scan rest (if first < stop then first else st_tok_start item) (st_tok_end item) rev
+        end) items 0 0 (Nil String) in
+    str_cat3 "[" (str_join ", " elements) "]";
+
+private def stwr_replacement (source : String) (location : STWorkSpan)
+    (comments : List STPythonComment) : String :=
+    let start := STWorkSpan_start location in
+    let stop := STWorkSpan_stop location in
+    let inside (comment : STPythonComment) :=
+      let pos := STPythonComment_start comment in start <= pos && pos < stop in
+    if any STPythonComment inside comments then ""
+    else stwr_literals source (STWorkTokens_code (STWorkSpan_context location));
+
+private def stwr_edit (source snippet replacement : String) (start : Nat) : List (Pair String Json) :=
+    let first := spw_scalar_count (str_take source start) in
+    [qr_jobj "safe_fix" [qr_jnum "start" first,qr_jnum "end" (first + spw_scalar_count snippet),
+      qr_jstr "expected" snippet,qr_jstr "replacement" replacement,qr_jstr "proof" spw_literal_proof]];
+
+private def stwr_evidence (path source replacement : String) (proven : Bool)
+    (location : STWorkSpan) (text : STWorkText) : Json :=
+    let site := STWorkSpan_site location in
+    let rule := STWorkSite_rule site in
+    let node := STWorkSite_node site in
+    let start := STWorkSpan_start location in
+    let snippet := str_slice source start (STWorkSpan_stop location - start) in
+    let (MkPair column end_column) := STWorkSpan_columns location in
+    let fields : List (Pair String Json) :=
+      [qr_jstr "rule_id" rule,qr_jstr "category" (spw_category rule),qr_jstr "file" path,
+       qr_jnum "line" (stwf_line node),qr_jnum "end_line" (stwf_stop node),
+       qr_jnum "column" column,qr_jnum "end_column" end_column,
+       qr_jstr "snippet" snippet,qr_jstr "symbol" (STWorkSite_symbol site),
+       qr_jstr "description" (STWorkText_description text),qr_jarr "evidence" (qr_str_items (STWorkText_evidence text)),
+       qr_jstr "complexity_before" (STWorkText_before text),qr_jstr "complexity_after" (STWorkText_after text),
+       qr_jarr "applicability" (qr_str_items (STWorkText_conditions text)),
+       qr_jstr "potential_effect" "Unmeasured; workload and runtime determine elapsed-time benefit.",
+       qr_jstr "suggestion" (STWorkText_suggestion text),
+       qr_jarr "tests" [JStr "Check empty inputs, ordering, exceptions, mutation and aliases before changing this site."],
+       qr_jstr "confidence" (if proven then "PROVEN" else "HIGH CONFIDENCE"),
+       qr_jarr "provenance" [JStr "python-ast", JStr "structural-quality"]] in
+    JObj (if proven && notb (str_null replacement) then
+      append (Pair String Json) fields (stwr_edit source snippet replacement start)
+      else fields);
+
+private def stwr_entry (path source : String) (comments : List STPythonComment)
+    (location : STWorkSpan) : Maybe Json :=
+    let site := STWorkSpan_site location in
+    let rule := STWorkSite_rule site in
+    let line := stwf_line (STWorkSite_node site) in
+    let key := str_join ":" [path,str_of_nat line,str_of_nat (fst Nat Nat (STWorkSpan_columns location)),rule] in
+    let symbol := STWorkSite_symbol site in
+    let literal := str_eq rule "STRUCT_PY_LITERAL_CONCAT" in
+    let replacement := if literal then stwr_replacement source location comments else "" in
+    let visible := literal && st_python_work_visible (STWorkTokens_outer (STWorkSpan_context location))
+      (STWorkSpan_start location) (STWorkSpan_stop location) replacement in
+    if let Just text := stwt_text site visible then
+      Just Json (JObj [qr_jstr "id" (str_take (sha256 key) 20),qr_jstr "rule_id" rule,qr_jstr "category" (spw_category rule),
+      qr_jstr "severity" "info",qr_jstr "confidence" "high",qr_jstr "path" path,
+      qr_jnum "line" line,qr_jstr "symbol" symbol,qr_jarr "related_paths" [],qr_jarr "related_symbols" [],
+      qr_jarr "members" [JStr (str_cat3 path "#" symbol)],
+      qr_jobj "evidence" [MkPair String Json "redundant_work" (stwr_evidence path source replacement visible location text)],
+      qr_jstr "reason" (STWorkText_description text),qr_jstr "suggestion" (STWorkText_suggestion text),
+      qr_jnull "classification"])
+    else Nothing Json;
+
+-- Both the AST and the complete comment list must be derived by the
+-- parser and scanner from this same source snapshot.
+private def stwr_rows (locate : List STWorkSite -> Maybe (List STWorkSpan))
+    (path source : String) (tree : STPythonValue) (comments : List STPythonComment)
+    : Maybe (List Json) :=
+    let fail := Nothing (List Json) in
+    if let Just sites := st_python_work_sites tree then
+      if let Just spans := locate sites then
+        (fix walk (pending : List STWorkSpan) (rev : List Json) : Maybe (List Json) :=
+          match pending with
+          | Nil => Just (List Json) (reverse_lin Json rev)
+          | Cons location rest =>
+            if let Just row := stwr_entry path source comments location then
+              walk rest (Cons Json row rev)
+            else fail
+          end) (quality_sort STWorkSpan stwr_before spans) (Nil Json)
+      else fail
+    else fail;
+
+def st_python_scanned_work (path source : String) (tokens : STPythonTokenInventory)
+    (tree : STPythonValue) (comments : List STPythonComment) : Maybe (List Json) :=
+    stwr_rows (st_python_scanned_spans source tokens) path source tree comments;
+
+def st_python_work_rows (path source : String) (tree : STPythonValue) (comments : List STPythonComment)
+    : Maybe (List Json) :=
+    stwr_rows (st_python_work_spans source) path source tree comments;
+
+-- The tree must be the parser output for this same snapshot. The comments
+-- come from that source so a caller cannot omit a comment from a proposed edit.
+def st_python_work_analysis (path source : String) (tree : STPythonValue)
+    : Maybe (Pair (List Json) (List STPythonComment)) :=
+    let fail := Nothing (Pair (List Json) (List STPythonComment)) in
+    if let Right comments := st_python_comments source then
+      if let Just findings := st_python_work_rows path source tree comments then
+        Just (Pair (List Json) (List STPythonComment))
+          (MkPair (List Json) (List STPythonComment) findings comments)
+      else fail
+    else fail;

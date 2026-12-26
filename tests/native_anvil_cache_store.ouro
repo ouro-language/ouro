@@ -1,0 +1,88 @@
+-- Isolated Anvil store. Its caller creates empty private directories and
+-- observes the worker's argv, clock, streams, memory, jobs and input hashes.
+import "native_anvil_cache_keys.ouro", "../tools/selftest_fs.ouro";
+
+def namc_prefix : String := "ANVIL_CACHE: FAIL ";
+
+def namc_abort (problem : String) : IO Unit := do eprintln (str_concat namc_prefix problem); exit 1
+
+private def namc_absent (path : String) : IO Unit :=
+    match! fs_kind_checked path with
+    | Left cause => namc_abort (fs_error_message cause)
+    | Right kind => if let FsPathUnavailable := (kind : FsPathKind) then io_unit else namc_abort (str_concat "reused " path)
+    end;
+
+private def namc_publish (path text : String) : IO Unit :=
+    let temp := str_concat path ".partial" in
+    do namc_absent temp;
+       selftest_fs_require namc_prefix (fs_write_checked temp text);
+       selftest_fs_require namc_prefix (fs_rename_checked temp path);
+       let! copy := selftest_fs_read namc_prefix path;
+       if prim_string_eq copy text then io_unit else namc_abort (str_concat "publish " path)
+
+private def namc_same (expected text : String) : Bool :=
+    if prim_string_eq expected text then True else
+    let size := str_len text in
+    let limits := MkJsonCodecLimits size json_max_depth size size size size (mul size 64) in
+    match parse_json_checked limits text with
+    | Left _ => False
+    | Right obj => prim_string_eq expected (qr_dumps obj)
+    end;
+
+private def namc_reuse (file expected : String) : IO String :=
+    let update (_ : Unit) : IO String := do namc_publish file expected; io_pure String "miss" in
+    match! fs_kind_checked file with
+    | Left cause => do namc_abort (fs_error_message cause); io_pure String ""
+    | Right kind => match (kind : FsPathKind) with
+      | FsPathUnavailable => update MkUnit
+      | FsRegularFile =>
+        do let! previous := selftest_fs_read namc_prefix file;
+           if namc_same expected previous then io_pure String "hit" else update MkUnit
+      | FsDirectory | FsUnsafeEntry => do namc_abort (str_concat "unsafe artifact " file); io_pure String ""
+      end
+    end;
+
+private def namc_row (cache : String) (enabled : Bool) (plan : AnvilCachePlan) : IO Json :=
+    let (MkAnvilCachePlan path source imports decls direct closure direct_blob closure_blob) := plan in
+    let reuse (part key : String) (body : Json) :=
+      if enabled then namc_reuse (path_join [cache,part,namk_filename path key]) (namk_artifact body)
+      else io_pure String "disabled" in
+    do let! leaf := reuse "direct" direct direct_blob;
+       let! graph := reuse "closure" closure closure_blob;
+       io_pure Json (JObj [qr_jstr "path" path,qr_jstr "source_sha256" (qr_str_or source "sha256" ""),
+         MkPair String Json "bytes" (qr_get_or source "bytes" JNull),qr_jarr "imports" (qr_str_items imports),
+         qr_jnum "decl_count" (length String decls),qr_jstr "direct_key" direct,qr_jstr "closure_key" closure,
+         qr_jstr "direct_cache" leaf,qr_jstr "closure_cache" graph,qr_jobj "phase_keys" (qr_pairs (qr_obj closure_blob "phase_keys"))])
+
+private def namc_summary (rows : List Json) : Json :=
+    let modules := length Json rows in
+    let hits (key : String) := count_if Json (fun (item : Json) => str_eq (qr_str_or item key "") "hit") rows in
+    let direct := hits "direct_cache" in
+    let closure := hits "closure_cache" in
+    JObj [qr_jnum "modules" modules,qr_jnum "direct_hits" direct,qr_jnum "direct_misses" (sub modules direct),
+      qr_jnum "closure_hits" closure,qr_jnum "closure_misses" (sub modules closure)];
+
+-- Produce only the observed Anvil contract. The bootstrap sidecar owns its
+-- separate manifest, invalidation provenance and timing fields.
+def namc_store (tool fuel dir cwd cache report : String) (enabled : Bool) : IO Unit :=
+    let read (name : String) := selftest_fs_read namc_prefix (path_join [cwd,name]) in
+    do namc_absent report;
+       let! leaf := read "leaf.ouro";
+       let! root := read "root.ouro";
+       match namk_plans tool fuel dir leaf root with
+       | Nothing => namc_abort "module-cache-graph"
+       | Just plans =>
+         let step (acc : List Json) (plan : AnvilCachePlan) :=
+           do let! row := namc_row cache enabled plan;
+              io_pure (List Json) (Cons Json row acc) in
+         do let! rev := io_fold AnvilCachePlan (List Json) step [] plans;
+            let rows := reverse_lin Json rev in
+            let output := JObj [qr_jstr "kind" "ouro.anvil-module-cache.v1",qr_jstr "fuel" fuel,
+               qr_jbool "cache_enabled" enabled,qr_jstr "tool_hash" tool,qr_jarr "modules" rows,
+               MkPair String Json "summary" (namc_summary rows)] in
+            do let! later := read "leaf.ouro";
+               let! current := read "root.ouro";
+               if prim_string_eq leaf later && prim_string_eq root current then
+                 namc_publish report (qr_dumps output)
+               else namc_abort "changed module"
+       end

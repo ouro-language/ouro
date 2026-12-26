@@ -1,0 +1,102 @@
+-- Observe prebuilt Windows candidates. The receipt binds image identity for
+-- this run only. Build receipts independently bind the producer and inputs.
+import "../tools/native_release_hash_windows.ouro", "../tools/native_sibling_model.ouro",
+  "../tools/native_toolchain_model.ouro", "../tools/test/native_pe_inspect.ouro",
+  "../tools/selftest_fs.ouro", "../std/executable.ouro", "../std/json.ouro", "../std/text.ouro";
+
+def nuser_failure : String := "NATIVE_USER: FAIL ";
+
+def nuser_fail (message : String) : IO Unit := do eprintln (str_concat nuser_failure message); exit 1
+
+def nuser_require (ok : Bool) (message : String) : IO Unit := if ok then io_unit else nuser_fail message;
+
+def nuser_imports (name : String) : List String :=
+    if str_eq name "coil.exe" then ["kernel32.dll", "shell32.dll"]
+    else ["advapi32.dll", "bcrypt.dll", "kernel32.dll", "shell32.dll"];
+
+-- The shared reader validates every section and its byte span first. Also
+-- require a file-backed, executable entry point as in native_suite_tools.
+def nuser_entry_mapped (image : String) (entry : Nat) : Nat -> Nat -> Bool :=
+  fix check (remaining : Nat) (row : Nat) : Bool :=
+    match remaining with
+    | Z => False
+    | S rest =>
+        let address : Nat := native_pe_inspect_u32 image (row + 12) in
+        let delta : Nat := sub entry address in
+        let high : Nat := prim_string_byte_at image (row + 39) in
+        if andb (leb_nat address entry)
+            (andb (ltb_nat delta (native_pe_inspect_u32 image (row + 8)))
+              (ltb_nat delta (native_pe_inspect_u32 image (row + 16)))) then
+          leb_nat 32 (mod_nat high 64)
+        else check rest (row + 40)
+    end;
+
+def nuser_image_valid (name : String) (image : String) : Bool :=
+    match native_pe_inspect_imports image with
+    | Left _ => False
+    | Right imports =>
+        let pe : Nat := native_pe_inspect_u32 image 60 in
+        let table : Nat := pe + 24 + native_pe_inspect_u16 image (pe + 20) in
+        let names : List String := map NativePeImportLibrary String (fun (item : NativePeImportLibrary) =>
+            str_lower (native_pe_import_library_name item)) imports in
+        andb (list_eq String str_eq (str_sort names) (nuser_imports name))
+          (andb (native_toolchain_unsigned_image image)
+            (nuser_entry_mapped image (native_pe_inspect_u32 image (pe + 40))
+              (native_pe_inspect_u16 image (pe + 6)) table))
+    end;
+
+-- The release reader invokes this callback while the bounded, non-reparse
+-- file remains open with FILE_SHARE_READ. The second reader sees the same
+-- regular file, with writes and replacement denied during inspection.
+def nuser_validate (name : String) (path : String) (size_path : String)
+    (bytes : Nat) : IO (Either String Unit) :=
+    let reject (message : String) : IO (Either String Unit) :=
+        io_pure (Either String Unit) (Left String Unit message) in
+    match! fs_read_checked path with
+    | Left cause => reject (fs_error_message cause)
+    | Right image => if andb (eq_nat (str_len image) bytes) (nuser_image_valid name image)
+        then match! fs_write_checked size_path (str_of_nat bytes) with
+          | Left cause => reject (fs_error_message cause)
+          | Right _ => io_pure (Either String Unit) (Right String Unit MkUnit)
+          end
+        else reject (str_concat "invalid native test candidate: " name)
+    end
+
+def nuser_field : String -> Json -> Pair String Json := MkPair String Json;
+
+def nuser_image (out : String) (name : String) : IO Json :=
+    let size_path : String := fs_child out (str_concat name ".bytes") in
+    let error (message : String) : IO Json := do nuser_fail message; io_pure Json JNull in
+    do let! loaded := executable_path_checked;
+       match native_sibling_command_checked loaded name [] with
+       | Left cause => error (native_sibling_error_message cause)
+       | Right command =>
+           let path : String := command_program command in
+           match! native_release_hash_file_windows path (native_toolchain_image_cap native_toolchain_policy)
+             (nuser_validate name path size_path) with
+           | Left reason => error (str_cat3 name ": " reason)
+           | Right digest =>
+               do let! size := selftest_fs_read nuser_failure size_path;
+                  match str_parse_nat size with
+                  | Nothing => error "invalid candidate size"
+                  | Just bytes =>
+                      let metadata : Json := JObj [nuser_field "sha256" (JStr digest),
+                            nuser_field "bytes" (JNum (str_of_nat bytes)), nuser_field "machine" (JStr "x86_64"),
+                            nuser_field "imports" (JArr (map String Json JStr (nuser_imports name)))] in
+                      io_pure Json (JObj [nuser_field "path" (JStr path), nuser_field "image" metadata])
+                  end
+           end
+       end
+
+def nuser_snapshot_for (suite : String) (out : String) : IO String :=
+    do let! coil := nuser_image out "coil.exe";
+       let! runner := nuser_image out "ouro-test.exe";
+       let! compiler := nuser_image out "ouro-native-build.exe";
+       let images : Json := JObj [nuser_field "coil.exe" coil, nuser_field "ouro-test.exe" runner,
+            nuser_field "ouro-native-build.exe" compiler] in
+       let receipt : Json := JObj [nuser_field "kind" (JStr "ouro.prebuilt-suite-candidates.v1"),
+           nuser_field "suite" (JStr suite), nuser_field "source_bound" (JBool False),
+           nuser_field "native_bootstrap" (JBool False), nuser_field "images" images] in
+       io_pure String (str_concat (json_print receipt) "\n")
+
+def nuser_snapshot (out : String) : IO String := nuser_snapshot_for "test" out;

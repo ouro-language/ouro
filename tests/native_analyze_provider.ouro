@@ -1,0 +1,136 @@
+-- @entry main
+-- The invoker holds the assembly receipt and both images stable. Bind the
+-- actual sibling to its independently supplied image digest for the whole run.
+import "native_analyze_provider_model.ouro", "../tools/analyze/native_request.ouro",
+  "../tools/native_release_hash_windows.ouro", "../tools/native_release_model.ouro",
+  "../tools/selftest_fs.ouro", "../std/fs_create.ouro", "../std/executable.ouro", "../std/report.ouro";
+
+private def npr_prefix : String := "NATIVE_ANALYZE_PROVIDER: FAIL ";
+
+private def npr_fail (message : String) : IO Unit := do eprintln (str_concat npr_prefix message); exit 1
+
+private def npr_expect (ok : Bool) (message : String) : IO Unit :=
+    if ok then io_unit else npr_fail message;
+
+private def npr_directory (path : String) : IO Unit := match! fs_kind_checked path with
+    | Left cause => npr_fail (fs_error_message cause)
+    | Right kind => if let FsDirectory := kind then io_unit else npr_fail (str_concat "unsafe directory " path)
+    end;
+
+private def npr_write (path content : String) : IO Unit :=
+    do selftest_fs_require npr_prefix (fs_write_checked path content);
+       let! observed := selftest_fs_read npr_prefix path;
+       npr_expect (prim_string_eq content observed) (str_concat "changed output " path)
+
+private def npr_clock : IO Nat := match! time_now_nat with
+    | Just time => io_pure Nat time
+    | Nothing => do npr_fail "missing process clock"; io_pure Nat 0
+    end;
+
+private def npr_bind (program digest : String) : IO Unit :=
+    let check (size : Nat) : IO (Either String Unit) :=
+      io_pure (Either String Unit) (if eq_nat size 0 then Left String Unit "empty provider"
+        else Right String Unit MkUnit) in
+    match! native_release_hash_file_windows program (sub native_release_sha256_limit 1) check with
+    | Left cause => npr_fail cause
+    | Right actual => npr_expect (str_eq digest actual) "provider digest mismatch"
+    end;
+
+-- The default selection deliberately omits --include-fixtures and --scope.
+-- These are the path names used as data by the provider, not source hashes.
+private def npr_inputs (root : String) : IO (List String) :=
+    let request := MkNativeAnalyzeRequest [] [] [] (Nothing String) in
+    match! native_analyze_discover root root request with
+    | Left cause => do npr_fail (native_analyze_input_message cause); io_pure (List String) []
+    | Right sources =>
+        let paths := map NativeAnalyzeSource String native_analyze_source_rel sources in
+        do npr_expect (npr_inventory paths) "empty, unordered or duplicate analyzer inventory";
+           io_pure (List String) paths
+    end;
+
+private def npr_observe (file program digest : String) (probe : NprProbe) (start stop : Nat)
+    (answer : Either ProcessCaptureError ProcessCaptureResult) : IO Unit :=
+    let (ProcessCaptureLimitsOf timeout memory cpu output_limit error_limit) := npr_limits in
+    let report (status reason : String) (code peak : Json) (output errors : String) : IO Unit :=
+      let label := NprProbe_label probe in
+      let row := JObj [qr_jstr "label" label, qr_jstr "provider_sha256" digest,
+          qr_jarr "argv" (qr_str_items (Cons String program (npr_words probe))),
+          qr_jnum "stdin_bytes" (str_len (NprProbe_input probe)), qr_jstr "status" status,
+          qr_jbool "pass" (str_null reason), qr_jstr "reason" reason, MkPair String Json "exit_code" code,
+          qr_jnum "elapsed_ms" (sub stop start), MkPair String Json "peak_bytes" peak,
+          qr_jnum "timeout_ms" timeout, qr_jnum "memory_mib" memory, qr_jnum "cpu_count" cpu,
+          qr_jnum "stdout_limit" output_limit, qr_jnum "stderr_limit" error_limit] in
+      do npr_write (str_concat file ".out") output;
+         npr_write (str_concat file ".err") errors;
+         npr_write (str_concat file ".json") (str_concat (json_print row) "\n");
+         npr_expect (str_null reason) (str_cat3 label ": " reason) in
+    match answer with
+    | Right child =>
+        let result := process_capture_proc_result child in
+        report "ok" (npr_mismatch probe start stop child) (JNum (str_of_nat (proc_code result)))
+          (JNum (str_of_nat (process_capture_peak_bytes child))) (proc_stdout result) (proc_stderr result)
+    | Left error =>
+        let (MkPair output errors) := native_capture_streams error ?? MkPair String String "" "" in
+        let peak := if let ProcessCaptureResourceLimit _ size _ _ := error then JNum (str_of_nat size) else JNull in
+        report (process_capture_error_code error) (process_capture_error_message error) JNull peak output errors
+    end;
+
+private def npr_run (out program digest : String) (probe : NprProbe) : IO Unit :=
+    let file := fs_child out (NprProbe_label probe) in
+    let command := command_spec program (npr_words probe) in
+    let input := NprProbe_input probe in
+    do npr_write (str_concat file ".in") input;
+       npr_bind program digest;
+       let! start := npr_clock;
+       let! result := process_run_spec_captured_bounded_with_input npr_limits command input;
+       let! stop := npr_clock;
+       npr_observe file program digest probe start stop result;
+       npr_bind program digest;
+       println (str_concat "NATIVE_ANALYZE_PROVIDER_OK " (NprProbe_label probe))
+
+private def npr_start (root out digest : String) : IO Unit :=
+    do let! image := executable_path_checked;
+       match native_sibling_command_checked image npr_image [] with
+       | Left cause => npr_fail (native_sibling_error_message cause)
+       | Right command =>
+           let program := command_program command in
+           do npr_bind program digest;
+              npr_directory "_build";
+              match! fs_create_dir_exclusive_checked out with
+              | Left cause => npr_fail (fs_create_dir_error_message cause)
+              | Right _ =>
+                  do let! paths := npr_inputs root;
+                     let probes := npr_cases paths in
+                     do npr_expect (npr_labels probes) "incomplete probe inventory";
+                        npr_write (fs_child out "inputs.txt") (str_concat (str_join "\n" paths) "\n");
+                        io_foreach NprProbe (npr_run out program digest) probes;
+                        let! after := npr_inputs root;
+                        npr_expect (list_eq String str_eq paths after) "input paths changed";
+                        println "NATIVE_ANALYZE_PROVIDER: PASS rows=15"
+              end
+       end
+
+private def npr_suite (out digest : String) : IO Unit :=
+    match! native_analyze_root_directory "." with
+    | Left cause => npr_fail (native_analyze_root_error_message cause)
+    | Right caller => match! native_analyze_repo_root caller with
+      | Left cause => npr_fail (native_analyze_root_error_message cause)
+      | Right root => if str_eq root caller then npr_start root out digest else npr_fail "unexpected repository root"
+      end
+    end;
+
+def main : IO Unit :=
+    do let! words := argv;
+       let! path := env_or "PATH" "";
+       npr_expect (str_null path) "expected empty PATH";
+       let args := tail String words in
+       let out := path_from_host (nth String "" 1 args) in
+       let digest := nth String "" 3 args in
+       if list_eq String str_eq args ["--self-test"] then
+         do npr_expect npr_laws "self-test"; println "NATIVE_ANALYZE_PROVIDER_SELFTEST: PASS rows=15"
+       else if eq_nat (length String args) 4 && str_eq (head String "" args) "--out" &&
+           str_eq (nth String "" 2 args) "--provider-sha256" && native_release_digest_valid digest &&
+           str_starts out "_build/" && native_release_segment_valid (str_drop out 7) && native_release_path_valid out
+         then npr_suite out digest
+       else do eprintln "usage: ouro-suite-analyze-provider --self-test | --out _build/NEW_DIR --provider-sha256 SHA256";
+               exit 2

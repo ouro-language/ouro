@@ -1,0 +1,103 @@
+-- Bind the reporter inventory to the actual working tree. A worker cannot
+-- expand the requested scan by spelling a different path to the same file.
+import "native_shed_reports.ouro", "native_sibling.ouro", "quality/registry.ouro",
+  "../std/process.ouro", "../std/pathx.ouro", "../std/fs.ouro";
+
+record ShedPolicy : Type where
+    limits : ProcessCaptureLimits;
+    jobs : Nat;
+end;
+
+def shed_fail (message : String) : IO Unit :=
+    do eprintln (str_concat "CLIPPY_GRADE_FIREWALL: FAIL " message); exit 1;
+
+def shed_require (ok : Bool) (message : String) : IO Unit :=
+    if ok then io_unit else shed_fail message;
+
+def shed_reject (A : Type) (fallback : A) (message : String) : IO A :=
+    do let! _failed := shed_fail message; io_pure A fallback;
+
+private def shed_setting (name : String) (fallback low high : Nat) : IO Nat :=
+    do let! raw := env_or name "";
+       match shed_bound raw fallback low high with
+       | Nothing => shed_reject Nat 0 (str_cat4 name " must be in " (str_of_nat low) (str_concat ".." (str_of_nat high)))
+       | Just value => io_pure Nat value
+       end;
+
+private def shed_scheduler_limit : Nat := pow_nat 2 29;
+
+private def shed_minimum_memory_mib : Nat := 512;
+
+private def shed_maximum_seconds : Nat := 24 * 60 * 60;
+
+private def shed_ms_per_second : Nat := 1000;
+
+private def shed_ceiling (name : String) (fallback : Nat) : IO Nat :=
+    match! prim_env_get name with
+    | Nothing => io_pure Nat fallback
+    | Just raw => if str_null raw then shed_reject Nat 0 (str_concat name " must be a positive integer")
+      else match shed_bound raw fallback 1 shed_scheduler_limit with
+        | Nothing => shed_reject Nat 0 (str_concat name " must be a positive integer")
+        | Just n => io_pure Nat (minNat n fallback)
+        end
+    end;
+
+def shed_policy : IO ShedPolicy :=
+    let kib := 32 * 32 in
+    do let! seconds := shed_setting "OURO_CLIPPY_TIMEOUT_S" (72 * 100) 1 shed_maximum_seconds;
+       let! memory := shed_setting "OURO_CLIPPY_MEMORY_MB" (3 * kib) shed_minimum_memory_mib (12 * kib);
+       let! jobs := shed_setting "OURO_CLIPPY_JOBS" 2 1 4;
+       let! assigned := shed_ceiling "OURO_SCHEDULER_JOBS" jobs;
+       let! cores := shed_ceiling "NUMBER_OF_PROCESSORS" assigned;
+       let! available := shed_ceiling "OURO_SCHEDULER_MEMORY_MIB" (mul cores memory);
+       let limits := ProcessCaptureLimitsOf (mul seconds shed_ms_per_second) memory 1
+         native_sibling_capture_bytes native_sibling_capture_bytes in
+       io_pure ShedPolicy (MkShedPolicy limits (maxNat 1 (div_nat available memory)));
+
+private def shed_refuse (name : String) : IO Unit := match! prim_env_get name with
+    | Nothing => io_unit
+    | Just _ => shed_fail (str_concat "native Shed refuses override: " name)
+    end;
+
+def shed_real (path : String) : IO String :=
+    do let! actual := prim_fs_realpath path;
+       if str_null actual then shed_reject String "" (str_concat "cannot resolve path: " path)
+       else io_pure String (path_from_host actual);
+
+def shed_repository : IO String :=
+    do let! _clean := io_foreach String shed_refuse ["OURO_LINT_STYLE_EXE", "OURO_LINT_SEMANTIC_EXE",
+         "OURO_CI_LINT_STAGE", "OURO_CI_LINT_SUBSHARD"];
+       let! root := shed_real ".";
+       let! supplied := env_or "OURO_ROOT" ".";
+       let! configured := shed_real supplied;
+       let! _same := shed_require (str_eq root configured) "OURO_ROOT differs from working directory";
+       io_pure String root;
+
+private def shed_scope (repo source : String) (plan : ShedPlan) (fixtures : Bool)
+    (resolved : List String) (name : String) : IO (List String) :=
+    do let! path := shed_real name;
+       let! file := fs_is_file path;
+       let! directory := fs_is_dir path;
+       let include := notb (fixtures && file && path_ends_ouro path)
+           || elem String str_eq (qr_rel repo path) (ShedPlan_files plan) in
+       let valid := path_under repo path && (directory || (file && path_under source path && include)) in
+       do let! _scope := shed_require valid
+            (str_concat "requested file is outside or absent from the native inventory: " path);
+          io_pure (List String) (Cons String path resolved);
+
+private def shed_file (repo source : String) (scopes : List String) (name : String) : IO Unit :=
+    do let! path := shed_real name;
+       let! file := fs_is_file path;
+       shed_require (file && path_ends_ouro path && path_under source path && str_eq (qr_rel repo path) name
+         && any String (fun (scope : String) => path_under scope path) scopes)
+         (str_concat "unexpected file in native inventory: " name);
+
+def shed_check_paths (repo : String) (options : List ShedOption) (plan : ShedPlan) : IO Unit :=
+    do let! source := shed_real (shed_value options "--source-root" ".");
+       let! observed := shed_real (ShedPlan_root plan);
+       let! directory := fs_is_dir source;
+       shed_require (directory && path_under repo source && str_eq source observed)
+         "native inventory source root differs from the requested root";
+       let! scopes := io_fold String (List String) (shed_scope repo source plan (shed_has options "--include-fixtures"))
+         (Nil String) (ShedPlan_scopes plan);
+       io_foreach String (shed_file repo source scopes) (ShedPlan_files plan);

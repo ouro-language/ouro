@@ -84,6 +84,28 @@ class ProducerTests(unittest.TestCase):
                 self.assertIn(f"status={status} returncode={returncode}", self.err.getvalue())
         self.direct.assert_not_called()
 
+    def test_child_scheduler_inherits_the_effective_worker_limit(self):
+        os.environ.update({JOBS_ENV: "7", MEMORY_ENV: "8192"})
+        self.assertEqual(producer.main(ARGUMENTS), 0)
+        args, options = self.launch.call_args
+        self.assertEqual(args[0][-2:], ["--jobs", "4"])
+        self.assertEqual(options["env"][JOBS_ENV], "4")
+        self.assertEqual(os.environ[JOBS_ENV], "7")
+
+    def test_job_memory_must_fit_the_windows_byte_limit(self):
+        import ctypes
+
+        maximum = ctypes.c_size_t(-1).value // (1024 * 1024)
+        os.environ.update({JOBS_ENV: "1", MEMORY_ENV: str(maximum + 1)})
+        self.assertEqual(producer.main(ARGUMENTS), 1)
+        self.assertIn(f"{MEMORY_ENV} exceeds the Windows Job limit", self.err.getvalue())
+        self.jobs.assert_not_called()
+        self.launch.assert_not_called()
+        self.direct.assert_not_called()
+        os.environ[MEMORY_ENV] = str(maximum)
+        self.assertEqual(producer.main(ARGUMENTS), 0)
+        self.jobs.assert_called_once_with(maximum)
+
     def test_timeout_also_stops_a_launcher_that_has_not_joined(self):
         os.environ.update({JOBS_ENV: "1", MEMORY_ENV: "3072"})
         self.process.wait.side_effect = [subprocess.TimeoutExpired(ARGUMENTS, producer.WINDOWS_JOB_TIMEOUT_S), 1]

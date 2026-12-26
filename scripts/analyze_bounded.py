@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, Sequence
 
-from repo_support import configure_native_stack
+from repo_support import configure_native_stack, resolve_repo_path, write_source_fixture
 
 if TYPE_CHECKING:
     from frontend_regen import ImportBytesParser
@@ -159,19 +159,14 @@ def parse_analyzer_args(argv: Sequence[str], caller: Path) -> tuple[list[str], l
             passthrough.append(arg)
             i += 1
             continue
-        if arg == "--api-baseline":
+        if arg in ("--api-baseline", "--scope"):
             if i + 1 >= len(argv):
                 return None
-            baseline = Path(argv[i + 1])
-            if not baseline.is_absolute():
-                baseline = caller / baseline
-            passthrough.extend((arg, str(baseline.resolve())))
-            i += 2
-            continue
-        if arg == "--scope":
-            if i + 1 >= len(argv):
-                return None
-            scopes.append(argv[i + 1])
+            if arg == "--scope":
+                scopes.append(argv[i + 1])
+            else:
+                baseline = resolve_repo_path(caller, argv[i + 1])
+                passthrough.extend((arg, str(baseline.resolve())))
             i += 2
             continue
         if arg.startswith("-"):
@@ -185,9 +180,7 @@ def parse_analyzer_args(argv: Sequence[str], caller: Path) -> tuple[list[str], l
     walked_directories: set[str] = set()
     include_fixtures = "--include-fixtures" in passthrough
     for raw in roots:
-        path = Path(raw)
-        if not path.is_absolute():
-            path = caller / path
+        path = resolve_repo_path(caller, raw)
         if path.is_dir():
             if str(path) in walked_directories:
                 continue
@@ -515,18 +508,16 @@ def filtered_baseline_flags(
     return [*without_baseline_flag(passthrough), "--api-baseline", str(target)]
 
 
+def _line_ending(line: str) -> str:
+    if line.endswith("\r\n"):
+        return "\r\n"
+    return line[-1] if line.endswith(("\n", "\r")) else ""
+
+
 def skeleton_line(line: str) -> str:
     stripped = line.lstrip()
     keep = stripped.startswith("--") and ("ouro-analyze:" in stripped or "ouro-lint:" in stripped)
-    if keep:
-        return line
-    if line.endswith("\r\n"):
-        return "\r\n"
-    if line.endswith("\n"):
-        return "\n"
-    if line.endswith("\r"):
-        return "\r"
-    return ""
+    return line if keep else _line_ending(line)
 
 
 def local_skeleton_line(line: str) -> str:
@@ -538,15 +529,7 @@ def local_skeleton_line(line: str) -> str:
         tag in stripped
         for tag in ("ouro-analyze:", "ouro-lint:", "@entry", "@export")
     )
-    if declaration or marker:
-        return line
-    if line.endswith("\r\n"):
-        return "\r\n"
-    if line.endswith("\n"):
-        return "\n"
-    if line.endswith("\r"):
-        return "\r"
-    return ""
+    return line if declaration or marker else _line_ending(line)
 
 
 def format_skeleton_line(line: str) -> str:
@@ -732,8 +715,8 @@ def should_batch(passthrough: Sequence[str], files: Sequence[Path]) -> bool:
     if len(files) < 2 and not shards_api_baseline:
         return False
     if (
-        len(files) <= 8
-        and sum(path.stat().st_size for path in files) <= 65536
+        len(files) <= MAX_GLOBAL_FILES
+        and sum(path.stat().st_size for path in files) <= MAX_GLOBAL_BYTES
         and not shards_api_baseline
     ):
         return False
@@ -786,15 +769,21 @@ def drive_scope_error(
     return None
 
 
+def _run_local(binary: Path, flags: Sequence[str], rel: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+    proc = run_native(binary, [*flags, "--local-only", "--scope", rel], cwd)
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+    return proc
+
+
 def run_bounded(binary: Path, passthrough: Sequence[str], files: Sequence[Path]) -> int:
     totals = {key: 0 for key in COUNT_ORDER}
-    profile = "strict" if "--strict" in passthrough else "baseline"
+    strict_enabled = "--strict" in passthrough
+    profile = "strict" if strict_enabled else "baseline"
     facts_line = ""
     failed_outputs: list[str] = []
-    failed = False
     scratch = ROOT / "_build" / "analyze-bounded" / f"run-{os.getpid()}"
     local_flags = [flag for flag in passthrough if flag != "--strict"]
-    strict_enabled = "--strict" in passthrough
     use_local_skeleton = not any(flag in BASE_TEXT_FLAGS for flag in local_flags)
     baseline_cache: dict[Path, ApiBaselineRows] = {}
     architecture_inputs: dict[str, ArchitectureSkeletonInput] = {}
@@ -816,16 +805,9 @@ def run_bounded(binary: Path, passthrough: Sequence[str], files: Sequence[Path])
                     architecture_inputs[rel] = local_input.architecture_input()
                     local_input = None
                 local_root = scratch
-            proc = run_native(
-                binary,
-                [*file_flags, "--local-only", "--scope", rel],
-                local_root,
-            )
-            if proc.stderr:
-                sys.stderr.write(proc.stderr)
+            proc = _run_local(binary, file_flags, rel, local_root)
             parsed = banner_counts(proc.stdout)
             if proc.returncode != 0 or "OURO-" in proc.stdout or parsed is None:
-                failed = True
                 failed_outputs.append(proc.stdout)
             else:
                 _, counts = parsed
@@ -848,26 +830,14 @@ def run_bounded(binary: Path, passthrough: Sequence[str], files: Sequence[Path])
                 architecture_inputs[rel] = formatted_input.architecture_input()
                 local_input = None
                 del formatted_input
-                fmt = run_native(
-                    binary,
-                    [
-                        *format_flags,
-                        "--local-only",
-                        "--scope",
-                        rel,
-                    ],
-                    scratch,
-                )
-                if fmt.stderr:
-                    sys.stderr.write(fmt.stderr)
+                fmt = _run_local(binary, format_flags, rel, scratch)
                 if not check_base_phase(fmt, f"strict-format file={rel}"):
-                    failed = True
                     failed_outputs.append(fmt.stdout)
 
         scopes = write_architecture_skeleton(scratch, files, architecture_inputs)
         trace(f"phase=architecture files={len(files)}")
         arch_args = ["--architecture-only"]
-        if "--strict" in passthrough:
+        if strict_enabled:
             arch_args.append("--strict")
         for scope in scopes:
             arch_args.extend(("--scope", scope))
@@ -875,12 +845,11 @@ def run_bounded(binary: Path, passthrough: Sequence[str], files: Sequence[Path])
         if arch.stderr:
             sys.stderr.write(arch.stderr)
         if not check_base_phase(arch, "architecture"):
-            failed = True
             failed_outputs.append(arch.stdout)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
-    if failed:
+    if failed_outputs:
         for output in failed_outputs:
             sys.stdout.write(output)
         return 1
@@ -1121,10 +1090,8 @@ def self_test() -> int:
         fixtures = ["quality/fixtures/bad.ouro", "tests/bad.ouro", "nested/tests/bad.ouro"]
         generated = [f"{name}/ignored.ouro" for name in sorted(SKIP_DIR_NAMES)]
         for name in [*sources, *fixtures, *generated]:
-            path = root / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("-- ouro-lint:disable=OURO-FMT001\n" if name in fixtures
-                            else "def value : Type := Type;\n", encoding="utf-8")
+            text = "-- ouro-lint:disable=OURO-FMT001\n" if name in fixtures else "def value : Type := Type;\n"
+            write_source_fixture(root, name, text)
         with patch.object(sys.modules[__name__], "ROOT", root):
             with patch.object(Path, "resolve", autospec=True, side_effect=Path.resolve) as resolve:
                 parsed = parse_analyzer_args(["--scope", ".", "--scope", sources[0]], root)

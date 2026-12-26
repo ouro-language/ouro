@@ -1,0 +1,87 @@
+-- Local two-file toolchain output, with raw Zstandard blocks and stored
+-- DEFLATE streams. All file bytes come from a trusted manifest snapshot
+-- or the compiled toolchain wrappers. Nothing from the package is executed.
+import "native_release_pack_cli_io.ouro", "native_release_pack_io.ouro", "native_release_pack_writer.ouro",
+  "native_release_archive_zip.ouro", "native_release_package.ouro", "native_release_package_cli.ouro",
+  "native_release_package_tar.ouro", "native_release_io.ouro", "native_build_args.ouro",
+  "../std/pathx.ouro", "../std/fs.ouro", "../std/stringx.ouro", "../std/listx.ouro", "../std/collections.ouro";
+
+private def pack_cli_images (host : String) (members : List NativeReleaseArchiveMember)
+    : Either NativeArchiveError NativePackedPair :=
+    let prefix := str_cat4 "ouro-" native_build_compiled_version "-" host in
+    match native_release_pack_tar ReleaseTarZstdRaw prefix members with
+    | Left reason => Left NativeArchiveError NativePackedPair reason
+    | Right tar => match native_release_pack_zip prefix members with
+      | Left reason => Left NativeArchiveError NativePackedPair reason
+      | Right zip => Right NativeArchiveError NativePackedPair
+          (MkNativePackedPair (str_concat prefix ".tar.zst") tar (str_concat prefix ".zip") zip)
+      end
+    end;
+
+private def pack_cli_snapshot (root manifest text compiler image : String)
+    (sources : List NativeReleaseArchiveMember) : List (Pair String String) :=
+    let file := MkPair String String in
+    let member (entry : NativeReleaseArchiveMember) :=
+      let (NativeReleaseArchiveMemberOf name _ body) := entry in
+      file (if str_eq root "." then name else fs_child root name) body in
+    append (Pair String String) [file manifest text,file compiler image]
+      (map NativeReleaseArchiveMember (Pair String String) member sources);
+
+private def pack_cli_finish (stage out : String) (inputs : List (Pair String String)) (before : List String)
+    (images : NativePackedPair) (digests : List String) : IO (Either String Unit) :=
+    match! native_pack_check_inputs inputs before with
+    | Left reason => release_fail Unit reason
+    | Right _ => match! native_pack_observe stage images with
+      | Left reason => release_fail Unit reason
+      | Right current => if list_eq String str_eq digests current then
+          native_pack_move stage out images digests
+        else release_fail Unit "staged package changed"
+      end
+    end;
+
+-- Compare both staged files byte-for-byte, check the independently parsed
+-- pair against the original inputs, and repeat the measurements before
+-- moving the directory. Inputs and parent directories must stay immutable.
+private def pack_cli_stage (stage out host image : String) (sources : List NativeReleaseArchiveMember)
+    (inputs : List (Pair String String)) (before : List String) (images : NativePackedPair) : IO (Either String Unit) :=
+    match! native_pack_store stage images with
+    | Left reason => release_fail Unit reason
+    | Right _ => match! native_pack_observe stage images with
+      | Left reason => release_fail Unit reason
+      | Right digests =>
+        match native_release_package_pair_checked host image sources
+            (NativePackedPair_tar_bytes images) (NativePackedPair_zip_bytes images) with
+        | Left reason => release_fail Unit (native_archive_message reason)
+        | Right _ => pack_cli_finish stage out inputs before images digests
+        end
+      end
+    end;
+
+private def pack_cli_write (out host image : String) (sources members : List NativeReleaseArchiveMember)
+    (inputs : List (Pair String String)) : IO (Either String Unit) :=
+    let stage := str_concat out ".staging" in
+    match! native_pack_measure inputs with
+    | Left reason => release_fail Unit reason
+    | Right before => match! native_release_pack_prepare stage with
+      | Left reason => release_fail Unit reason
+      | Right _ => match pack_cli_images host members with
+        | Left reason => release_fail Unit (native_archive_message reason)
+        | Right images => pack_cli_stage stage out host image sources inputs before images
+        end
+      end
+    end;
+
+def native_release_pack_pair (root manifest host compiler out text : String)
+    (sources : List NativeReleaseArchiveMember) : IO (Either String Unit) :=
+    if native_pack_destination_valid out then match! native_pack_require_absent out with
+      | Left reason => release_fail Unit reason
+      | Right _ => match! native_release_archive_read compiler archive_zip_file_cap with
+        | Left reason => release_fail Unit reason
+        | Right image => match native_release_package_toolchain host image sources with
+          | Left reason => release_fail Unit (native_archive_message reason)
+          | Right members => pack_cli_write out host image sources members
+              (pack_cli_snapshot root manifest text compiler image sources)
+          end
+        end
+      end
+    else release_fail Unit "invalid package destination";

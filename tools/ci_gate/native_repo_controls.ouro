@@ -1,0 +1,107 @@
+-- Shared small checkout fixtures and exact manifest CLI expectations.
+-- The compatibility launcher and the Windows sibling client use the same
+-- tables. Tool selection and process capture belong to each caller.
+import "../repo_gate/paths.ouro", "../../std/fs.ouro", "../../std/io.ouro",
+  "../../std/pathx.ouro", "../../std/process.ouro";
+
+
+def nrs_copy_file (src : String) (dst : String) : IO Unit :=
+    match! fs_copy_checked src dst with
+    | Left e => do eprintln (fs_error_message e); exit 1
+    | Right _ => io_unit
+    end
+
+
+def nrs_copy_tree (src : String) (dst : String) : IO Unit :=
+    do let! files := fs_walk src;
+       io_foreach String
+         (fun (path : String) =>
+           nrs_copy_file(path, path_join ([ dst, path_relative src path ] : List String)))
+         files
+
+
+def nrs_remove_file (path : String) : IO Unit :=
+    do fs_remove path;
+       match! fs_exists path with
+       | False => io_unit
+       | True => do eprintln (str_concat "native selftest: failed to remove " path); exit 1
+       end
+
+
+def native_make_fixture (root : String) : IO Unit :=
+    do repo_write (path_join ([root, "samples/hello.ouro"] : List String))
+         "-- @entry main\n\nimport \"../../std/io.ouro\";\n\ndef main : IO Unit := println \"hello\"\n";
+       repo_write (path_join ([root, "README.md"] : List String))
+         "# Fixture\n\n<!-- readme-example: samples/hello.ouro -->\n```ouro\n-- @entry main\n\nimport \"../../std/io.ouro\";\n\ndef main : IO Unit := println \"hello\"\n```\n";
+       repo_write (path_join ([root, "docs/README.md"] : List String))
+         "# Fixture docs\n\n- [Guide](guide.md)\n";
+       repo_write (path_join ([root, "docs/guide.md"] : List String))
+         "# Guide\n\nSee [root](../README.md), docs/guide.md, and samples/*.ouro.\n";
+       repo_write (path_join ([root, ".github/workflows/fixture.yml"] : List String))
+         "name: Fixture\n\non:\n  pull_request:\n    branches: [ main ]\n\npermissions:\n  contents: read\n\nconcurrency:\n  group: fixture\n  cancel-in-progress: true\n\njobs:\n  fixture:\n    name: fixture gate\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - name: Upload report\n        uses: actions/upload-artifact@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v1.0.0\n        with:\n          name: report\n          path: _build/report.json\n"
+
+
+def native_prepare_small_fixtures (out : String) : IO Unit :=
+    let valid : String := path_join ([out, "fixture-valid"] : List String) in
+    do native_make_fixture valid;
+       io_foreach String
+         (fun (name : String) =>
+           nrs_copy_tree(valid, path_join ([out, name] : List String)))
+         ([ "fixture-missing", "fixture-broken-link", "fixture-missing-docpath",
+            "fixture-retired", "fixture-missing-phrase",
+            "fixture-dangerous-workflow" ] : List String);
+       nrs_remove_file (path_join ([out, "fixture-missing/docs/guide.md"] : List String));
+       repo_write (path_join ([out, "fixture-broken-link/docs/guide.md"] : List String))
+         "# Broken\n[Abs](/README.md)\n";
+       repo_write (path_join ([out, "fixture-missing-docpath/docs/guide.md"] : List String))
+         "# Guide\n\nSee docs/missing.md\n";
+       repo_write (path_join ([out, "fixture-retired/docs/retired.md"] : List String))
+         "# Retired\n";
+       repo_write (path_join ([out, "fixture-missing-phrase/docs/README.md"] : List String))
+         "# Docs\n\n- [Guide](guide.md)\n";
+       repo_write
+         (path_join ([out, "fixture-dangerous-workflow/.github/workflows/fixture.yml"]
+           : List String))
+         "name: Bad\non:\n  pull_request_target:\npermissions: write-all\njobs:\n  bad:\n    name: bad\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - run: echo bad\n"
+
+
+inductive NativeManifestProbe : Type :=
+  | MkNativeManifestProbe : String -> String -> String -> Nat -> String -> String
+      -> NativeManifestProbe;
+
+
+def native_manifest_cases (out : String) : List NativeManifestProbe :=
+    let valid_out : String := path_join ([out,"manifest","manifest-valid"] : List String) in
+    [ MkNativeManifestProbe "manifest-valid" "valid.tsv" "SELF." Z
+        (str_concat("SELF_SUITE: PASS rows=2 out=", str_concat valid_out "\n")) ""
+    , MkNativeManifestProbe "manifest-malformed" "malformed.tsv" "BAD"
+        (S (S Z)) ""
+        "MANIFEST_ERROR line 1: expected exactly six tab-separated columns\n"
+    , MkNativeManifestProbe "manifest-duplicate" "duplicate.tsv" "DUP"
+        (S (S Z)) "" "MANIFEST_ERROR duplicate id: DUP\n"
+    , MkNativeManifestProbe "manifest-unsafe" "unsafe.tsv" "UNSAFE"
+        (S (S Z)) "" "MANIFEST_ERROR line 1: unsafe or empty path\n"
+    , MkNativeManifestProbe "manifest-unsupported" "unsupported.tsv" "UNSUPPORTED"
+        (S (S Z)) ""
+        "MANIFEST_ERROR unsupported selected tool for UNSUPPORTED: lint\n"
+    , MkNativeManifestProbe "manifest-missing" "missing.tsv" "MISSING"
+        (S Z) ""
+        "SELF_SUITE_FAIL MISSING missing file\nSELF_SUITE: FAIL rows=1 failures=1\n"
+    , MkNativeManifestProbe "manifest-zero-selected" "valid.tsv" "NONE."
+        (S (S Z)) "" "MANIFEST_ERROR no rows selected\n"
+    ];
+
+
+def native_manifest_probe_args (out : String) (name : String) (fixture : String)
+    (prefix : String) (fixtures : String) : List String :=
+    ([ str_cat4 "--manifest=" fixtures "/" fixture,
+       str_concat "--prefix=" prefix, str_concat "--root=" fixtures,
+       str_concat("--out=", path_join ([out,"manifest",name] : List String)),
+       "--suite-label=SELF_SUITE" ] : List String);
+
+
+def native_manifest_case_ok (result : ProcResult) (expected_code : Nat)
+    (expected_stdout : String) (expected_stderr : String) : Bool :=
+    andb (eq_nat(proc_code result, expected_code))
+      (andb (str_eq(proc_stdout result, expected_stdout))
+        (str_eq(proc_stderr result, expected_stderr)));

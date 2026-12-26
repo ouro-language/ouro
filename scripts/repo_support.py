@@ -18,7 +18,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterator, Sequence
 
 
 C_TOOLCHAIN_ENV_KEYS = ("CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH", "SDKROOT",
@@ -515,14 +515,10 @@ def run_native_repo_gate(
         "--out",
         str(native_out),
     )
-    try:
-        report_path.unlink()
-    except FileNotFoundError:
-        pass
-    except OSError as exc:
-        reason = f"cannot remove stale native report before delegation: {exc}"
+
+    def launch_failure(code: int, reason: str) -> NativeGateOutcome:
         return NativeGateOutcome(
-            returncode=1,
+            returncode=code,
             native_returncode=None,
             command=command,
             report_path=report_path,
@@ -537,23 +533,16 @@ def run_native_repo_gate(
         )
 
     try:
+        report_path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        return launch_failure(1, f"cannot remove stale native report before delegation: {exc}")
+
+    try:
         completed = subprocess.run(list(command), cwd=checkout_root, check=False)
     except OSError as exc:
-        reason = f"native repository gate could not start: {exc}"
-        return NativeGateOutcome(
-            returncode=127,
-            native_returncode=None,
-            command=command,
-            report_path=report_path,
-            report=_synthetic_native_gate_failure(
-                profile=profile,
-                report_path=report_path,
-                reason=reason,
-                path_label=report_label,
-            ),
-            report_valid=False,
-            error=reason,
-        )
+        return launch_failure(127, f"native repository gate could not start: {exc}")
 
     native_returncode = int(completed.returncode)
     data, read_error = _read_native_gate_report(report_path)
@@ -592,6 +581,20 @@ def run_native_repo_gate(
         report_valid=True,
         error=None,
     )
+
+
+def native_gate_metrics(native: dict[str, Any], gate_name: str | None = None) -> Iterator[dict[str, Any]]:
+    gates = native.get("gates")
+    if not isinstance(gates, list):
+        return
+    for gate in gates:
+        if not isinstance(gate, dict) or (gate_name is not None and gate.get("name") != gate_name):
+            continue
+        metrics = gate.get("metrics")
+        if isinstance(metrics, list):
+            for metric in metrics:
+                if isinstance(metric, dict):
+                    yield metric
 
 
 def native_gate_compatibility_metadata(

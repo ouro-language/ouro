@@ -319,9 +319,101 @@ performance evidence with exact hardware, input, cache mode, and repetitions;
 build-driver elapsed time and end-to-end wall time are different measurements.
 Local reports under `_build/` remain uncommitted outputs.
 
+## Verify native self-hosting on Windows x64
+
+The [native self-host workflow](../.github/workflows/ouro-native-selfhost.yml)
+runs on a push to `native-selfhost` whose head commit message contains
+`[p7]`. Use `[p7-watch]` for the external observer tests alone. Each job
+checks out the triggering revision on a GitHub-hosted Windows Server 2025
+x64 runner (`windows-2025`).
+The producer uses the pinned C bootstrap,
+compares the two complete generated C files at p1 and p2 and builds
+`tools/native_build.ouro` with hosted fuel 60000. It retains the installed
+seed, C comparison inputs, P and their receipts.
+
+A separate Windows worker uses the same verified seed for the hosted
+regressions on syntax, module names, the compiler driver, incremental
+compilation, constructor lookup, compiler indexes, the primitive registry,
+lowering, runtime helper identities, managed phase boundaries and
+calls, arithmetic, string intrinsics, GC, MIR, liveness, code generation
+and PE emission.
+They run in parallel with N1. The final job requires these
+checks and the six native behavior runs. An additional Windows worker runs
+the runtime suite with N1 alongside the N2 build. Its separate
+`pilot-N1-runtime` artifact records the bounded-file probe and GC fixtures.
+Only N2 and N3 supply behavior observations to the verifier.
+
+For each of N1, N2 and N3, a fresh Windows worker downloads the preceding
+compiler and the tested [observer](../scripts/native_stage_watch.c). Only
+the N1 job receives the C-hosted producer. The
+[collector](../scripts/native_selfhost.py) uses the verifier's ordered
+import closure and positional configuration. Python exits before the direct
+emission. The observer starts the producer suspended, checks its image and
+assigns it to a new Windows Job limited to one process with no breakaway.
+It supplies an empty PATH, captures the original streams, and records the
+Job accounting, command line, process IDs and memory peaks. The collector
+then rechecks the input and producer hashes and inspects the full PE.
+
+Run the compiler, runtime and tools suites independently for each self-built
+compiler. Each check records which binary it ran and the complete argument list.
+The runtime suite includes a capture test covering collections, recursion,
+erased parameters, argument order and partial applications. The
+[byte probe](../tests/native_managed/source_byte_roundtrip.ouro) covers
+literal lists, values above 64 bits, embedded zero bytes and round trips
+through the character-code primitives. Each suite requires both accepted
+and rejected cases. The CLI oracle comes from the ordered law labels and the precision runner's output format.
+Regenerate it from the repository root after reviewing any law changes.
+
+```sh
+PYTHONPATH=scripts python -c "from test_native_selfhost import ROOT, cli_oracle; (ROOT / 'tests/native_stage/cli-check.golden').write_bytes(cli_oracle())"
+```
+
+The [Windows x64 run](https://github.com/ouro-language/ouro/actions/runs/51720829219)
+at [`173ee08b`](https://github.com/ouro-language/ouro/commit/173ee08b479839a1d87a61e24818b2f0f0e8bde8)
+used 370 ordered source files. Each unsigned image had 42,118,144 bytes.
+N1, N2 and N3 matched byte for byte. The six separate behavior suites
+compiled 20 programs and ran 28 checks across N2 and N3.
+
+| Image | Built by | Elapsed seconds | Peak committed bytes |
+| --- | --- | ---: | ---: |
+| N1 | C-hosted P | 1809.187 | 3,604,602,880 |
+| N2 | N1 | 9104.843 | 6,420,406,272 |
+| N3 | N2 | 9096.610 | 6,420,398,080 |
+
+| Input or artifact | SHA-256 |
+| --- | --- |
+| Ordered compiler inputs | `59853cf108a3e2804bcc7dea06663369cbd30f2b1763924d4e7477575eb38561` |
+| Verified C bootstrap compiler | `6f0414bbb32a3f185e8c669b2924b08d5a3884b9ad427f9f6741d9ac01f8f6c4` |
+| Hosted producer P | `757bd324c074c1c7399116b12046341260b763b75dc7cc13cdba1042478bb1fb` |
+| N1, N2 and N3 | `717be72f44c7d0aa71a8915191aa8a68ce30bcaf1891e4e2b05e88460878ffbd` |
+| `evidence.json` | `e4079605bc59ab1ea0408985764cd4bae5d70b43079f8d6269e9ab7f5216f392` |
+
+The [Windows tool workflow](ci.md#native-tool-acceptance) uses N3 from
+this run. To recover after the artifacts expire, check out the recorded
+revision and repeat the verified [C bootstrap](#c-bootstrap) and all three
+native builds. Keep the new report with its own run and artifacts. A new
+observation includes fresh process and timing data, so its digest changes.
+
+To recheck downloaded evidence, use a clean checkout of the exact source
+revision on Windows x64 at the recorded absolute working directory. Restore
+the `producer` artifact under `_build/` and `observer` under `_build/p7/`.
+Extract each of the three stage archives and six suite archives into
+`_build/p7/<artifact-name>/`. Keep the published `evidence` archive
+separate for comparison. From the repository root run
+
+```sh
+python scripts/native_selfhost.py assemble
+python scripts/selfhost_bootstrap_evidence.py --native-result _build/p7/observation.json --out _build/p7/evidence.json
+```
+
+The verifier compares every byte of the unsigned N2 and N3 images.
+Acceptance of this chain does not promote a seed or certify an isolated
+release host. The bootstrap and external validation jobs still use host
+tools.
+
 ## Host-bound build boundary
 
-The build and bootstrap path is still host-bound. `scripts/bootstrap.sh`,
+The recovery bootstrap still uses host tools. `scripts/bootstrap.sh`,
 `scripts/build_tool.sh`, `scripts/ouro1.sh`, and `scripts/stage_loop.sh` are not
 removable until an Ouro-native replacement can build the required binaries,
 preserve the trust boundary, and pass the same focused parity checks.
@@ -362,8 +454,8 @@ checking may still be required by release validation.
 | `scripts/ouro_build.py`, frontend regeneration and packing, [stage loop driver](../scripts/stage_loop.py), [stage loop launcher](../scripts/stage_loop.sh) and build and CLI launchers | Daily build orchestration, cache handling, regeneration, bootstrap comparison | Native module/build driver and rebuild-and-compare command, with matching errors, determinism, and cache-independent behavior in P7–P9. C sharding need not survive when C output disappears. |
 | Python/shell CI, quality, memory, and release scripts; native gate launchers still use host build machinery | Required repository and release validation | Implement the useful checks in Ouro, migrate every active caller, and preserve strict failures before P8–P9 removal. Existing native policy subsets do not establish full parity. |
 | `ccache`; C build/cache driver | Optional compilation accelerator | Remove C-specific discovery, flags, and configuration after the native cache owns retained cache behavior and there are no C consumers. |
-| WinHTTP from `std/http.ouro` | Experimental native Windows HTTP POST; the C host has no HTTP transport | Retained response/error behavior and isolated native execution evidence before P8 acceptance; `curl` and shell-body staging are no longer request owners. |
-| Windows `Sleep` from `std/async.ouro` | Sequential native delays | Full `Nat` seconds are consumed as finite one-second OS waits; no host command is used. Native timing, sequencing and failure evidence remain required. |
+| WinHTTP from `std/http.ouro` | The native Windows backend supports experimental HTTP POST. The C host has no HTTP transport. | The [Windows probes](ci.md#native-tool-acceptance) exercise status codes, binary bodies, rejected requests and timeouts with an empty PATH. The release host needs separate isolation checks. |
+| Windows `Sleep` from `std/async.ouro` | Sequential native delays | Full `Nat` seconds are consumed as finite one-second OS waits. The [observer](../.github/scripts/native-platform.ps1) checks timing, sequencing and failures without a shell command for the delay. |
 | Git, CI runner, signing tools; Node for `site/` and editor extensions | Source/release environment and separate integrations | Remain external environment; they must not provide hidden compiler, runtime, or required native CLI/build semantics. |
 
 ## Configuration
@@ -920,6 +1012,12 @@ regeneration, rejects frontend manifest and other fast-path hits during
 the fresh regeneration, and verifies the output against its report.
 The default drift report is
 `_build/generated_artifact_drift/generated-artifact-drift.json`.
+
+On Windows x64, run the [native hashes check](tooling.md#native-release-checks)
+from the checkout root with `coil toolchain release generated --mode hashes`.
+It writes the same version 2 report. It accepts only the two canonical,
+ordered LF-terminated checksum rows. The frontend and stage-loop modes
+still require the bootstrap procedure above.
 
 Windows staging C may use CRLF. The promotion writer normalizes it to LF.
 Drift checks compare promotion-normalized bytes for the regenerated output and

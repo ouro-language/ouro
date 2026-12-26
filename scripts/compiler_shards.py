@@ -269,6 +269,12 @@ def _unique_timing_report_fields(pairs: list[tuple[str, object]]) -> dict[str, o
     return fields
 
 
+def _read_timing_bytes(path: Path) -> bytes | None:
+    with path.open("rb") as stream:
+        raw = stream.read(TIMING_REPORT_MAX_BYTES + 1)
+    return raw if len(raw) <= TIMING_REPORT_MAX_BYTES else None
+
+
 def _fixture_costs(shard: dict, expected: list[str], path: Path, rss: dict[str, int]) -> dict[str, int]:
     samples = shard.get("fixture_costs")
     if not isinstance(samples, list) or len(samples) != len(expected):
@@ -412,9 +418,8 @@ def collect_results(root: Path, directory: Path, output: Path, env: Mapping[str,
         path = entry / "ci-summary.json"
         if entry.is_symlink() or path.is_symlink() or not path.is_file():
             raise ValueError(f"{path}: expected a regular result receipt")
-        with path.open("rb") as stream:
-            raw = stream.read(TIMING_REPORT_MAX_BYTES + 1)
-        if len(raw) > TIMING_REPORT_MAX_BYTES:
+        raw = _read_timing_bytes(path)
+        if raw is None:
             raise ValueError(f"{path}: compiler measurement receipt exceeds size limit")
         receipt = json.loads(raw, object_pairs_hook=_unique_timing_report_fields)
         gate = f"compiler-checking-{number}"
@@ -512,9 +517,8 @@ def _collect_scheduled_results(root: Path, directory: Path, output: Path, env: M
         gate = f"compiler-checking-{index}"
         if path.parent.is_symlink() or path.is_symlink():
             raise ValueError(f"{path}: expected a regular result receipt")
-        with path.open("rb") as stream:
-            raw = stream.read(TIMING_REPORT_MAX_BYTES + 1)
-        if len(raw) > TIMING_REPORT_MAX_BYTES:
+        raw = _read_timing_bytes(path)
+        if raw is None:
             raise ValueError(f"{path}: result receipt exceeds size limit")
         report = json.loads(raw, object_pairs_hook=_unique_timing_report_fields)
         if (not isinstance(report, dict) or report.get("workflow_job") != "validation"
@@ -544,9 +548,8 @@ def _collect_scheduled_results(root: Path, directory: Path, output: Path, env: M
 
 def _read_shard_timings(path: Path, checks: dict[str, list[str]], inventory_sha256: str,
                         *, native: bool) -> dict[str, float] | None:
-    with path.open("rb") as stream:
-        raw = stream.read(TIMING_REPORT_MAX_BYTES + 1)
-    if len(raw) > TIMING_REPORT_MAX_BYTES:
+    raw = _read_timing_bytes(path)
+    if raw is None:
         return None
     report = json.loads(raw, object_pairs_hook=_unique_timing_report_fields)
     return _matching_shard_timings(report, checks, inventory_sha256, native=native)

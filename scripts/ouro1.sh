@@ -943,14 +943,14 @@ EOF
 				prev=""
 				continue
 				;;
-			--profile|--shard)
+			--profile|--shard|--subshard)
 				prev=""
 				continue
 				;;
 			esac
 			case "$arg" in
 			--) break ;;
-			--family|--profile|--shard) prev=$arg ;;
+			--family|--profile|--shard|--subshard) prev=$arg ;;
 			esac
 		done
 		lint_bundle=all

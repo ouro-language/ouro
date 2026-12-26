@@ -62,35 +62,32 @@ def native_skeleton_line_separator : Nat := add 40 (pow_nat 2 13);
 
 def native_skeleton_paragraph_separator : Nat := S native_skeleton_line_separator;
 
-private def native_skeleton_source_problem_bytes (allow_cr : Bool)
-    (initial_fuel : Nat) (source_codes : List Nat) : Maybe NativeSkeletonProblem :=
-    (fix check (fuel : Nat) (bytes : List Nat) : Maybe NativeSkeletonProblem := match bytes with
-      | Nil => Nothing NativeSkeletonProblem
-      | Cons _ _ => match fuel with
-        | Z => Just NativeSkeletonProblem SkeletonInvalidUtf8
-        | S left => match source_take_scalar bytes with
-          | Nothing => Just NativeSkeletonProblem SkeletonInvalidUtf8
-          | Just decoded => let (MkPair scalar rest) := decoded in
-            let unsupported : Bool :=
-              if orb(elem Nat eq_nat scalar ([11, 12, 28, 29, 30, 133] : List Nat),
-                orb(eq_nat scalar native_skeleton_line_separator,
-                  eq_nat scalar native_skeleton_paragraph_separator)) then True
-              else if andb(eq_nat scalar 13, notb allow_cr) then
-                match rest with | Nil => True | Cons next _ => notb(eq_nat next 10) end
-              else False in
-            if unsupported then
-              -- Invalid UTF-8 takes precedence over unsupported line breaks.
-              if native_skeleton_utf8_bytes left rest then
-                Just NativeSkeletonProblem SkeletonUnsupportedLineBreak
-              else Just NativeSkeletonProblem SkeletonInvalidUtf8
-            else check left rest
-          end
-        end
-      end) initial_fuel source_codes;
-
 -- LF token lines cannot represent Python's other line separators.
+-- Defer line break errors until all UTF-8 has been checked.
 def native_skeleton_source_problem (allow_cr : Bool) (source : String) : Maybe NativeSkeletonProblem :=
-    native_skeleton_source_problem_bytes allow_cr (S (prim_string_length source)) (str_codes source);
+    let size : Nat := str_len source in
+    (fix check (fuel : Nat) (offset : Nat) (unsupported : Bool) : Maybe NativeSkeletonProblem :=
+      if eq_nat offset size then
+        if unsupported then Just NativeSkeletonProblem SkeletonUnsupportedLineBreak
+        else Nothing NativeSkeletonProblem
+      else match fuel with
+      | Z => Just NativeSkeletonProblem SkeletonInvalidUtf8
+      | S left => let byte : Nat := prim_string_byte_at source offset in
+          if byte < 128 then
+            let invalid_break : Bool :=
+              if eq_nat byte 13 then notb allow_cr &&
+                (eq_nat (S offset) size || notb (eq_nat (prim_string_byte_at source (S offset)) 10))
+              else 10 < byte && byte <= 30 && elem Nat eq_nat byte [11, 12, 28, 29, 30] in
+            check left (S offset) (orb unsupported invalid_break)
+          else let width : Nat := qt_utf8_len byte in
+            let next : Nat := add offset width in
+            if eq_nat width Z || size < next then Just NativeSkeletonProblem SkeletonInvalidUtf8
+            else match source_scalar_only (str_codes (str_slice source offset width)) with
+              | Nothing => Just NativeSkeletonProblem SkeletonInvalidUtf8
+              | Just scalar => check left next (unsupported || eq_nat scalar 133 ||
+                  eq_nat scalar native_skeleton_line_separator || eq_nat scalar native_skeleton_paragraph_separator)
+              end
+      end) size Z False;
 
 def native_skeleton_relative (rel : String) : Bool :=
     let length : Nat := prim_string_length rel in
@@ -158,6 +155,25 @@ def native_skeleton_token_last (token : STTok) : Nat :=
     if str_contains value "\n" then
       add first (count_if Nat (fun (c : Nat) => eq_nat c 10) (str_codes value)) else first;
 
+-- A modifier starts the next declaration, not the import's malformed tail.
+-- The static operand of an unterminated statement is not a modifier.
+private def native_skeleton_import_boundary (current : Maybe (Pair String Nat)) (previous : STTok)
+    (value : String) (rest : List STTok) : Bool :=
+    match current with
+    | Nothing => False
+    | Just form => let (MkPair kind _) := form in
+        if str_eq kind "import" then match rest with
+        | Nil => False
+        | Cons next more =>
+            let following := st_tok_value next in
+            if str_eq value "private" then
+              str_eq following "def" || str_eq following "record" ||
+                (str_eq following "static" && (if let Cons after _ := more then
+                    str_eq (st_tok_value after) "def" else False))
+            else str_eq value "static" && str_eq following "def" && str_eq (st_tok_value previous) ";"
+        end else False
+    end;
+
 def native_skeleton_forms (tokens : List STTok) : List NativeSkeletonRegion :=
     let finish : Maybe (Pair String Nat) -> STTok -> List NativeSkeletonRegion -> List NativeSkeletonRegion :=
       fun (current : Maybe (Pair String Nat)) (previous : STTok) (rev : List NativeSkeletonRegion) =>
@@ -175,6 +191,9 @@ def native_skeleton_forms (tokens : List STTok) : List NativeSkeletonRegion :=
             if andb(native_skeleton_form value, notb(str_eq (st_tok_value previous) ".")) then
               scan rest token (Just (Pair String Nat)
                 (MkPair String Nat value (st_tok_line token))) (finish current previous rev)
+            else if (str_eq value "private" || str_eq value "static") &&
+                native_skeleton_import_boundary current previous value rest then
+              scan rest token (Nothing (Pair String Nat)) (finish current previous rev)
             else scan rest token current rev
         end) tokens (MkSTTok "" Z Z Z) (Nothing (Pair String Nat)) []);
 
@@ -189,7 +208,9 @@ private def native_skeleton_def_prefixes (tokens : List STTok) : List NativeSkel
       | Cons token rest => let previous_line := st_tok_line previous in
           let prefix := st_tok_value previous in
           let split_private := str_eq prefix "private" && ltb_nat previous_line (st_tok_line token) in
-          let next := if str_eq (st_tok_value token) "def" && (str_eq prefix "static" || split_private) then
+          let word := st_tok_value token in
+          let next := if (str_eq word "def" && (str_eq prefix "static" || split_private)) ||
+              (str_eq word "record" && split_private) then
               let first := if str_eq prefix "static" && notb (eq_nat before Z) then before else previous_line in
               Cons NativeSkeletonRegion (MkNativeSkeletonRegion "def-prefix" first (st_tok_line token)) rev
             else rev in
@@ -362,10 +383,9 @@ private def native_skeleton_render_ordered (mode : NativeSkeletonMode)
         | Cons row rest => let (MkNativeSkeletonRow raw _) := row in
           let candidates : List NativeSkeletonRegion := unexpired line pending in
           -- If the first unexpired region starts after this line, so do all later regions.
-          let retained : Bool := native_skeleton_keep mode row ||
-            (match candidates with
+          let retained : Bool := (match candidates with
             | Nil => False | Cons region _ => native_skeleton_contains line region
-            end) in
+            end) || native_skeleton_keep mode row in
           let contents : String := if retained then raw
             else match str_ends raw "\r" with | True => "\r" | False => "" end in
           Cons String contents (render rest (S line) candidates)
@@ -383,14 +403,14 @@ def native_skeleton_project (mode : NativeSkeletonMode) (rel : String) (source :
       fun (problem : NativeSkeletonProblem) =>
         Left NativeSkeletonRefusal (Pair String (List NativeSkeletonRegion))
           (MkNativeSkeletonRefusal mode rel source problem) in
-    if native_skeleton_relative rel then let source_codes : List Nat := str_codes source in
-      match native_skeleton_source_problem_bytes False (S (prim_string_length source)) source_codes with
+    if native_skeleton_relative rel then
+      match native_skeleton_source_problem False source with
       | Just problem => refusal problem
       | Nothing => match st_lex_byte_offsets source "ouro" with
           | Left problem => refusal (SkeletonLexical problem)
           | Right lexed => let (MkPair tokens _) := lexed in
             match native_skeleton_rows (str_lines source)
-              (str_lines (str_of_codes (source_mask_literals source_codes))) with
+              (str_lines (str_of_codes (source_mask_literals (str_codes source)))) with
             | Nothing => refusal SkeletonRowMismatch
             | Just rows => if all NativeSkeletonRow native_skeleton_comment_prefix rows then
                 let declarations : List NativeSkeletonRegion :=

@@ -1,0 +1,99 @@
+-- Exact checked Nat membership. The sole referenced constant must itself be
+-- checked Nat equality over the same registered Nat and Bool families.
+import "managed_model.ouro", "managed_terms_common.ouro", "managed_nat_mul_shapes.ouro",
+  "managed_nat_binary.ouro", "managed_string_lists.ouro", "lower_model.ouro", "lower_loop.ouro",
+  "lower_types.ouro", "lower_ops.ouro", "mir_model.ouro", "../file_check_environment.ouro",
+  "../file_elab_core.ouro", "../file_elab_lookup.ouro", "../primitive_model.ouro";
+
+private def member_template (natural family boolean equality : Nat) : CoreTerm :=
+    let number : CoreTerm := CInd natural in
+    let list : CoreTerm := CApp (CInd family) number in
+    let truth : CoreTerm := CInd boolean in
+    let motive : CoreTerm := CLam list truth in
+    -- In the Cons arm, tail/head/self/needle have indices 0/1/3/4.
+    -- The inner motive adds one binder when reconstructing the scrutinee.
+    let cons := mk_app (CConstruct family 1 1) [number, CRel 2, CRel 1] in
+    let condition := mk_app (CConst equality) [CRel 4, CRel 1] in
+    let step := CCase (MkCaseInfo boolean 0 [0, 0]) (CLam truth (CApp motive cons)) condition
+      [CConstruct boolean 0 0, CApp (CRel 3) (CRel 0)] in
+    let cases := CCase (MkCaseInfo family 1 [0, 2]) motive (CRel 0)
+      [CConstruct boolean 1 0, CLam number (CLam list step)] in
+    CLam number (CFix 0 0 1 (CPi list truth) (CLam list cases));
+
+private def member_equality (compiler : ManagedCompiler) (fuel natural boolean target : Nat) : Bool :=
+    if let Just _ := managed_compiler_contract compiler target then False
+    else if let Just typ := check_environment_type target (managed_compiler_environment compiler) then
+      if eqTerm fuel typ (managed_nat_binary_type natural boolean) then
+        if let Right operation := managed_small_nat_known compiler fuel target then
+        if let Just known := (operation : Maybe ManagedNatOperation) then
+        if let ManagedNatEqual result := (known : ManagedNatOperation) then eqNat result boolean
+        else False else False else False
+      else False
+    else False;
+
+private def member_candidate (compiler : ManagedCompiler) (fuel natural family boolean : Nat)
+    (body : CoreTerm) : Maybe (Pair Nat Nat) :=
+    let miss : Maybe (Pair Nat Nat) := Nothing (Pair Nat Nat) in
+    if let Right ids := managed_core_globals fuel body then
+    if let Right target := lower_single Nat ids then
+      if eqTerm fuel body (member_template natural family boolean target) then
+        let entries := managed_compiler_entries compiler in
+        if lower_is_role entries (CInd natural) PrimitiveNatRole &&
+           lower_is_role entries (CInd family) PrimitiveListRole &&
+           lower_is_role entries (CInd boolean) PrimitiveBoolRole &&
+           member_equality compiler fuel natural boolean target
+        then Just (Pair Nat Nat) (MkPair Nat Nat family target) else miss
+      else miss
+    else miss else miss;
+
+-- A missed or exhausted probe leaves both globals to the ordinary path.
+-- Compare the type and body before walking the full checked entry list.
+def managed_list_member_recognize (compiler : ManagedCompiler) (fuel : Nat)
+    (annotation body : CoreTerm) : Maybe (Pair Nat Nat) :=
+    let miss : Maybe (Pair Nat Nat) := Nothing (Pair Nat Nat) in
+    if let CPi number more := annotation then
+    if let CInd natural := (number : CoreTerm) then
+    if let CPi items truth := (more : CoreTerm) then
+    if let CInd boolean := (truth : CoreTerm) then
+    if let CApp owner _ := (items : CoreTerm) then
+    if let CInd family := (owner : CoreTerm) then
+      if eqTerm fuel annotation (CPi number (CPi (CApp owner number) truth)) then
+        member_candidate compiler fuel natural family boolean body
+      else miss
+    else miss else miss else miss else miss else miss else miss;
+
+-- The exit tag is zero for Nil or one for a matching Cons. Only mismatches
+-- follow the tail. Both exits share one conversion and one boxed Bool.
+private def member_advance (compiler : ManagedCompiler) (cursor header finish : Nat)
+    (tag equal : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_block state)
+      (fun (block : Pair Nat ManagedState) => let (MkPair advance ready) := block in
+        managed_then (managed_load MirManagedPtr (MirUse cursor) 64
+          (managed_switch_block advance (MirBranch equal finish advance) ready))
+          (fun tail next => managed_boolean compiler tag
+            (managed_switch_block finish (MirJump header) (managed_emit (MirMove cursor tail) next))));
+
+private def member_loop (compiler : ManagedCompiler) (family : Nat) (needle items : MirValue)
+    (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirManagedPtr state)
+      (fun (cell : Pair Nat ManagedState) => let (MkPair cursor next) := cell in
+        let start := managed_emit (MirMove cursor items) next in
+        lower_bind LowerLoopBlocks ManagedResult (lower_loop_blocks (managed_flow start))
+          (fun (labels : LowerLoopBlocks) => let (LowerLoopAt header body finish flow) := labels in
+            managed_then (managed_string_list_tag compiler family (MirUse cursor)
+              (managed_with_flow start (lower_switch_block header (MirJump header) flow)))
+              (fun tag checked =>
+                managed_then (managed_load MirManagedPtr (MirUse cursor) 56
+                  (managed_switch_block body (MirBranch tag body finish) checked))
+                  (fun head ready => managed_then (managed_nat_compare_body compiler needle head ready)
+                    (fun order after => managed_then (managed_compare MirEqual order (managed_bits MirUSize 1) after)
+                      (member_advance compiler cursor header finish tag))))));
+
+-- Retain dependency scheduling, including normal checked-body preparation
+-- of the equality global even when its generated code becomes unreachable.
+def managed_list_member_value (compiler : ManagedCompiler) (match_ids : Pair Nat Nat) (state : ManagedState)
+    : Either NativeLowerError ManagedResult :=
+    let (MkPair family equality) := match_ids in
+    managed_unary compiler b"ouro_list_member" (fun (needle : MirValue) =>
+      managed_partial_one compiler b"ouro_list_member_search" needle (member_loop compiler family))
+      (managed_request_global equality state);

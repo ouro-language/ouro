@@ -5,6 +5,7 @@ import "managed_closures.ouro", "../../std/types.ouro", "managed_model.ouro",
   "../file_check_environment.ouro", "../file_check_model.ouro", "../primitive_model.ouro", "../erasure.ouro",
   "managed_nat.ouro", "lower_loop.ouro", "managed_nat_arithmetic.ouro", "lower_ops.ouro", "lower_types.ouro",
   "lower_case.ouro", "managed_string_ops.ouro";
+import "../file_elab_core.ouro" exposing (eqTerm);
 
 inductive ManagedArm : Type :=
   | ManagedArmOf : ManagedScope -> CoreTerm -> Nat -> ManagedState -> ManagedArm;
@@ -44,10 +45,29 @@ def managed_selected_arm (step : ManagedStep) (fuel : Nat) (scope : ManagedScope
           (fun (bound : ManagedArm) => match bound with | ManagedArmOf environment body _ next =>
             step environment body next end)));
 
-def managed_case_branches (step : ManagedStep) (scope : ManagedScope) (scrutinee : MirValue)
+private def managed_arm_comparison_fuel : Nat := 256;
+
+-- Only nullary arms have the same empty binding step. An inconclusive
+-- comparison leaves the next arm separate.
+private def managed_last_equal_tag (head : CoreTerm) : List Nat -> List CoreTerm -> Nat -> Nat :=
+    fix last (arities : List Nat) (branches : List CoreTerm) (tag : Nat) : Nat :=
+      match arities, branches with
+      | Nil, Nil => tag | Nil, Cons _ _ => tag | Cons _ _, Nil => tag
+      | Cons arity rest, Cons branch more =>
+          match arity with | S _ => tag | Z =>
+            if eqTerm managed_arm_comparison_fuel head branch then last rest more (S tag) else tag end
+      end;
+
+-- The default walk starts at tag zero. Earlier tests exclude smaller
+-- tags, so an unsigned upper bound selects exactly one consecutive run.
+-- Visit every skipped arm for fuel and shape errors. Custom steps keep
+-- their original invocation order.
+private def managed_branch_ranges (merge : Bool)
+    (step : ManagedStep) (scope : ManagedScope) (scrutinee : MirValue)
     (tag : MirValue) (count : MirValue) (result : Nat) (finish : Nat)
     : Nat -> List Nat -> List CoreTerm -> Nat -> ManagedState -> Either NativeLowerError ManagedState :=
-  fix branches (fuel : Nat) (arities : List Nat) (bodies : List CoreTerm) (index : Nat) (state : ManagedState)
+  fun (budget : Nat) (field_counts : List Nat) (arms : List CoreTerm) (start : Nat) (initial : ManagedState) =>
+  (fix branches (fuel : Nat) (arities : List Nat) (bodies : List CoreTerm) (index resume_at : Nat) (state : ManagedState)
       : Either NativeLowerError ManagedState :=
     match arities, bodies with
     | Nil, Nil => Right NativeLowerError ManagedState (managed_switch_block finish MirTrap state)
@@ -55,22 +75,34 @@ def managed_case_branches (step : ManagedStep) (scope : ManagedScope) (scrutinee
     | Cons _ _, Nil => Left NativeLowerError ManagedState (LowerUnsupportedTerm 9)
     | Cons arity rest, Cons branch more => match fuel with
       | Z => Left NativeLowerError ManagedState LowerResourceExhausted
-      | S next => lower_bind (Pair Nat ManagedState) ManagedState (managed_fresh_block state)
+      | S next => if ltb_nat index resume_at then branches next rest more (S index) resume_at state else
+        let last : Nat := if merge then match arity with | S _ => index
+          | Z => managed_last_equal_tag branch rest more index end else index in
+        let test : MirComparison := if eqNat index last then MirEqual else MirLessEqual in
+        lower_bind (Pair Nat ManagedState) ManagedState (managed_fresh_block state)
           (fun (yes : Pair Nat ManagedState) => match yes with | MkPair selected first =>
             lower_bind (Pair Nat ManagedState) ManagedState (managed_fresh_block first)
               (fun (no : Pair Nat ManagedState) => match no with | MkPair following ready =>
-                lower_bind ManagedResult ManagedState (managed_compare MirEqual tag (managed_bits MirUSize index) ready)
+                lower_bind ManagedResult ManagedState (managed_compare test tag (managed_bits MirUSize last) ready)
                   (fun (tested : ManagedResult) => match tested with | ManagedResultOf condition after_test =>
                     lower_bind ManagedResult ManagedState
                       (managed_selected_arm step next scope arity branch scrutinee count
                         (managed_switch_block selected (MirBranch condition selected following) after_test))
                       (fun (compiled : ManagedResult) => match compiled with | ManagedResultOf value after_arm =>
-                        branches next rest more (S index) (managed_switch_block following (MirJump finish)
-                          (managed_emit(MirMove result value, after_arm))) end) end) end) end) end end;
+                        branches next rest more (S index) (S last) (managed_switch_block following (MirJump finish)
+                          (managed_emit(MirMove result value, after_arm))) end) end) end) end) end end) budget field_counts arms start start initial;
 
-def managed_case_body (compiler : ManagedCompiler) (step : ManagedStep) (fuel : Nat) (scope : ManagedScope)
+def managed_case_branches (step : ManagedStep) (scope : ManagedScope) (scrutinee : MirValue)
+    (tag : MirValue) (count : MirValue) (result : Nat) (finish : Nat)
+    : Nat -> List Nat -> List CoreTerm -> Nat -> ManagedState -> Either NativeLowerError ManagedState :=
+    managed_branch_ranges False step scope scrutinee tag count result finish;
+
+private def managed_boxed_case (merge : Bool)
+    (compiler : ManagedCompiler) (step : ManagedStep) (fuel : Nat) (scope : ManagedScope)
     (info : CaseInfo) (scrutinee : MirValue) (branches : List CoreTerm) (state : ManagedState)
-    : Either NativeLowerError ManagedResult := match info with | MkCaseInfo family _ arities =>
+    : Either NativeLowerError ManagedResult :=
+    let walk := if merge then managed_branch_ranges True else managed_case_branches in
+    match info with | MkCaseInfo family _ arities =>
       lower_bind ManagedState ManagedResult (managed_expect_descriptor compiler 1 scrutinee state)
         (fun (checked : ManagedState) => managed_then (managed_load MirUSize scrutinee 32 checked)
           (fun actual next =>
@@ -84,8 +116,12 @@ def managed_case_body (compiler : ManagedCompiler) (step : ManagedStep) (fuel : 
                           (fun (join : Pair Nat ManagedState) => match join with | MkPair finish after_join =>
                             lower_map ManagedState ManagedResult (fun (complete : ManagedState) =>
                               ManagedResultOf(MirUse result, complete))
-                              (managed_case_branches step scope scrutinee tag count result finish fuel arities branches 0 after_join)
+                              (walk step scope scrutinee tag count result finish fuel arities branches 0 after_join)
                             end) end)))))) end;
+
+def managed_case_body (compiler : ManagedCompiler) (step : ManagedStep) (fuel : Nat) (scope : ManagedScope)
+    (info : CaseInfo) (scrutinee : MirValue) (branches : List CoreTerm) (state : ManagedState)
+    : Either NativeLowerError ManagedResult := managed_boxed_case False compiler step fuel scope info scrutinee branches state;
 
 def managed_nat_selected (step : ManagedStep) (scope : ManagedScope) (branch : CoreTerm)
     (predecessor : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
@@ -127,7 +163,7 @@ def managed_nat_case_body (compiler : ManagedCompiler) (step : ManagedStep) (sco
               (fun (bodies : Pair CoreTerm CoreTerm) => match bodies with | MkPair zero_branch successor_branch =>
                 managed_nat_case_arms compiler step scope scrutinee zero_branch successor_branch state end)) end) end;
 
-private def managed_boolean_arms (compiler : ManagedCompiler) (fuel : Nat) (info : CaseInfo)
+private def managed_boolean_arms (roles : List Entry) (fuel : Nat) (info : CaseInfo)
     (scrutinee : CoreTerm) (branches : List CoreTerm)
     : Maybe (Pair CoreTerm CoreTerm) :=
     let absent : Maybe (Pair CoreTerm CoreTerm) := Nothing (Pair CoreTerm CoreTerm) in
@@ -137,22 +173,24 @@ private def managed_boolean_arms (compiler : ManagedCompiler) (fuel : Nat) (info
       match lower_case_shape info 0 0 0 with
       | Left _ => absent
       | Right _ => let (MkCaseInfo family _ _) := info in
-          if lower_is_role (managed_compiler_entries compiler) (CInd family) PrimitiveBoolRole then
+          if lower_is_role roles (CInd family) PrimitiveBoolRole then
             match lower_pair CoreTerm branches with
             | Left _ => absent | Right arms => Just (Pair CoreTerm CoreTerm) arms end
           else absent end
     else absent;
 
-def managed_case_expression (compiler : ManagedCompiler) (step : ManagedStep) (fuel : Nat) (scope : ManagedScope)
+def managed_case_using (merge : Bool) (roles : List Entry)
+    (compiler : ManagedCompiler) (step : ManagedStep) (fuel : Nat) (scope : ManagedScope)
     (info : CaseInfo) (scrutinee : CoreTerm) (branches : List CoreTerm) (state : ManagedState)
     (condition : Unit -> Maybe (Either NativeLowerError ManagedResult)) : Either NativeLowerError ManagedResult :=
     let ordinary (_ : Unit) : Either NativeLowerError ManagedResult :=
       managed_then (step scope scrutinee state) (fun value next =>
         match info with | MkCaseInfo family _ _ =>
-          match lower_is_role(managed_compiler_entries compiler, CInd family, PrimitiveNatRole) with
+          match lower_is_role(roles, CInd family, PrimitiveNatRole) with
           | True => managed_nat_case_body compiler step scope info value branches next
-          | False => managed_case_body compiler step fuel scope info value branches next end end) in
-    match managed_boolean_arms compiler fuel info scrutinee branches with
+          | False => let emit := if merge then managed_boxed_case True else managed_case_body in
+              emit compiler step fuel scope info value branches next end end) in
+    match managed_boolean_arms roles fuel info scrutinee branches with
     | Nothing => ordinary MkUnit
     | Just arms => match condition MkUnit with
       | Nothing => ordinary MkUnit
@@ -161,3 +199,9 @@ def managed_case_expression (compiler : ManagedCompiler) (step : ManagedStep) (f
             let (ManagedResultOf flag after) := result in
             managed_string_choose MirManagedPtr flag (step scope yes) (step scope no) after)
       end end;
+
+def managed_case_expression (compiler : ManagedCompiler) (step : ManagedStep) (fuel : Nat) (scope : ManagedScope)
+    (info : CaseInfo) (scrutinee : CoreTerm) (branches : List CoreTerm) (state : ManagedState)
+    (condition : Unit -> Maybe (Either NativeLowerError ManagedResult)) : Either NativeLowerError ManagedResult :=
+    managed_case_using False (managed_compiler_entries compiler) compiler step fuel scope
+      info scrutinee branches state condition;

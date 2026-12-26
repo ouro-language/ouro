@@ -1,0 +1,91 @@
+-- Read one unsigned Python number token. A sign outside an exponent is a
+-- separate unary operator. Keep the integer and floating AST forms distinct.
+import "python_ast.ouro", "../quality/text.ouro", "../../std/char.ouro", "../../std/stringx.ouro",
+  "../../std/text.ouro", "../../std/listx.ouro", "../../std/natx.ouro", "../../std/parse.ouro";
+
+private def stnum_digits (base : Nat) (text : String) : Maybe String :=
+    let digit (c : Nat) := is_hex c && digit_val c < base in
+    if str_null text || str_starts text "_" || str_ends text "_" || str_contains text "__" then Nothing String
+    else let digits := str_replace text "_" "" in
+      if str_char_all digit digits then Just String digits else Nothing String;
+
+private def stnum_skip_zero (s : String) : String :=
+    str_of_codes (drop_while Nat (eq_nat ch_zero) (str_codes s));
+
+-- The accumulator is a list of decimal digits, least significant first.
+-- Multiplying one digit by the radix and adding carry never exceeds 159.
+private def stnum_accumulate (base : Nat) (digits : List Nat) (c : Nat) : List Nat :=
+    (fix step (rest : List Nat) (carry : Nat) : List Nat := match rest with
+     | Nil => if eq_nat carry 0 then [] else if carry < 10 then [carry] else [sub carry 10,1]
+     | Cons digit more =>
+       let (MkPair high low) := divmod_nat (add (mul base digit) carry) 10 in
+       Cons Nat low (step more high)
+     end) digits (digit_val c);
+
+private def stnum_integer (base : Nat) (raw : String) : Maybe STPythonValue :=
+    let decimal := eq_nat base 10 in
+    let text := if notb decimal && str_starts raw "_" then str_drop raw 1 else raw in
+    let emit (value : String) := Just STPythonValue (STPyNumber value) in
+    if let Just digits := stnum_digits base text then
+      if decimal then
+        if notb (str_starts digits "0") then emit digits
+        else if str_null (stnum_skip_zero digits) then emit "0" else Nothing STPythonValue
+      else let rev := foldl Nat (List Nat) (stnum_accumulate base) [0] (str_codes digits) in
+        emit (str_of_codes (map Nat Nat (add ch_zero) (reverse_lin Nat rev)))
+    else Nothing STPythonValue;
+
+private def stnum_exponent (raw : String) : Maybe (Pair Nat Nat) :=
+    let negative := str_starts raw "-" in
+    let text := if negative || str_starts raw "+" then str_drop raw 1 else raw in
+    let miss := Nothing (Pair Nat Nat) in
+    if let Just digits := stnum_digits 10 text then
+      let significant := stnum_skip_zero digits in
+      if 2 < str_len significant then miss else
+      if let Just n := parse_nat (if str_null significant then "0" else significant) then
+        Just (Pair Nat Nat) (if negative then MkPair Nat Nat 0 n else MkPair Nat Nat n 0)
+      else miss
+    else miss;
+
+-- In the normal binary64 range up to 15 significant decimal digits round
+-- trip exactly to those digits. Shorter spellings then differ only by
+-- trailing zeros. Refuse values outside this subset instead of rounding.
+private def stnum_float (whole fraction : String) (power : Pair Nat Nat) : Maybe STPythonValue :=
+    let (MkPair plus minus) := power in
+    let raw := str_concat whole fraction in
+    let nonzero := stnum_skip_zero raw in
+    let digits := str_rev (stnum_skip_zero (str_rev nonzero)) in
+    let size := str_len digits in
+    let left := add (str_len whole) plus in
+    let right := add (sub (str_len raw) (str_len nonzero)) minus in
+    let negative := left <= right in
+    let point := sub left right in
+    let exponent := if negative then S (sub right left) else sub point 1 in
+    let emit (value : String) := Just STPythonValue (STPyNumber value) in
+    if str_null raw then Nothing STPythonValue else if str_null nonzero then emit "0.0"
+    else if 15 < size || 99 < exponent then Nothing STPythonValue
+    else if (if negative then 4 < exponent else 16 <= exponent) then
+      let mantissa := if eq_nat size 1 then digits else str_cat3 (str_take digits 1) "." (str_drop digits 1) in
+      emit (str_cat3 mantissa (if negative then "e-" else "e+") (str_pad_left (str_of_nat exponent) 2 ch_zero))
+    else if negative then emit (str_cat3 "0." (str_repeat "0" (sub exponent 1)) digits)
+    else if size <= point then emit (str_concat (str_pad_right digits point ch_zero) ".0")
+    else emit (str_cat3 (str_take digits point) "." (str_drop digits point));
+
+private def stnum_mantissa (raw : String) (power : Pair Nat Nat) : Maybe STPythonValue :=
+    let part (s : String) := if str_null s then Just String "" else stnum_digits 10 s in
+    let (MkPair whole fraction) := fromMaybe (Pair String String)
+      (MkPair String String raw "") (str_split_first raw ".") in
+    if let Just left := part whole then
+      if let Just right := part fraction then stnum_float left right power else Nothing STPythonValue
+    else Nothing STPythonValue;
+
+def st_python_number (token : String) : Maybe STPythonValue :=
+    if qt_n256 < str_len token then Nothing STPythonValue else
+    let raw := str_lower token in
+    if str_starts raw "0x" then stnum_integer 16 (str_drop raw 2)
+    else if str_starts raw "0b" then stnum_integer 2 (str_drop raw 2)
+    else if str_starts raw "0o" then stnum_integer 8 (str_drop raw 2)
+    else if let Just parts := str_split_first raw "e" then
+      let (MkPair mantissa exponent) := parts in
+      if let Just power := stnum_exponent exponent then stnum_mantissa mantissa power else Nothing STPythonValue
+    else if str_contains raw "." then stnum_mantissa raw (MkPair Nat Nat 0 0)
+    else stnum_integer 10 raw;

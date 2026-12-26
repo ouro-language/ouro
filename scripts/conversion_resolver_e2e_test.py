@@ -1,17 +1,16 @@
 
 import argparse
-from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
 import sys
 import sysconfig
-from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 import conversion_resolver_e2e as e2e
 from conversion_product_pair import ABI_TOOL_KIND, BACKEND_ROOT, FRONTEND_TUS, bootstrap, RECEIPT as PRODUCT_RECEIPT
+from conversion_trace_selftest import SourceFixture
 from repo_support import hash_json, sha256_bytes, write_json_atomic
 
 CHECKED = b"ouro.checked-program.v1\n1 0 \n"
@@ -20,22 +19,9 @@ REFUSAL = (b"lib/types.ouro: type mismatch\r\nCHECK_FAIL: front end rejected the
            b"ouro1: CErr tag=0 n=1\r\nouro1: CErr code=41 det=15\r\n")
 
 
-class ResolverE2eTests(unittest.TestCase):
+class ResolverE2eTests(SourceFixture):
     def setUp(self):
-        resources = ExitStack()
-        self.addCleanup(resources.close)
-        self.work = Path(resources.enter_context(TemporaryDirectory(prefix="ouro-resolver-e2e-test-"))).resolve()
-        self.repo = self.work / "repo"
-        self.root = "src/main.ouro"
-        self.sources = {
-            "lib/types.ouro": b"-- Dependency with CRLF\r\n",
-            self.root: b'import r#"../lib\\types.ouro"#;\r\n-- Root with CRLF\r\n',
-        }
-        for name, data in self.sources.items():
-            path = self.repo / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
-        (self.repo / "unused.ouro").write_bytes(b"-- Outside the import closure\n")
+        resources = self.setup_sources("ouro-resolver-e2e-test-")
         self.options = argparse.Namespace(root=Path(self.root), source_dir=None, tools=self.work, out=self.work / "out", rounds=2,
                                           product_control=None, product_treatment=None,
                                           product_control_source=None, product_treatment_source=None,
@@ -85,9 +71,7 @@ class ResolverE2eTests(unittest.TestCase):
         self.events.append("check")
         mode = next(mode for mode, image in self.images.items() if str(image) == argv[0])
         self.tick += 20 if mode == "control" else 16
-        self.assertTrue(cwd.is_relative_to(self.options.out))
-        self.assertEqual({path.relative_to(cwd).as_posix(): path.read_bytes()
-                          for path in cwd.rglob("*") if path.is_file()}, self.sources)
+        self.assert_snapshot(cwd, self.options.out)
         self.assertEqual(argv[1:4], ["check", self.root, "16000"])
         units = [arg for path in self.sources for arg in ("--unit", path)]
         self.assertEqual(argv[-len(units):], units)

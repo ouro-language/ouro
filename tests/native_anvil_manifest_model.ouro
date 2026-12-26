@@ -1,0 +1,149 @@
+-- Independent reference for the PR surface manifest recipe. Keep the
+-- original tables and the native checker spelling side by side.
+import "native_anvil_manifest_status_model.ouro", "../std/stringx.ouro", "../tools/ci_gate/native_anvil_kernel_model.ouro",
+  "../tools/quality/json_report.ouro", "../std/text.ouro", "../std/pathx.ouro";
+
+record AnvilManifestRow : Type where
+    key : String;
+    code : Nat;
+    issue : String;
+end;
+
+record AnvilManifestCase : Type where
+    name : String;
+    table : String;
+    code : Nat;
+    diagnostic : String;
+    rows : List AnvilManifestRow;
+end;
+
+def namc_label : String := "SMITH_MANIFEST";
+
+def namc_sources (prelude : String) (seed : Nat) : List (Pair String String) :=
+    let prefix := str_cat4 prelude "def value" (str_of_nat seed) " : Nat := " in
+    [MkPair String String "good.ouro" (str_cat3 prefix (str_of_nat (mod_nat seed 5)) ";\n"),
+     MkPair String String "bad.ouro" (str_concat prefix "True;\n")];
+
+def namc_inputs (seed : Nat) (files : List (Pair String String)) : String :=
+    let field (item : Pair String String) := qr_jstr (fst String String item) (snd String String item) in
+    let row := JObj [qr_jstr "recipe" "manifest_contract", qr_jnum "seed" seed,
+      qr_jobj "sources" (map (Pair String String) (Pair String Json) field files)] in
+    str_concat (json_print row) "\n";
+
+private def namc_good : String := "SMITH.good\tgood.ouro\tcheck\tpass\t0\tCHECK_OK\n";
+private def namc_bad : String := "SMITH.bad\tbad.ouro\tcheck\tfail\t0\tCErr code=41\n";
+
+private def namc_runs : List AnvilManifestCase :=
+    let success := "SMITH_MANIFEST: PASS rows=1" in
+    let good := MkAnvilManifestRow "SMITH.good" 0 in
+    let bad := MkAnvilManifestRow "SMITH.bad" 1 in
+    let missing := str_replace namc_bad "bad.ouro" "missing.ouro" in
+    let absent := MkAnvilManifestRow "SMITH.bad" 127 "missing file" in
+    let diagnosis := "missing CErr code=43" in
+    [MkAnvilManifestCase "accept" namc_good 0 success [good ""],
+     MkAnvilManifestCase "reject" namc_bad 0 success [bad ""],
+     MkAnvilManifestCase "invert-accept" (str_replace namc_good "\tpass\t" "\tfail\t")
+       1 "expected fail" [good "expected fail"],
+     MkAnvilManifestCase "invert-reject" (str_replace namc_bad "\tfail\t" "\tpass\t")
+       1 "expected pass" [bad "expected pass"],
+     MkAnvilManifestCase "diagnostic" (str_replace namc_bad "CErr code=41" "CErr code=43") 1 diagnosis [bad diagnosis],
+     MkAnvilManifestCase "missing" missing 1 "missing file" [absent],
+     MkAnvilManifestCase "ordered-partial" (str_cat3 missing "OTHER.bad\tbad\n" namc_good)
+       1 "missing file" [absent,good ""]];
+
+private def namc_invalid : List AnvilManifestCase :=
+    let reject (name text problem : String) := MkAnvilManifestCase name text 2 problem [] in
+    [reject "duplicate" (str_concat namc_good namc_good) "duplicate id:",
+     reject "columns" (str_concat (str_rtrim namc_good) "\textra\n") "expected exactly six tab-separated columns",
+     reject "traversal" (str_replace namc_good "good.ouro" "../good.ouro") "unsafe or empty path",
+     reject "unsupported" (str_replace namc_good "\tcheck\t" "\tlint\t") "unsupported selected tool",
+     reject "empty" (str_replace namc_good "SMITH." "OTHER.") "no rows selected",
+     reject "number" (str_replace namc_good "\t0\t" "\t-1\t") "min_issues must be a natural number"];
+
+private def namc_status_cases : List AnvilManifestCase :=
+    let reject (name text key : String) (code : Nat) (issue : String) :=
+      MkAnvilManifestCase name text 1 "SMITH_MANIFEST: FAIL" [MkAnvilManifestRow key code issue] in
+    [reject "status-139" namc_bad "SMITH.bad" 139 "expected fail",
+     reject "status-2" namc_bad "SMITH.bad" 2 "expected fail",
+     reject "status-0" namc_good "SMITH.good" 0 "expected pass"];
+
+def namc_plan : List AnvilManifestCase :=
+    flatten AnvilManifestCase [namc_runs, namc_invalid, namc_status_cases];
+
+-- Status controls intentionally print the hosted diagnostic. The native
+-- compiler reports the position of value1 as well as the rejection code.
+def namc_text (item : AnvilManifestCase) (text : String) : String :=
+    match nams_status (AnvilManifestCase_name item) with
+    | Just _ => text
+    | Nothing => str_replace (str_replace text "CErr code=41" "coil: source:41:13")
+        "CErr code=43" "coil: source:43:13"
+    end;
+
+def namc_path (dir name : String) : String := path_join [dir,str_concat name ".tsv"];
+
+def namc_words (dir name : String) : List String :=
+    [str_concat "--manifest=" (namc_path dir name), str_concat "--root=" dir, "--prefix=SMITH.",
+     str_concat "--out=" (path_join [dir,name]), "--suite-label=SMITH_MANIFEST"];
+
+def namc_issue (item : AnvilManifestCase) (result : NativeAnvilProcess) : String :=
+    match result with
+    | NativeAnvilStopped category _ _ => str_concat "capture " category
+    | NativeAnvilExit rc stdout stderr =>
+      let diagnostic := namc_text item (AnvilManifestCase_diagnostic item) in
+      if eq_nat rc (AnvilManifestCase_code item) && str_contains (str_concat stdout stderr) diagnostic
+      then "" else str_concat "manifest-" (AnvilManifestCase_name item)
+    end;
+
+def namc_log (out key : String) : String := path_join [out,str_concat key ".out"];
+
+-- Compare the complete canonical report, including actual checker status,
+-- ordered IDs, log paths and issues. A generic failed invocation is not
+-- evidence that the intentionally crashing checker was observed.
+def namc_report (dir : String) (item : AnvilManifestCase) : String :=
+    let (MkAnvilManifestCase name _ code _ rows) := item in
+    let out := path_join [dir,name] in
+    let row (entry : AnvilManifestRow) :=
+      let (MkAnvilManifestRow key status issue) := entry in
+      JObj [qr_jstr "id" key, qr_jstr "status" (if str_null issue then "pass" else "fail"),
+        qr_jnum "exit_code" status, qr_jstr "log" (namc_log out key), qr_jstr "issue" (namc_text item issue)] in
+    let report := JObj [qr_jstr "kind" "ouro.test-manifest-report.v1", qr_jstr "version" "1",
+      qr_jbool "pass" (eq_nat code 0), qr_jstr "suite" namc_label, qr_jstr "manifest" (namc_path dir name),
+      qr_jstr "root" dir, qr_jstr "out" out, qr_jarr "prefixes" [JStr "SMITH."],
+      qr_jnum "rows" (length AnvilManifestRow rows), qr_jnum "failures" code,
+      qr_jarr "results" (map AnvilManifestRow Json row rows)] in
+    str_concat (json_print report) "\n";
+
+def namc_report_ok (dir : String) (item : AnvilManifestCase) (body : String) : Bool :=
+    ltb_nat (AnvilManifestCase_code item) 2 && prim_string_eq (namc_report dir item) body;
+
+def namc_log_ok (name : String) (row : AnvilManifestRow) (body : String) : Bool :=
+    let code := AnvilManifestRow_code row in
+    match nams_status name with
+    | Just value => eq_nat code (fst Nat String value) &&
+        prim_string_eq body (str_concat (snd Nat String value) "\n")
+    | Nothing => if eq_nat code 127 then str_eq body "missing file\n"
+        else if eq_nat code 0 then str_eq body "CHECK_OK\n"
+        else eq_nat code 1 && str_starts body "coil: source:41:13 owner=" && notb (str_contains body "CHECK_OK")
+    end;
+
+def namc_laws : Bool :=
+    let names := map AnvilManifestCase String AnvilManifestCase_name namc_plan in
+    let reported := filter AnvilManifestCase (fun row => ltb_nat (AnvilManifestCase_code row) 2) namc_plan in
+    let item := last AnvilManifestCase (MkAnvilManifestCase "" "" 0 "" []) namc_runs in
+    let dir := "C:/with space" in
+    let output := namc_report dir item in
+    let rejected (key value : String) := notb (namc_report_ok dir item (str_replace output key value)) in
+    let bad := MkAnvilManifestRow "SMITH.bad" 139 "expected fail" in
+    let status := namc_log_ok "status-139" bad in
+    nams_laws && eq_nat (length String (str_sort_uniq names)) 16 && eq_nat (length AnvilManifestCase reported) 10 &&
+      str_eq (AnvilManifestCase_name item) "ordered-partial" && namc_report_ok dir item output &&
+      rejected "SMITH.good" "SMITH.bad" && rejected "\"rows\":2" "\"rows\":1" &&
+      rejected "\"pass\":false" "\"pass\":true" && rejected "\"failures\":1" "\"failures\":0" &&
+      rejected "\"exit_code\":127" "\"exit_code\":1" && rejected "\"fail\"" "\"pass\"" &&
+      notb (namc_report_ok dir item (str_concat output "{}")) &&
+      str_null (namc_issue item (NativeAnvilExit 1 "missing " "file\n")) &&
+      notb (str_null (namc_issue item (NativeAnvilExit 0 "missing file" ""))) &&
+      notb (str_null (namc_issue item (NativeAnvilStopped "timeout" "1" "missing file"))) &&
+      status "CErr code=41\n" && notb (status "CErr code=43\n") &&
+      notb (namc_log_ok "status-2" bad "CErr code=41\n") &&
+      notb (namc_log_ok "status-0" (MkAnvilManifestRow "SMITH.good" 0 "expected pass") "CHECK_OK\n");

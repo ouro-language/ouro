@@ -7,12 +7,12 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from lab_syntax import Cursor, Term
+from lab_syntax import DECLARATIONS, Cursor, Term
 from structural_quality import IDENT, RESERVED, lex
 
 _CONSTRUCTORS = {"Nil", "Cons", "Z", "S"}
 _PROTECTED = RESERVED | _CONSTRUCTORS | {"List", "Nat", "_"}
-_DECLARATIONS = {"def", "import", "inductive", "record", "axiom", "effect", "representation", "extern", "intrinsic", "#"}
+_DECLARATIONS = DECLARATIONS | {"#"}
 
 
 @dataclass(frozen=True)

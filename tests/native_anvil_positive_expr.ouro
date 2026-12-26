@@ -1,0 +1,153 @@
+-- Closed Nat expressions for the PR surface strategy. A binder body has
+-- the shape add(bound-variable, closed-tail) or just the variable after
+-- shrinking. Store only the tail and distinguish the identity cases,
+-- so an unbound variable or argument of the wrong type is unrepresentable.
+import "native_anvil_positive_rng.ouro", "../tools/quality/json_report.ouro";
+
+inductive AnvilExpr : Type :=
+  | ApNumber : Nat -> AnvilExpr
+  | ApLength : String -> AnvilExpr
+  | ApSucc : AnvilExpr -> AnvilExpr
+  | ApPipe : AnvilExpr -> AnvilExpr
+  | ApAscribe : AnvilExpr -> AnvilExpr
+  | ApAdd : AnvilExpr -> AnvilExpr -> AnvilExpr
+  | ApChoice : Bool -> AnvilExpr -> AnvilExpr -> AnvilExpr
+  | ApBind : Bool -> Nat -> AnvilExpr -> AnvilExpr -> AnvilExpr
+  | ApIdentity : Bool -> Nat -> AnvilExpr -> AnvilExpr
+  | ApPredecessor : Nat -> AnvilExpr -> AnvilExpr -> AnvilExpr
+  | ApMatch : Nat -> AnvilExpr -> AnvilExpr -> AnvilExpr -> AnvilExpr;
+
+def nap_value : AnvilExpr -> Nat :=
+    fix eval (term : AnvilExpr) : Nat :=
+      match term with
+      | ApNumber n => n
+      | ApLength s => str_len s
+      | ApSucc x => S (eval x)
+      | ApPipe x => S (eval x)
+      | ApAscribe x => eval x
+      | ApAdd x y => add (eval x) (eval y)
+      | ApChoice condition yes no => if condition then eval yes else eval no
+      | ApBind _ _ arg body => add (eval arg) (eval body)
+      | ApIdentity _ _ arg => eval arg
+      | ApPredecessor _ arg zero => match eval arg with | Z => eval zero | S previous => previous end
+      | ApMatch _ arg zero body => match eval arg with
+        | Z => eval zero
+        | S previous => add previous (eval body)
+        end
+      end;
+
+private def nap_text (index : Nat) : String :=
+    if eq_nat index 0 then "" else if eq_nat index 1 then "ouro"
+    else if eq_nat index 2 then "a\nb" else if eq_nat index 3 then "a\"b" else "a\\b";
+
+private def nap_nonliteral (term : AnvilExpr) : AnvilExpr :=
+    if let ApNumber _ := term then ApAdd (ApNumber 0) term else term;
+
+-- Consume choices in generator order, including the body before the
+-- scrutinee. Allocate each binder before descending into either child.
+private def nap_generate : Nat -> AnvilCursor -> Pair AnvilExpr AnvilCursor :=
+    fix term (fuel : Nat) (cursor : AnvilCursor) : Pair AnvilExpr AnvilCursor :=
+      let emit := MkPair AnvilExpr AnvilCursor in
+      match fuel with
+      | Z => let (MkPair value rest) := nap_choose 5 cursor in emit (ApNumber value) rest
+      | S next =>
+          let (MkPair tag state) := nap_choose 9 cursor in
+          if eq_nat tag 8 then
+            let (MkPair index rest) := nap_choose 5 state in emit (ApLength (nap_text index)) rest
+          else if eq_nat tag 0 || eq_nat tag 6 || eq_nat tag 7 then
+            let (MkPair arg rest) := term next state in
+            emit (if eq_nat tag 0 then ApSucc arg else if eq_nat tag 6 then ApAscribe arg else ApPipe arg) rest
+          else if eq_nat tag 1 then
+            let (MkPair left after) := term next state in
+            let (MkPair right rest) := term next after in emit (ApAdd left right) rest
+          else if eq_nat tag 5 then
+            let (MkPair condition start) := nap_choose 2 state in
+            let (MkPair yes after) := term next start in
+            let (MkPair other rest) := term next after in
+            let no := if eq_nat (nap_value yes) (nap_value other) then ApSucc other else other in
+            emit (ApChoice (eq_nat condition 1) yes no) rest
+          else
+            let (AnvilStream bits name) := state in
+            let (MkPair body after) := term next (AnvilStream bits (S name)) in
+            let (MkPair arg rest) := term next after in
+            if eq_nat tag 4 then
+              let (MkPair zero final) := term next rest in
+              emit (ApMatch name (nap_nonliteral arg) zero body) final
+            else emit (ApBind (eq_nat tag 3) name arg body) rest
+      end;
+
+def nap_expression_at (depth seed : Nat) : AnvilExpr :=
+    fst AnvilExpr AnvilCursor (nap_generate depth (AnvilStream (AnvilWords 0 seed) 0));
+
+def nap_expression (seed : Nat) : AnvilExpr := nap_expression_at 4 seed;
+
+private def nap_name (renamed : Bool) (index : Nat) : String :=
+    str_concat (if renamed then "renamed_v" else "v") (str_of_nat index);
+
+private def nap_add (left right : String) : String := str_join "" ["(add ", left, " ", right, ")"];
+
+private def nap_binder (lambda : Bool) (name arg used : String) : String :=
+    if lambda then str_join "" ["((fun (", name, " : Nat) => ", used, ") ", arg, ")"]
+    else str_join "" ["(let ", name, " : Nat := ", arg, " in ", used, ")"];
+
+private def nap_split (name arg zero used : String) : String :=
+    str_join "" ["(match ", arg, " with | Z => ", zero, " | S ", name, " => ", used, " end)"];
+
+def nap_print (renamed : Bool) : AnvilExpr -> String :=
+    fix render (term : AnvilExpr) : String :=
+      match term with
+      | ApNumber n => str_of_nat n
+      | ApLength s => str_cat3 "(prim_string_length " (json_print (JStr s)) ")"
+      | ApSucc x => str_cat3 "(S " (render x) ")"
+      | ApPipe x => str_cat3 "(" (render x) " |> S)"
+      | ApAscribe x => str_cat3 "(" (render x) " : Nat)"
+      | ApAdd x y => nap_add (render x) (render y)
+      | ApChoice condition yes no => str_join "" ["(match ", if condition then "True" else "False",
+          " with | True => ", render yes, " | False => ", render no, " end)"]
+      | ApBind lambda index arg body =>
+          let name := nap_name renamed index in
+          nap_binder lambda name (render arg) (nap_add name (render body))
+      | ApIdentity lambda index arg =>
+          let name := nap_name renamed index in
+          nap_binder lambda name (render arg) name
+      | ApPredecessor index arg zero =>
+          let name := nap_name renamed index in
+          nap_split name (render arg) (render zero) name
+      | ApMatch index arg zero body =>
+          let name := nap_name renamed index in
+          nap_split name (render arg) (render zero) (nap_add name (render body))
+      end;
+
+private def nap_node (tag ty name : String) (value : Json) (args : List Json) : Json :=
+    JObj [qr_jstr "tag" tag, qr_jarr "args" args, MkPair String Json "value" value,
+          qr_jstr "name" name, qr_jstr "ty" ty];
+
+private def nap_nat_node (tag name : String) : List Json -> Json := nap_node tag "Nat" name (JNum "0");
+
+private def nap_used (name : String) (body : Json) : Json :=
+    nap_nat_node "add" "" [nap_nat_node "var" name [], body];
+
+def nap_ast : AnvilExpr -> Json :=
+    fix doc (term : AnvilExpr) : Json :=
+      match term with
+      | ApNumber n => nap_node "literal" "Nat" "" (JNum (str_of_nat n)) []
+      | ApLength s => nap_nat_node "string-length" "" [nap_node "literal" "String" "" (JStr s) []]
+      | ApSucc x => nap_nat_node "succ" "" [doc x]
+      | ApPipe x => nap_nat_node "pipe" "" [doc x]
+      | ApAscribe x => nap_nat_node "ascribe" "" [doc x]
+      | ApAdd x y => nap_nat_node "add" "" [doc x, doc y]
+      | ApChoice condition yes no =>
+          nap_nat_node "if" "" [nap_node "literal" "Bool" "" (JBool condition) [], doc yes, doc no]
+      | ApBind lambda index arg body =>
+          let name := nap_name False index in
+          nap_nat_node (if lambda then "lambda" else "let") name [doc arg, nap_used name (doc body)]
+      | ApIdentity lambda index arg =>
+          let name := nap_name False index in
+          nap_nat_node (if lambda then "lambda" else "let") name [doc arg, nap_nat_node "var" name []]
+      | ApPredecessor index arg zero =>
+          let name := nap_name False index in
+          nap_nat_node "match" name [doc arg, doc zero, nap_nat_node "var" name []]
+      | ApMatch index arg zero body =>
+          let name := nap_name False index in
+          nap_nat_node "match" name [doc arg, doc zero, nap_used name (doc body)]
+      end;

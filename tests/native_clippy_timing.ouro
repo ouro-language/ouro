@@ -1,0 +1,64 @@
+-- Optional per-job journal. Only the supervisor claims it. The enclosing
+-- runner is the sole writer until every native child and check has exited.
+import "../tools/selftest_fs.ouro", "../std/fs.ouro", "../std/args.ouro", "../std/report.ouro",
+  "../std/pathx.ouro", "../std/stringx.ouro";
+
+def clippy_clock_require (ok : Bool) (message : String) : IO Unit :=
+    if ok then io_unit else do eprintln (str_concat "CLIPPY_TIMING_FAIL " message); exit 1
+
+def clippy_clock_path (group : String) : String := str_cat3 "_build/results/clippy-" group ".phases";
+
+def clippy_clock_directory (folder : String) : IO Unit :=
+    match! fs_kind_checked folder with
+    | Left cause => clippy_clock_require False (fs_error_message cause)
+    | Right kind => if let FsDirectory := kind then io_unit else clippy_clock_require False folder
+    end;
+
+private def nct_append (path line : String) : IO Unit :=
+    let next := str_concat path ".next" in
+    let prefix := "CLIPPY_TIMING_FAIL " in
+    do clippy_clock_directory "_build";
+       clippy_clock_directory "_build/results";
+       match! fs_kind_checked path with
+       | Left cause => clippy_clock_require False (fs_error_message cause)
+       | Right kind => if let FsRegularFile := kind then
+           match! fs_kind_checked next with
+           | Left cause => clippy_clock_require False (fs_error_message cause)
+           | Right available => if let FsPathUnavailable := available then
+               do let! previous := selftest_fs_read prefix path;
+                  let current := str_cat3 previous line "\n" in
+                  do clippy_clock_require (leb_nat (str_len current) (512 * 256)) "oversize journal";
+                     selftest_fs_require prefix (fs_write_checked next current);
+                     selftest_fs_require prefix (fs_rename_checked next path);
+                     let! saved := selftest_fs_read prefix path;
+                     clippy_clock_require (str_eq current saved) "event lost"
+             else clippy_clock_require False next
+           end
+         else clippy_clock_require False path
+       end
+
+def clippy_clock_event (group status phase : String) : IO Unit :=
+    match! time_now_nat with
+    | Nothing => clippy_clock_require False "unavailable time"
+    | Just stamp =>
+        nct_append (clippy_clock_path group) (str_join "\t" [phase, status, str_of_nat stamp])
+    end;
+
+def clippy_clock_mark (group status phase : String) : IO Unit :=
+    do let! active := env_or "OURO_CLIPPY_TIMING" "";
+       if str_null active then io_unit
+       else do clippy_clock_require (str_eq group active) "wrong group";
+               clippy_clock_event group status phase
+
+def clippy_clock_note (group message : String) : IO Unit :=
+    do let! active := env_or "OURO_CLIPPY_TIMING" "";
+       if str_null active then io_unit
+       else do clippy_clock_require (str_eq group active) "wrong group";
+               nct_append (clippy_clock_path group)
+                 (str_concat "! " (str_replace (str_replace message "\r" "\\r") "\n" "\\n"))
+
+def clippy_timed (A : Type) (group phase : String) (action : IO A) : IO A :=
+    do clippy_clock_mark group "start" phase;
+       let! value := action;
+       clippy_clock_mark group "completed" phase;
+       io_pure A value

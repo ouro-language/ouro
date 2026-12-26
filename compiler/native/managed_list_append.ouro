@@ -1,0 +1,63 @@
+-- Exact checked append matches the left list before receiving the right.
+-- The first application saves the two Cons fields or returns the identity.
+import "managed_model.ouro", "managed_string_lists.ouro", "managed_string_ops.ouro",
+  "managed_string_access.ouro", "lower_model.ouro", "lower_loop.ouro", "lower_ops.ouro",
+  "mir_model.ouro";
+
+-- Only called on the Cons edge of managed_string_list_tag.
+private def list_append_fields (node : MirValue)
+    (use : MirValue -> MirValue -> ManagedState -> Either NativeLowerError ManagedResult)
+    (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    managed_then (managed_load MirManagedPtr node 56 state) (fun head next =>
+      managed_then (managed_load MirManagedPtr node 64 next) (use head));
+
+-- At every allocation the fresh prefix is a complete list ending in right.
+-- Only its last fresh Cons is relinked, after the next Cons is initialized.
+-- Neither input nor the captured environment is ever written.
+private def list_append_extend (compiler : ManagedCompiler) (family : Nat)
+    (right : MirValue) (cursor previous : Nat)
+    (finish : ManagedState -> Either NativeLowerError ManagedResult)
+    : ManagedState -> Either NativeLowerError ManagedResult :=
+    list_append_fields (MirUse cursor) (fun head tail ready =>
+      managed_then (managed_constructor compiler family (managed_bits MirUSize 1) [head, right] ready)
+        (fun node after =>
+          finish (managed_emit_all
+            [MirStore (MirUse previous) (codegen_disp 64) node, MirMove previous node, MirMove cursor tail]
+            after)));
+
+-- Peel one cell so previous always names an unescaped fresh Cons. Keep
+-- the root and all pointers live across allocations in managed locals.
+private def list_append_copy (compiler : ManagedCompiler) (family : Nat)
+    (head tail right : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    managed_then (managed_constructor compiler family (managed_bits MirUSize 1) [head, right] state)
+      (fun root initial =>
+        lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirManagedPtr initial)
+          (fun (last : Pair Nat ManagedState) => let (MkPair previous next) := last in
+            lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirManagedPtr next)
+              (fun (suffix : Pair Nat ManagedState) => let (MkPair cursor ready) := suffix in
+                let start := managed_emit_all [MirMove previous root, MirMove cursor tail] ready in
+                lower_bind LowerLoopBlocks ManagedResult (lower_loop_blocks (managed_flow start))
+                  (fun (labels : LowerLoopBlocks) => let (LowerLoopAt header body finish flow) := labels in
+                    managed_then (managed_string_list_tag compiler family (MirUse cursor)
+                      (managed_with_flow start (lower_switch_block header (MirJump header) flow)))
+                      (fun running checked =>
+                        list_append_extend compiler family right cursor previous
+                          (fun (after : ManagedState) => managed_string_value root
+                            (managed_switch_block finish (MirJump header) after))
+                          (managed_switch_block body (MirBranch running body finish) checked))))));
+
+private def list_append_partial (compiler : ManagedCompiler) (family : Nat) (left : MirValue)
+    : ManagedState -> Either NativeLowerError ManagedResult :=
+    list_append_fields left (fun head tail ready =>
+      managed_callable compiler 3 b"ouro_list_append_cons" [head, tail]
+        (fun (saved : List MirValue) (entered : ManagedState) =>
+          lower_bind (Pair MirValue MirValue) ManagedResult (lower_pair MirValue saved)
+            (fun (fields : Pair MirValue MirValue) => let (MkPair first rest) := fields in
+              list_append_copy compiler family first rest (MirUse 1) entered)) ready);
+
+def managed_list_append_value (compiler : ManagedCompiler) (family : Nat)
+    : ManagedState -> Either NativeLowerError ManagedResult :=
+    managed_unary compiler b"ouro_list_append" (fun left state =>
+      managed_then (managed_string_list_tag compiler family left state) (fun tag checked =>
+        managed_string_choose MirManagedPtr tag (list_append_partial compiler family left)
+          (managed_unary compiler b"ouro_list_append_nil" managed_string_value) checked));

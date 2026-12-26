@@ -1,0 +1,186 @@
+-- Source-parser ABI and grammar probes. The observer prints payloads, the
+-- remaining token tags and source offsets. No parser code is used as oracle.
+import "native_anvil_library_support.ouro", "../std/natx.ouro";
+
+private def nafp_schema : List (Pair String (List String)) :=
+    let fields := MkPair String (List String) in
+    [fields "EVar" ["Nat"],fields "EHole" ["Maybe Nat"],fields "ESort" ["Nat"],fields "ENat" ["Nat"],
+     fields "EApp" ["Expr","Expr"],fields "ELam" ["Nat","Maybe Expr","Expr"],
+     fields "EPi" ["Nat","Expr","Expr"],fields "ELet" ["Nat","Maybe Expr","Expr","Expr"],
+     fields "EAscribe" ["Expr","Expr"],fields "EMatch" ["Expr","Expr"],
+     fields "EFix" ["Nat","Expr","Expr","Expr"],fields "EEffectRow" ["Expr","List Nat"],
+     fields "EPerform" ["Nat","List Expr"],fields "EDo" ["List Expr"],
+     fields "EHandle" ["Expr","List (Pair Nat (Pair (List Nat) Expr))"],
+     fields "EBranch" ["List Nat","Expr","Expr"],fields "ENoBranch" [],
+     fields "EBinder" ["Nat","Expr","Expr"],fields "ENoBinder" [],
+     fields "EMultiMatch" ["List Expr","List (Pair (List (Pair Nat (List Nat))) Expr)"],
+     fields "EStr" ["Nat"],fields "EDoBind" ["Nat","Expr"],fields "EList" ["List Expr"],
+     fields "ESpan" ["Nat","Nat","Expr"],fields "EFallible" ["Expr","Nat","Nat","Expr"],
+     fields "EOpen" ["Nat","Expr"],fields "EListSpread" ["List Expr","Expr"],
+     fields "ENamedCall" ["Expr","List (Pair Nat Expr)"],fields "ERange" ["Nat","Nat","Bool"],
+     fields "EIf" ["Expr","Expr","Expr"],fields "EIfLet" ["List Nat","Expr","Expr","Expr"],
+     fields "ECoalesce" ["Expr","Expr"],fields "ENumeric" ["Bool","Nat","Nat"],
+     fields "EInterpolate" ["Nat","Nat","List Expr"],fields "EOperator" ["Nat","Nat"]];
+
+private def nafp_printer (kind : String) : String :=
+    let primitive (name : String) := if str_eq name "Expr" then "observe_child" else str_concat "show_" (str_lower name) in
+    if str_contains kind "Pair" then str_cat3 "(fun (unused : " kind ") => \"compound\")" else
+    match str_split_first kind " " with
+    | Nothing => primitive kind
+    | Just pair => let (MkPair container item) := pair in
+        str_join "" ["(show_",str_lower container," (",item,") ",primitive item,")"]
+    end;
+
+private def nafp_arm (constructor : Pair String (List String)) : String :=
+    let (MkPair tag fields) := constructor in
+    let field (i : Nat) := str_concat "field" (str_of_nat i) in
+    let names := map_indexed String String (fun i _kind => field i) fields in
+    let render (i : Nat) (kind : String) := str_join "" ["(",nafp_printer kind," ",field i,")"] in
+    let args := intersperse String "\",\"" (map_indexed String String render fields) in
+    let pieces := Cons String (str_cat3 "\"" tag "(\"") args in
+    let join (piece rest : String) := str_join "" ["str_concat ",piece," (",rest,")"] in
+    str_join "" ["| ",tag," ",str_join " " names," => ",foldr String String join "\")\"" pieces];
+
+def nafp_definitions : String :=
+    str_join "\n" [
+      "def observe_expr : Nat -> Expr -> String :=",
+      "fix observe_expr (fuel : Nat) (expr : Expr) : String := match fuel with",
+      "| Z => \"exhausted\"","| S remaining =>",
+      "  let observe_child (child : Expr) : String := observe_expr remaining child in",
+      "  match expr with",str_join "\n" (map (Pair String (List String)) String nafp_arm nafp_schema),
+      "end end;\n", "def observe_parse (result : ParseResult Value) : String :=",
+      "  match result with", "  | PErr pos => str_concat \"error:\" (show_nat pos)",
+      "  | POk value rest pos =>", "      match asExpr value with", "      | Nothing => \"wrong-value-kind\"",
+      "      | Just expr => str_cat4 (observe_expr 40 expr) \":\" (show_nat pos)",
+      "          (str_concat \":\" (show_list Nat show_nat (map Token Nat token_tag rest)))",
+      "      end","  end;\n", "def observe_tokens (pos : Nat) (tokens : List Token) : String :=",
+      "  observe_parse (parse 300 MExpr tokens pos (VNat 0));\n"];
+
+def nafp_prelude : String :=
+    str_concat "private def import_err (A : Type) (code : Nat) (detail : Nat) : CompResult A :=\n"
+      "    module_import_error A code detail;\n";
+
+private def nafp_list (items : List String) : String := str_cat3 "[" (str_join ", " items) "]";
+
+private def nafp_tokens (tokens : List String) : String :=
+    let wrap (token : String) := str_cat3 "(" token ")" in
+    str_cat3 "(" (nafp_list (map String String wrap tokens)) " : List Token)";
+
+private def nafp_modes : List String :=
+    str_words (str_join " " [
+      "MExpr MPipe MPipeTail MPi MApp MAppTail MAtom MParen MFun MLet MMatch MFix",
+      "MTypedBinder MTypedBinderGroup MTypedBinders MFunBinders MPattern MPatternVars",
+      "MPatterns MMultiBranches MScrutList MKeywordAtom MEffectAnnotation MEffectRow",
+      "MCommaList MListElems MListTail MIdentCommaList MDoExprs MPerform MDo MHandle",
+      "MHandleClauses MPiFromApp MDoStmt MIf MTrailingLambda MCoalesce"]);
+
+private def nafp_zero : Pair String String :=
+    nlib_row (str_join "" ["show_list Mode (fun (mode : Mode) => observe_parse (parse 0 mode ",
+      "([TNat $a] : List Token) $a (VNat 0))) (",nafp_list nafp_modes," : List Mode)"])
+      (nafp_list (replicate String "error:$a" (length String nafp_modes)));
+
+private def nafp_number : String := "TNumeric True $a 2";
+
+private def nafp_interpolation : String :=
+    "TInterpolated $c $d ([Left Nat Nat $a, Right Nat Nat $b] : List (Either Nat Nat))";
+
+private def nafp_token_values : List String :=
+    ["TIdent $a","TNat $a","TKeyword $a","TType $a","TColon","TColonEq","TArrow","TFatArrow","TBar","TLparen",
+     "TRparen","TSemi","THole (Nothing Nat)","TString $a","TComma","TBraceL","TBraceR","TExclam","TEof","TBind",
+     "TPipe","TBracketL","TBracketR","TDotDot","TDotDotEq","TByteString ([$a] : List Nat)","TCoalesce",
+     nafp_number,nafp_interpolation,"TOperator $a $b","THole (Just Nat $a)"];
+
+private def nafp_accessors (index : Nat) (token : String) : String :=
+    let tag := if str_starts token "THole" then 12 else index in
+    let get (code : Nat) := if eq_nat tag code then "just($a)" else "none" in
+    let unnamed := str_eq token "THole (Nothing Nat)" in
+    let hole := if unnamed then "just(none)" else if eq_nat tag 12 then "just(just($a))" else "none" in
+    let binder := if unnamed then "just(0)" else get 0 in
+    str_join ":" [str_of_nat tag,get 0,get 1,get 2,get 3,get 13,get 29,hole,binder,nlib_bool (notb (str_eq binder "none"))];
+
+private def nafp_tags : Pair String String :=
+    let access (kind : String) := str_cat3 "show_maybe Nat show_nat (tokenIs" kind " token)" in
+    let read : List String := ["show_nat (token_tag token)",access "Ident",access "Nat",access "Keyword",access "Type",
+      access "String",access "Operator","show_maybe (Maybe Nat) (show_maybe Nat show_nat) (tokenIsHole token)",
+      access "BinderName","show_bool (is_binder_name token)"] in
+    nlib_row (str_join "" ["show_list Token (fun (token : Token) => str_join \":\" (",nafp_list read,
+      " : List String)) ",nafp_tokens nafp_token_values])
+      (nafp_list (map_indexed String String nafp_accessors nafp_token_values));
+
+private def nafp_accept (start : Nat) (body : List String) (term : String) : Pair String String :=
+    let pos := add start (length String body) in
+    let input := nafp_tokens (append String body ["TSemi"]) in
+    nlib_row (str_concat "observe_tokens $a " input) (str_cat4 term ":" (str_of_nat pos) ":[11]");
+
+private def nafp_grammar (start : Nat) : List (Pair String String) :=
+    let ok := nafp_accept start in
+    let name := "TIdent $a" in
+    [ok ["TNat $a"] "ENat($a)",ok [name] "EVar($a)",ok [nafp_number] "ENumeric(true,$a,2)",
+     ok [nafp_interpolation] "EInterpolate($c,$d,[EStr($a), EVar($b)])",
+     ok ["TNat 1","TDotDot","TNat 2"] "ERange(1,2,false)",
+     ok ["TNat 1","TDotDotEq","TNat 2"] "ERange(1,2,true)",ok ["TType 2"] "ESort(2)",
+     ok ["THole (Nothing Nat)"] "EHole(none)",ok ["THole (Just Nat $a)"] "EHole(just($a))",
+     ok ["TString $a"] "EStr($a)",ok ["TByteString ([$a] : List Nat)"] "EList([ENat($a)])",
+     ok [name,"TNat 2"] "EApp(EVar($a),ENat(2))",ok [name,"TCoalesce","TNat 2"] "ECoalesce(EVar($a),ENat(2))",
+     ok ["TNat 1","TPipe",name] "EApp(EVar($a),ENat(1))",ok ["TType 0","TArrow","TType 1"] "EPi(0,ESort(0),ESort(1))",
+     ok ["TLparen","TNat 1","TRparen"] "ENat(1)",
+     ok [name,"TLparen","TNat 1","TRparen","TBraceL","TIdent $b","TArrow","TIdent $b","TBraceR"]
+       "EApp(EApp(EVar($a),ENat(1)),ELam($b,none,EVar($b)))",
+     ok ["TKeyword kwFun",name,"TFatArrow",name] "ELam($a,none,EVar($a))",
+     ok ["TKeyword kwLet",name,"TColonEq","TNat 2","TKeyword kwIn",name] "ELet($a,none,ENat(2),EVar($a))",
+     ok ["TKeyword kwOpen",name,"TKeyword kwIn",name] "EOpen($a,EVar($a))",
+     ok ["TBracketL","TNat 1","TComma","TNat 2","TBracketR"] "EList([ENat(1), ENat(2)])",
+     ok ["TBracketL","TNat 1","TComma","TDotDot",name,"TBracketR"] "EListSpread([ENat(1)],EVar($a))",
+     ok ["TBracketL","TDotDot",name,"TComma","TBracketR"] "EListSpread([],EVar($a))"];
+
+private def nafp_operator (code name : String) (terms : List String) : String :=
+    let apply (lhs rhs : String) := str_join "" ["EApp(",lhs,",",rhs,")"] in
+    foldl String String apply (str_join "" ["EOperator(",code,",",name,")"]) terms;
+
+private def nafp_operators (start : Nat) : List (Pair String String) :=
+    let product := nafp_operator "3" "32" ["ENat(2)","ENat(3)"] in
+    let sum := nafp_operator "1" "31" ["ENat(1)",product] in
+    let chain : List String := ["TNat 1","TOperator opAdd 31","TNat 2","TOperator opMul 32","TNat 3","TOperator opLe 33","TNat 4"] in
+    let loop (separator code : String) :=
+      nafp_accept start ["TKeyword kwFor","TIdent $a","TKeyword kwIn","TNat 0",separator,"TIdent $c","TKeyword kwWith",
+        "TIdent $b","TColonEq","TNat 1","TKeyword kwDo","TIdent $a","TKeyword kwEnd"]
+        (nafp_operator code "0" ["ENat(0)","EVar($c)","ENat(1)","ELam($a,none,ELam($b,none,EVar($a)))"]) in
+    [nafp_accept start chain (nafp_operator "8" "33" [sum,"ENat(4)"]),loop "TDotDot" "11",loop "TDotDotEq" "12"];
+
+private def nafp_rejections (start : Nat) : List (Pair String String) :=
+    let fail (tokens : List String) := nlib_row (str_concat "observe_tokens $a " (nafp_tokens tokens))
+      (str_concat "error:" (str_of_nat (add start (length String tokens)))) in
+    [fail [],fail ["TNat 1","TDotDot"],fail ["TNat 1","TDotDotEq"],fail ["TNat 1","TArrow"],
+     fail ["TLparen","TNat 1"],fail ["TKeyword kwFun"],fail ["TIdent $a","TCoalesce"],fail ["TNat 1","TOperator opAdd 31"],
+     nlib_row "observe_tokens $a ([TNat 1, TOperator opLt 34, TNat 2, TOperator opEq 35, TNat 3] : List Token)" "error:$d"];
+
+private def nafp_limits : List (Pair String String) :=
+    let exhaustion := str_join " " ["match module_rewrite_decls 0 [] [] [] [] [] [] with",
+      "| RErr code detail => match import_err Nat code detail with",
+      "| CErr error => match error with | ErrCode mapped at =>",
+      "str_concat (show_nat mapped) (str_concat \"/\" (show_nat at)) end",
+      "| COk _ => \"accepted\" end | ROk _ => \"accepted\" end"] in
+    [nlib_row "observe_expr 40 (ESpan $a $d (ESpan $b $c (ENat $a)))" "ESpan($a,$d,ESpan($b,$c,ENat($a)))",
+     nlib_row exhaustion "97/0",nlib_row "observe_expr 40 (EFallible (EVar $a) $b $c (ENat $a))"
+       "EFallible(EVar($a),$b,$c,ENat($a))"];
+
+-- Four successive seed-dependent payloads occur in both source and output.
+private def nafp_expand (start : Nat) (text : String) : String :=
+    let first := str_replace text "$a" (str_of_nat start) in
+    let second := str_replace first "$b" (str_of_nat (S start)) in
+    let third := str_replace second "$c" (str_of_nat (add start 2)) in
+    str_replace third "$d" (str_of_nat (add start 3));
+
+def nafp_rows (seed : Nat) : List (Pair String String) :=
+    let start := S (mod_nat seed 9) in
+    let emit (row : Pair String String) :=
+      nlib_row (nafp_expand start (fst String String row)) (nafp_expand start (snd String String row)) in
+    map (Pair String String) (Pair String String) emit (flatten (Pair String String)
+      [[nafp_tags,nafp_zero],nafp_grammar start,nafp_operators start,nafp_rejections start,nafp_limits]);
+
+def nafp_laws : Bool :=
+    eq_nat (length String nafp_modes) 38 && eq_nat (length String nafp_token_values) 31 &&
+    eq_nat (length (Pair String (List String)) nafp_schema) 35 &&
+    str_eq (nafp_expand 9 "$a,$b,$c,$d") "9,10,11,12" &&
+    str_eq (snd String String (nafp_accept 4 ["TNat 1"] "ENat(1)")) "ENat(1):5:[11]" &&
+    notb (str_eq (nafp_accessors 12 "THole (Nothing Nat)") (nafp_accessors 30 "THole (Just Nat 2)"));

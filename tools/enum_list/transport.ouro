@@ -1,11 +1,17 @@
-import "../../std/processx.ouro", "../../std/process.ouro", "../../std/stringx.ouro",
+import "../../std/natx.ouro", "../../std/processx.ouro", "../../std/process.ouro", "../../std/stringx.ouro",
   "../../std/crypto.ouro", "../native_path.ouro";
 
-def enum_list_fuel : Nat := mul 200 1000;
-def enum_list_memory_mib : Nat := mul 5 1024;
-def enum_list_deadline_ms : Nat := mul 480 1000;
-def enum_list_output_cap : Nat := mul 512 1024;
-def enum_list_error_cap : Nat := mul 16 1024;
+private def enum_worker_kib : Nat := 1024;
+private def enum_worker_ms_per_second : Nat := 1000;
+private def enum_worker_deadline_s : Nat := 480;
+private def enum_worker_output_kib : Nat := 512;
+private def enum_reader_memory_mib : Nat := 1024;
+
+def enum_list_fuel : Nat := mul 2 (pow_nat 10 5);
+def enum_list_memory_mib : Nat := mul 5 enum_worker_kib;
+def enum_list_deadline_ms : Nat := mul enum_worker_deadline_s enum_worker_ms_per_second;
+def enum_list_output_cap : Nat := mul enum_worker_output_kib enum_worker_kib;
+def enum_list_error_cap : Nat := mul 16 enum_worker_kib;
 
 def enum_list_limits : ProcessCaptureLimits :=
     ProcessCaptureLimitsOf enum_list_deadline_ms enum_list_memory_mib 1 enum_list_output_cap enum_list_error_cap;
@@ -21,7 +27,8 @@ def enum_list_capture (limits : ProcessCaptureLimits) (binary : String) (args : 
 
 def enum_list_read_bounded (binary : String) (cap : Nat) (path : String) : IO (Either String String) :=
     let reader := native_path_join (native_path_dirname binary) "ouro-enum-read.exe" in
-    let limits := ProcessCaptureLimitsOf (mul 15 1000) 1024 1 cap enum_list_error_cap in
+    let limits := ProcessCaptureLimitsOf (mul 15 enum_worker_ms_per_second) enum_reader_memory_mib 1 cap
+      enum_list_error_cap in
     let failed (reason : String) : IO (Either String String) := io_pure (Either String String)
       (Left String String (str_cat4 "reader failed for " path " " reason)) in
     match! enum_list_capture limits reader [str_of_nat cap, path] with
@@ -70,17 +77,31 @@ private def enum_list_complete (request report : String) : Bool :=
         (str_eq outcome "unchanged\noriginal.property=matches\ndiff=empty" || enum_list_stale_reply declare outcome)
     end;
 
-def enum_list_reply (request : String) (process : ProcResult) : Either String String :=
+inductive EnumWorkerError : Type :=
+  | EnumWorkerIdentity : EnumWorkerError
+  | EnumWorkerInvalidFrame : EnumWorkerError
+  | EnumWorkerRejected : String -> EnumWorkerError
+  | EnumWorkerFailed : Nat -> EnumWorkerError;
+
+def enum_list_worker_message (cause : EnumWorkerError) : String :=
+    match cause with
+    | EnumWorkerIdentity => "missing native tool identity. Rebuild tools/enum_list.ouro with native_tool_build.py."
+    | EnumWorkerInvalidFrame => "worker response is incomplete or invalid"
+    | EnumWorkerRejected detail => detail
+    | EnumWorkerFailed code => str_concat "worker failed with exit=" (str_of_nat code)
+    end;
+
+def enum_list_reply (request : String) (process : ProcResult) : Either EnumWorkerError String :=
     let output := proc_stdout process in
     let error := proc_stderr process in
-    let failure := Left String String "worker response is incomplete or invalid" in
+    let failure := Left EnumWorkerError String EnumWorkerInvalidFrame in
     if eq_nat (proc_code process) 2 && str_null output && notb (str_null error) then
-      Left String String error
+      Left EnumWorkerError String (EnumWorkerRejected error)
     else if notb (proc_ok process) || notb (str_null error) then
-      Left String String (str_concat "worker failed with exit=" (str_of_nat (proc_code process)))
+      Left EnumWorkerError String (EnumWorkerFailed (proc_code process))
     else match str_split_first output "\n" with
       | Nothing => failure
       | Just frame => let (MkPair _ report) := frame in
-        if enum_list_complete request report && str_eq output (enum_list_frame report) then Right String String report
+        if enum_list_complete request report && str_eq output (enum_list_frame report) then Right EnumWorkerError String report
         else failure
       end;

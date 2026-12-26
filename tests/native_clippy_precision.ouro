@@ -1,0 +1,153 @@
+-- @entry main
+-- A fixed sibling and a fresh process for every one-shot precision case.
+-- The invoker holds the two images, manifest and registry under read locks.
+import "native_clippy_timing.ouro";
+import "native_clippy_precision_tests.ouro", "native_clippy_grade_io.ouro",
+  "../tools/native_capture_streams.ouro", "../tools/native_sibling.ouro",
+  "../std/args.ouro", "../std/fs_create.ouro";
+
+private def nprec_make (folder : String) : IO Unit :=
+    do let! parent := fs_kind_checked (path_dirname folder);
+       let safe := match parent with
+         | Left _ => False
+         | Right kind => if let FsDirectory := kind then True else False
+         end in
+       do native_grade_require safe (str_concat "unsafe precision directory parent " folder);
+          native_grade_absent folder;
+          match! fs_create_dir_exclusive_checked folder with
+          | Left issue => native_grade_require False (fs_create_dir_error_message issue)
+          | Right _ => io_unit
+          end
+
+private inductive NprecObserved : Type :=
+  | NprecObservedOf : String -> String -> NprecResult -> NprecObserved;
+
+private def nprec_transport (error : NativeSiblingError) : NprecObserved :=
+    let partial := match error with
+      | NativeSiblingImageError _ | NativeSiblingParentError _ => Nothing (Pair String String)
+      | NativeSiblingProcessError _ cause => native_capture_streams cause
+      end in
+    let (MkPair output errors) := partial ?? MkPair String String "" "" in
+    NprecObservedOf output errors (MkNprecResult [] (native_sibling_error_message error));
+
+private def nprec_observe (rules : NativeGradeRules) (batch : NprecBatch) (item : NprecCase)
+    (base source : String) : IO NprecResult :=
+    let words := nprec_arguments batch item in
+    do let! capture := native_sibling_capture nprec_limits "ouro-clippy-structural.exe" words "";
+       let seen := match capture with
+         | Left issue => nprec_transport issue
+         | Right child => NprecObservedOf (proc_stdout child) (proc_stderr child) (nprec_check rules item source child)
+         end in
+       let (NprecObservedOf output errors result) := seen in
+       do native_grade_store (str_concat base ".stdout") output;
+          native_grade_store (str_concat base ".stderr") errors;
+          io_pure NprecResult result
+
+private def nprec_step (dir : String) (rules : NativeGradeRules) (batch : NprecBatch)
+    (rev : List Json) (item : NprecCase) : IO (List Json) :=
+    let name := path_stem (NprecCase_path item) in
+    let path := fs_child (NprecBatch_root batch) (NprecCase_path item) in
+    do let! before := native_grade_input path;
+       let! observed := nprec_observe rules batch item (fs_child dir name) before;
+       let! after := native_grade_input path;
+       let result := if str_eq before after then observed else MkNprecResult [] "changed precision fixture" in
+       let passed := nprec_pass result in
+       let status := if passed then ": OK" else str_concat ": FAIL " (NprecResult_failure result) in
+       -- Keep the journal bounded even if every case returns an unexpected
+       -- proof list. The original, full reason remains in the per-case report.
+       let detail := if leb_nat (str_len status) 160 then status else ": FAIL see results.json" in
+       do let! _recorded := if passed then io_unit
+            else clippy_clock_note "precision" (str_cat3 (NprecBatch_output batch) "/" (str_concat name detail));
+          println (str_cat3 "SEMANTIC_PRECISION " name status);
+          io_pure (List Json) (Cons Json (nprec_row item result) rev)
+
+private def nprec_run (out : String) (rules : NativeGradeRules) (previous : Bool)
+    (batch : NprecBatch) : IO Bool :=
+    let dir := fs_child out (NprecBatch_output batch) in
+    do nprec_make dir;
+       let! rev := io_fold NprecCase (List Json) (nprec_step dir rules batch) [] (NprecBatch_cases batch);
+       let report := nprec_report (reverse_lin Json rev) in
+       do native_grade_store (fs_child dir "results.json") (qr_dumps report);
+          io_pure Bool (previous && qr_bool_or report "pass" False)
+
+private def nprec_timed (out : String) (rules : NativeGradeRules) (previous : Bool)
+    (batch : NprecBatch) : IO Bool :=
+    let path := NprecBatch_output batch in
+    let run := nprec_run out rules previous batch in
+    if str_eq path "semantic-precision" then clippy_timed Bool "precision" "semantic-precision" run
+    else if str_starts path "alias-scope/" then clippy_timed Bool "precision" "alias-scope" run
+    else if str_starts path "runtime-imports/actual/" then
+      do clippy_clock_mark "precision" "start" "runtime-imports"; run
+    else do let! ok := run;
+            clippy_clock_mark "precision" "completed" "runtime-imports";
+            io_pure Bool ok
+
+private def nprec_layout (out : String) (mode : NprecMode) : IO Unit :=
+    let imports : List String := ["runtime-imports", "runtime-imports/actual", "runtime-imports/fixtures"] in
+    let dirs := match mode with
+      | NprecFixtures => ["alias-scope"]
+      | NprecImports => imports
+      | NprecFull => Cons String "alias-scope" imports
+      end in
+    do let! root := fs_kind_checked "_build";
+       let safe := match root with
+         | Left _ => False
+         | Right kind => if let FsDirectory := kind then True else False
+         end in
+       do native_grade_require safe "unsafe precision root";
+          let! _ready := if native_grade_output_valid out then io_unit else
+            match! fs_kind_checked "_build/quality" with
+            | Left issue => native_grade_require False (fs_error_message issue)
+            | Right kind => match nprec_create_parent kind with
+              | Left issue => native_grade_require False issue
+              | Right make => if make then nprec_make "_build/quality" else io_unit
+              end
+            end;
+          nprec_make out;
+          io_foreach String (fun (folder : String) => nprec_make (fs_child out folder)) dirs
+
+private def nprec_live (out : String) (mode : NprecMode) (rules : NativeGradeRules)
+    (groups : List NprecBatch) : IO Bool :=
+    do let! path := env_or "PATH" "";
+       native_grade_require (str_null path) "expected empty PATH for structural worker";
+       nprec_layout out mode;
+       io_fold NprecBatch Bool (nprec_timed out rules) True groups
+
+private def nprec_manifest_for (mode : NprecMode) : IO String :=
+    if let NprecImports := mode then io_pure String "" else native_grade_input nprec_manifest;
+
+private def nprec_execute (mode : NprecMode) (out : String) (selftest : Bool) : IO Unit :=
+    do let! repo := prim_fs_realpath ".";
+       let! configured := env_or "OURO_ROOT" repo;
+       let! observed := prim_fs_realpath configured;
+       native_grade_require (nprec_same_root repo observed) "invalid precision source root";
+       let! raw := nprec_manifest_for mode;
+       let! inventory := native_grade_input nprec_registry;
+       match native_grade_rules inventory with
+       | Left cause => native_grade_require False cause
+       | Right rules => match nprec_select mode (path_from_host repo) rules raw with
+         | Left cause => native_grade_require False cause
+         | Right groups =>
+             if selftest then
+               do native_grade_require (nprec_laws rules raw groups) "precision protocol self-test failed";
+                  println "NATIVE_CLIPPY_PRECISION_SELFTEST: PASS cases=281"
+             else
+               do let! passed := nprec_live out mode rules groups;
+                  let! manifest := nprec_manifest_for mode;
+                  let! registry := native_grade_input nprec_registry;
+                  native_grade_require (str_eq raw manifest && str_eq inventory registry) "changed precision inputs";
+                  native_grade_require passed "semantic precision failures";
+                  let count := foldl NprecBatch Nat (fun (n : Nat) (group : NprecBatch) =>
+                    add n (length NprecCase (NprecBatch_cases group))) 0 groups in
+                  println (str_concat "NATIVE_CLIPPY_PRECISION: PASS cases=" (str_of_nat count))
+         end
+       end
+
+def main : IO Unit :=
+    do let! words := argv;
+       let args := tail String words in
+       if list_eq String str_eq args ["--self-test"] then nprec_execute NprecFull "" True
+       else match nprec_options args with
+         | Just request => let (MkPair mode out) := request in nprec_execute mode out False
+         | Nothing => do eprintln "usage: native_clippy_precision --self-test | [--precision-only | --runtime-imports-only] --out _build/NEW_DIR"; exit 2
+         end

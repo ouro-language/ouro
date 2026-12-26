@@ -1,0 +1,161 @@
+-- End-to-end scan(files) contracts. A malformed input is a typed failure
+-- here, never a successful scan with missing rows. Compare the decisions
+-- with the independent expectations before checking the production gate.
+import "native_structural_scan_model.ouro", "native_structural_scan_cases.ouro",
+  "native_structural_scan_ouro.ouro", "native_structural_scan_python.ouro",
+  "../tools/structural/python_project.ouro", "../tools/structural/python_source.ouro",
+  "../tools/structural/report.ouro", "../tools/structural/lex.ouro", "../tools/structural/errors.ouro",
+  "../tools/quality/json_report.ouro", "../std/collections.ouro", "../std/crypto.ouro", "../std/jsonx.ouro",
+  "../std/json.ouro", "../std/natx.ouro", "../std/stringx.ouro", "../std/pathx.ouro";
+
+private def ss_rejected (expected : STSuiteExpected) (problem : STProjectProblem) : Bool :=
+    if let STProjectParse path error := problem then
+      if let STSuiteSyntax owner := expected then
+        if let STPySourceParse _ := error then str_eq path owner else False
+      else False
+    else if let STProjectFailure failure := problem then
+      if let STInputFailure path cause := failure then
+        if let STSuiteBraces owner := expected then
+          if let STUnbalancedRegions := cause then str_eq path owner else False
+        else if let STSuiteUnclosed owner := expected then
+          if let STLexicalFailure why := cause then
+            if let StLexUnclosedString line := why then str_eq path owner && eq_nat line 1 else False
+          else False
+        else False
+      else False
+    else False;
+
+-- Only callers in the unreachable cycle or the private C helper are
+-- incoming edges. A foreign spelling of a private slot supplies no edge.
+private def ss_incoming (owner : String) (row : Json) : Bool :=
+    let edges : List Json := if str_eq owner "a.py#_a" then [JStr "a.py#_b"]
+      else if str_eq owner "a.py#_b" then [JStr "a.py#_a"]
+      else if str_eq owner "runtime/visibility.c#internal_target" then [JStr "runtime/visibility.c#caller"]
+      else [] in
+    let evidence := qr_get_or row "evidence" JNull in
+    str_eq (json_print (qr_get_or evidence "incoming_references" JNull)) (json_print (JArr edges));
+
+private def ss_finding (expected : String) (row : Json) : Bool :=
+    let fields := str_split expected 32 in
+    let severity := head String "" fields in
+    let name := nth String "" 1 fields in
+    let members := tail String (tail String fields) in
+    let actual := qr_str_or row "severity" "" in
+    let owner := head String "" members in
+    let member_id := str_cat3 (qr_str_or row "path" "") "#" (qr_str_or row "symbol" "") in
+    let classified (mark : Json) :=
+      if let JNull := mark then str_eq severity actual else
+      str_eq severity (str_cat3 actual "/" (qr_str_or mark "category" "")) &&
+        str_eq (qr_str_or mark "reason" "") ss_reason &&
+        str_eq (qr_str_or mark "at" "") owner in
+    let same (member : String) (item : Json) := if let JStr value := item then str_eq value member else False in
+    let found := qr_arr row "members" in
+    str_eq member_id owner && str_eq (str_concat "STRUCT_" name) (qr_str_or row "rule_id" "") &&
+      (notb (str_eq name "UNUSED_DEF") || ss_incoming owner row) &&
+      eq_nat (length String members) (length Json found) &&
+      all Bool (fun x => x) (zip_with String Json Bool same members found) &&
+      (if let Just mark := qr_get row "classification" then classified mark else False);
+
+private def ss_family (rule : String) (row : Json) : Bool :=
+    let evidence := qr_get_or row "evidence" JNull in
+    let matches (value : Json) := if let JStr tag := value then str_eq tag rule else False in
+    any Json matches (qr_arr evidence "rule_families");
+
+private def ss_count (doc : Json) (name : String) (expected : Nat) : Bool :=
+    if let Just count := jsonx_get_nat doc name then eq_nat count expected else False;
+
+private def ss_coverage (doc : Json) (paths : List String) : Bool :=
+    let files := qr_arr doc "files" in
+    let sources := filter String structural_source_path paths in
+    let check (path : String) (item : Json) := str_eq path (qr_str_or item "path" "") &&
+      str_eq (path_ext path) (str_concat "." (qr_str_or item "language" "")) &&
+      (if let Just _ := jsonx_get_nat item "symbols" then True else False) &&
+      (if let JNull := qr_get_or item "boundary" (JBool False) then True else False) in
+    let size (item : Json) := fromMaybe Nat 0 (jsonx_get_nat item "symbols") in
+    eq_nat (length String sources) (length Json files) && ss_count doc "files_scanned" (length Json files) &&
+      all Bool (fun x => x) (zip_with String Json Bool check sources files) &&
+      ss_count doc "symbols_scanned" (sum_nats (map Json Nat size files));
+
+private def ss_json (doc : Json) : Bool :=
+    let limits := MkJsonCodecLimits (pow_nat 2 16) 32 (pow_nat 2 13) (pow_nat 2 14) 128 (pow_nat 2 12) (pow_nat 2 22) in
+    let bytes := json_print doc in
+    if let Right checked := parse_json_checked limits bytes then str_eq bytes (json_print checked) else False;
+
+private def ss_document (paths rows issues : List String) (family : String) (doc : Json) : Bool :=
+    let count (test : String -> Bool) := length String (filter String test rows) in
+    let errors := count (fun row => str_starts row "error ") in
+    let is_complete := nullb String issues in
+    let passes := is_complete && eq_nat errors 0 in
+    let findings := qr_arr doc "findings" in
+    let digest := sha256 (structural_inventory_bytes paths) in
+    let decision := structural_report_check paths [] digest doc in
+    let expected : Bool := match decision with
+      | Right _ => passes
+      | Left cause => if let STIncompleteGate := cause then notb passes else False
+      end in
+    let flag (name : String) (value : Bool) :=
+      if value then qr_bool_or doc name False else notb (qr_bool_or doc name True) in
+    expected && flag "complete" is_complete && flag "pass" passes &&
+      str_eq digest (qr_str_or doc "inventory_digest" "") && ss_coverage doc paths &&
+      str_eq (json_print (qr_get_or doc "issues" JNull)) (json_print (JArr (map String Json JStr issues))) &&
+      ss_count doc "actionable_findings" errors &&
+      ss_count doc "intentional_cases" (count (fun row => str_starts row "error/")) &&
+      ss_count doc "informational_candidates" (count (fun row => str_starts row "info ")) &&
+      ss_count doc "clone_groups" (count (fun row => str_contains row " DUPLICATE_IMPLEMENTATION ")) &&
+      eq_nat (length String rows) (length Json findings) &&
+      all Bool (fun x => x) (zip_with String Json Bool ss_finding rows findings) &&
+      (str_null family || any Json (ss_family family) findings) && ss_json doc;
+
+private def ss_matches (item : STSuiteCase) (result : Either STProjectProblem Json) : Bool :=
+    let (MkSTSuiteCase files expected) := item in
+    match result with
+    | Left problem => ss_rejected expected problem
+    | Right doc =>
+      if let STSuiteRows rows issues family := expected then
+        let paths := str_sort (map (Pair String String) String (fst String String) files) in
+        ss_document paths rows issues family doc
+      else False
+    end;
+
+def srt_change (doc : Json) (key : String) (value : Json) : Json :=
+    let replace (item : Pair String Json) : Pair String Json := let name := fst String Json item in
+      if str_eq key name then MkPair String Json name value else item in
+    JObj (map (Pair String Json) (Pair String Json) replace (qr_pairs doc));
+
+-- The gate must reject the six corruptions of a previously passing report
+-- and a clone whose producer claims both zero errors and a passing decision.
+private def ss_corruptions (clean clone : Json) : Bool :=
+    let gate (paths : List String) (doc : Json) :=
+      structural_report_check paths [] (sha256 (structural_inventory_bytes paths)) doc in
+    let good := gate ["a.py"] in
+    let bad (key : String) (value : Json) :=
+      if let Left _ := good (srt_change clean key value) then True else False in
+    let masked := srt_change (srt_change clone "pass" (JBool True)) "actionable_findings" (JNum "0") in
+    let denied := gate ["a.py", "b.py"] masked in
+    (if let Right _ := good clean then True else False) &&
+      bad "kind" (JStr "other") && bad "pass" (JNum "1") && bad "complete" JNull &&
+      bad "files_scanned" (JNum "999") && bad "actionable_findings" (JNum "-1") && bad "findings" (JObj []) &&
+      (if let Left cause := denied then (if let STBlockingFindings := cause then True else False) else False);
+
+private def ss_identity (results : List (Either STProjectProblem Json)) : Bool :=
+    let docs := map (Either STProjectProblem Json) Json
+      (fun result => if let Right doc := result then doc else JNull) results in
+    let at_index (n : Nat) := nth Json JNull n docs in
+    let first := at_index 0 in
+    let id (doc : Json) := qr_str_or (head Json JNull (qr_arr doc "findings")) "id" "" in
+    let before := id first in
+    str_eq (json_print first) (json_print (at_index 1)) && notb (str_null before) &&
+      str_eq before (id (at_index 2)) && ss_corruptions (at_index 4) first;
+
+private def ss_run (group : STSuiteGroup) : Pair String Bool :=
+    let (MkSTSuiteGroup label count cases) := group in
+    let results := map STSuiteCase (Either STProjectProblem Json)
+      (fun item => st_supplied_project (STSuiteCase_files item)) cases in
+    let checks := zip_with STSuiteCase (Either STProjectProblem Json) Bool ss_matches cases results in
+    let ok := ltb_nat 0 count && eq_nat count (length Bool checks) && all Bool (fun x => x) checks &&
+      (if str_eq label "identity" then ss_identity results else True) in
+    MkPair String Bool (str_concat "structural/suite-" label) ok;
+
+def st_scan_suite_laws : List (Pair String Bool) :=
+    let groups := flatten STSuiteGroup [[ss_identity_group], ss_policy_groups, ss_ouro_groups, ss_python_groups] in
+    map STSuiteGroup (Pair String Bool) ss_run groups;

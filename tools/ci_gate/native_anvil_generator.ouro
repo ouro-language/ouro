@@ -1,0 +1,143 @@
+-- Match scripts/ourosmith.generator_hash on an immutable checkout. The
+-- bytes captured for dependency traversal are also the bytes hashed.
+import "../collect_core.ouro", "../native_release_digest.ouro",
+  "../native_release_pack_io.ouro", "../native_release_package_cli.ouro",
+  "../native_windows_paths.ouro", "../native_release_io.ouro", "../quality/order.ouro",
+  "../../std/fs.ouro", "../../std/stringx.ouro", "../../std/collections.ouro";
+
+private def nag_separator : String := str_of_codes [0];
+
+-- pathlib compares path components. A separator must precede every byte
+-- in a file name, including a period. No accepted name can contain NUL.
+private def nag_key (file : Pair String String) : String :=
+    str_replace (fst String String file) "/" nag_separator;
+
+private def nag_order (one two : Pair String String) : Bool :=
+    prim_string_le (nag_key one) (nag_key two);
+
+private def nag_frame (path raw : String) : String :=
+    str_cat4 path nag_separator (str_replace raw "\r\n" "\n") nag_separator;
+
+inductive NativeAnvilGeneratorError : Type :=
+  | NativeAnvilEmptyGenerator : NativeAnvilGeneratorError
+  | NativeAnvilBadGeneratorPath : String -> NativeAnvilGeneratorError
+  | NativeAnvilGeneratorChanged : String -> NativeAnvilGeneratorError;
+
+private def nag_error (reason : NativeAnvilGeneratorError) : String := match reason with
+    | NativeAnvilEmptyGenerator => "empty Anvil generator"
+    | NativeAnvilBadGeneratorPath path => str_concat "unsupported Anvil generator path " path
+    | NativeAnvilGeneratorChanged path => str_concat "Anvil generator changed " path
+    end;
+
+-- Two closures can share a file. Reject different snapshots even when
+-- newline normalization would conceal the difference.
+def native_anvil_generator_bytes (files : List (Pair String String)) : Either NativeAnvilGeneratorError String :=
+    (fix encode (rest : List (Pair String String)) (previous content : String)
+        (frames : List String) : Either NativeAnvilGeneratorError String :=
+       match rest with
+       | Nil => if str_null previous then Left NativeAnvilGeneratorError String NativeAnvilEmptyGenerator
+           else Right NativeAnvilGeneratorError String (str_join "" (reverse_lin String frames))
+       | Cons file tail =>
+           let (MkPair path raw) := file in
+           if notb (native_release_path_valid path && str_eq path (str_lower path)) then
+             Left NativeAnvilGeneratorError String (NativeAnvilBadGeneratorPath path)
+           else if str_eq path previous then
+             if str_eq content raw then encode tail previous content frames
+             else Left NativeAnvilGeneratorError String (NativeAnvilGeneratorChanged path)
+           else encode tail path raw (Cons String (nag_frame path raw) frames)
+       end) (quality_sort (Pair String String) nag_order files) "" "" [];
+
+private def nag_read (path : String) : IO (Either String String) :=
+    if native_release_path_valid path then native_release_archive_read path (pow_nat 2 24)
+    else release_fail String (str_concat "unsafe Anvil source path " path);
+
+private def nag_unit (path : String) : IO (Either CollectReadError String) :=
+    match! nag_read path with
+    | Left reason => io_pure (Either CollectReadError String)
+        (Left CollectReadError String (CollectReadFailure (FsOperationFailed reason path)))
+    | Right raw => io_pure (Either CollectReadError String) (Right CollectReadError String raw)
+    end;
+
+private def nag_smith_file (path : String) : Bool :=
+    str_ends (str_lower path) ".py" || str_eq path "quality/smith/seeds.json";
+
+private def nag_sources : Nat -> List String -> List (Pair String String) -> IO (Either String (List (Pair String String))) :=
+    fix visit (budget : Nat) (pending : List String) (files : List (Pair String String))
+        : IO (Either String (List (Pair String String))) :=
+      let fail (why : String) := release_fail (List (Pair String String)) why in
+      match pending with
+      | Nil => release_ok (List (Pair String String)) files
+      | Cons path rest => match budget with
+        | Z => fail "Anvil source inventory exceeded the entry limit"
+        | S left => match! fs_kind_checked path with
+          | Left cause => fail (fs_error_message cause)
+          | Right kind => match kind with
+            | FsDirectory =>
+                if nag_smith_file path then fail (str_concat "expected Anvil source file " path)
+                else match! fs_list_checked path with
+                | Left cause => fail (fs_error_message cause)
+                | Right names =>
+                    if all String native_release_segment_valid names then
+                      visit left (append String (map String String (fs_child path) names) rest) files
+                    else fail (str_concat "invalid Anvil directory member " path)
+                end
+            | FsRegularFile =>
+                if str_eq path "scripts/ourosmith" then fail "missing Anvil package"
+                else if nag_smith_file path then match! nag_read path with
+                  | Left reason => fail reason
+                  | Right raw => visit left rest (Cons (Pair String String) (MkPair String String path raw) files)
+                  end
+                else visit left rest files
+            | FsPathUnavailable | FsUnsafeEntry => fail (str_concat "missing or unsafe Anvil source " path)
+            end
+          end
+        end
+      end;
+
+private def nag_closure (entry : String) : IO (Either String (List (Pair String String))) :=
+    match! collect_snapshot_with_reader nag_unit collect_fuel entry with
+    | Left reason => release_fail (List (Pair String String)) reason
+    | Right snapshot =>
+        if str_eq entry (collect_snapshot_root snapshot) then
+          release_ok (List (Pair String String)) (collect_snapshot_files snapshot)
+        else release_fail (List (Pair String String)) "native Anvil generator source collection is incomplete"
+    end;
+
+def native_anvil_generator_capture : IO (Either String String) :=
+    match! nag_closure "tests/compiler_smith_runner.ouro" with
+    | Left reason => release_fail String reason
+    | Right smith => match! nag_closure "tests/compiler_retained_tests.ouro" with
+      | Left reason => release_fail String reason
+      | Right retained =>
+          let paths : List String := ["scripts/ourosmith", "scripts/anvil.py", "quality/smith/seeds.json"] in
+          match! nag_sources (pow_nat 2 16) paths (append (Pair String String) smith retained) with
+          | Left reason => release_fail String reason
+          | Right files => match native_anvil_generator_bytes files with
+            | Left reason => release_fail String (nag_error reason)
+            | Right bytes => release_ok String bytes
+            end
+          end
+      end
+    end;
+
+-- The caller owns a fresh directory. Keep the exact preimage alongside
+-- the replay and use the same locked file digest as the release client.
+def native_anvil_generator_digest (root bytes : String) : IO (Either String String) :=
+    let name := "generator.bin" in
+    match! native_release_pack_write root name bytes with
+    | Left reason => release_fail String reason
+    | Right _ => match! native_release_text_digest (fs_child root name) bytes with
+      | Left reason => release_fail String reason
+      | Right digest => release_ok String (str_take digest 16)
+      end
+    end;
+
+-- A fingerprint and a replay must read and commit the same framed bytes.
+def native_anvil_generator_record (root : String) : IO (Either String String) :=
+    match! native_anvil_generator_capture with
+    | Left reason => release_fail String reason
+    | Right bytes => match! native_release_pack_prepare root with
+      | Left reason => release_fail String reason
+      | Right _ => native_anvil_generator_digest root bytes
+      end
+    end;

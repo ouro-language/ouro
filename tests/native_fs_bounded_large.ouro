@@ -1,0 +1,83 @@
+-- Binary part of fs_read_suite.py's bounded observer. Called after the 22
+-- small cases, inside the same 300-second job. The caller owns the fresh
+-- output tree, fixed sibling path, input receipt and full revalidation.
+import "native_fs_bounded_observation.ouro";
+
+def nfbl_cap : Nat := mul 31 (pow_nat 2 20);
+private def nfbl_limits : ProcessCaptureLimits :=
+    ProcessCaptureLimitsOf nfb_timeout nfb_mib 1 (S nfbl_cap) native_sibling_capture_bytes;
+
+private def nfbl_digest : String := "464d9d10a98149688041d85b213a1976b6cb7b612afe21316d1ae3d17039371e";
+private def nfbl_empty : String := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+private def nfbl_refusal : String := "f4a5eb5a68cf9c0f21d9e32573c0ba5fb065829209e102013152683bc13d2c2c";
+
+private def nfbl_payload (_ : Unit) : String :=
+    str_snoc (str_slice (nfb_expand 17 nfb_block) 0 nfbl_cap) 255;
+
+private def nfbl_matches (field : Json) (expected : String) : Bool :=
+    if let JStr value := field then str_eq value expected else False;
+
+private def nfbl_stream (folder stream expected digest raw : String) : IO (Pair Bool (List (Pair String Json))) :=
+    let path := nfb_child folder (str_concat stream ".bin") in
+    do let! measured := nfb_postcheck path raw;
+       let (MkPair verified actual) := measured in
+       let fields : List (Pair String Json) := [qr_jstr (str_concat stream "_path") path, qr_jnum (str_concat stream "_bytes") (str_len raw),
+                      nuser_field (str_concat stream "_sha256") actual,
+                      qr_jnum (str_cat3 "expected_" stream "_bytes") (str_len expected),
+                      qr_jstr (str_cat3 "expected_" stream "_sha256") digest] in
+       io_pure (Pair Bool (List (Pair String Json)))
+         (MkPair Bool (List (Pair String Json)) (verified && nfbl_matches actual digest) fields)
+
+private def nfbl_message : String := "bounded file read: size 32505857 exceeds byte cap 32505856\n";
+
+private def nfbl_case (root out probe file payload name : String) (exact : Bool)
+    (recheck : Unit -> IO Unit) (progress : NativeBoundedProgress) : IO NativeBoundedProgress :=
+    let cap := if exact then S nfbl_cap else nfbl_cap in
+    let code := if exact then 0 else 1 in
+    let stdout := if exact then payload else "" in
+    let stderr := if exact then "" else nfbl_message in
+    let args : List String := [file, str_of_nat cap] in
+    let words := Cons String probe args in
+    let folder := nfb_child (nfb_child out "large-raw") name in
+    do recheck MkUnit;
+       selftest_fs_require (nman_prefix nfb_tag) (fs_write_checked file payload);
+       let! before := nfb_verify file payload nfbl_digest;
+       let! observed := nfb_capture nfbl_limits root out folder name probe args;
+       let! input := nfb_postcheck file payload;
+       let! output := nfbl_stream folder "stdout" stdout (if exact then nfbl_digest else nfbl_empty)
+                          (NativeAnvilObservation_output observed);
+       let! errors := nfbl_stream folder "stderr" stderr (if exact then nfbl_empty else nfbl_refusal)
+                          (NativeAnvilObservation_errors observed);
+       let (MkPair verified after) := input in
+       let (MkPair out_ok out_fields) := output in
+       let (MkPair err_ok err_fields) := errors in
+       let ok := verified && nfbl_matches after nfbl_digest && out_ok && err_ok && nfb_accepted observed code stdout stderr in
+       let fields : List (Pair String Json) := [qr_jstr "input_path" file, qr_jstr "input_sha256_before" before,
+                      nuser_field "input_sha256_after" after, qr_jstr "expected_input_sha256_after" nfbl_digest] in
+       nfb_step progress True ok name (JObj (flatten (Pair String Json)
+          [nfb_outcome name root words code ok observed, fields, out_fields, err_fields]))
+
+private def nfbl_confirm (path expected digest : String) : IO Unit :=
+    do let! _checked := nfb_verify path expected digest;
+       io_unit
+
+def native_fs_bounded_large (root out probe : String) (recheck : Unit -> IO Unit)
+    (progress : NativeBoundedProgress) : IO NativeBoundedProgress :=
+    let payload := nfbl_payload MkUnit in
+    let dir := nfb_host out in
+    let file := nfb_child (nfb_child dir "files") "large-binary.bin" in
+    let run := nfbl_case (nfb_host root) dir (nfb_host probe) file payload in
+    do nfb_require (eq_nat (str_len payload) (S nfbl_cap)) "large payload length";
+       nman_mkdir nfb_tag (nfb_child dir "large-raw");
+       let! refused := run "large-short-cap" False recheck progress;
+       let! accepted := run "large-exact" True recheck refused;
+       recheck MkUnit;
+       let raw := nfb_child (nfb_child dir "large-raw") in
+       let previous := nfb_child (raw "large-short-cap") in
+       let current := nfb_child (raw "large-exact") in
+       do nfbl_confirm file payload nfbl_digest;
+          nfbl_confirm (previous "stdout.bin") "" nfbl_empty;
+          nfbl_confirm (previous "stderr.bin") nfbl_message nfbl_refusal;
+          nfbl_confirm (current "stdout.bin") payload nfbl_digest;
+          nfbl_confirm (current "stderr.bin") "" nfbl_empty;
+          io_pure NativeBoundedProgress accepted

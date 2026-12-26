@@ -1,0 +1,65 @@
+-- Reuse the complete native LSP session oracle, including initialization
+-- and the empty diagnostic publication between initialization and hover.
+import "native_lsp_suite_workspace.ouro", "../std/jsonrpc.ouro", "../std/listx.ouro";
+
+def nalsp_session (dir : String) (seed : Nat) : Pair String (Pair String (List (Json -> Bool))) :=
+    let base := lsp_suite_base_uri dir in
+    suite_anvil_session (str_take base (sub (str_len base) 1)) base seed;
+
+def nalsp_inputs (seed : Nat) (source : String) : String :=
+    let fields : List (Pair String Json) := [lsp_suite_field "recipe" (JStr "language_server"),
+      lsp_suite_field "seed" (json_num seed), lsp_suite_field "source" (JStr source)] in
+    str_concat (json_print (JObj fields)) "\n";
+
+private def nalsp_property (index : Nat) (message : Json) : String :=
+    let expected := if eq_nat index 1 then 1 else sub index 1 in
+    if eq_nat index 2 then (if rpc_is_notification message then "lsp-session" else "lsp-reply-ids")
+    else if notb (lsp_suite_exact (json_num expected) (rpc_id message)) then "lsp-reply-ids"
+    else nth String "lsp-reply-ids" expected
+      ["lsp-reply-ids", "lsp-session", "lsp-hover", "lsp-definition", "lsp-symbol", "lsp-shutdown"];
+
+-- The shared validator determines acceptance. Only revisit a failed frame
+-- to distinguish malformed input from a semantic failure such as a shifted
+-- definition line, preserving the property names used by Anvil fault tests.
+private def nalsp_mismatch (index : Nat) (output : String) : String :=
+    (fix scan (skip : Nat) (text : String) : String :=
+      if str_null text then "lsp-reply-ids" else match rpc_take text with
+      | Nothing => "lsp-framing"
+      | Just packet =>
+          let (MkPair body rest) := packet in
+          match skip with
+          | S next => scan next rest
+          | Z => if str_starts text (rpc_frame body) then match parse_json body with
+            | Nothing => "lsp-framing"
+            | Just message => nalsp_property index message
+            end else "lsp-framing"
+          end
+      end) (sub index 1) output;
+
+def nalsp_wire (rows : List (Json -> Bool)) (output : String) : String :=
+    match lsp_suite_rows rows output 1 with
+    | Nothing => ""
+    | Just index => nalsp_mismatch index output
+    end;
+
+private def nalsp_definition (uri : String) (line : Nat) : Json :=
+    let point := JObj [lsp_suite_field "line" (json_num line), lsp_suite_field "character" (json_num 0)] in
+    let range := JObj [lsp_suite_field "start" point, lsp_suite_field "end" point] in
+    rpc_result (json_num 3) (JObj [lsp_suite_field "uri" (JStr uri), lsp_suite_field "range" range]);
+
+def nalsp_wire_laws : Bool :=
+    let (MkPair source session) := nalsp_session "C:/project #1" 1 in
+    let (MkPair packets rows) := session in
+    let uri := "file:///C:/project%20%231/symbols.ouro" in
+    let definition := nth (Json -> Bool) (fun (_ : Json) => False) 3 rows in
+    let changed := nalsp_definition uri 19 in
+    let dummy := rpc_send_json (rpc_result (json_num 1) JNull) in
+    let check := nalsp_wire [lsp_suite_value 1 JNull] in
+    eq_nat (str_count packets "Content-Length: ") 8 && eq_nat (length (Json -> Bool) rows) 6 &&
+      str_contains source "-- Hover contract for symbol1.\ndef symbol1 (n : Nat)\n    : Nat := S n;" &&
+      str_contains packets uri && definition (nalsp_definition uri 18) && notb (definition changed) &&
+      notb (definition (nalsp_definition "file:///other.ouro" 18)) &&
+      str_eq (nalsp_property 4 changed) "lsp-definition" && str_null (check dummy) &&
+      str_eq (check "") "lsp-reply-ids" && str_eq (check (str_concat dummy dummy)) "lsp-reply-ids" &&
+      str_eq (check (str_drop dummy 1)) "lsp-framing" &&
+      str_eq (check (rpc_send_json (rpc_result (json_num 2) JNull))) "lsp-reply-ids";

@@ -1,38 +1,8 @@
 # std/io.ouro
 
-IO helpers wrap the checked primitives in `std/runtime.ouro`. That module imports the checked GC runtime for native `IO Unit` entries. See [Effects and IO](../effects_design.md#runtime-surface) for runtime behavior.
+IO helpers combine `std/output.ouro` with the checked primitives in `std/runtime.ouro`. That module imports the checked GC runtime for native `IO Unit` entries. See [Effects and IO](../effects_design.md#runtime-surface) for runtime behavior.
 
-[Module index](README.md) · 28 declarations
-
-## def io_unit
-
-```ouro
-def io_unit : IO Unit
-```
-
-## def print
-
-```ouro
-def print (s : String) : IO Unit
-```
-
-## def eprint
-
-```ouro
-def eprint (s : String) : IO Unit
-```
-
-## def println
-
-```ouro
-def println (s : String) : IO Unit
-```
-
-## def eprintln
-
-```ouro
-def eprintln (s : String) : IO Unit
-```
+[Module index](README.md) · 21 declarations
 
 ## def readLine
 
@@ -44,12 +14,6 @@ def readLine : IO String
 
 ```ouro
 def concat : String -> String -> String
-```
-
-## def exit
-
-```ouro
-def exit (n : Nat) : IO Unit
 ```
 
 ## def flush
@@ -123,14 +87,6 @@ def io_when (b : Bool) (act : IO Unit) : IO Unit
 ```ouro
 def io_unless (b : Bool) (act : IO Unit) : IO Unit
 ```
-
-## def io_foreach
-
-```ouro
-def io_foreach (A : Type) (f : A -> IO Unit) : List A -> IO Unit
-```
-
-Structural walk over the list, so no fuel argument is needed.
 
 ## def io_fold
 

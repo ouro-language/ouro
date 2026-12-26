@@ -1,0 +1,139 @@
+-- Resolve a module's spelling environment for Python owned_fingerprints.
+-- Use the exact source map supplied to that pass, after excluding failed
+-- extractions. Membership does not require the imported member to exist.
+import "python_imports.ouro", "python_stores.ouro", "python_owners.ouro", "metrics_index.ouro",
+  "../../std/collections.ouro", "../../std/pathx.ouro";
+
+record STPythonOwnership : Type where
+    bindings : List STPythonBinding;
+    owners : List (Pair String String);
+end;
+
+-- Stable groups retain source order. The last writer of a name wins and
+-- the resulting dictionary is emitted in key order for reproducible use.
+private def stpb_winners (A : Type) (key : A -> String) (rows : List A) : List A :=
+    let groups := stm_groups A (fun item => [key item]) rows in
+    let choose (group : List A) := match group with
+      | Nil => Nothing A
+      | Cons x rest => Just A (last A x rest)
+      end in
+    filter_map (List A) A choose groups;
+
+def st_python_local_binding (path name : String) : STPythonBinding :=
+    MkSTPythonBinding name (str_cat3 path "#" name) (Nothing (Pair String String));
+
+private def stpb_simple (path : String) (words : List String) : Maybe (List STPythonBinding) :=
+    let first := head String "" words in
+    if str_eq first "from" || str_eq first "import" then st_python_import_bindings path words
+    else if nullb String words then Nothing (List STPythonBinding)
+    else match st_python_assignment_names words with
+      | Nothing => Nothing (List STPythonBinding)
+      | Just names => Just (List STPythonBinding) (map String STPythonBinding (st_python_local_binding path) names)
+      end;
+
+private def stpb_simples (path : String) (words : List String) : Maybe (List STPythonBinding) :=
+    let reject := Nothing (List STPythonBinding) in
+    (fix scan (pending chunk : List String) (level : Nat) (rev : List STPythonBinding)
+        : Maybe (List STPythonBinding) := match pending with
+      | Nil => if nullb String chunk then Just (List STPythonBinding) (reverse_lin STPythonBinding rev)
+        else match stpb_simple path (reverse_lin String chunk) with
+          | Nothing => reject
+          | Just found => Just (List STPythonBinding) (rev_append STPythonBinding rev found)
+          end
+      | Cons x rest => if str_eq x ";" then
+          if notb (eq_nat level 0) then reject else
+          match stpb_simple path (reverse_lin String chunk) with
+          | Nothing => reject
+          | Just found => scan rest [] 0 (rev_append STPythonBinding found rev)
+          end
+        else scan rest (Cons String x chunk) (st_py_depth x level) rev
+      end) words [] 0 [];
+
+private def stpb_line (path : String) (row : STPyRow) : Maybe (List STPythonBinding) :=
+    let key := STPyRow_keyword row in
+    let header := STPyRow_header row in
+    let words := STPythonStatement_words (STPyRow_source row) in
+    let annotated := (str_eq key "match" || str_eq key "case") && st_python_one_item String header in
+    if str_eq key "class" then
+      let name := nth String "" 1 header in
+      let next := nth String "" 2 header in
+      if st_python_binding_name name && (str_null next || str_eq next "(")
+      then Just (List STPythonBinding) [st_python_local_binding path (st_python_identifier_name name)]
+      else Nothing (List STPythonBinding)
+    else if (notb (str_null key) && notb annotated) || str_eq (head String "" words) "@"
+    then Just (List STPythonBinding) []
+    else stpb_simples path words;
+
+private def stpb_path (path : String) : Bool :=
+    let valid (part : String) := notb (elem String str_eq part ["",".",".."]) in
+    str_ends path ".py" && notb (str_contains path "\\" || path_has_drive path) &&
+      all String valid (str_split path 47);
+
+def st_python_binding_rows (path : String) (rows : List STPyRow)
+    : Either STPythonScanError (List STPythonBinding) :=
+    let fail (at : Nat) (message : String) := Left STPythonScanError (List STPythonBinding)
+      (MkSTPythonScanError at message) in
+    if notb (stpb_path path) then fail 0 "invalid Python source path" else
+    (fix scan (pending : List STPyRow) (rev : List STPythonBinding)
+        : Either STPythonScanError (List STPythonBinding) := match pending with
+      | Nil => Right STPythonScanError (List STPythonBinding)
+          (stpb_winners STPythonBinding STPythonBinding_name (reverse_lin STPythonBinding rev))
+      | Cons row rest => if notb (eq_nat (st_py_row_indent row) 0) then scan rest rev else
+          match stpb_line path row with
+          | Nothing => fail (STPythonStatement_start (STPyRow_source row)) "invalid or unsupported Python binding"
+          | Just items => scan rest (rev_append STPythonBinding items rev)
+          end
+      end) rows [];
+
+private def stpb_rows (source : String) : Either STPythonScanError (List STPyRow) :=
+    match st_python_scan source with
+    | Left cause => Left STPythonScanError (List STPyRow) cause
+    | Right statements => st_python_suites statements
+    end;
+
+def st_python_owner_bindings (path source : String) : Either STPythonScanError (List STPythonBinding) :=
+    match stpb_rows source with
+    | Left cause => Left STPythonScanError (List STPythonBinding) cause
+    | Right rows => st_python_binding_rows path rows
+    end;
+
+-- Direct symbols seed the scope. All module bindings are applied afterwards,
+-- even when a function appears later in source order. Synthetic mode and
+-- config entries are already represented by their assignment bindings.
+def st_python_owner_scope (path : String) (present : String -> Bool)
+    (symbols : List STPythonOwner) (bindings : List STPythonBinding) : STPythonOwnership :=
+    let local (item : STPythonOwner) :=
+      let name := STPythonOwner_name item in
+      MkPair String String name (str_cat3 path "#" name) in
+    let imported (item : STPythonBinding) :=
+      MkPair String String (STPythonBinding_name item) (st_python_binding_owner present item) in
+    let entries := append (Pair String String) (map STPythonOwner (Pair String String) local symbols)
+      (map STPythonBinding (Pair String String) imported bindings) in
+    MkSTPythonOwnership bindings (stpb_winners (Pair String String) (fst String String) entries);
+
+def st_python_ownership (path source : String) (present : String -> Bool)
+    : Either STPythonScanError STPythonOwnership :=
+    let fail := Left STPythonScanError STPythonOwnership in
+    match stpb_rows source with
+    | Left cause => fail cause
+    | Right rows => match st_python_binding_rows path rows with
+      | Left cause => fail cause
+      | Right bindings => match st_python_owners source rows with
+        | Left cause => fail cause
+        | Right symbols => Right STPythonScanError STPythonOwnership
+            (st_python_owner_scope path present symbols bindings)
+        end
+      end
+    end;
+
+-- Only the string payload of an AST ('id', name) tuple is replaceable.
+-- A changed representative changes the substituted value, never the
+-- original dependency used when deciding which bodies must be refreshed.
+def st_python_owned_id (scope : STPythonOwnership) : (String -> String) -> String -> Pair String (Maybe String) :=
+    let resolve := stm_lookup (Pair String String) (fst String String) (STPythonOwnership_owners scope) in
+    fun representative name => match resolve name with
+      | Nothing => MkPair String (Maybe String) name (Nothing String)
+      | Just pair =>
+        let owner := snd String String pair in
+        MkPair String (Maybe String) (str_concat "@" (representative owner)) (Just String owner)
+      end;

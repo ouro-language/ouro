@@ -1,0 +1,125 @@
+-- Read immutable output and argument captures for the three tool probes.
+-- The old documentation input survives in the manifest and the changed
+-- input on disk must explain the stale-page result.
+import "native_anvil_documentation.ouro", "native_anvil_lsp.ouro", "native_anvil_lsp_model.ouro",
+  "native_anvil_fixer_coverage.ouro", "native_anvil_fixer_model.ouro", "native_anvil_seed_coverage.ouro",
+  "native_anvil_positive_model.ouro", "native_anvil_surface_model.ouro", "native_anvil_missing_golden.ouro", "native_anvil_seed_cases.ouro", "native_check_manifest_support.ouro",
+  "../tools/ci_gate/native_anvil_client.ouro", "../tools/quality/json_report.ouro", "../std/collections.ouro", "../std/io.ouro",
+  "../std/jsonx.ouro", "../std/stringx.ouro";
+
+private def natc_tag : String := "NATIVE_ANVIL_TOOL_COVERAGE";
+
+private def natc_doc (root : String) : IO Unit :=
+    let work := "_build/anvil_documentation" in
+    let name := "surface-1-documentation" in
+    let dir := fs_child work name in
+    let original := fs_child root dir in
+    let path := fs_child original "documented.ouro" in
+    let out := fs_child original "docs" in
+    let steps : List NadocStep := [NadocGenerate,NadocCheck,NadocDrift] in
+    let step (item : NadocStep) :=
+      let label := nadoc_phase item in
+      let words := Cons String (nasc_tool root "ouro-doc.exe") (nadoc_words item out path) in
+      let check (obs : NativeAnvilObservation) := if nadoc_process item out path obs then "" else label in
+      nasc_process (fs_child dir label) original label words [] check in
+    do nasc_inputs work (nadoc_input 1) [name];
+       nasc_dir dir (append String ["documented.ouro","docs"] (map NadocStep String nadoc_phase steps));
+       nasc_expect (fs_child dir "documented.ouro") (nadoc_changed 1);
+       let! pages := nadoc_pages 1 path (fs_child dir "docs");
+       nman_require natc_tag pages "doc-layout";
+       io_foreach NadocStep step steps
+
+private def natc_lsp (root : String) : IO Unit :=
+    let work := "_build/anvil_lsp" in
+    let name := "surface-1-language_server" in
+    let dir := fs_child work name in
+    let original := fs_child root dir in
+    let logs := fs_child dir "lsp-session" in
+    let (MkPair source session) := nalsp_session original 1 in
+    let (MkPair input rows) := session in
+    do nasc_inputs work (nalsp_inputs 1 source) [name];
+       nasc_dir dir ["symbols.ouro","lsp-session"];
+       nasc_expect (fs_child dir "symbols.ouro") source;
+       nasc_process logs original "lsp-session" [nasc_tool root "ouro-lsp.exe"] ["stdin.bin"] (nalsp_issue rows);
+       nasc_expect (fs_child logs "stdin.bin") input
+
+private def natc_doc_files (result : String) : IO Unit :=
+    let dir := fs_child result "fixture" in
+    let page := str_join "\n" ["# fixtures/sample.ouro","","[Module index](README.md) · 1 declaration","",
+      "## def value","","```ouro","def value : Type","```",""] in
+    let index := str_join "\n" ["# Ouro API reference","",
+      "Choose a module to see its signatures and source comments in declaration order.",
+      "`ouro doc` lists declarations in the input files without following imports or",
+      "typechecking the source.","","- [fixtures/sample.ouro](fixtures_sample.md) — 1 declaration",""] in
+    do nasc_dir result ["fixture","std.list","fixture.log"];
+       nasc_dir dir ["README.md","fixtures_sample.md"];
+       nasc_expect (fs_child dir "README.md") index;
+       nasc_expect (fs_child dir "fixtures_sample.md") page;
+       nasc_expect (fs_child result "std.list") "\n";
+       nasc_expect (fs_child result "fixture.log") "wrote result/fixture/fixtures_sample.md\nwrote result/fixture/README.md\n"
+
+-- Artifact transport drops empty directories. The two workers that
+-- write no output before refusing the missing golden may have an empty
+-- result directory or none. The documentation output must be complete.
+private def natc_output (result : String) (tool : NamgTool) : IO (List String) :=
+    let both : List String := ["fixtures","result"] in
+    if let NamgDoc := tool then do natc_doc_files result; io_pure (List String) both
+    else match! fs_kind_checked result with
+    | Left cause => do nman_fail natc_tag (fs_error_message cause); io_pure (List String) []
+    | Right kind => if let FsPathUnavailable := kind then io_pure (List String) ["fixtures"]
+                    else do nasc_dir result []; io_pure (List String) both
+    end;
+
+private def natc_golden (root base : String) (tool : NamgTool) : IO Unit :=
+    let name := namg_name tool in
+    let dir := fs_child base name in
+    let label := str_concat "selftest-missing-golden-" name in
+    let words := Cons String (nasc_tool root (namg_worker tool)) (namg_args tool) in
+    let judge (obs : NativeAnvilObservation) := namg_issue tool (native_anvil_process obs) in
+    do nasc_directory dir;
+       let! intact := namg_intact (fs_child dir "fixtures") (namg_fixture tool);
+       nman_require natc_tag intact label;
+       let! extra := natc_output (fs_child dir "result") tool;
+       nasc_process dir (fs_child root dir) label words extra judge
+
+private def natc_tools (root : String) : IO Unit :=
+    let work := "_build/anvil_missing_golden" in
+    let name := "surface-1-selftest_missing_golden" in
+    let dir := fs_child work name in
+    do natc_doc root;
+       natc_lsp root;
+       nasc_inputs work (namg_inputs 1) [name];
+       nasc_dir dir (map NamgTool String namg_name namg_tools);
+       io_foreach NamgTool (natc_golden root dir) namg_tools
+
+private def natc_render : Json :=
+    let check := nscov_step "check" (NapChecked "fixable.checked" (Nothing String)) in
+    let props := flatten String [check,check,nafc_properties,
+      ["doc-generate","doc-layout","doc-signature-comment","doc-check","doc-drift"],
+      ["lsp-session","lsp-reply-ids","lsp-hover","lsp-definition","lsp-symbol","lsp-shutdown"],
+      map NamgTool String (fun (item : NamgTool) => str_concat "selftest-read-failure-" (namg_name item)) namg_tools] in
+    let coverage := JObj [qr_jobj "seed_cases" [],qr_jobj "features" [],qr_jobj "negative_kinds" [],
+      MkPair String Json "properties" (nscov_histogram props)] in
+    let recipes : List String := ["fixer","documentation","language_server","selftest_missing_golden"] in
+    JObj [qr_jstr "kind" "ouro.anvil-pr-tool-coverage.v1",qr_jstr "profile" "pr",qr_jnum "seed" 1,
+      qr_jarr "recipes" (qr_str_items recipes),qr_jnum "processes" 20,
+      qr_jnum "cases" 0,qr_jnum "positive_checks" 0,qr_jnum "negative_checks" 0,
+      qr_jnum "property_checks" (length String props),MkPair String Json "coverage" coverage,
+      qr_jarr "excluded_properties" [JStr "emit-c",JStr "native-compile"]];
+
+private def natc_publish (root : String) (_registry : Json) (_ordered : List AnvilNegative) : IO Unit :=
+    do nafc_replay root;
+       natc_tools root;
+       println (json_print natc_render)
+
+def natc_run (root : String) : IO Unit := nasc_verified root (natc_publish root);
+
+def natc_laws : Bool :=
+    let props := qr_obj (qr_obj natc_render "coverage") "properties" in
+    let count (key : String) := fromMaybe Nat 0 (jsonx_get_nat props key) in
+    nafx_laws && eq_nat (fromMaybe Nat 0 (jsonx_get_nat natc_render "property_checks")) 31 &&
+      eq_nat (count "fix-check-dirty") 2 && eq_nat (count "fix-review-write") 1 &&
+      eq_nat (count "core-emitted") 2 && eq_nat (count "core-protocol") 2 &&
+      eq_nat (count "accepts-typed-source") 2 && eq_nat (count "lsp-hover") 1 &&
+      eq_nat (count "lsp-framing") 0 && eq_nat (count "doc-layout") 1 &&
+      eq_nat (count "selftest-read-failure-fmt") 1 && eq_nat (count "emit-c") 0;

@@ -1,0 +1,193 @@
+-- Public compiler refusal and the real bounded checker protocol.
+import "native_fix_suite_support.ouro";
+
+def nfix_bad_source (root : String) (name : String) (text : String) (deps : List (Pair String String))
+    (diagnostic : String) : IO Unit :=
+    let dir : String := fs_child root name in
+    let path : String := fs_child dir "source.ouro" in
+    let files : List (Pair String String) := Cons (Pair String String) (MkPair String String "source.ouro" text) deps in
+    let visit (action : String -> String -> IO Unit) : IO Unit :=
+        io_foreach (Pair String String) (fun (item : Pair String String) =>
+          let (MkPair file body) := item in action (fs_child dir file) body) files in
+    do nfix_mkdir dir;
+       visit nfix_write;
+       let! before := fs_list dir;
+       let! result := nfix_run root name ["--write", path] 1;
+       let errors : String := proc_stderr result in
+       do nfix_assert (andb (andb (str_null (proc_stdout result)) (notb (str_null errors)))
+            (orb (str_null diagnostic) (str_contains errors diagnostic))) (str_concat "compiler refusal: " name);
+          visit nfix_expect;
+          let! after := fs_list dir;
+          nfix_assert (andb (eq_nat (length String before) (length (Pair String String) files))
+            (list_eq String str_eq (str_sort before) (str_sort after))) (str_concat "left temporary files: " name)
+
+def nfix_alias : String := "import \"dep.ouro\" as A;\n";
+
+def nfix_main_body : String := "def main : Unit := UnitValue;\n";
+
+def nfix_refusals (out : String) : IO Unit :=
+    let root : String := fs_child out "rejections" in
+    let unit (body : String) : String := str_concat nfix_unit body in
+    let dep (body : String) : Pair String String := MkPair String String "dep.ouro" body in
+    let valid : Pair String String := dep nfix_unit in
+    let imported : String := "import \"dep.ouro\";\ndef main:Unit:=UnitValue;\n" in
+    let twice : String := str_concat nfix_alias nfix_alias in
+    let invalid : String := "def main : Unit := missing_name;\n" in
+    let rejected : String := "compiler rejected source" in
+    let refuse : String -> String -> List (Pair String String) -> String -> IO Unit := nfix_bad_source root in
+    do nfix_mkdir root;
+       refuse "unbound" (unit "def main:Unit:=missing_name;\n") [] rejected;
+       refuse "wrong-type" (unit "def main:Unit:=Type;\n") [] rejected;
+       refuse "parse-error" (unit "def main:Unit:=;\n") [] "";
+       refuse "clean-invalid" (unit invalid) [] rejected;
+       refuse "bad-import" imported [dep (unit "def invalid : Unit := missing_name;\n")] rejected;
+       refuse "malformed-import" imported [dep (unit "def invalid : Unit :=;\n")] "";
+       refuse "missing-import" (str_replace imported "dep.ouro" "absent.ouro") [] "cannot read import";
+       refuse "import-cycle" imported [dep (str_concat "import \"source.ouro\";\n" nfix_unit)] "";
+       refuse "dead-error-is-not-repaired"
+         (unit "def main : Unit := let discarded : Unit := missing_name in UnitValue;\n") [] rejected;
+       refuse "conflicting-import-alias" (str_cat3 nfix_alias "import \"other.ouro\" as A;\n" nfix_main_body)
+         [valid, MkPair String String "other.ouro" "inductive Other : Type := | OtherValue : Other;\n"] "OURO-IMP-002";
+       refuse "duplicate-import-invalid-root" (str_concat twice invalid) [valid] rejected;
+       refuse "transitive-duplicate-import-alias" (str_concat "import \"bridge.ouro\";\n" nfix_main_body)
+         [valid, MkPair String String "bridge.ouro" twice] "OURO-IMP-002";
+       println "NATIVE_FIX_OK compiler-refusals=12"
+
+def nfix_duplicate_alias (out : String) : IO Unit :=
+    let root : String := fs_child out "duplicate-import-alias" in
+    let path : String := fs_child root "source.ouro" in
+    let source : String := str_cat3 nfix_alias nfix_alias "def main : Unit :=UnitValue;\n" in
+    let expected : String := str_concat nfix_alias nfix_main_body in
+    do nfix_mkdir root;
+       nfix_write (fs_child root "dep.ouro") nfix_unit;
+       nfix_write path source;
+       nfix_exact root "preview" [path] 0 expected "";
+       nfix_expect path source;
+       nfix_diagnostic root "check" ["--check", path] "dup-import";
+       nfix_expect path source;
+       let! result := nfix_run root "write" ["--write", path] 0;
+       nfix_assert (str_contains (proc_stdout result) "dup-import") "missing duplicate import write";
+       nfix_check_repeat root "alias" path expected;
+       println "NATIVE_FIX_OK duplicate-import-alias"
+
+def nfix_worker (out : String) (name : String) (args : List String) (input : String)
+    (code : Nat) (stdout : String) (diagnostic : String) : IO Unit :=
+    do let! result := nfix_capture out name "ouro-fix-check.exe" args input code;
+       let message : String := proc_stderr result in
+       let valid : Bool := if eq_nat code 0 then str_null message
+           else andb (notb (str_null message)) (orb (str_null diagnostic) (str_contains message diagnostic)) in
+       nfix_assert (andb (prim_string_eq (proc_stdout result) stdout) valid) (str_concat "worker protocol: " name)
+
+def nfix_count (source : String) : String := str_of_nat (str_len source);
+
+def nfix_sizes (source : String) (edited : String) : String :=
+    str_cat3 (nfix_count source) "+" (nfix_count edited);
+
+def nfix_receipt (text : String) (units : String) : String :=
+    str_join "\t" ["ouro.fix-check.v1", nfix_count text, units, "complete\n"];
+
+def nfix_rejected : String := "ouro.fix-check.v1\trejected\n";
+
+def nfix_edit_protocol (root : String) (path : String) (source : String) (edited : String) : IO Unit :=
+    let packet : String := str_concat source edited in
+    let counts : String := nfix_sizes source edited in
+    let accepted : String := nfix_receipt source "4" in
+    let receipts : String := str_concat accepted (nfix_receipt edited "4") in
+    let rejected : String := str_concat accepted nfix_rejected in
+    let diagnostic : String := "compiler rejected source" in
+    let broken : String := str_replace edited ":= left;" ":= missing;" in
+    let changed : String := str_concat "import \"new-import.ouro\";\n" nfix_main_body in
+    let assumed : String := str_concat nfix_unit
+        "axiom external_value : Unit;\ndef static : Unit := UnitValue;\ndef candidate_result : Unit := external_value;\n" in
+    let made_static : String := str_replace assumed "def candidate_result" "static def candidate_result" in
+    let frame : String := fs_child root "edit-frame" in
+    let pair : List String := [path, counts] in
+    do nfix_worker root "edit" pair packet 0 receipts "";
+       nfix_write frame packet;
+       nfix_worker root "file-edit" [path, "pair-file", frame, counts] "" 0 receipts "";
+       nfix_worker root "invalid-edit" [path, nfix_sizes source broken] (str_concat source broken) 1 rejected diagnostic;
+       nfix_write (fs_child root "new-import.ouro") (str_concat nfix_unit "def bad : Unit := missing;\n");
+       nfix_worker root "changed-import" [path, nfix_sizes source changed] (str_concat source changed) 1 rejected diagnostic;
+       nfix_worker root "rejected-original" [path, nfix_sizes broken edited] (str_concat broken edited)
+         1 nfix_rejected diagnostic;
+       nfix_worker root "new-static-requirement" [path, nfix_sizes assumed made_static] (str_concat assumed made_static)
+         1 (str_concat (nfix_receipt assumed "1") nfix_rejected) "compiler rejected source:47:";
+       nfix_worker root "short-edit" pair (str_slice packet 0 (sub (str_len packet) 1))
+         1 "" "incomplete or excess edit bytes";
+       nfix_expect path edited
+
+def nfix_single_protocol (root : String) (path : String) (expected : String) : IO Unit :=
+    let receipt : String := nfix_receipt expected "4" in
+    let overlay : String := fs_child root "overlay.ouro" in
+    let disk_source : String := "import \"missing-on-disk.ouro\";\n" in
+    let disk : String := fs_child root "overlay-root.ouro" in
+    let bad : String := fs_child root "bad-candidate.ouro" in
+    let invalid : String := str_concat nfix_unit "def main : Unit := unknown;\n" in
+    let missing : String := fs_child root "absent.ouro" in
+    let diagnostic : String := "fix check: compiler rejected source:" in
+    let size : Nat := str_len expected in
+    let fail (label : String) (args : List String) (input : String) (why : String) : IO Unit :=
+      do nfix_worker root label args input 1 "" why;
+         nfix_expect path expected in
+    do nfix_worker root "full-closure" [path, str_of_nat size] expected 0 receipt "";
+       nfix_worker root "file-mode" [path, "file", path] "" 0 receipt "";
+       nfix_write disk disk_source;
+       nfix_write overlay expected;
+       nfix_worker root "overlay-closure" [disk, "file", overlay] "" 0 receipt "";
+       nfix_expect disk disk_source;
+       nfix_write bad invalid;
+       nfix_worker root "file-rejected" [path, "file", bad] "" 1 nfix_rejected diagnostic;
+       fail "file-missing" [path, "file", missing] "" "";
+       fail "short" [path, str_of_nat (S size)] expected "incomplete or excess stdin bytes";
+       fail "excess" [path, str_of_nat (sub size 1)] expected "incomplete or excess stdin bytes";
+       fail "byte-budget" [path, "8388609"] "" "source byte budget exhausted";
+       fail "invalid-count" [path, "--write"] "" "invalid stdin byte count";
+       nfix_worker root "rejected-candidate" [path, nfix_count invalid] invalid 1 nfix_rejected diagnostic;
+       nfix_worker root "extra-argument" [path, "0", "extra"] "" 2 "" "usage: ouro-fix-check";
+       fail "missing-root" [missing, "0"] "" "";
+       fail "directory-root" [root, "0"] "" ""
+
+def nfix_diamond (out : String) : IO Unit :=
+    let root : String := fs_child out "проверка с пробелами" in
+    let path : String := fs_child root "漢字 source.ouro" in
+    let source : String := "import \"left.ouro\";\nimport \"right.ouro\";\ndef main : Unit :=left;\n" in
+    let expected : String := str_replace source ":=left" ":= left" in
+    do nfix_mkdir root;
+       nfix_write (fs_child root "dep.ouro") nfix_unit;
+       nfix_write (fs_child root "left.ouro") "import \"dep.ouro\";\ndef left : Unit := UnitValue;\n";
+       nfix_write (fs_child root "right.ouro") "import \"./dep.ouro\";\ndef right : Unit := UnitValue;\n";
+       nfix_write path source;
+       let! result := nfix_run root "diamond" ["--write", path] 0;
+       nfix_assert (str_null (proc_stderr result)) "diamond rewrite";
+       nfix_check_repeat root "diamond" path expected;
+       nfix_single_protocol root path expected;
+       nfix_edit_protocol root path source expected;
+       println "NATIVE_FIX_OK diamond-and-checker-protocol"
+
+def nfix_numbers : Nat -> List String -> List String :=
+  fix numbers (n : Nat) (acc : List String) : List String :=
+    match n with
+    | Z => acc
+    | S index => numbers index (Cons String (str_of_nat index) acc)
+    end;
+
+def nfix_worker_budgets (out : String) : IO Unit :=
+    let large : String := fs_child out "large-source.ouro" in
+    let padding : String := str_repeat (str_repeat "-- pad line\n" 110) 100 in
+    let text : String := str_cat3 padding nfix_unit nfix_main_body in
+    let root : String := fs_child out "wide-imports" in
+    let path : String := fs_child root "source.ouro" in
+    let numbers : List String := nfix_numbers 512 [] in
+    let dep (i : String) : String := str_cat3 "dep" i ".ouro" in
+    let header (i : String) : String := str_cat3 "import \"" (dep i) "\";\n" in
+    let source : String := str_concat (str_join "" (map String String header numbers)) nfix_unit in
+    do nfix_write large text;
+       nfix_worker out "worker-large" [large, nfix_count text] text 0 (nfix_receipt text "1") "";
+       nfix_expect large text;
+       nfix_mkdir root;
+       io_foreach String (fun (i : String) => nfix_write (fs_child root (dep i))
+         (str_join "" ["inductive Item", i, " : Type := | Value", i, " : Item", i, ";\n"])) numbers;
+       nfix_write path source;
+       nfix_worker out "worker-wide" [path, nfix_count source] source 1 "" "unit budget exhausted";
+       nfix_expect path source;
+       println "NATIVE_FIX_OK worker-budgets"

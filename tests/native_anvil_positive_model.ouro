@@ -1,0 +1,146 @@
+-- Independent source and snapshot oracles for the PR surface generator.
+-- Keep runtime expectations in the inventory, never as observed results.
+import "native_anvil_positive_expr.ouro", "native_anvil_surface_model.ouro", "native_check_manifest_support.ouro",
+  "../tools/ci_gate/native_anvil_client.ouro", "../std/text.ouro";
+
+private def nap_program (renamed : Bool) (term : AnvilExpr) : String :=
+    str_cat4 nman_prelude "-- Computed natural used by the runtime oracle.\ndef result : Nat := "
+      (nap_print renamed term) ";\n";
+
+def nap_nat_output (value : Nat) : String :=
+    match value with
+    | Z => "Z : Nat\n"
+    | S n => str_join "" ["S ", str_repeat "(S " n, "Z", str_repeat ")" n, " : Nat\n"]
+    end;
+
+-- Include the implicit variable/add body of each binder and the
+-- Boolean and String literals hidden by the closed expression type.
+private def nap_tags : AnvilExpr -> List String :=
+    fix tags (term : AnvilExpr) : List String :=
+      match term with
+      | ApNumber _ => ["literal"]
+      | ApLength _ => ["string-length", "literal"]
+      | ApSucc x => Cons String "succ" (tags x)
+      | ApPipe x => Cons String "pipe" (tags x)
+      | ApAscribe x => Cons String "ascribe" (tags x)
+      | ApAdd x y => Cons String "add" (append String (tags x) (tags y))
+      | ApChoice _ yes no => flatten String [["if", "literal"], tags yes, tags no]
+      | ApBind lambda _ arg body =>
+          flatten String [[if lambda then "lambda" else "let", "var", "add"], tags arg, tags body]
+      | ApIdentity lambda _ arg => append String [if lambda then "lambda" else "let", "var"] (tags arg)
+      | ApPredecessor _ arg zero => flatten String [["match", "var"], tags arg, tags zero]
+      | ApMatch _ arg zero body => flatten String [["match", "var", "add"], tags arg, tags zero, tags body]
+      end;
+
+def nap_features (term : AnvilExpr) : List String :=
+    quality_sort String str_le (nub String str_eq (nap_tags term));
+
+record AnvilPositive : Type where
+    seed : Nat;
+    source : String;
+    dirty : String;
+    commented : String;
+    renamed : String;
+    value : Nat;
+    tree : AnvilExpr;
+end;
+
+def nap_positive (seed : Nat) (term : AnvilExpr) : AnvilPositive :=
+    let source := nap_program False term in
+    let messy := str_replace (str_concat (str_rtrim source) "  \n\n\n") "\n" "\r\n" in
+    let comment := str_cat3 "-- leading generated trivia\n\n" source "-- trailing generated trivia\n" in
+    MkAnvilPositive seed source messy comment (nap_program True term) (nap_value term) term;
+
+def nap_cases (seeds : List Nat) : List AnvilPositive := map Nat AnvilPositive
+    (fun (seed : Nat) => nap_positive seed (nap_expression seed)) seeds;
+
+def nap_id (item : AnvilPositive) : String := str_concat "surface-" (str_of_nat (AnvilPositive_seed item));
+
+private def nap_json (index : Nat) (item : AnvilPositive) : Json :=
+    let (MkAnvilPositive seed source dirty commented renamed value tree) := item in
+    JObj [qr_jnum "index" index, qr_jnum "seed" seed, qr_jstr "case" (nap_id item),
+      qr_jstr "source" source, qr_jstr "messy" dirty, qr_jstr "commented" commented, qr_jstr "renamed" renamed,
+      qr_jnum "expected" value, qr_jstr "runtime_output" (nap_nat_output value),
+      qr_jarr "features" (qr_str_items (nap_features tree)), MkPair String Json "ast" (nap_ast tree)];
+
+def nap_inputs (items : List AnvilPositive) : String :=
+    json_print (JArr (map_indexed AnvilPositive Json nap_json items));
+
+def nap_plan (config registry contract : Json) : Bool :=
+    let profile := qr_obj (qr_obj config "profiles") "pr" in
+    let declared := qr_arr (qr_obj (qr_obj registry "layers") "surface") "generator_features" in
+    let features := str_words "prelude literal var succ add let lambda match if ascribe pipe string-length" in
+    let number (key : String) := json_print (qr_get_or profile key JNull) in
+    nas_registry registry contract && str_eq (qr_str_or config "kind" "") "ouro.smith-seeds.v1" &&
+      str_eq (number "seeds") "40" && str_eq (number "seed_base") "1" && str_eq (number "depth") "4" &&
+      str_eq (number "shrink_budget") "40" &&
+      str_eq (json_print (JArr (take Json (length String features) declared))) (json_print (JArr (qr_str_items features))) &&
+      eq_nat (length Nat nas_seeds) 40;
+
+private def nap_header : String := "ouro.checked-program.v1\n";
+
+-- Match the ASCII decimal token protocol directly. No numeric conversion,
+-- allocation per numeral, truncation or assumption about token length.
+private def nap_tokens (text : String) (start stop : Nat) : Bool :=
+    (fix scan (fuel offset : Nat) (empty leading_zero : Bool) : Bool :=
+      match fuel with
+      | Z => empty
+      | S next =>
+          let byte := prim_string_byte_at text offset in
+          if eq_nat byte ch_space then
+            if empty then False else scan next (S offset) True False
+          else if leading_zero || notb (is_digit byte) then False
+          else scan next (S offset) False (empty && eq_nat byte ch_zero)
+      end) (sub stop start) start True False;
+
+def nap_snapshot (raw : String) : Maybe String :=
+    let text := str_replace (str_replace raw "\r\n" "\n") "\r" "\n" in
+    let start := str_len nap_header in
+    let stop := sub (str_len text) 1 in
+    if str_starts text nap_header && str_ends text " \n" && ltb_nat start stop && nap_tokens text start stop
+    then Just String text else Nothing String;
+
+inductive AnvilExpectation : Type :=
+  | NapChecked : String -> Maybe String -> AnvilExpectation
+  | NapSilent : AnvilExpectation
+  | NapLayout : String -> AnvilExpectation
+  | NapClean : AnvilExpectation
+  | NapDirty : AnvilExpectation;
+
+def nap_issue (expect : AnvilExpectation) (result : NativeAnvilProcess) : String :=
+    match result with
+    | NativeAnvilStopped category _ _ => str_concat "capture " category
+    | NativeAnvilExit code output errors =>
+        let expected := if let NapDirty := expect then 1 else 0 in
+        if notb (eq_nat code expected) then str_concat "unexpected exit " (str_of_nat code) else
+        match expect with
+        | NapChecked _ _ => if str_contains output "CHECK_OK" then "" else "missing CHECK_OK"
+        | NapSilent => if str_null (str_trim output) && str_null (str_trim errors) then "" else "lint diagnostics"
+        | NapLayout source => if str_eq output source then "" else "formatter bytes differ"
+        | NapClean | NapDirty => ""
+        end
+    end;
+
+private def nap_snapshot_laws : Bool :=
+    let raw := str_concat nap_header "0 1 101 90 \n" in
+    let rejects (body : String) :=
+      if let Nothing := nap_snapshot (str_concat nap_header body) then True else False in
+    let normalized := nap_snapshot (str_replace raw "\n" "\r\n") in
+    str_eq (fromMaybe String "" normalized) raw &&
+      all String rejects ["", "\n", " \n", "00 \n", "001 \n", " 1 \n", "1  \n", "1 \n\n",
+        "1 00 \n", "1\t2 \n", "1\n", "1 2 ", "2 3\n", "1 -1 \n", "1 x \n", "0 +7 \n"] &&
+      (if let Nothing := nap_snapshot (str_concat "x" raw) then True else False);
+
+def nap_laws : Bool :=
+    let ok := NativeAnvilExit 0 "CHECK_OK\n" "" in
+    let dirty := NativeAnvilExit 1 "" "" in
+    let timeout := NativeAnvilStopped "timeout" "1" "" in
+    let term := nap_expression 5 in
+    nap_snapshot_laws && eq_nat (nap_value (nap_expression 1)) 8 &&
+      str_eq (nap_print False term) "(prim_string_length \"a\\\\b\")" &&
+      str_eq (nap_nat_output (nap_value term)) "S (S (S Z)) : Nat\n" &&
+      str_null (nap_issue (NapChecked "main.checked" (Nothing String)) ok) && notb (str_null (nap_issue NapSilent ok)) &&
+      notb (str_null (nap_issue (NapChecked "main.checked" (Nothing String)) (NativeAnvilExit 0 "" ""))) &&
+      str_null (nap_issue NapDirty dirty) && notb (str_null (nap_issue NapClean dirty)) &&
+      notb (str_null (nap_issue NapDirty timeout)) &&
+      notb (str_null (nap_issue (NapLayout "a\n") (NativeAnvilExit 0 "a" "")));

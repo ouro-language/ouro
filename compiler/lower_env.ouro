@@ -2,6 +2,10 @@
 
 import "../std/data.ouro", "ast.ouro", "core.ouro", "pipeline_abi.ouro";
 
+inductive LowerExpressionPlan : Type :=
+  | LowerExpressionPlanOf : (LowerEnv -> Maybe Surface -> Expr -> LoweredSurface) ->
+      (LowerEnv -> Maybe Surface -> Expr -> LoweredSurface) -> LowerExpressionPlan;
+
 -- The special ID list occupies one LowerEnv field. Its slots are String,
 -- Unit, IO, io_bind, pure, List, Nil, Cons, Nat, RangeBound, Range, Bool,
 -- Maybe, Nothing, and Just. Optional slots hold type and literal constructor
@@ -158,12 +162,18 @@ def lookup_ctor (nameId : Nat) : List CtorInfo -> Maybe CtorInfo :=
           end
       end;
 
-def resolve_var (env : LowerEnv) (nameId : Nat) : Surface :=
-    if let Just c := lookup_ctor(nameId, env_ctors env) then
+def resolve_global_using (ctor : Nat -> Maybe CtorInfo) (is_inductive constant : Nat -> Bool)
+    (nameId : Nat) : Surface :=
+    if let Just c := ctor nameId then
       SConstruct(ctor_indId c, ctor_idx c, ctor_nparams c)
-    else if memNat(nameId, env_indIds env) then SInd nameId
-    else if memNat(nameId, env_constIds env) then SConst nameId
+    else if is_inductive nameId then SInd nameId
+    else if constant nameId then SConst nameId
     else SVar nameId;
+
+def resolve_var (env : LowerEnv) (nameId : Nat) : Surface :=
+    resolve_global_using (fun (name : Nat) => lookup_ctor name (env_ctors env))
+      (fun (name : Nat) => memNat name (env_indIds env))
+      (fun (name : Nat) => memNat name (env_constIds env)) nameId;
 
 def nth_surf : List Surface -> Nat -> Maybe Surface :=
   fix nth_surf (xs : List Surface) (i : Nat) : Maybe Surface := match xs with
@@ -342,14 +352,17 @@ def lookup_io_payload (env : LowerEnv) (nameId : Nat) : Maybe Surface :=
 def lookup_decl_type (env : LowerEnv) (nameId : Nat) : Maybe Surface :=
     lookup_local(nameId, env_declTypes env);
 
-def lookup_ctor_type (env : LowerEnv) (indId : Nat) (index : Nat) : Maybe Surface :=
+private def lookup_ctor_type_using (declared : Nat -> Maybe Surface) (env : LowerEnv) (indId : Nat) (index : Nat) : Maybe Surface :=
     (fix go (ctors : List CtorInfo) : Maybe Surface := match ctors with
       | Nil => Nothing Surface
       | Cons ctor rest => let (MkCtorInfo name family position _ _ _) := ctor in
           if eqNat family indId then
-            if eqNat position index then lookup_decl_type env name else go rest
+            if eqNat position index then declared name else go rest
           else go rest
       end) (env_ctors env);
+
+def lookup_ctor_type (env : LowerEnv) (indId : Nat) (index : Nat) : Maybe Surface :=
+    lookup_ctor_type_using (lookup_decl_type env) env indId index;
 
 def expr_io_payload_hint (env : LowerEnv) (locals : List (Pair Nat Surface)) (e : Expr) : Maybe Surface :=
   (fix go (x : Expr) : Maybe Surface := match x with
@@ -459,16 +472,16 @@ def surface_hint_has_placeholder (locals : List (Pair Nat Surface)) (fuel : Nat)
         | SStr _ typeId => eqNat typeId Z end
     end) fuel (Nil Nat) term;
 
-def surface_type_hint (env : LowerEnv) (locals : List (Pair Nat Surface))
+private def surface_type_hint_using (declared : Nat -> Maybe Surface) (env : LowerEnv) (locals : List (Pair Nat Surface))
     (fuel : Nat) (surface : Surface) : Maybe Surface :=
     (fix go (remaining : Nat) (context : List (Pair Nat Surface)) (term : Surface) : Maybe Surface :=
       match remaining with
       | Z => Nothing Surface
       | S next => match term with
           | SVar name =>
-              if let Just ty := lookup_local name context then Just Surface ty else lookup_decl_type env name
-          | SConst name => lookup_decl_type env name | SInd name => lookup_decl_type env name
-          | SConstruct indId index _ => lookup_ctor_type env indId index
+              if let Just ty := lookup_local name context then Just Surface ty else declared name
+          | SConst name => declared name | SInd name => declared name
+          | SConstruct indId index _ => lookup_ctor_type_using declared env indId index
           | SApp f arg =>
               if let Just fn_ty := go next context f then
                 if let SPi binder _ cod := fn_ty then Just(Surface, surface_subst_name binder arg cod)
@@ -493,6 +506,10 @@ def surface_type_hint (env : LowerEnv) (locals : List (Pair Nat Surface))
           | SStr _ typeId => Just(Surface, SConst typeId) end
       end) fuel locals surface;
 
+def surface_type_hint (env : LowerEnv) (locals : List (Pair Nat Surface))
+    (fuel : Nat) (surface : Surface) : Maybe Surface :=
+    surface_type_hint_using (lookup_decl_type env) env locals fuel surface;
+
 def surface_pi_domain (ty : Surface) : Maybe Surface :=
     if let SPi _ domain _ := (ty : Surface) then Just Surface domain else Nothing Surface;
 
@@ -510,16 +527,20 @@ private def surface_applied_domain (function_type : Surface) (argument : Surface
         else Nothing Surface
     else Nothing Surface;
 
-def surface_argument_expected (env : LowerEnv)
+def surface_argument_expected_using (declared : Nat -> Maybe Surface) (env : LowerEnv)
     (locals : List (Pair Nat Surface)) (callee : Surface) : Maybe Surface :=
     if let SApp function argument := (callee : Surface) then
         if let S next := fuel1k then
-          if let Just ty := surface_type_hint env locals next function then surface_applied_domain ty argument
+          if let Just ty := surface_type_hint_using declared env locals next function then surface_applied_domain ty argument
           else Nothing Surface
         else Nothing Surface
     else if let Just domain := surface_lambda_domain callee then Just Surface domain
-    else if let Just ty := surface_type_hint env locals fuel1k callee then surface_pi_domain ty
+    else if let Just ty := surface_type_hint_using declared env locals fuel1k callee then surface_pi_domain ty
     else Nothing Surface;
+
+def surface_argument_expected (env : LowerEnv)
+    (locals : List (Pair Nat Surface)) (callee : Surface) : Maybe Surface :=
+    surface_argument_expected_using (lookup_decl_type env) env locals callee;
 
 def surface_io_payload_hint (env : LowerEnv)
     (locals : List (Pair Nat Surface)) (surface : Surface) : Maybe Surface :=

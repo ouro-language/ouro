@@ -1,0 +1,81 @@
+-- Single-source --module command exercised by Anvil. The worker does not
+-- import its observer and never evaluates, compiles or links the emitted C.
+import "../compiler/driver.ouro", "../compiler/checked_program.ouro", "../compiler/checked_program_output.ouro",
+  "../compiler/pipeline_abi.ouro", "../compiler/erasure_checked.ouro", "../compiler/file_elab_core.ouro",
+  "../compiler/core.ouro", "../compiler/jsir.ouro", "../compiler/extract.ouro", "../compiler/print_c.ouro",
+  "../std/fs.ouro", "../std/text.ouro", "../std/io.ouro", "../std/pathx.ouro", "../std/collections.ouro", "../std/listx.ouro";
+
+private def nams_stop (code : Nat) (message : String) : IO Unit :=
+    do eprintln (str_concat "ouro1: " message); exit code
+
+private def nams_valid (suffix : String) : Bool :=
+    let allowed (c : Nat) := is_alnum c || eq_nat c ch_under in
+    str_null suffix || (str_starts suffix "_" && ltb_nat 1 (str_len suffix) &&
+      str_char_all allowed (str_drop suffix 1));
+
+-- bootstrap.c selects emit_global (compact) when the suffix is empty.
+-- Both branches use the real ID table, body printer and export functions.
+private def nams_print (suffix : String) (rows : List (Pair Nat JsIR)) (names : List (Pair Nat (List Nat))) : List Nat :=
+    if str_null suffix then
+      let emit (row : Pair Nat JsIR) := let (MkPair id body) := row in emit_global id body in
+      append Nat c_hdr (append Nat (emit_fwds rows)
+        (append Nat (concat_map (Pair Nat JsIR) Nat emit rows) (emit_exports names rows [])))
+    else print_c_module_named rows names (str_codes suffix);
+
+private def nams_emit (program : CheckedProgram) (suffix : String) (types : List Nat)
+    (cores : List (Pair Nat CoreTerm)) : IO Unit :=
+    let (MkIntern ids _ _ _) := checked_program_intern program in
+    let flip (entry : Pair (List Nat) Nat) :=
+      let (MkPair name id) := entry in MkPair Nat (List Nat) id name in
+    let names := map (Pair (List Nat) Nat) (Pair Nat (List Nat)) flip ids in
+    let extract := extract_term_with_bindings (checked_program_c_shims program) types in
+    let piece (row : Pair Nat CoreTerm) :=
+      let (MkPair id body) := row in MkPair Nat JsIR id (extract body) in
+    let same (left right : Pair Nat CoreTerm) := eq_nat (fst Nat CoreTerm left) (fst Nat CoreTerm right) in
+    let count := str_of_nat (length (Pair Nat CoreTerm) cores) in
+    let size := str_of_nat (length (Pair Nat (List Nat)) names) in
+    do eprintln "ouro1: walking cores";
+       if notb (list_eq (Pair Nat CoreTerm) same (checked_program_cores program) cores) then
+         nams_stop 1 "checked and prepared core IDs differ"
+       else do eprintln (str_concat "ouro1: walked cores n=" count);
+               eprintln (str_cat4 "ouro1: emit cores=" count " names=" size);
+               print (str_of_codes (nams_print suffix (map (Pair Nat CoreTerm) (Pair Nat JsIR) piece cores) names))
+
+private def nams_compile (text suffix : String) (fuel : Nat) : IO Unit :=
+    match compile_checked_source fuel (str_codes text) with
+    | CErr error =>
+      let (ErrCode code detail) := error in
+      nams_stop 1 (str_cat4 "front end rejected the input\nouro1: CErr tag=0 n=1\nouro1: CErr code="
+        (str_of_nat code) " det=" (str_of_nat detail))
+    | COk program =>
+      do eprintln "ouro1: compiled ok";
+         match checked_program_c_emission_plan_indexed erasure_prepare_closed_indexed whnf_checked_indexed fuel program with
+         | CErr _ => nams_stop 1 "checked type-global classification failed"
+         | COk plan =>
+           let (MkPair types finish) := plan in
+           match finish MkUnit with
+           | CErr _ => nams_stop 1 "checked erasure preparation failed"
+           | COk cores => nams_emit program suffix types cores
+           end
+         end
+    end;
+
+private def nams_args (words : List String) : IO Unit :=
+    let usage (_ : Unit) := nams_stop 2 "usage: ouro-anvil-module PATH FUEL --module SUF" in
+    let path := path_from_host (head String "" words) in
+    let token := nth String "" 1 words in
+    let suffix := nth String "" 3 words in
+    if notb (eq_nat (length String words) 4 && path_is_abs path && str_ends path ".ouro" &&
+             str_is_digits token && str_eq (nth String "" 2 words) "--module") then usage MkUnit
+    else if notb (nams_valid suffix) then nams_stop 2 "--module must be empty or match _[A-Za-z0-9_]+"
+    else match str_parse_nat token with
+      | Nothing => usage MkUnit
+      | Just fuel => match! fs_read_checked path with
+        | Left cause => nams_stop 1 (fs_error_message cause)
+        | Right text => nams_compile text suffix fuel
+        end
+      end;
+
+-- @entry main
+def main : IO Unit :=
+    do let! args := argv; nams_args (tail String args)

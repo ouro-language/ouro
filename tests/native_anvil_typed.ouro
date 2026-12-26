@@ -1,0 +1,138 @@
+-- @entry main
+-- Check the PR sources independently of the image producer. As in the
+-- older SurfaceRunner check_source fallback, no C emission or snapshot
+-- is requested here. Each invocation gets its own full build budget.
+import "native_anvil_frontend.ouro", "native_anvil_library.ouro", "native_anvil_recipes.ouro",
+  "native_anvil_seed_cases.ouro", "native_anvil_runtime_cases.ouro", "native_anvil_process.ouro",
+  "native_anvil_io_runner.ouro", "native_check_manifest_support.ouro",
+  "../tools/ci_gate/native_anvil_client.ouro", "../tools/native_sibling_model.ouro", "../tools/quality/json_report.ouro",
+  "../std/collections.ouro", "../std/listx.ouro", "../std/io.ouro", "../std/stringx.ouro";
+
+private def natp_tag : String := "NATIVE_ANVIL_TYPED";
+
+private def natp_groups : List String := ["recipes","library","frontend"];
+
+private def natp_dir (group : String) : String := str_concat "_build/anvil_" group;
+
+private def natp_logs (group : String) : String := str_concat "_build/anvil_typed_" group;
+
+private def natp_case (group name : String) : String := str_cat4 "typed-" group "-" name;
+
+private def natp_args (src name : String) : List String :=
+    ["check",fs_child src (str_concat name ".ouro"),"999999"];
+
+private def natp_issue (seen : NativeAnvilObservation) : String :=
+    if str_null (nart_issue "CHECK_OK\n" seen) then "" else "accepts-typed-source";
+
+private def natp_plan (group : String)
+    (action : String -> List AnvilRuntimeCase -> IO (List String)) : IO (List String) :=
+    if str_eq group "recipes" then nrec_verified (List String) natp_tag action
+    else if str_eq group "library" then nlib_verified (List String) natp_tag action
+    else if str_eq group "frontend" then nafr_verified (List String) natp_tag action
+    else do nman_fail natp_tag "invalid group";io_pure (List String) []
+
+private def natp_sources (work inputs : String) (items : List AnvilRuntimeCase) : IO Unit :=
+    let src := fs_child work "src" in
+    let leaf (item : AnvilRuntimeCase) := str_concat (AnvilRuntimeCase_name item) ".ouro" in
+    let verify (item : AnvilRuntimeCase) := nasc_expect (fs_child src (leaf item)) (AnvilRuntimeCase_source item) in
+    do nasc_directory work;
+       nasc_expect (fs_child work "inputs.json") inputs;
+       nart_members natp_tag src False (map AnvilRuntimeCase String leaf items);
+       io_foreach AnvilRuntimeCase verify items
+
+private def natp_capture (group image root name : String) : IO Unit :=
+    let src := fs_child root (fs_child (natp_dir group) "src") in
+    let log := fs_child (natp_logs group) name in
+    let label := natp_case group name in
+    match native_sibling_command image "coil.exe" (natp_args src name) with
+    | Left cause => nman_fail natp_tag (native_sibling_error_message cause)
+    | Right command =>
+      do nman_mkdir natp_tag log;
+         let! start := nasr_time natp_tag;
+         let! observed := native_capture_bounded naio_check_limits src command;
+         let! stop := nasr_time natp_tag;
+         let issue := if ltb_nat stop start then "process clock reversed" else natp_issue observed in
+         do nasr_save_with_limits naio_check_limits natp_tag src log label command (sub stop start) observed issue;
+            nman_require natp_tag (str_null issue) (str_cat3 label " " issue);
+            println (str_concat "ANVIL_TYPED_OK " label)
+    end;
+
+private def natp_replay (group root name : String) : IO Unit :=
+    let src := fs_child root (fs_child (natp_dir group) "src") in
+    let words := Cons String (nasc_tool root "coil.exe") (natp_args src name) in
+    nasc_process_with_limits naio_check_limits (Nothing Nat) (fs_child (natp_logs group) name)
+      src (natp_case group name) words [] natp_issue;
+
+private def natp_checks (group root : String) (live : Maybe String)
+    (inputs : String) (items : List AnvilRuntimeCase) : IO (List String) :=
+    let work := natp_dir group in
+    let logs := natp_logs group in
+    let names := map AnvilRuntimeCase String AnvilRuntimeCase_name items in
+    let expect := if str_eq group "recipes" then 2 else if str_eq group "library" then 9 else 3 in
+    do nman_require natp_tag (eq_nat (length String names) expect &&
+         eq_nat (length String (str_sort_uniq names)) expect) "invalid program inventory";
+       natp_sources work inputs items;
+       match live with
+       | Nothing => do nasc_dir logs names;io_foreach String (natp_replay group root) names
+       | Just image =>
+         do nasc_dir work ["src","inputs.json"];
+            nman_mkdir natp_tag logs;
+            io_foreach String (natp_capture group image root) names;
+            nasc_dir work ["src","inputs.json"];
+            nasc_dir logs names;
+            natp_sources work inputs items
+       end;
+       io_pure (List String) (map String String (natp_case group) names)
+
+private def natp_live (group : String) (prepare : Bool) (image root : String) : IO Unit :=
+    let create (inputs : String) (items : List AnvilRuntimeCase) :=
+      do nart_cases natp_tag (fs_child root (natp_dir group)) inputs True items;
+         io_pure (List String) (map AnvilRuntimeCase String AnvilRuntimeCase_name items) in
+    let action := if prepare then create else natp_checks group root (Just String image) in
+    let label := if prepare then "ANVIL_TYPED_INPUTS " else "ANVIL_TYPED_CHECKED " in
+    do let! values := natp_plan group action;
+       println (str_cat4 label group " " (str_of_nat (length String values)))
+
+private def natp_report (names : List String) : Json :=
+    let count := length String names in
+    let coverage := JObj [qr_jobj "seed_cases" [],qr_jobj "features" [],qr_jobj "negative_kinds" [],
+      qr_jobj "properties" [qr_jnum "accepts-typed-source" count]] in
+    JObj [qr_jstr "kind" "ouro.anvil-pr-typed-coverage.v1",qr_jstr "profile" "pr",qr_jnum "seed" 1,
+      qr_jarr "programs" (qr_str_items names),qr_jnum "processes" count,
+      qr_jnum "cases" 0,qr_jnum "positive_checks" 0,qr_jnum "negative_checks" 0,
+      qr_jnum "property_checks" count,MkPair String Json "coverage" coverage,
+      qr_jarr "excluded_properties" [JStr "emit-c",JStr "native-compile"]];
+
+private def natp_publish (root : String) (_registry : Json) (_ordered : List AnvilNegative) : IO Unit :=
+    let read (group : String) := natp_plan group (natp_checks group root (Nothing String)) in
+    do let! recipes := read "recipes";
+       let! library := read "library";
+       let! frontend := read "frontend";
+       let names := flatten String [recipes,library,frontend] in
+       do nman_require natp_tag (eq_nat (length String (str_sort_uniq names)) 14) "incomplete typed observations";
+          println (json_print (natp_report names))
+
+private def natp_laws : Bool :=
+    let row (status output errors : String) (code : Nat) :=
+      MkNativeAnvilObservation status "" (Just Nat code) (Just Nat 128) output errors in
+    let ok (value : NativeAnvilObservation) := str_null (natp_issue value) in
+    naio_check_laws && ok (row "ok" "CHECK_OK\n" "" 0) &&
+      notb (ok (row "ok" "CHECK_OK\n" "" 1)) && notb (ok (row "timeout" "CHECK_OK\n" "" 0)) &&
+      notb (ok (row "ok" "NOT_CHECK_OK\n" "" 0)) && notb (ok (row "ok" "" "CHECK_OK\n" 0)) &&
+      notb (ok (row "ok" "CHECK_OK\n" "warning" 0)) &&
+      list_eq String str_eq (natp_args "D:/a" "name") ["check","D:/a/name.ouro","999999"];
+
+def main : IO Unit :=
+    do let! raw := argv;
+       let! path := env_or "PATH" "";
+       nman_require natp_tag (str_null path && natp_laws) "expected empty PATH and valid typed laws";
+       let words := tail String raw in
+       let mode := head String "" words in
+       let group := last String "" words in
+       let pair := eq_nat (length String words) 2 in
+       if list_eq String str_eq words ["--self-test"] then println "ANVIL_TYPED_LAWS: PASS"
+       else if pair && str_eq mode "--coverage" then nasc_verified group (natp_publish group)
+       else if pair && elem String str_eq group natp_groups && elem String str_eq mode ["--prepare","--check"] then
+         nasr_launch natp_tag naio_workers (natp_live group (str_eq mode "--prepare"))
+       else do eprintln "usage: ouro-suite-anvil-typed --self-test | --prepare GROUP | --check GROUP | --coverage ORIGINAL_ROOT";
+               exit 2

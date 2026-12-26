@@ -168,5 +168,5 @@ build prerequisites. Look for these fixtures in the suite report.
 | Fixture | What it checks |
 | --- | --- |
 | [`compiler_structural`](../tests/compiler_structural_tests.ouro) | The `canonical source smoke behavior` assertion runs [serialization, literal, directive, mapping, intern-table and hash cases](../tests/canonical.ouro), including removed-byte counts. |
-| [`source_spans`](../tests/source_span_tests.ouro) | Lexer and parser agreement on inline and repository sources, including parsing individual expression ranges. |
+| [`source_spans`](../tests/source_span_tests.ouro) | Lexer and parser agreement on inline and repository sources, including parsing individual expression ranges. The [suite runner](ci.md#register-a-compiler-fixture) builds the preprocessor beside the test. |
 | [`source_origin`](../tests/source_origin_tests.ouro) | Original byte ranges across CRLF, UTF-8, private declarations, imports and record expansion, plus rejection of malformed maps. |

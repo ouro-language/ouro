@@ -1,0 +1,92 @@
+-- Parse real annotations, including the immediately preceding line rule.
+import "../tools/structural/classification_inputs.ouro", "../tools/structural/classify.ouro", "../tools/structural/symbols.ouro",
+  "../tools/quality/json_report.ouro", "../std/text.ouro", "../std/json.ouro",
+  "../std/collections.ouro", "../std/stringx.ouro";
+
+private def sct_rule : String := "STRUCT_DUPLICATE_IMPLEMENTATION";
+private def sct_owner : String := "test.ouro#demo";
+private def sct_peer : String := "more.c#second";
+private def sct_reason : String := "Two independent implementations exercise the wire format.";
+
+private def sct_row (id : String) (members : List String) : Json :=
+    JObj [qr_jstr "id" id, qr_jstr "rule_id" sct_rule, qr_jarr "members" (qr_str_items members),
+      qr_jnull "classification"];
+
+private def sct_mark (rule category reason : String) (related : List Json) : Json :=
+    JObj [qr_jstr "rule" rule, qr_jstr "category" category, qr_jstr "reason" reason, qr_jarr "related" related];
+
+private def sct_check (mark : Json) (twice : Bool) (expected : List String) (accepted : Bool) : Bool :=
+    let text := str_cat3 "-- ouro-structural: " (json_print mark) "\ndef demo : Nat := 7;" in
+    let matches : List Json := [sct_row "x" [sct_peer, sct_owner], sct_row "y" [sct_owner, sct_peer, sct_owner]] in
+    let third := sct_row "z" [sct_owner, sct_peer, "extra.c#name"] in
+    let verify (row : Json) :=
+      if let JNull := qr_get_or row "classification" JNull then notb accepted else
+      let info := qr_obj row "classification" in
+      accepted && str_eq (qr_str_or info "category" "") "independent-oracle" &&
+        str_eq (qr_str_or info "at" "") sct_owner &&
+        str_eq (qr_str_or info "reason" "") sct_reason in
+    match st_lexical_symbols "test.ouro" text with
+    | Left _ => False
+    | Right lexed =>
+      let symbols := STLexicalSymbols_symbols lexed in
+      let owners := if twice then append STSymbol symbols symbols else symbols in
+      let (MkPair rows issues) := st_classify (append Json matches [third]) owners in
+      list_eq String str_eq issues expected &&
+        list_eq String str_eq (map Json String (fun (item : Json) => qr_str_or item "id" "") rows) ["x","y","z"] &&
+        all Json verify (take Json 2 rows) && str_eq (json_print (nth Json JNull 2 rows)) (json_print third)
+    end;
+
+private def sct_file (name : String) (count : Nat) (boundary : Json) : Json :=
+    JObj [qr_jstr "path" name, qr_jnum "symbols" count, MkPair String Json "boundary" boundary];
+
+private def sct_exempt (at reason : String) : Json :=
+    JObj [qr_jstr "rule_id" sct_rule, qr_jarr "members" [JStr sct_owner,JStr sct_peer],
+      qr_jobj "classification" [qr_jstr "at" at, qr_jstr "category" "independent-oracle", qr_jstr "reason" reason]];
+
+private def sct_path (row : Json) (at : String) (expected : Bool) : Bool :=
+    let report := JObj [qr_jarr "files" [row], qr_jarr "findings" [sct_exempt at sct_reason]] in
+    match st_owner_rows report with
+    | Left _ => notb expected
+    | Right owners => expected && list_eq String str_eq (st_owner_paths owners) ["test.ouro"]
+    end;
+
+private def sct_replay (count : Nat) (text : String) (finding : Json) : Bool :=
+    match st_replay_classifications [sct_file "test.ouro" count JNull] [text] [finding] with
+    | Left _ => False | Right _ => True end;
+
+def st_classification_laws : List (Pair String Bool) :=
+    let law (name : String) := MkPair String Bool (str_concat "structural/mark-" name) in
+    let make := sct_mark sct_rule "independent-oracle" in
+    let good := make sct_reason [JStr sct_peer, JStr sct_peer] in
+    let issue (why : String) := str_cat3 sct_owner ": " why in
+    let fails (mark : Json) (why : String) := sct_check mark False [issue why] False in
+    let invalid (mark : Json) := fails mark "invalid local structural classification" in
+    let wrong (member : Json) := fails (make sct_reason [member]) "related members must be exact path#symbol names" in
+    let stale (members : List Json) := fails (make sct_reason members) (str_concat "stale classification for " sct_rule) in
+    let short := "1234567890123456789012é" in
+    let declaration := "def demo : Nat := 7;" in
+    let prefix := str_cat3 "-- ouro-structural: " (json_print good) "\n" in
+    let source := str_concat prefix declaration in
+    let verified := sct_exempt sct_owner sct_reason in
+    let ordinary := sct_file "test.ouro" 1 JNull in
+    [ law "exact" (sct_check good False [] True)
+    , law "missing" (stale [])
+    , law "unrelated" (stale [JStr "missing.c#other"])
+    , law "duplicate" (sct_check good True
+        [issue "duplicate classification for x", issue "duplicate classification for y"] True)
+    , law "members" (wrong JNull && wrong (JStr "*.c#second") && wrong (JStr "second"))
+    , law "reason" (invalid (make "too short" []) && notb (st_reason_valid short) &&
+        notb (st_reason_valid (str_cat3 "　" short "　")) && st_reason_valid (str_concat short "é"))
+    , law "category" (invalid (sct_mark sct_rule "private" sct_reason []))
+    , law "unknown" (invalid (sct_mark "STRUCT_UNLISTED" "trust-boundary" sct_reason []))
+    , law "shape" (invalid (JObj (Cons (Pair String Json) (qr_jnull "extra") (qr_pairs good))) &&
+        invalid (JObj (take (Pair String Json) 3 (qr_pairs good))))
+    , law "owner" (sct_path ordinary sct_owner True &&
+        sct_path ordinary "../test.ouro#demo" False && sct_path (sct_file "test.ouro" 1 (JObj [])) sct_owner False)
+    , law "replay" (sct_replay 1 source verified && notb (sct_replay 2 source verified) &&
+        notb (sct_replay 1 declaration verified))
+    , law "altered" (notb (sct_replay 1 source (sct_exempt sct_owner "Different text")) &&
+        notb (sct_replay 1 source (sct_exempt sct_peer sct_reason)))
+    , law "detached" (notb (sct_replay 1 (str_cat3 prefix "\n" declaration) verified) &&
+        notb (sct_replay 1 source (sct_row "x" [sct_peer, sct_owner])))
+    ];

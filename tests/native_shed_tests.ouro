@@ -1,0 +1,209 @@
+-- Assignment, publication and rejection laws for Shed's native coordinator.
+-- Mutated worker documents never reach filesystem publication.
+import "../tools/native_shed_reports.ouro", "../tools/native_shed_workers.ouro", "../std/io.ouro";
+
+private def nsh_case (label : String) (passed : Bool) : IO Unit :=
+    if passed then println (str_concat "NATIVE_SHED_OK " label)
+    else do eprintln (str_concat "NATIVE_SHED_FAIL " label); exit 1;
+
+private def nsh_files : List String := ["src/a.ouro", "src/b.ouro", "src/c.ouro", "src/d.ouro", "src/e.ouro"];
+
+private def nsh_scopes : List String := ["src", "src/a.ouro"];
+
+private def nsh_plan (warn : Bool) : ShedPlan := MkShedPlan nsh_files nsh_scopes "src" "project" warn 2 1;
+
+private def nsh_options : List ShedOption :=
+    [MkShedOption "--profile" "project", MkShedOption "--source-root" "src",
+      MkShedOption "--include-fixtures" "", MkShedOption "--scope" "src", MkShedOption "--scope" "src/a.ouro"];
+
+private def nsh_reject_words (words : List String) (expected : String) : Bool :=
+    let rejected (cause : ShedOptionError) := str_eq (shed_option_error_message cause) expected in
+    match shed_options words with
+    | Left cause => rejected cause
+    | Right options => match shed_mode options with | Left cause => rejected cause | Right _ => False end
+    end;
+
+private def nsh_route (words : List String) (name : String) : Bool := match shed_options words with
+    | Left _ => False
+    | Right options => match shed_mode options with
+      | Left _ => False
+      | Right mode => str_eq name (match mode with
+        | ShedLint => "lint" | ShedQuery => "query" | ShedInventory => "inventory" | ShedReport => "report"
+        end)
+      end
+    end;
+
+private def nsh_args : Bool :=
+    match shed_options ["--profile=strict", "--scope", "a", "--scope=b=c", "--profile", "release"] with
+    | Left _ => False
+    | Right options => list_eq String str_eq (shed_lint_args options)
+        ["--deny", "--family", "semantic", "--profile", "release", "a", "b=c"]
+      && list_eq String str_eq (shed_worker_args nsh_options ["src/c.ouro"] "a.json" "a.sarif")
+        ["--profile", "project", "--source-root", "src", "--include-fixtures",
+         "--scope", "src/c.ouro", "--report", "a.json", "--sarif", "a.sarif"]
+    end;
+
+private def nsh_partition (jobs : Nat) (sizes : List Nat) : Bool :=
+    let chunks := shed_partition nsh_files jobs in
+    list_eq Nat eq_nat sizes (map (List String) Nat (length String) chunks)
+      && list_eq String str_eq nsh_files (flatten String chunks);
+
+private def nsh_change (doc : Json) (key : String) (replacement : Json) : Json :=
+    let change := fun (pair : Pair String Json) =>
+      if str_eq key (fst String Json pair) then MkPair String Json key replacement else pair in
+    JObj (map (Pair String Json) (Pair String Json) change (qr_pairs doc));
+
+private def nsh_bad_inventory (doc : Json) : Bool :=
+    match shed_inventory nsh_options doc with | Left _ => True | Right _ => False end;
+
+private def nsh_inventory_error (doc : Json) (expected : String) : Bool :=
+    match shed_inventory nsh_options doc with
+    | Left cause => str_eq (shed_report_error_message cause) expected
+    | Right _ => False
+    end;
+
+private def nsh_inventory : Bool :=
+    let plan := nsh_plan False in
+    let doc := shed_inventory_json plan in
+    let files := fun (items : List String) =>
+      nsh_inventory_error (nsh_change doc "files" (JArr (qr_str_items items)))
+        "native inventory has missing, duplicated or unordered files" in
+    all Bool (fun (item : Bool) => item)
+      [ notb (nsh_bad_inventory doc), files [], files ["a", "a"], files ["b", "a"]
+      , nsh_inventory_error (nsh_change doc "family_count" (JNum "3"))
+          "native inventory has invalid rule or family counts"
+      , nsh_bad_inventory (nsh_change doc "rule_count" (JBool True))
+      , nsh_inventory_error (nsh_change doc "source_root" (JStr ""))
+          "native inventory differs from the requested scan"
+      , nsh_bad_inventory (nsh_change doc "profile" (JStr "release"))
+      , nsh_bad_inventory (nsh_change doc "scopes" (JArr [JStr "src"]))
+      , nsh_bad_inventory (nsh_change doc "warn_only" (JBool True)) ];
+
+private def nsh_row (severity path : String) (mark : Maybe String) : QrFinding :=
+    MkQrFinding "RULE" severity (MkQrPlace path 2 3) "Message" "Fix" "test" "Title" "" mark;
+
+private def nsh_rows (severity : String) (mark : Maybe String) : ShedRows :=
+    MkShedRows [nsh_row severity "src/a.ouro" mark] [];
+
+private def nsh_accept (plan : ShedPlan) (code : Nat) (report sarif : Json) : Bool :=
+    match shed_part plan code report sarif with | Left _ => False | Right _ => True end;
+
+private def nsh_verdict (severity : String) (mark : Maybe String) (warn passed : Bool) (code : Nat) : Bool :=
+    let rows := nsh_rows severity mark in
+    let plan := nsh_plan warn in
+    let report := shed_report plan rows in
+    let sarif := shed_sarif plan rows in
+    let visible := match mark with | Nothing => 1 | Just _ => 0 end in
+    eq_nat visible (jsonx_get_nat report "diagnostics_total" ?? 2) &&
+      (if passed then shed_passed rows else notb (shed_passed rows))
+      && nsh_accept plan code report sarif && notb (nsh_accept plan (sub 1 code) report sarif);
+
+private def nsh_statuses : Bool :=
+    let marked := Just String "marker" in
+    let plain := Nothing String in
+    let issues := MkShedRows [] ["incomplete"] in
+    all Bool (fun (test : Bool) => test)
+      [ nsh_verdict "warn" plain False True 0, nsh_verdict "deny" plain False False 1
+      , nsh_verdict "deny" plain True False 0, nsh_verdict "fatal" plain True False 1
+      , nsh_verdict "fatal" marked True False 1, nsh_verdict "deny" marked False True 0
+      , eq_nat (shed_status (nsh_plan True) issues) 1 ];
+
+private def nsh_report_error (plan : ShedPlan) (code : Nat) (report sarif : Json) (expected : String) : Bool :=
+    match shed_part plan code report sarif with
+    | Left cause => str_eq (shed_worker_error_message (ShedWorkerReport cause)) expected
+    | Right _ => False
+    end;
+
+private def nsh_invalid_report : Bool :=
+    let plan := nsh_plan False in
+    let rows := nsh_rows "warn" (Nothing String) in
+    let doc := shed_report plan rows in
+    let sarif := shed_sarif plan rows in
+    let rejects := fun (key : String) (value : Json) =>
+      notb (nsh_accept plan 0 (nsh_change doc key value) sarif) in
+    all Bool (fun (test : Bool) => test)
+      [ notb (nsh_accept plan 1 (JObj []) sarif)
+      , rejects "files" (JArr [JStr "src/a.ouro"]), rejects "files" (JArr (qr_str_items (Cons String "src/a.ouro" nsh_files)))
+      , rejects "profile" (JStr "release"), rejects "pass" (JBool False)
+      , rejects "diagnostics_blocking" (JBool False), rejects "rule_count" (JNum "3")
+      , rejects "findings" (JArr [JBool False]), rejects "validation_issues" (JArr [JNum "1"])
+      , rejects "files_scanned" (JNum "5.0")
+      , nsh_report_error plan 0 doc (JObj []) "Shed worker SARIF differs from its findings"
+      , nsh_report_error plan 137 doc sarif
+          "Shed worker assignment, fields, counts, verdict or exit status differ from its findings"
+      , str_eq (shed_worker_error_message (ShedWorkerExit 137)) "Shed process exit=137" ];
+
+private def nsh_partial (cause : ProcessCaptureError) (output errors : String) : Bool :=
+    let failure := NativeSiblingProcessError "worker.exe" cause in
+    let matches := fun (inventory : Bool) (expected : String) =>
+      match shed_failure_streams inventory failure with
+      | Nothing => False
+      | Just streams => let (MkPair out err) := streams in str_eq out expected && str_eq err errors
+      end in
+    matches False output && matches True "";
+
+private def nsh_no_streams (cause : NativeSiblingError) : Bool :=
+    let absent := fun (inventory : Bool) => match shed_failure_streams inventory cause with
+      | Nothing => True | Just _ => False end in
+    absent False && absent True;
+
+private def nsh_streams : Bool :=
+    let raw := str_of_codes [0, 255, 13, 10] in
+    let no_buffers := fun (cause : ProcessCaptureError) => nsh_no_streams (NativeSiblingProcessError "worker.exe" cause) in
+    nsh_partial (ProcessCaptureTimedOut 20 "{\"files\":[" raw) "{\"files\":[" raw
+      && nsh_partial (ProcessCaptureResourceLimit 8 64 raw "partial error") raw "partial error"
+      && nsh_partial (ProcessCaptureTimedOut 1 "" "") "" ""
+      && no_buffers (ProcessCaptureOutputLimit CaptureStdout 16 17)
+      && no_buffers (ProcessCaptureOutputLimit CaptureStderr 12 13)
+      && no_buffers (ProcessCaptureInvalidLimits CaptureTimeoutLimit)
+      && no_buffers (ProcessCaptureOsError 2) && no_buffers (ProcessCaptureCleanupFailed 3)
+      && no_buffers (ProcessCaptureProtocolError 4)
+      && nsh_no_streams (NativeSiblingParentError "missing")
+      && nsh_no_streams (NativeSiblingImageError ExecutablePathQueryFailed);
+
+private def nsh_bad_row (row : QrFinding) : Bool :=
+    let plan := nsh_plan False in
+    let rows := MkShedRows [row] [] in
+    nsh_report_error plan (shed_status plan rows) (shed_report plan rows) (shed_sarif plan rows)
+      "invalid or unassigned finding in Shed report";
+
+private def nsh_interchange : Bool :=
+    let plan := nsh_plan False in
+    let rows := nsh_rows "deny" (Nothing String) in
+    let doc := shed_report plan rows in
+    let wire := qr_dumps (shed_sarif plan rows) in
+    let changed := str_replace wire "\"startLine\": 2" "\"startLine\": 2.0" in
+    match shed_decode changed with
+    | Nothing => False
+    | Just observed => notb (nsh_accept plan 1 doc observed)
+    end;
+
+private def nsh_invalid_json (text : String) : Bool :=
+    match shed_decode text with | Nothing => True | Just _ => False end;
+
+private def nsh_bound (text : String) : Nat := shed_bound text 2 1 4 ?? 0;
+
+-- @entry main
+def main : IO Unit :=
+    do nsh_case "arguments" nsh_args;
+       nsh_case "routes" (nsh_route [] "lint" && nsh_route ["--print-files"] "inventory" &&
+         nsh_route ["--validate-rules"] "query" && nsh_route ["--lint-companion", "--scope=x"] "query" &&
+         nsh_route ["--sarif=a"] "report");
+       nsh_case "usage" (nsh_reject_words ["--bad-option"] "unknown Shed option '--bad-option'"
+         && nsh_reject_words ["--scope="] "--scope needs a value"
+         && nsh_reject_words ["--report"] "--report needs a value"
+         && nsh_reject_words ["--print-files", "--list-rules"] "--print-files requires a scan scope");
+       nsh_case "limits" (eq_nat 2 (nsh_bound "") && eq_nat 4 (nsh_bound "4")
+         && eq_nat 0 (nsh_bound "5") && eq_nat 0 (nsh_bound "x") && eq_nat 0 (nsh_bound "0"));
+       nsh_case "coverage" (nsh_partition 1 [5] && nsh_partition 2 [3, 2]
+         && nsh_partition 3 [2, 2, 1] && nsh_partition 4 [2, 1, 1, 1]);
+       nsh_case "inventory" nsh_inventory;
+       nsh_case "verdict" nsh_statuses;
+       nsh_case "worker-rejections" (nsh_invalid_report && nsh_streams);
+       nsh_case "findings" (nsh_bad_row (nsh_row "warning" "src/a.ouro" (Nothing String))
+         && nsh_bad_row (nsh_row "warn" "outside.ouro" (Nothing String))
+         && nsh_bad_row (nsh_row "info" "src/a.ouro" (Just String "")));
+       nsh_case "interchange" nsh_interchange;
+       nsh_case "json" (nsh_invalid_json "[]" && nsh_invalid_json "{"
+         && nsh_invalid_json "{\"inner\":{\"x\":1,\"x\":2}}");
+       println "NATIVE_SHED_TESTS_OK";

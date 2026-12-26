@@ -1,0 +1,83 @@
+-- Resolve a flat Ouro import closure without merging nominal declarations.
+-- Module bindings are projected once. A use sees only bindings in its own
+-- closure, with private declarations restricted to their defining module.
+import "metrics_index.ouro", "symbols.ouro", "metrics_finding.ouro",
+  "../../std/collections.ouro", "../../std/stringx.ouro";
+
+private def stm_constructors : List String -> List String :=
+  fix walk (tokens : List String) : List String := match tokens with
+    | Nil => []
+    | Cons word rest => if str_eq word "|" && notb (nullb String rest) then
+        Cons String (head String "" rest) (walk rest) else walk rest
+    end;
+
+def stm_members (symbol : STSymbol) : List String :=
+    let kind := STSymbol_kind symbol in
+    let name := STSymbol_name symbol in
+    let tokens := STSymbol_tokens symbol in
+    if str_eq kind "inductive" then stm_constructors tokens else
+    if notb (str_eq kind "record") then [] else
+    (fix walk (words : List String) (ctor : String) : List String := match words with
+      | Nil => [ctor]
+      | Cons marker rest => if str_eq marker "end" then [ctor] else
+        let field := head String "" rest in
+        if str_eq marker "constructor" && notb (nullb String rest) then walk rest field
+        else if (str_eq marker "where" || str_eq marker ";") && str_eq (head String "" (tail String rest)) ":" then
+          Cons String (str_cat3 name "_" field) (walk rest ctor)
+        else walk rest ctor
+      end) tokens (str_concat "Mk" name);
+
+private inductive STMExport : Type :=
+  | STMExportOf : String -> String -> String -> Bool -> STMExport;
+
+private def stm_exports (symbol : STSymbol) : List STMExport :=
+    let owner := st_symbol_key symbol in
+    let emit (name key : String) := STMExportOf name key (STSymbol_path symbol) (STSymbol_module_private symbol) in
+    let member (name : String) := emit name (str_cat3 owner "/" name) in
+    Cons STMExport (emit (STSymbol_name symbol) owner) (map String STMExport member (stm_members symbol));
+
+private def stm_closure (dependencies : String -> List String) (budget : Nat) (path : String)
+    : String -> Maybe String :=
+    let paths := (fix walk (fuel : Nat) (pending seen : List String) : List String := match pending with
+      | Nil => seen
+      | Cons file rest => match fuel with
+        | Z => seen
+        | S more => if elem String prim_string_eq file seen then walk more rest seen
+          else walk more (append String (dependencies file) rest) (Cons String file seen)
+        end
+      end) budget [path] [] in
+    stm_lookup String (fun (file : String) => file) paths;
+
+-- A closure pushes one start path and each outgoing edge at most once.
+private def stm_roots (imports : List (Pair String (List String))) : String -> String -> Maybe String :=
+    let file := fst String (List String) in
+    let get := stm_lookup (Pair String (List String)) file imports in
+    let edges (path : String) : List String := if let Just row := get path then snd String (List String) row else [] in
+    let budget := foldl (Pair String (List String)) Nat (fun (count : Nat) (row : Pair String (List String)) =>
+      count + length String (snd String (List String) row)) 1 imports in
+    let scope (path : String) := MkPair String (String -> Maybe String) path (stm_closure edges budget path) in
+    let roots := map (Pair String (List String)) (Pair String (String -> Maybe String))
+      (fun (row : Pair String (List String)) => scope (file row)) imports in
+    let lookup_root := stm_lookup (Pair String (String -> Maybe String)) (fst String (String -> Maybe String)) roots in
+    fun (path : String) => if let Just row := lookup_root path then snd String (String -> Maybe String) row
+      else stm_closure edges budget path;
+
+-- Unbound tokens remain literal. An ambiguous spelling incorporates the
+-- source path and is never substituted by an equivalent helper.
+def stm_resolver (symbols : List STSymbol) (imports : List (Pair String (List String)))
+    : String -> String -> List String :=
+    let ouro (s : STSymbol) := str_eq (STSymbol_language s) "ouro" in
+    let exports := concat_map STSymbol STMExport stm_exports (filter STSymbol ouro symbols) in
+    let key (item : STMExport) := let (STMExportOf name _ _ _) := item in name in
+    let rows := stm_groups STMExport (fun (item : STMExport) => [key item]) exports in
+    let label (group : List STMExport) := if let Cons first _ := group then key first else "" in
+    let named := stm_lookup (List STMExport) label rows in
+    let roots := stm_roots imports in
+    fun (path : String) =>
+      let scope := roots path in
+      let visible (item : STMExport) : List String :=
+        let (STMExportOf _ owner file hidden) := item in
+        if str_eq file path then [owner] else if hidden then []
+        else if let Just _ := scope file then [owner] else [] in
+      fun (word : String) => if let Just group := named word then
+        st_sorted_unique (concat_map STMExport String visible group) else [];

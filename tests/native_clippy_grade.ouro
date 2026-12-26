@@ -1,0 +1,128 @@
+-- @entry main
+-- The invoker holds the checkout stable and supplies the digest from the
+-- authorized source inventory, independent of the file being decoded.
+import "native_clippy_timing.ouro";
+import "native_clippy_grade_policy_io.ouro", "native_clippy_grade_policy.ouro";
+import "native_clippy_grade_scan_tests.ouro", "native_clippy_grade_scan.ouro", "native_clippy_grade_capture.ouro",
+  "../tools/native_sibling.ouro", "../std/processx.ouro", "../std/fs.ouro";
+import "native_clippy_grade_io.ouro", "native_clippy_grade_model.ouro", "../tools/native_release_hash_windows.ouro",
+  "../tools/native_release_model.ouro", "../std/fs_bounded.ouro",
+  "../std/fs_create.ouro", "../std/args.ouro", "../std/pathx.ouro", "../std/listx.ouro";
+
+private def ng_exclusive (folder : String) : IO Unit :=
+    match! fs_create_dir_exclusive_checked folder with
+    | Left cause => native_grade_require False (fs_create_dir_error_message cause)
+    | Right _ => io_unit
+    end;
+
+private def ng_locked (path raw : String) (size : Nat) : IO (Either String Unit) :=
+    do let! actual := native_grade_read_named path;
+       io_pure (Either String Unit)
+         (if eq_nat size (str_len raw) && str_eq actual raw then Right String Unit MkUnit
+          else Left String Unit "changed manifest during hashing")
+
+private def ng_bind (path expected raw : String) : IO Unit :=
+    match! native_release_hash_file_windows path native_grade_limit (ng_locked path raw) with
+    | Left cause => native_grade_require False cause
+    | Right actual => native_grade_require (str_eq actual expected) "incorrect grade manifest digest"
+    end;
+
+private def ng_bound_manifest (path digest : String) : IO String :=
+    do io_foreach String native_grade_ancestor ["quality", "quality/fixtures", "quality/fixtures/clippy_grade"];
+       match! fs_read_bounded_checked native_grade_limit path with
+       | Left cause => do native_grade_require False (fs_bounded_read_error_message cause); io_pure String ""
+       | Right raw => do ng_bind path digest raw; io_pure String raw
+       end
+
+def native_grade_prepare (out digest : String) : IO NativeGradePlan :=
+    do let! raw := clippy_timed String "firewall" "load-manifest" (ng_bound_manifest native_grade_manifest digest);
+       let! plan := clippy_timed NativeGradePlan "firewall" "materialize-fixtures"
+         (native_grade_materialize ng_exclusive out raw);
+       ng_bind native_grade_manifest digest raw;
+       io_pure NativeGradePlan plan
+
+-- The sibling runs with the fixed Shed subcommand. Only its arguments come
+-- from the checked scan plan. Reports and raw streams have separate paths.
+private def ng_scan (rules : NativeGradeRules) (mode : NativeGradeReview) (scan : NativeGradeScan) : IO Unit :=
+    let base := NativeGradeScan_base scan in
+    let report := str_concat base ".json" in
+    let details := str_concat base ".sarif" in
+    let words := Cons String "shed" (native_grade_scan_words scan) in
+    let limits := native_sibling_limits (900 * 1000) in
+    do io_foreach String native_grade_absent [report, details, str_concat base ".stdout", str_concat base ".stderr"];
+       match! native_sibling_capture limits "coil.exe" words "" with
+       | Left error => native_grade_failed "firewall" base error
+       | Right child =>
+           do native_grade_streams base (proc_stdout child) (proc_stderr child);
+              native_grade_review rules mode scan child
+       end
+
+private def ng_policy (write : Bool) (item : NativeGradeItem) : IO Unit :=
+    let (NativeGradeItemOf name body _) := item in
+    if write then native_grade_store name body
+    else do let! observed := native_grade_input name;
+            native_grade_require (str_eq body observed) (str_concat "changed policy " name)
+
+private def ng_timed_scan (rules : NativeGradeRules) (scan : NativeGradeScan) : IO Unit :=
+    let name := path_basename (NativeGradeScan_base scan) in
+    let phase := if str_eq name "warn_only_smoke" then "warn-only-smoke" else str_concat name "-fixtures" in
+    clippy_timed Unit "firewall" phase (ng_scan rules NativeGradeRegular scan);
+
+private def ng_run (repo out digest : String) (rules : NativeGradeRules) : IO Unit :=
+    do let! plan := native_grade_prepare out digest;
+       let (NativeGradePlanOf _ raw _ items _) := plan in
+       match native_grade_scans repo out items rules with
+       | Left cause => native_grade_require False cause
+       | Right scans =>
+           let policy := native_grade_policy_files out in
+           do ng_exclusive (fs_child out "suppression-policy");
+              io_foreach NativeGradeItem (ng_policy True) policy;
+              clippy_timed Unit "firewall" "suppression-policy"
+                (io_foreach NativeGradeScan (ng_scan rules NativeGradeRegular) (take NativeGradeScan 8 scans));
+              io_foreach NativeGradeScan (ng_timed_scan rules) (drop NativeGradeScan 8 scans);
+              io_foreach NativeGradeItem (ng_policy False) policy;
+              native_grade_verify plan;
+              ng_bind native_grade_manifest digest raw
+       end
+
+private def ng_run_policy (repo out digest : String) (rules : NativeGradeRules) : IO Unit :=
+    do let! raw := ng_bound_manifest native_grade_structural_manifest digest;
+       native_grade_run_policy repo out raw rules ng_exclusive native_grade_ancestor ng_policy (ng_scan rules);
+       ng_bind native_grade_structural_manifest digest raw
+
+private def ng_check (policy : Bool) (out digest : String) : IO Unit :=
+    let registry := "quality/clippy_grade_rules.json" in
+    do let! path := env_or "PATH" "";
+       native_grade_require (str_null path) "expected empty PATH";
+       let! root := prim_fs_realpath ".";
+       let! configured := env_or "OURO_ROOT" root;
+       let! resolved := prim_fs_realpath configured;
+       native_grade_require (notb (str_null root) && str_eq root resolved) "unexpected repository root";
+       native_grade_ancestor "quality";
+       let! before := native_grade_input registry;
+       match native_grade_rules before with
+       | Left cause => native_grade_require False cause
+       | Right rules =>
+           do if policy then ng_run_policy root out digest rules else ng_run root out digest rules;
+              let! after := native_grade_input registry;
+              native_grade_require (str_eq before after) "changed rule registry";
+              if policy then println "NATIVE_CLIPPY_POLICY: PASS frontend=12 source=15 rejected=3"
+              else println "NATIVE_CLIPPY_GRADE: PASS scans=11 bad=114 good=153 support=7"
+       end
+
+def main : IO Unit :=
+    do let! words := argv;
+       let raw := tail String words in
+       let policy := str_eq (head String "" raw) "--policy" in
+       let args := if policy then tail String raw else raw in
+       let option := if policy then "--structural-sha256" else "--manifest-sha256" in
+       let out := path_from_host (nth String "" 1 args) in
+       let digest := nth String "" 3 args in
+       if list_eq String str_eq raw ["--self-test"] then native_grade_scan_test
+       else if eq_nat (length String args) 4 && str_eq (head String "" args) "--out" &&
+          str_eq (nth String "" 2 args) option && native_release_digest_valid digest &&
+          native_grade_output_valid out then
+         ng_check policy out digest
+       else if policy then
+         do eprintln "usage: native_clippy_grade --policy --out _build/NEW_DIR --structural-sha256 SHA256"; exit 2
+       else do eprintln "usage: native_clippy_grade --self-test | --out _build/NEW_DIR --manifest-sha256 SHA256"; exit 2

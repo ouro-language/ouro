@@ -21,6 +21,7 @@ from pathlib import Path
 
 from analyze_bounded import MAX_DRIVE_FILE_BYTES
 from redundant_work_support import run_bounded
+from repo_support import C_TOOLCHAIN_ENV_KEYS as ENVIRONMENT
 from repo_support import hash_json
 
 KIND = "ouro.native-tool-build.v1"
@@ -29,8 +30,6 @@ ENTRIES = {"drive": "tools/analyze/drive_main.ouro",
            "structural": "tools/clippy/structural_main.ouro"}
 NAMES = {"drive": "ouro-analyze-drive", "clippy": "ouro-clippy-grade-firewall",
          "structural": "ouro-clippy-structural"}
-ENVIRONMENT = ("CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH", "SDKROOT",
-               "MACOSX_DEPLOYMENT_TARGET", "SOURCE_DATE_EPOCH")
 INPUT_FIELDS = {"kind", "entry", "fuel", "compiler_sha256", "cc", "cc_sha256",
                 "platform", "machine", "cflags", "link_flags", "environment", "sources"}
 MAX_RECEIPT_BYTES = 8 * 1024 * 1024

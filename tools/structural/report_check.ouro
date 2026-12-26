@@ -1,0 +1,167 @@
+-- Read a complete report from a trusted checkout. Recheck the ordered Git
+-- inventory, including non-source files, and preserve the original bytes.
+import "../../std/process.ouro",
+  "report.ouro", "boundaries.ouro", "boundary_inputs.ouro", "corpus.ouro", "classification_inputs.ouro",
+  "python_work.ouro", "python_control_replay.ouro",
+  "../native_release_digest.ouro", "../native_release_io.ouro", "../../std/fs.ouro",
+  "../native_release_sources.ouro", "../native_release_package_cli.ouro",
+  "../native_windows_paths.ouro", "../../std/args.ouro", "../../std/json.ouro",
+  "../../std/collections.ouro", "../../std/io.ouro";
+
+def structural_report_limit : Nat := pow_nat 2 23;
+
+def structural_report_parse (paths : List String) (bounds : List STBoundary)
+    (digest bytes : String) : Either STError Json :=
+    let limits := MkJsonCodecLimits structural_report_limit 48 (pow_nat 2 19)
+        (pow_nat 2 20) 128 (pow_nat 2 12) (pow_nat 2 27) in
+    match parse_json_checked limits bytes with
+    | Left _ => Left STError Json STInvalidReportJSON
+    | Right doc => match structural_report_check paths bounds digest doc with
+      | Left cause => Left STError Json cause
+      | Right _ => Right STError Json doc
+      end
+    end;
+
+-- Bind the canonical name list to the existing closed-file CNG operation.
+-- Use a fresh private file under the trusted checkout. A changed file or
+-- failed cleanup must fail verification.
+private def sr_digest (names : List String) : IO (Either String String) :=
+    let bytes := structural_inventory_bytes names in
+    do let! kind := prim_fs_kind "_build";
+       if notb (eq_nat kind 2) then release_fail String "unsafe scratch directory" else
+       do let! temp := prim_fs_temp_file_in "_build";
+          let! result := match! fs_write_checked temp bytes with
+            | Left error => release_fail String (fs_error_message error)
+            | Right _ => native_release_text_digest temp bytes
+            end;
+          fs_remove temp;
+          let! remaining := prim_fs_kind temp;
+          if eq_nat remaining 0 then io_pure (Either String String) result
+          else release_fail String "inventory cleanup failed";
+
+private def sr_fail (message : String) : IO Unit := do eprintln (str_concat "NATIVE_STRUCTURAL_FAIL " message); exit 1
+
+private def sr_confirm (path bytes : String) (rows : List Json) (before : List String) : IO Unit :=
+    match! st_corpus_snapshot st_fixture_limit rows with
+    | Left reason => sr_fail reason
+    | Right after =>
+        if notb (list_eq String prim_string_eq before after) then sr_fail "lexical corpus changed" else
+        match! native_release_archive_read path structural_report_limit with
+        | Left reason => sr_fail reason
+        | Right observed => if prim_string_eq observed bytes then io_unit
+            else sr_fail "structural report changed"
+        end
+    end;
+
+private def sr_recheck (root git : String) (paths inputs : List String)
+    (confirmed : IO Unit) : IO Unit :=
+    match! native_checkout_names_checked root git with
+    | Left reason => sr_fail reason
+    | Right current =>
+        if notb (list_eq String prim_string_eq paths current) then sr_fail "Git inventory changed" else
+        match! st_boundary_inputs current with
+        | Left reason => sr_fail reason
+        | Right files =>
+            if notb (list_eq String prim_string_eq inputs files) then sr_fail "structural manifests changed" else
+            confirmed
+        end
+    end;
+
+private def sr_confirm_owners (issue : String) (owners before : List String) (confirmed : IO Unit) : IO Unit :=
+    match! st_fixture_read owners with
+    | Left reason => sr_fail reason
+    | Right after => if list_eq String prim_string_eq before after then confirmed
+        else sr_fail issue
+    end;
+
+private def sr_replay_classifications (doc : Json) (recheck : IO Unit -> IO Unit) (confirmed : IO Unit) : IO Unit :=
+    match st_owner_rows doc with
+    | Left cause => sr_fail (st_error_message cause)
+    | Right owners =>
+      let paths := st_owner_paths owners in
+      match! st_fixture_read paths with
+      | Left cause => sr_fail cause
+      | Right sources => match st_replay_classifications owners sources (qr_arr doc "findings") with
+        | Left cause => sr_fail (st_error_message cause)
+        | Right _ => recheck (sr_confirm_owners "classification source changed" paths sources confirmed)
+        end
+      end
+    end;
+
+private def sr_replay_control (doc : Json) (recheck : IO Unit -> IO Unit) (confirmed : IO Unit) : IO Unit :=
+    let paths := st_python_control_paths doc in
+    match! st_fixture_read paths with
+    | Left reason => sr_fail reason
+    | Right sources => match st_replay_python_control doc sources with
+      | Left cause => sr_fail (st_error_message cause)
+      | Right _ => sr_replay_classifications doc recheck
+          (sr_confirm_owners "Python control source changed" paths sources confirmed)
+      end
+    end;
+
+-- Only select Python owners from the inventory verified by the report
+-- parser. Recheck their bytes after Git, manifests and classifications.
+private def sr_replay (doc : Json) (recheck : IO Unit -> IO Unit) (confirmed : IO Unit) : IO Unit :=
+    match st_python_work_paths doc with
+    | Left cause => sr_fail (st_error_message cause)
+    | Right paths => match! st_fixture_read paths with
+      | Left cause => sr_fail cause
+      | Right sources => match st_replay_python_work paths sources (qr_arr doc "findings") with
+        | Left cause => sr_fail (st_error_message cause)
+        | Right _ => sr_replay_control doc recheck
+            (sr_confirm_owners "Python work source changed" paths sources confirmed)
+        end
+      end
+    end;
+
+private def sr_verify (root git path bytes : String) (paths : List String) : IO Unit :=
+    match! st_boundary_inputs paths with
+    | Left reason => sr_fail reason
+    | Right inputs => match st_structural_boundaries paths inputs with
+      | Left reason => sr_fail (st_error_message reason)
+      | Right bounds => match! sr_digest paths with
+        | Left reason => sr_fail reason
+        | Right digest => match structural_report_parse paths bounds digest bytes with
+          | Left reason => sr_fail (st_error_message reason)
+          | Right doc =>
+            let rows := st_corpus_files st_lex_manifest doc in
+            match! st_corpus_snapshot st_fixture_limit rows with
+            | Left cause => sr_fail cause
+            | Right first => sr_replay doc (sr_recheck root git paths inputs) (sr_confirm path bytes rows first)
+            end
+          end
+        end
+      end
+    end;
+
+def structural_report_options (words : List String) : Bool :=
+    let word (n : Nat) := nth String "" n words in
+    let path := word 2 in
+    eq_nat (length String words) 5 && str_eq (word 0) "--verify-structural" &&
+      str_eq (word 1) "--report" && str_starts path "_build/" && str_ends path ".json" &&
+      native_release_path_valid path && str_eq (word 3) "--git" && native_release_git_valid (word 4);
+
+-- The producer supplies the bytes just published. Both paths use the
+-- same complete checkout, classification and corpus checks.
+def structural_report_validate (git path : String) (expected : Maybe String) : IO Unit :=
+    do let! root := prim_fs_realpath ".";
+       if notb (process_directory_valid root) then sr_fail "could not resolve checkout" else
+       match! native_release_archive_read path structural_report_limit with
+       | Left reason => sr_fail reason
+       | Right bytes =>
+           let unchanged := match expected with
+             | Nothing => True | Just original => prim_string_eq original bytes end in
+           if notb unchanged then sr_fail "structural report changed during publication" else
+           match! native_checkout_names_checked root git with
+           | Left reason => sr_fail reason
+           | Right paths => sr_verify root git path bytes paths
+           end
+       end;
+
+def structural_report_run (words : List String) : IO Unit :=
+    let git := nth String "" 4 words in
+    let path := nth String "" 2 words in
+    if notb (structural_report_options words) then
+      do eprintln "usage: ouro-ci-check --verify-structural --report _build/REPORT.json --git ABSOLUTE_GIT_EXE"; exit 2
+    else do structural_report_validate git path (Nothing String);
+            println "NATIVE_STRUCTURAL_REPORT_OK"

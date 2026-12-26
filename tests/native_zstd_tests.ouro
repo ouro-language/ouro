@@ -1,0 +1,78 @@
+-- @entry main
+-- The level-19 samples and the streaming case come from python-zstandard.
+-- The two small multi-block frames also decode with its reference reader.
+import "native_archive_mutation.ouro", "analyze/precision/assertions.ouro", "../tools/native_zstd.ouro",
+  "../std/bytes.ouro", "../std/listx.ouro", "../std/stringx.ouro", "../std/collections.ouro";
+
+private def zstd_law (name : String) : Bool -> Pair String Bool :=
+    MkPair String Bool (str_concat "zstd/" name);
+
+private def zstd_vector (hex : String) : String := fromMaybe String "" (hex_decode_str hex);
+
+private def zstd_bad_byte (frame expected : String) (index value : Nat) : Bool :=
+    let changed := native_archive_patch frame index value in
+    andb (notb (str_eq changed frame)) (notb (native_zstd_matches changed expected));
+
+private def zstd_law_headers : List (Pair String Bool) :=
+    let raw := zstd_vector "28b52ffd2003190000616263" in
+    let bad := zstd_bad_byte raw "abc" in
+    let reject (image : String) := notb (native_zstd_matches image "abc") in
+    let empty := zstd_vector "28b52ffd2000010000" in
+    let streamed := zstd_vector "28b52ffd000091000073747265616d65642074617220626f64790a" in
+    let stored := zstd_vector "28b52ffd00001800006162638302005a" in
+    [ zstd_law "empty" (native_zstd_matches empty "")
+    , zstd_law "stored" (native_zstd_matches raw "abc")
+    , zstd_law "streamed" (native_zstd_matches streamed "streamed tar body\n")
+    , zstd_law "rle-block" (native_zstd_matches stored (str_concat "abc" (str_repeat "Z" 80)))
+    , zstd_law "rle-literals" (native_zstd_matches (zstd_vector "28b52ffd00001d0000815800") (str_repeat "X" 16))
+    , zstd_law "magic" (bad 0 0)
+    , zstd_law "unsupported" (all Nat (bad 4) [33,34,35,36,40,48])
+    , zstd_law "size" (andb (bad 5 4) (notb (native_zstd_matches streamed "streamed tar body")))
+    , zstd_law "window" (zstd_bad_byte streamed "streamed tar body\n" 5 255)
+    , zstd_law "block-kind" (bad 6 31)
+    , zstd_law "last-flag" (bad 6 24)
+    , zstd_law "truncated" (all Nat (fun (n : Nat) => reject (str_take raw n)) [0,1,2,3,4,5,6,7,8,9,10,11])
+    , zstd_law "trailing" (andb (reject (str_concat raw "x")) (reject (str_concat raw empty)))
+    , zstd_law "payload" (andb (bad 10 0) (notb (native_zstd_matches raw "abd")))
+    ];
+
+private def zstd_law_huffman : List (Pair String Bool) :=
+    let direct := zstd_vector (str_concat "28b52ffd00007c000002c402801055555555555555550100"
+      "b5000007840403000300030055550155550155550155550100") in
+    let content := str_repeat (str_of_codes [0,1]) 64 in
+    let bad := zstd_bad_byte direct content in
+    let without := str_concat (str_take direct 6) (str_drop direct 24) in
+    let dynamic := zstd_vector (str_join ""
+      [ "28b52ffd0000150400520a1c16903b07404452d08ae6fbfe9623f1ba1ba9c2e2d8b91c46bfae9fb425333a898a7fac97"
+      , "2172c6f9fb10d7635606467a456f59e1adbe348be596cf9b9e5c1963a9e9ccf6ac28d2ea7b67ae7ea367d7c148af348d"
+      , "8895940be123dd7d95e982d136665b5ae1791b83881f7d732b6c0904040014a1b3faacb0fc29b4d328a6ce" ]) in
+    let text := str_repeat (str_concat "Bound every input and output. Decode each block in order. Preserve repeated offsets "
+      "across blocks and reject a malformed end marker. Compare every byte against the known source tree. ") 4 in
+    [ zstd_law "dynamic" (native_zstd_matches dynamic text)
+    , zstd_law "dynamic-description" (zstd_bad_byte dynamic text 12 0)
+    , zstd_law "one-four-streams" (native_zstd_matches direct content)
+    , zstd_law "weights" (bad 13 32)
+    , zstd_law "end-marker" (bad 22 0)
+    , zstd_law "jump-table" (bad 30 4)
+    , zstd_law "missing-tree" (notb (native_zstd_matches without (str_take content 64))) ];
+
+private def zstd_law_sequences : List (Pair String Bool) :=
+    let repeats := zstd_vector "28b52ffd000044000008410154010004012d0000084201fc01" in
+    let text := "AAAAAAAABBBBBBBB" in
+    let bad := zstd_bad_byte repeats text in
+    let without := str_concat (str_take repeats 6) (str_drop repeats 17) in
+    let zeros := str_repeat (str_repeat (str_of_codes [0]) 128) 64 in
+    let run := zstd_vector "28b52ffd60001f45000008000100fcdf0321" in
+    [ zstd_law "predefined" (native_zstd_matches run zeros)
+    , zstd_law "overlap" (notb (native_zstd_matches run (native_archive_patch zeros 64 1)))
+    , zstd_law "repeat-tables" (native_zstd_matches repeats text)
+    , zstd_law "missing-table" (notb (native_zstd_matches without "BBBBBBBB"))
+    , zstd_law "reserved" (bad 12 85)
+    , zstd_law "alphabet" (andb (bad 13 36) (bad 15 53))
+    , zstd_law "distance" (bad 14 29)
+    , zstd_law "sequence-end" (andb (bad 16 0) (bad 24 2)) ];
+
+def main : IO Unit := do let! args := argv;
+    if eq_nat (length String args) 1 then
+      precision_run "native-zstd" (flatten (Pair String Bool) [zstd_law_headers,zstd_law_huffman,zstd_law_sequences])
+    else do eprintln "usage: native-zstd-tests"; exit 2

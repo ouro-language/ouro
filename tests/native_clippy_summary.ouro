@@ -1,0 +1,141 @@
+-- @entry main
+-- Use the same coordinator for one local checkout and for the four CI jobs.
+-- The caller keeps authenticated images and inputs read-locked. The journal
+-- hash protects transit. Its authority comes from the producer and checkout.
+import "native_clippy_summary_model.ouro", "native_clippy_summary_tests.ouro", "native_clippy_timing.ouro",
+  "native_clippy_grade_io.ouro", "native_clippy_grade_model.ouro", "../tools/native_release_model.ouro",
+  "../tools/native_release_hash_windows.ouro", "../std/fs_bounded.ouro", "../std/fs_create.ouro",
+  "../std/args.ouro", "../std/listx.ouro", "../std/pathx.ouro";
+
+private def ncs_out : String := "_build/quality/clippy-grade-suite";
+
+private def ncs_payload (group : String) : String := str_concat (clippy_clock_path group) ".sealed";
+
+private def ncs_sum (group : String) : String := str_concat (ncs_payload group) ".sha256";
+
+private def ncs_locked (path text : String) (size : Nat) : IO (Either String Unit) :=
+    match! fs_read_bounded_checked native_grade_limit path with
+    | Left cause => io_pure (Either String Unit) (Left String Unit (fs_bounded_read_error_message cause))
+    | Right raw => io_pure (Either String Unit)
+        (if str_eq raw text && eq_nat size (str_len text) then Right String Unit MkUnit
+         else Left String Unit (str_concat "changed Clippy input " path))
+    end;
+
+private def ncs_hash (path text : String) : IO (Either String String) :=
+    native_release_hash_file_windows path native_grade_limit (ncs_locked path text);
+
+private def ncs_begin (revision digest group : String) : IO Unit :=
+    do native_grade_absent (ncs_payload group);
+       native_grade_absent (ncs_sum group);
+       native_grade_store (clippy_clock_path group) (clippy_summary_header group revision digest)
+
+private def ncs_seal (revision digest group status : String) : IO Unit :=
+    do let! raw := native_grade_input (clippy_clock_path group);
+       let body := str_cat3 raw status "\n" in
+       let file := ncs_payload group in
+       let summary := clippy_summary_decode group revision digest body in
+       do native_grade_store file body;
+          match! ncs_hash file body with
+          | Left cause => clippy_clock_require False cause
+          | Right hash =>
+              do native_grade_store (ncs_sum group) (str_concat hash "\n");
+                 clippy_clock_require (clippy_summary_pass summary) (str_concat "failed Clippy group " group)
+          end
+
+private def ncs_group (revision digest group : String) : IO ClippySummary :=
+    let file := ncs_payload group in
+    let bad (reason : String) := io_pure ClippySummary (clippy_summary_error (str_cat3 group " " reason)) in
+    match! fs_read_bounded_checked native_grade_limit file with
+    | Left cause => bad (fs_bounded_read_error_message cause)
+    | Right raw => match! fs_read_bounded_checked 65 (ncs_sum group) with
+      | Left cause => bad (fs_bounded_read_error_message cause)
+      | Right saved => match! ncs_hash file raw with
+        | Left cause => bad cause
+        | Right hash => if str_eq saved (str_concat hash "\n") then
+            io_pure ClippySummary (clippy_summary_decode group revision digest raw)
+          else bad "changed journal SHA-256"
+        end
+      end
+    end;
+
+private def ncs_create (path : String) : IO Unit :=
+    match! fs_create_dir_exclusive_checked path with
+    | Left cause => clippy_clock_require False (fs_create_dir_error_message cause)
+    | Right _ => clippy_clock_directory path
+    end;
+
+private def ncs_parent : IO Unit :=
+    match! fs_kind_checked "_build/quality" with
+    | Left cause => clippy_clock_require False (fs_error_message cause)
+    | Right kind => if let FsPathUnavailable := kind then ncs_create "_build/quality"
+        else clippy_clock_directory "_build/quality"
+    end;
+
+private def ncs_publish (items : List NativeGradeItem) (result : ClippySummary) : IO Unit :=
+    let count (prefix : String) := length NativeGradeItem
+      (filter NativeGradeItem (fun (item : NativeGradeItem) => str_starts (native_grade_path item) prefix) items) in
+    let bad := count "bad/" in
+    let good := count "good/" in
+    let path := fs_child ncs_out "suite.json" in
+    let ok := clippy_summary_pass result in
+    let failure (reason : String) := eprintln (str_concat "CLIPPY_GRADE_SUITE_FAIL " reason) in
+    do ncs_parent;
+       ncs_create ncs_out;
+       native_grade_store (fs_child ncs_out "timings.json") (clippy_summary_timings result);
+       native_grade_store path (clippy_summary_report bad good result);
+       io_foreach String failure (ClippySummary_failures result);
+       println (str_join "" ["CLIPPY_GRADE_SUITE: ", if ok then "OK" else "FAIL", " bad=", str_of_nat bad,
+         " good=", str_of_nat good, " report=", path]);
+       if ok then io_unit else exit 1
+
+private def ncs_collect (revision digest manifest : String) : IO Unit :=
+    let gather (parts : List ClippySummary) (group : String) : IO (List ClippySummary) :=
+      do let! part := ncs_group revision digest group;
+         io_pure (List ClippySummary) (Cons ClippySummary part parts) in
+    do let! parts := io_fold String (List ClippySummary) gather [] clippy_summary_groups;
+       let! raw := native_grade_read;
+       match! ncs_hash native_grade_manifest raw with
+       | Left cause => clippy_clock_require False cause
+       | Right actual =>
+           do clippy_clock_require (str_eq actual manifest) "incorrect grade manifest digest";
+              match native_grade_files raw with
+              | Left cause => clippy_clock_require False cause
+              | Right items => ncs_publish items (clippy_summary_merge (reverse_lin ClippySummary parts))
+              end
+       end
+
+private def ncs_usage : IO Unit :=
+    do eprintln (str_concat "usage: native_clippy_summary --self-test | --start/--stop PHASE | "
+         "--begin/--pass/--fail GROUP REVISION RECEIPT MANIFEST | --collect REVISION RECEIPT MANIFEST");
+       exit 2
+
+private def ncs_bound (mode group revision receipt manifest : String) : IO Unit :=
+    let digest := str_cat3 receipt "\t" manifest in
+    let padded := str_concat revision "000000000000000000000000" in
+    if notb (eq_nat (str_len revision) 40 && native_release_digest_valid padded &&
+          native_release_digest_valid receipt && native_release_digest_valid manifest) then ncs_usage
+    else do clippy_clock_directory "_build";
+            clippy_clock_directory "_build/results";
+            if str_eq mode "--collect" then ncs_collect revision digest manifest
+            else if str_eq mode "--begin" then ncs_begin revision digest group
+            else ncs_seal revision digest group (if str_eq mode "--pass" then "pass" else "fail");
+
+def main : IO Unit :=
+    do let! words := argv;
+       let args := tail String words in
+       let mode := head String "" args in
+       let group := nth String "" 1 args in
+       let a := nth String "" 2 args in
+       let b := nth String "" 3 args in
+       let size := length String args in
+       if list_eq String str_eq args ["--self-test"] then
+         do clippy_clock_require clippy_summary_laws "invalid summary model";
+            println "NATIVE_CLIPPY_SUMMARY_SELFTEST: PASS groups=4 phases=18"
+       else if eq_nat size 2 && elem String str_eq group clippy_summary_external &&
+          elem String str_eq mode ["--start", "--stop"] then
+         clippy_clock_event "quality" (if str_eq mode "--start" then "start" else "completed") group
+       else if eq_nat size 4 && str_eq mode "--collect" then ncs_bound mode "" group a b
+       else if eq_nat size 5 && elem String str_eq group clippy_summary_groups &&
+          elem String str_eq mode ["--begin", "--pass", "--fail"] then
+         ncs_bound mode group a b (nth String "" 4 args)
+       else ncs_usage

@@ -1,0 +1,126 @@
+-- Lexical evidence is never used in place of a Python AST. The AST owner
+-- supplies the compact JSON of its canonical tuple, resolved tuple and
+-- comparison shape, plus names, attributes and string words from the tree.
+import "metrics_owners.ouro", "metrics_purposes.ouro", "symbols.ouro", "symbols_comments.ouro", "report.ouro",
+  "../quality/text.ouro", "../../std/char.ouro", "../../std/collections.ouro",
+  "../../std/crypto.ouro", "../../std/stringx.ouro";
+
+record STPythonMetric : Type where
+    key : String;
+    normalized : String;
+    resolved : String;
+    shape : String;
+    operations : List String;
+end;
+
+record STMetric : Type where
+    symbol : STSymbol;
+    normalized : List String;
+    resolved : List String;
+    shape : List String;
+    clone : Bool;
+    purposes : List STPurpose;
+end;
+
+def st_clone_candidate (symbol : STSymbol) : Bool :=
+    if notb (str_eq (STSymbol_kind symbol) "def" && str_null (STSymbol_wrapper symbol)) then False else
+    let language := STSymbol_language symbol in
+    let py := str_eq language "py" in
+    let size := length String (STSymbol_tokens symbol) in
+    let minimum := if str_starts (STSymbol_path symbol) "std/" then 60 else if py then 16 else 24 in
+    let calls := length String (STSymbol_calls symbol) in
+    let limit := if py then 1 else if str_eq language "c" || str_eq language "h" then 2 else 6 in
+    let branch (word : String) := notb (str_eq word "return" || str_eq word "raise") in
+    (any String branch (STSymbol_controls symbol) || leb_nat limit calls) &&
+      (leb_nat minimum size || (py && leb_nat 2 calls));
+
+-- Python str.isdigit accepts both Decimal and Digit code points. The ranges
+-- below are grouped by their length in Unicode 15.0. ASCII uses the fast path.
+private def stm_ten_digit_starts : String :=
+    str_join ""
+    [ "\u{660}\u{6F0}\u{7C0}\u{966}\u{9E6}\u{A66}\u{AE6}\u{B66}\u{BE6}\u{C66}\u{CE6}"
+    , "\u{D66}\u{DE6}\u{E50}\u{ED0}\u{F20}\u{1040}\u{1090}\u{17E0}\u{1810}\u{1946}\u{1A80}"
+    , "\u{1A90}\u{1B50}\u{1BB0}\u{1C40}\u{1C50}\u{2080}\u{A620}\u{A8D0}\u{A900}\u{A9D0}\u{A9F0}"
+    , "\u{AA50}\u{ABF0}\u{FF10}\u{104A0}\u{10D30}\u{11066}\u{110F0}\u{11136}\u{111D0}\u{112F0}\u{11450}"
+    , "\u{114D0}\u{11650}\u{116C0}\u{11730}\u{118E0}\u{11950}\u{11C50}\u{11D50}\u{11DA0}\u{11F50}\u{16A60}"
+    , "\u{16AC0}\u{16B50}\u{1E140}\u{1E2F0}\u{1E4F0}\u{1E950}\u{1FBF0}"
+    ];
+
+private def stm_nine_digit_starts : String :=
+    "\u{1369}\u{2460}\u{2474}\u{2488}\u{24F5}\u{2776}\u{2780}\u{278A}\u{10E60}\u{11052}";
+
+private def stm_single_digits : String := "\u{B2}\u{B3}\u{B9}\u{2070}\u{24EA}\u{24FF}";
+
+private def stm_extra_digit (cp : Nat) : Bool :=
+    let within := st_unicode_series cp in
+    within 10 stm_ten_digit_starts || within 9 stm_nine_digit_starts ||
+    within 11 "\u{19D0}\u{1F100}" || within 6 "\u{2074}" || within 4 "\u{10A40}" ||
+    within 50 "\u{1D7CE}" || within 1 stm_single_digits;
+
+private def stm_loosen (word : String) : String :=
+    if str_null word then word else
+    let first := str_head word in
+    if eq_nat first 34 || is_digit first || (leb_nat 128 first && stm_extra_digit (qt_utf8_decode_at word 0))
+      then "$literal" else word;
+
+def st_metric_loose_shape (symbol : STSymbol) (size : Nat) : Bool :=
+    leb_nat 24 size && notb (nullb String (STSymbol_controls symbol));
+
+private def stm_shape (symbol : STSymbol) (size : Nat) (clone : Bool) (py_shape : List String) : List String :=
+    if notb (str_eq (STSymbol_kind symbol) "def") then [] else
+    if notb (st_metric_loose_shape symbol size) then
+      if clone then py_shape else []
+    else if str_eq (STSymbol_language symbol) "ouro" then
+      map String String stm_loosen (STSymbol_normalized symbol)
+    else py_shape;
+
+private def stm_metric (symbol : STSymbol) (raw body py_shape operations : List String) : STMetric :=
+    let size := length String (STSymbol_tokens symbol) in
+    let clone := st_clone_candidate symbol in
+    let shape := stm_shape symbol size clone py_shape in
+    let roles := if clone || notb (nullb String shape) || (str_eq (STSymbol_kind symbol) "def" &&
+        str_null (STSymbol_wrapper symbol) && leb_nat (if str_eq (STSymbol_language symbol) "py" then 16 else 24) size)
+      then st_purposes symbol operations else Nil STPurpose in
+    MkSTMetric symbol raw body shape clone roles;
+
+private def stm_join_metrics : List STSymbol -> List (List String) -> List STPythonMetric
+    -> Either STError (List STMetric) :=
+  fix join (symbols : List STSymbol) (bodies : List (List String)) (facts : List STPythonMetric)
+      : Either STError (List STMetric) :=
+    let bad := Left STError (List STMetric) in
+    let prepend (row : STMetric) (tail_rows : Either STError (List STMetric)) :=
+      match tail_rows with
+      | Left cause => bad cause
+      | Right rows => Right STError (List STMetric) (Cons STMetric row rows)
+      end in
+    match symbols with
+    | Nil => if nullb (List String) bodies && nullb STPythonMetric facts then Right STError (List STMetric) []
+        else bad STExcessOwnership
+    | Cons s rest =>
+      if str_eq (STSymbol_language s) "py" then
+        let missing := bad (STMissingPythonFacts (st_symbol_key s)) in
+        match facts with
+        | Nil => missing
+        | Cons fact more =>
+          let (MkSTPythonMetric key raw body shape operations) := fact in
+          if notb (str_eq key (st_symbol_key s)) || str_null raw || str_null body || str_null shape then missing else
+          prepend (stm_metric s [raw] [body] [shape] operations) (join rest bodies more)
+        end
+      else match bodies with
+        | Nil => bad (STMissingOwnership (st_symbol_key s))
+        | Cons body more =>
+          prepend (stm_metric s (STSymbol_normalized s) body [] []) (join rest more facts)
+        end
+    end;
+
+def st_metric_rows (symbols : List STSymbol) (imports : List (Pair String (List String)))
+    (facts : List STPythonMetric) : Either STError (List STMetric) :=
+    let lexical (s : STSymbol) := notb (str_eq (STSymbol_language s) "py") in
+    match stm_owned_bodies (filter STSymbol lexical symbols) imports with
+    | Left cause => Left STError (List STMetric) cause
+    | Right bodies => stm_join_metrics symbols bodies facts
+    end;
+
+def st_metric_digest (row : STMetric) (words : List String) : String :=
+    if str_eq (STSymbol_language (STMetric_symbol row)) "py" then sha256 (head String "" words)
+    else sha256 (structural_inventory_bytes words);

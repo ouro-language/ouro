@@ -1,0 +1,106 @@
+-- Common Windows test observer. Only test-owned sibling names are passed to
+-- the bounded child runner. Keep the two streams separate, including errors.
+import "../tools/native_sibling.ouro", "../tools/native_capture_streams.ouro", "../tools/selftest_fs.ouro",
+  "../std/fs_create.ouro", "../std/io.ouro", "../std/args.ouro", "../std/jsonx.ouro",
+  "../std/json_types.ouro", "../std/pathx.ouro", "../std/stringx.ouro";
+
+def nsyntax_prefix : String := "NATIVE_SYNTAX_SUITE: FAIL ";
+
+def nsyntax_fail (message : String) : IO Unit := do eprintln (str_concat nsyntax_prefix message); exit 1
+
+def nsyntax_require (ok : Bool) (message : String) : IO Unit :=
+    if ok then io_unit else nsyntax_fail message;
+
+def nsyntax_group (label : String) : IO Unit := println (str_concat "NATIVE_SYNTAX_OK " label);
+
+def nsyntax_create (path : String) : IO Unit :=
+    match! fs_create_dir_exclusive_checked path with
+    | Left cause => nsyntax_fail (str_cat3 path " " (fs_create_dir_error_message cause))
+    | Right _ => io_unit
+    end;
+
+def nsyntax_read : String -> IO String := selftest_fs_read nsyntax_prefix;
+
+def nsyntax_expect (path bytes : String) : IO Unit :=
+    do let! actual := nsyntax_read path;
+       nsyntax_require (str_eq bytes actual) (str_concat "wrong bytes: " path)
+
+def nsyntax_write (path content : String) : IO Unit :=
+    do selftest_fs_require nsyntax_prefix (fs_write_checked path content);
+       nsyntax_expect path content
+
+def nsyntax_absolute (path : String) : IO String :=
+    do let! full := prim_fs_realpath path;
+       nsyntax_require (process_directory_valid full) (str_concat "unresolved path: " path);
+       io_pure String (path_from_host full)
+
+def nsyntax_capture (limits : ProcessCaptureLimits) (out label image : String)
+    (args : List String) (input : String) (code : Nat) : IO ProcResult :=
+    let base := fs_child out label in
+    let preserve (output errors : String) : IO Unit :=
+      do nsyntax_write (str_concat base ".out") output;
+         nsyntax_write (str_concat base ".err") errors in
+    match! native_sibling_capture limits image args input with
+    | Left cause =>
+      do if let NativeSiblingProcessError _ detail := cause then
+           if let Just streams := native_capture_streams detail then
+             let (MkPair output errors) := streams in preserve output errors
+           else io_unit
+         else io_unit;
+         nsyntax_fail (str_cat3 label " " (native_sibling_error_message cause));
+         io_pure ProcResult (MkProcResult 127 "" "")
+    | Right result =>
+      do preserve (proc_stdout result) (proc_stderr result);
+         nsyntax_require (eq_nat code (proc_code result))
+           (str_cat3 label " status=" (str_of_nat (proc_code result)));
+         io_pure ProcResult result
+    end;
+
+def nsyntax_run (seconds : Nat) : String -> String -> String -> List String -> String -> Nat -> IO ProcResult :=
+    nsyntax_capture (native_sibling_limits (mul seconds 1000));
+
+def nsyntax_success (result : ProcResult) (label : String) : IO Unit :=
+    nsyntax_require (str_null (proc_stderr result)) (str_concat "unexpected stderr: " label);
+
+def nsyntax_refusal (result : ProcResult) (label : String) : IO Unit :=
+    nsyntax_require (andb (str_null (proc_stdout result)) (notb (str_null (proc_stderr result))))
+      (str_concat "missing refusal or partial stdout: " label);
+
+def nsyntax_json (label text : String) : IO Json :=
+    match parse_json text with
+    | Nothing => do nsyntax_fail (str_concat "invalid JSON: " label); io_pure Json JNull
+    | Just doc => io_pure Json doc
+    end;
+
+def nsyntax_json_file (path : String) : IO Json :=
+    do let! raw := nsyntax_read path; nsyntax_json path raw
+
+def nsyntax_text (doc : Json) (name : String) : String := jsonx_get_string doc name ?? "";
+
+def nsyntax_num (doc : Json) (name : String) : Nat := jsonx_get_nat doc name ?? 0;
+
+def nsyntax_array (doc : Json) (name : String) : List Json := jsonx_get_array doc name ?? [];
+
+def nsyntax_exact_keys (doc : Json) (names : List String) : Bool :=
+    let fields := jsonx_object_keys doc in
+    andb (eq_nat (length String names) (length String fields))
+      (all String (fun (name : String) => elem String str_eq name fields) names);
+
+def nsyntax_strict (out label : String) : List String -> String -> Nat -> IO ProcResult :=
+    nsyntax_run (mul 30 60) out label "ouro-strict-quality-firewall.exe";
+
+def nsyntax_scanned (out label profile path source : String) : IO (List Json) :=
+    do let! result := nsyntax_strict out label ["--scan-source", path, "--profile", profile] source 0;
+       nsyntax_success result label;
+       let! doc := nsyntax_json label (proc_stdout result);
+       match jsonx_as_array doc with
+       | Just rows =>
+           let fields : List String := [ "allowed_by_debt", "analyzer", "blocking", "code", "column", "level",
+             "line", "message", "path", "replacement", "rule", "witness" ] in
+           let valid (row : Json) :=
+             andb (nsyntax_exact_keys row fields)
+               (andb (str_eq (nsyntax_text row "path") path) (notb (str_null (nsyntax_text row "code")))) in
+           do nsyntax_require (all Json valid rows) (str_concat "invalid finding: " label);
+              io_pure (List Json) rows
+       | Nothing => do nsyntax_fail (str_concat "expected finding array: " label); io_pure (List Json) []
+       end

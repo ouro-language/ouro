@@ -1,0 +1,171 @@
+-- @entry main
+-- The inputs below model the retained answers to the two Actions queries
+-- in release_admission_test.py. They are never used as production evidence.
+import "analyze/precision/assertions.ouro", "../tools/native_release_admission.ouro",
+  "../tools/native_release_admission_cli.ouro", "../std/collections.ouro", "../std/stringx.ouro";
+
+private def candidate_sha : String := str_repeat "a" 40;
+
+private def candidate_digest : String := str_repeat "b" 64;
+
+private def candidate_status : String := "\"status\":\"completed\",\"conclusion\":\"success\"";
+
+private def candidate_step : String :=
+    str_cat3 "{\"name\":\"Require every selected validation job\"," candidate_status "}";
+
+private def candidate_job (name id steps : String) : String :=
+    str_join ""
+      [ "{\"name\":\"", name, "\",\"id\":", id, ",\"run_id\":9,\"run_attempt\":2,\"head_sha\":\"", candidate_sha
+      , "\",", candidate_status, ",\"labels\":[\"windows\"],\"runner_group_id\":1,\"steps\":[", steps, "]}" ];
+
+private def candidate_kernel : String := candidate_job "Kernel" "12" candidate_step;
+
+private def candidate_page (total rows : String) : String :=
+    str_join "" ["{\"total_count\":", total, ",\"jobs\":[", rows, "]}"];
+
+private def candidate_listing : String :=
+    let repo := "{\"full_name\":\"ouro-language/ouro\"}" in
+    str_join ""
+      [ "{\"total_count\":4,\"workflow_runs\":[{\"id\":9,\"run_attempt\":2,\"head_sha\":\"", candidate_sha
+      , "\",\"event\":\"push\",\"head_branch\":\"main\",\"path\":\".github/workflows/ouro-pr.yml\""
+      , ",\"repository\":", repo, ",\"head_repository\":", repo, ",", candidate_status, "}]}" ];
+
+private def candidate_body (event flag pages : String) : String :=
+    let snapshot := notb (str_null pages) in
+    let field (key value : String) := str_join "" ["\"", key, "\":\"", value, "\""] in
+    let env := str_join ","
+      [ field "GITHUB_EVENT_NAME" event, field "RELEASE_SNAPSHOT" flag, field "GITHUB_REF" "refs/heads/main"
+      , field "GITHUB_SHA" candidate_sha, field "GITHUB_REPOSITORY" "ouro-language/ouro" ] in
+    let full := str_join ","
+      [ field "result" (if snapshot then "skipped" else "success")
+      , field "tested_sha" (if snapshot then "" else candidate_sha)
+      , field "manifest_sha256" (if snapshot then "" else candidate_digest)
+      , field "complete" (if snapshot then "" else "true") ] in
+    let responses := if snapshot then
+      str_cat4 ",\"workflow_listing\":" candidate_listing ",\"jobs_pages\":" pages else "" in
+    str_join "" [ "{\"kind\":\"ouro.release-candidate-observation.v1\",", field "source_sha" candidate_sha,
+      ",\"env\":{", env, "},\"full\":{", full, "}", responses, "}" ];
+
+private def candidate_output (expected body : String) : Bool :=
+    match native_release_admission_decide candidate_sha body with
+    | Left _ => False
+    | Right actual => str_eq expected actual
+    end;
+
+private def candidate_refusal (body : String) : Bool :=
+    match native_release_admission_decide candidate_sha body with
+    | Left _ => True
+    | Right _ => False
+    end;
+
+private def candidate_message (body expected : String) : Bool :=
+    match native_release_admission_decide candidate_sha body with
+    | Left cause => str_eq (admission_error_message cause) expected
+    | Right _ => False
+    end;
+
+private def candidate_mutations (body search : String) (values : List String) : Bool :=
+    let refused (change : String) :=
+      let changed := str_replace body search change in
+      andb (notb (str_eq body changed)) (candidate_refusal changed) in
+    andb (notb (nullb String values)) (all String refused values);
+
+private def candidate_full_laws : List (Pair String Bool) :=
+    let result := str_join "" ["{\"profile\":\"full\",\"tested_sha\":\"", candidate_sha,
+      "\",\"manifest_sha256\":\"", candidate_digest, "\"}"] in
+    let full := candidate_body "push" "true" "" in
+    let bad := candidate_mutations full in
+    let row (name : String) := MkPair String Bool (str_concat "admission/" name) in
+    [ row "full" (candidate_output result full)
+    , row "manual" (candidate_output result (candidate_body "workflow_dispatch" "false" ""))
+    , row "full-result" (bad "success" ["", "skipped", "cancelled", "failure", "timed_out", "in_progress"])
+    , row "full-complete" (bad "\"complete\":\"true\"" ["\"complete\":true", "\"complete\":\"\"", "\"complete\":\"false\""])
+    , row "full-sha" (bad (str_concat "tested_sha\":\"" candidate_sha)
+        ["tested_sha\":\"", str_concat "tested_sha\":\"" (str_repeat "c" 40)])
+    , row "full-digest" (bad candidate_digest ["", "kernel", str_repeat "A" 64])
+    , row "source" (bad candidate_sha ["main", str_repeat "c" 40])
+    , row "envelope" (bad "\"env\":" ["\"unexpected\":0,\"env\":", "\"env\":null,\"env\":", "\"wrong\":"])
+    , row "malformed" (candidate_message "" "malformed or oversized observation JSON" &&
+        all String candidate_refusal ["[]", str_concat full "{}", str_tail full, str_of_codes [255]])
+    ];
+
+private def candidate_snapshot_laws : List (Pair String Bool) :=
+    let result := str_join "" ["{\"profile\":\"ci\",\"tested_sha\":\"",candidate_sha,
+      "\",\"workflow\":\".github/workflows/ouro-pr.yml\",\"run_id\":9,\"run_attempt\":2,\"kernel_job_id\":12}"] in
+    let page := candidate_page "1" candidate_kernel in
+    let snapshot := candidate_body "schedule" "" page in
+    let ok := candidate_output result in
+    let bad := candidate_mutations snapshot in
+    let other (field : String) :=
+      let key := str_cat3 "\"" field "\":{\"full_name\":\"" in
+      bad (str_concat key "ouro-language/ouro")
+        (map String String (str_concat key) ["eluvane/ouro", "fork/ouro", "ouro-language/other"]) in
+    let row (name : String) := MkPair String Bool (str_concat "admission/" name) in
+    [ row "schedule" (ok snapshot)
+    , row "dispatch" (ok (candidate_body "workflow_dispatch" "true" page))
+    , row "event" (andb (candidate_refusal (candidate_body "push" "true" page))
+        (candidate_refusal (candidate_body "workflow_dispatch" "false" page)))
+    , row "main" (andb (bad "refs/heads/main" ["refs/heads/topic", "refs/tags/v1"])
+        (bad "GITHUB_REPOSITORY\":\"ouro-language" ["GITHUB_REPOSITORY\":\"fork", "GITHUB_REPOSITORY\":\"eluvane"]))
+    , row "repository" (other "repository" && other "head_repository")
+    , row "snapshot-full" (andb (bad "skipped" ["", "success", "failure"])
+        (bad "complete\":\"\"" ["complete\":\"false\""]))
+    , row "workflow" (andb (ok (str_replace snapshot ".yml" ".yml@main"))
+        (ok (str_replace snapshot ".yml" ".yml@refs/heads/main")))
+    , row "listing" (andb (bad "ouro-pr.yml" ["other.yml", "ouro-pr.yml@topic"])
+        (bad "total_count\":4" ["total_count\":0", "total_count\":true"]))
+    , row "push" (andb (bad "push" ["pull_request", "schedule"]) (bad "head_branch\":\"main" ["head_branch\":\"topic"]))
+    , row "run" (andb (bad "id\":9,\"run_attempt\":2" ["id\":0,\"run_attempt\":2", "id\":9,\"run_attempt\":false"])
+        (bad "full_name\":\"ouro-language" ["full_name\":\"fork", "full_name\":\"eluvane"]))
+    , row "latest" (bad candidate_listing ["{\"total_count\":0,\"workflow_runs\":[]}", "null"])
+    ];
+
+private def candidate_jobs_laws : List (Pair String Bool) :=
+    let observed := candidate_body "schedule" "" in
+    let one (job : String) := observed (candidate_page "1" job) in
+    let reject := candidate_mutations (one candidate_kernel) in
+    let update (field value : String) := str_replace candidate_kernel field value in
+    let twice (second : String) := observed (str_join "" ["[", candidate_page "2" candidate_kernel,
+      ",", candidate_page "2" second, "]"]) in
+    let other := candidate_job "Other" "13" "" in
+    let row (name : String) := MkPair String Bool (str_concat "admission/" name) in
+    let complete (input : String) := notb (candidate_refusal input) in
+    let time (begin finish : String) := one (update "\"labels\":" (str_join ""
+      ["\"started_at\":\"", begin, "\",\"completed_at\":\"", finish, "\",\"labels\":"])) in
+    let start := "2024-02-29T23:59:59.124Z" in
+    [ row "pages" (complete (twice other))
+    , row "missing-page" (reject "total_count\":1" ["total_count\":2", "total_count\":1.0"])
+    , row "duplicate-job" (candidate_message (twice (candidate_job "Other" "12" "")) "invalid or duplicate job ID")
+    , row "job-id" (andb (reject "id\":12" ["id\":0", "id\":true", "id\":\"12\""])
+        (reject "run_id\":9" ["run_id\":8", "run_id\":9.0"]))
+    , row "labels" (andb (reject "[\"windows\"]" ["[1]", "[\"x\",\"x\"]", "[\"\"]"])
+        (reject "runner_group_id\":1" ["runner_group_id\":-1", "runner_group_id\":false"]))
+    , row "kernel" (andb (candidate_message (one other) "missing successful Kernel job for snapshot CI")
+        (candidate_refusal (twice (candidate_job "Kernel" "13" candidate_step))))
+    , row "step" (reject candidate_step ["", "null", str_cat3 candidate_step "," candidate_step,
+        str_replace candidate_step "success" "failure", str_replace candidate_step "completed" "queued"])
+    , row "status" (andb (reject "completed" ["queued", "in_progress"]) (reject "success" ["skipped", "failure"]))
+    , row "rollover" (complete (time start "2024-03-01T00:59:59.124+01:00"))
+    , row "order" (candidate_refusal (time start "2024-03-01T00:59:59.123+01:00"))
+    , row "time" (all String (fun (bad : String) => candidate_refusal (time bad start))
+        ["2023-02-29T12:00:00Z", "2024-02-29T12:00:00", "2024-02-29T12:00:00+24:00"])
+    ];
+
+private def candidate_cli_laws : List (Pair String Bool) :=
+    let args (sha path digest : String) : List String :=
+      ["verify-candidate", "--source-sha", sha, "--observation", path, "--sha256", digest] in
+    let words := args candidate_sha "_build/observed.json" candidate_digest in
+    let valid (input : List String) := if let Just _ := native_release_admission_parse input then True else False in
+    let invalid (input : List String) := notb (valid input) in
+    [ MkPair String Bool "admission/argv" (valid words)
+    , MkPair String Bool "admission/arity" (all (List String) invalid [tail String words,
+        append String words ["--sha256", candidate_digest], take String 6 words])
+    , MkPair String Bool "admission/bindings" (andb (invalid (args "main" "obs" candidate_digest))
+        (invalid (args candidate_sha "obs" (str_repeat "A" 64))))
+    , MkPair String Bool "admission/paths" (all String (fun (path : String) =>
+        invalid (args candidate_sha path candidate_digest)) ["", "--file", "../outside", "a:stream", "NUL"])
+    ];
+
+def main : IO Unit := precision_run "native-release-admission"
+    (append (Pair String Bool) candidate_full_laws (append (Pair String Bool) candidate_snapshot_laws
+      (append (Pair String Bool) candidate_jobs_laws candidate_cli_laws)));

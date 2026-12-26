@@ -1,0 +1,143 @@
+-- Test negative reachability separately from advisory module ownership.
+-- Presence of a source reference is not sufficient for a private definition.
+import "../tools/structural/reach.ouro", "../tools/structural/reach_index.ouro",
+  "../tools/structural/symbols.ouro", "../tools/quality/json_report.ouro",
+  "../std/collections.ouro", "../std/text.ouro", "../std/json.ouro";
+
+private def sreach_module (path source : String) (verify : List STSymbol -> Bool) : Bool :=
+    if let Right lexical := st_lexical_symbols path source then
+      verify (STLexicalSymbols_symbols lexical) else False;
+
+private def sreach_no_refs (_word : String) : List String := [];
+
+private def sreach_rooted (source : String) : Bool :=
+    sreach_module "compiler/sample.ouro" source (fun (symbols : List STSymbol) =>
+      notb (nullb STSymbol symbols) && nullb Json (st_dead_findings symbols sreach_no_refs));
+
+private def sreach_incoming (row : Json) (expected : List String) : Bool :=
+    let evidence := qr_obj row "evidence" in
+    str_eq (qr_str_or row "severity" "") "error" && str_eq (qr_str_or row "confidence" "") "high" &&
+      qr_bool_or evidence "self_recursion_is_not_a_root" False &&
+      str_eq (qr_str_or evidence "visibility" "") "internal" &&
+      str_eq (json_print (qr_get_or evidence "incoming_references" JNull)) (json_print (JArr (qr_str_items expected)));
+
+private def sreach_tail : Bool :=
+    sreach_module "tools/d.ouro" "private def loop := loop;\nprivate def caller := loop;\n"
+      (fun (symbols : List STSymbol) =>
+        if let Cons first more := st_dead_findings symbols sreach_no_refs then
+          if let Cons second rest := more then nullb Json rest &&
+            str_eq (qr_str_or first "id" "") "d23f624247bcd28f71e9" &&
+            str_eq (qr_str_or second "id" "") "83c7be895518b4a1357d" &&
+            sreach_incoming first ["tools/d.ouro#caller"] && sreach_incoming second []
+          else False
+        else False);
+
+private def sreach_foreign : Bool :=
+    let source := "private record Node : Type where x : Nat; end;\ndef build := MkNode;" in
+    sreach_module "compiler/types.ouro" source (fun (owner : List STSymbol) =>
+      sreach_module "compiler/other.ouro" "def main := Node_x;" (fun (other : List STSymbol) =>
+        let uses := st_source_ref_index [MkPair String (List String) "README.md" ["Node", "MkNode"]] in
+        if let Cons first rest := st_dead_findings (append STSymbol owner other) uses then
+          eq_nat (length Json rest) 1 && str_eq (qr_str_or first "rule_id" "") "STRUCT_UNUSED_TYPE" &&
+            sreach_incoming first ["compiler/types.ouro#build"]
+        else False));
+
+private def sreach_postings : Bool :=
+    let row := MkPair String (List String) in
+    let files : List (Pair String (List String)) := [row "z.md" ["main", "main", "Main"], row "a.ouro" ["m", "main"],
+                  row "unused" [], row "α" ["m", "main"], row "a.ouro" ["m", "Main"],
+                  row "z.md" ["m"], row "a.ouro" ["main"]] in
+    let verify (refs : String -> List String) :=
+      list_eq String str_eq (refs "main") ["a.ouro", "z.md", "α"] &&
+      list_eq String str_eq (refs "Main") ["a.ouro", "z.md"] &&
+      list_eq String str_eq (refs "m") ["a.ouro", "z.md", "α"] && nullb String (refs "ma") in
+    verify (st_source_ref_index files) &&
+      verify (st_source_ref_index (reverse_lin (Pair String (List String)) files));
+
+private def sreach_external : Bool :=
+    let row := MkPair String (List String) in
+    let refs := st_source_ref_index [row "tools/a.ouro" ["entry"], row "z.md" ["entry", "entry"],
+      row "a.json" ["entry", "helper"]] in
+    list_eq String str_eq (refs "entry") ["a.json", "tools/a.ouro", "z.md"] && nullb String (refs "absent") &&
+      sreach_module "tools/a.ouro" "def entry := helper; private def helper := 2;"
+        (fun (symbols : List STSymbol) => nullb Json (st_dead_findings symbols refs));
+
+private def sreach_local : Bool :=
+    let text := "private inductive Item : Type := | Pick : Item;\nprivate def Pick := 3;\ndef main := Pick;" in
+    sreach_module "compiler/local.ouro" text (fun (symbols : List STSymbol) =>
+      if let Cons item rest := st_dead_findings symbols sreach_no_refs then
+        nullb Json rest && str_eq (qr_str_or item "symbol" "") "Item"
+      else False);
+
+private def sreach_node (path name : String) (refs : List String) (root : Bool) : STSymbol :=
+    MkSTSymbol path name 1 1 "ouro" "def" [] [] refs [] root "" [] [] [] [] False;
+
+-- A local root must still shadow a foreign declaration. A separate global
+-- group has one root and one non-root, both of which must remain live.
+private def sreach_shadow : Bool :=
+    let local := sreach_node "tools/local.ouro" in
+    let other := sreach_node "tools/other.ouro" in
+    let symbols : List STSymbol := [local "first" [] False, local "gate" [] True, other "gate" [] False,
+      other "open" [] False, sreach_node "tools/shared.ouro" "open" [] True,
+      local "start" ["gate", "open"] True] in
+    if let Cons first more := st_dead_findings symbols sreach_no_refs then
+      if let Cons second tail := more then
+        nullb Json tail && str_eq (qr_str_or first "symbol" "") "first" &&
+          str_eq (qr_str_or second "path" "") "tools/other.ouro" &&
+          str_eq (qr_str_or second "symbol" "") "gate"
+      else False
+    else False;
+
+-- The caller pushes both gate occurrences. The last one wins before the
+-- initial root stack reaches gate, even though their keys coincide.
+private def sreach_repeated_key : Bool :=
+    let same := sreach_node "tools/repeated.ouro" in
+    let symbols : List STSymbol := [same "gate" ["left"] False, same "gate" ["right"] True,
+      same "left" [] False, same "right" [] False,
+      sreach_node "tools/start.ouro" "start" ["gate"] True] in
+    if let Cons item rest := st_dead_findings symbols sreach_no_refs then
+      nullb Json rest && str_eq (qr_str_or item "symbol" "") "left" &&
+        sreach_incoming item ["tools/repeated.ouro#gate"]
+    else False;
+
+private def sreach_orphan : Bool :=
+    let source := "echo text" in
+    let read_source (_path : String) := Just String source in
+    sreach_module "scripts/run.sh" source (fun (symbols : List STSymbol) =>
+      if let Right rows := st_orphan_findings symbols read_source sreach_no_refs then
+        if let Cons first rest := rows then nullb Json rest && str_eq (qr_str_or first "severity" "") "info" &&
+          str_eq (qr_str_or first "id" "") "78f2d3b52babc1d72479" &&
+          str_eq (qr_str_or first "rule_id" "") "STRUCT_UNUSED_SCRIPT"
+        else False
+      else False);
+
+private def sreach_missing : Bool :=
+    let missing (_path : String) := Nothing String in
+    sreach_module "tools/d.ouro" "def unused := 7;" (fun (symbols : List STSymbol) =>
+      if let Left error := st_orphan_findings symbols missing sreach_no_refs then
+        str_eq (st_error_message error) "missing structural source for tools/d.ouro"
+      else False);
+
+private def sreach_module_roots : Bool :=
+    let name := "scripts/check.extra.py" in
+    let symbol := MkSTSymbol name "<module>" 1 1 "py" "module" [] [] [] [] True "" [] [] [] [] False in
+    let externally_used := st_source_ref_index [MkPair String (List String) "tools.json" ["check.extra"]] in
+    let hidden (text : String) (refs : String -> List String) :=
+      if let Right rows := st_orphan_findings [symbol] (fun (_path : String) => Just String text) refs then
+        nullb Json rows else False in
+    hidden "if __name__ == '__main__': run()" sreach_no_refs && hidden "run()" externally_used;
+
+def st_reach_laws : List (Pair String Bool) :=
+    let law (label : String) := MkPair String Bool (str_concat "structural/reach-" label) in
+    [ law "private-tail" sreach_tail
+    , law "cycle" (sreach_rooted "private def a := b; private def b := a; def main := a;")
+    , law "constructor" (sreach_rooted "private inductive Item : Type := | Pick : Item; def main := Pick;")
+    , law "projection" (sreach_rooted "private record Node : Type where x : Nat; end; def main := Node_x;")
+    , law "explicit-ctor" (sreach_rooted "private record P : Type where constructor Build; end; def main := Build;")
+    , law "foreign" sreach_foreign
+    , law "local" (sreach_local && sreach_shadow && sreach_repeated_key)
+    , law "external" (sreach_postings && sreach_external)
+    , law "orphan" sreach_orphan
+    , law "roots" sreach_module_roots
+    , law "missing" sreach_missing
+    ];

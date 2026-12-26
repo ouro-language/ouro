@@ -1,0 +1,117 @@
+-- Derive fallback inputs from lexical suites. Only the body of the try and
+-- each individual handler enter these facts. Calls and raises include
+-- nested suites, statement tags describe the immediate handler body only.
+import "python_calls.ouro", "python_fallback.ouro";
+
+private def stpt_assign (words : List String) : String :=
+    (fix scan (pending : List String) (prior : String) (depth : Nat) : String :=
+      match pending with
+      | Nil => "Expr"
+      | Cons x more =>
+        let next := head String "" more in
+        if eq_nat depth 0 && str_eq x ":" && notb (str_eq next "=") then "AnnAssign"
+        else if eq_nat depth 0 && str_eq x "=" && notb (str_eq next "=" ||
+            elem String str_eq prior ["=", "!", "<", ">", ":"]) then
+          if elem String str_eq prior ["+", "-", "/", "*", "%", "&", "|", "^", "@"] then "AugAssign"
+          else "Assign"
+        else scan more x (st_py_depth x depth)
+      end) words "" 0;
+
+private def stpt_simple (words : List String) : String :=
+    let word := head String "" words in
+    if str_eq word "del" then "Delete" else if str_eq word "from" then "ImportFrom"
+    else if elem String str_eq word ["pass","return","break","continue","raise","assert","import",
+        "global","nonlocal"] then str_concat (str_upper (str_slice word 0 1)) (str_tail word)
+    else stpt_assign words;
+
+private def stpt_simples (words : List String) : List String :=
+    (fix scan (rest current rev : List String) : List String :=
+      match rest with
+      | Nil => reverse_lin String (if nullb String current then rev else
+          Cons String (stpt_simple (reverse_lin String current)) rev)
+      | Cons word more =>
+        if str_eq word ";" then scan more [] (Cons String (stpt_simple (reverse_lin String current)) rev)
+        else scan more (Cons String word current) rev
+      end) words [] [];
+
+private def stpt_direct (row : STPyRow) : List String :=
+    let key := STPyRow_keyword row in
+    let words := STPyRow_header row in
+    let first := head String "" words in
+    if elem String str_eq key ["else","elif","except","finally"] || str_eq first "@" then []
+    else if str_null key then stpt_simples words
+    else if str_eq key "class" then ["ClassDef"]
+    else let prefix := if str_eq first "async" then "Async" else "" in
+      let tag := if str_eq key "def" then "FunctionDef"
+        else str_concat (str_upper (str_slice key 0 1)) (str_tail key) in
+      [str_concat prefix tag];
+
+private def stpt_words (row : STPyRow) : List String := STPythonStatement_words (STPyRow_source row);
+
+private def stpt_body (parent : STPyRow) (children : List STPyRow)
+    : Either STPythonScanError STTryHandler :=
+    let inline_words := STPyRow_inline_body parent in
+    let line := st_py_row_line parent in
+    let typed := notb (nullb String (tail String (STPyRow_header parent))) in
+    let level := match children with | Nil => 0 | Cons first _ => st_py_row_indent first end in
+    let tags := if nullb STPyRow children then stpt_simples inline_words else
+      concat_map STPyRow String stpt_direct
+        (filter STPyRow (fun row => eq_nat level (st_py_row_indent row)) children) in
+    let words := append String inline_words (concat_map STPyRow String stpt_words children) in
+    let raises := list_count String str_eq "raise" words in
+    let unsupported := Left STPythonScanError STTryHandler
+      (MkSTPythonScanError (STPythonStatement_start (STPyRow_source parent)) "unsupported Python call expression") in
+    match st_python_calls inline_words with
+    | Nothing => unsupported
+    | Just direct =>
+      (fix gather (rows : List STPyRow) (rev : List String) : Either STPythonScanError STTryHandler :=
+        match rows with
+        | Nil => Right STPythonScanError STTryHandler
+            (MkSTTryHandler line typed tags (reverse_lin String rev) raises)
+        | Cons row rest => match st_python_row_calls row with
+          | Nothing => unsupported
+          | Just found => gather rest (rev_append String found rev)
+          end
+        end) children (reverse_lin String direct)
+    end;
+
+private def stpt_handlers (indent : Nat) (rows : List STPyRow)
+    : Either STPythonScanError (List STTryHandler) :=
+    (fix scan (fuel : Nat) (rest : List STPyRow) (rev : List STTryHandler)
+        : Either STPythonScanError (List STTryHandler) :=
+      let ready := Right STPythonScanError (List STTryHandler) (reverse_lin STTryHandler rev) in
+      match rest with
+      | Nil => ready
+      | Cons row more => if notb (eq_nat indent (st_py_row_indent row) &&
+          str_eq (STPyRow_keyword row) "except") then ready else
+        match fuel with
+        | Z => Left STPythonScanError (List STTryHandler)
+            (MkSTPythonScanError (STPythonStatement_start (STPyRow_source row)) "handler scanner exhausted")
+        | S next =>
+          let (MkPair body after) := span STPyRow (fun item => indent < st_py_row_indent item) more in
+          match stpt_body row body with
+          | Left issue => Left STPythonScanError (List STTryHandler) issue
+          | Right handler => scan next after (Cons STTryHandler handler rev)
+          end
+        end
+      end) (length STPyRow rows) rows [];
+
+def st_python_try_at (row : STPyRow) (more : List STPyRow)
+    : Either STPythonScanError (Maybe STPythonTry) :=
+    let indent := st_py_row_indent row in
+    let (MkPair body after) := span STPyRow (fun item => indent < st_py_row_indent item) more in
+    let first := head STPyRow row after in
+    let fail := Left STPythonScanError (Maybe STPythonTry) in
+    let accept := Right STPythonScanError (Maybe STPythonTry) in
+    if notb (eq_nat indent (st_py_row_indent first) &&
+        elem String str_eq (STPyRow_keyword first) ["except","finally"]) then
+      fail (MkSTPythonScanError (STPythonStatement_start (STPyRow_source row)) "try without except or finally")
+    else if str_eq (nth String "" 1 (STPyRow_header first)) "*" then accept (Nothing STPythonTry)
+    else match stpt_body row body with
+    | Left issue => fail issue
+    | Right primary => match stpt_handlers indent after with
+      | Left issue => fail issue
+      | Right handlers => accept (Just STPythonTry
+          (MkSTPythonTry (st_py_row_line row) (STTryHandler_calls primary) handlers))
+      end
+    end;

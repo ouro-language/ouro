@@ -1,0 +1,297 @@
+-- @entry main
+-- Keep the forty PR front-end trials and executable runtime observations
+-- separate. Runtime inputs and results use the same verified PR plan.
+import "native_anvil_parity_runtime.ouro", "native_anvil_parity.ouro", "native_anvil_parity_model.ouro",
+  "native_anvil_depth.ouro", "native_anvil_form_runtime.ouro", "native_anvil_fixer.ouro", "native_anvil_saved.ouro", "native_anvil_runtime.ouro", "native_anvil_minimize.ouro", "native_anvil_process.ouro";
+
+private def nap_tag : String := "NATIVE_ANVIL_POSITIVE";
+
+private def nap_outcome (issue payload : String) : IO (Pair String String) :=
+    io_pure (Pair String String) (MkPair String String issue payload);
+
+private def nap_dump (path : String) (reference : Maybe String) : IO (Pair String String) :=
+    match! fs_kind_checked path with
+    | Left cause => nap_outcome (fs_error_message cause) ""
+    | Right kind => if let FsRegularFile := kind then
+      match! fs_read_checked path with
+      | Left cause => nap_outcome (fs_error_message cause) ""
+      | Right raw => match nap_snapshot raw with
+        | Nothing => nap_outcome "core-protocol" ""
+        | Just core => match reference with
+          | Nothing => nap_outcome "" core
+          | Just expected => if str_eq core expected then nap_outcome "" core else nap_outcome "core differs" ""
+          end
+        end
+      end
+      else nap_outcome "core-emitted" ""
+    end;
+
+private def nap_assess (expect : AnvilExpectation) (result : NativeAnvilProcess) : IO (Pair String String) :=
+    let issue := nap_issue expect result in
+    if notb (str_null issue) then nap_outcome issue ""
+    else if let NapChecked path reference := expect then nap_dump path reference
+    else match result with
+      | NativeAnvilStopped category _ _ => nap_outcome category ""
+      | NativeAnvilExit _ output _ => nap_outcome "" output
+      end;
+
+private def nap_worker (expect : AnvilExpectation) : String :=
+    match expect with
+    | NapChecked _ _ => "ouro-anvil-check.exe"
+    | NapSilent => "ouro-lint.exe"
+    | NapClean | NapDirty | NapLayout _ => "ouro-fmt.exe"
+    end;
+
+private def nap_words (file : String) (unit : Bool) (expect : AnvilExpectation) : List String :=
+    match expect with
+    | NapChecked path _ => if unit then ["check",file,"999999","--unit",file,"--emit-checked-program",path]
+        else ["check",file,"999999","--emit-checked-program",path]
+    | NapSilent | NapLayout _ => [file]
+    | NapClean | NapDirty => ["--check", file]
+    end;
+
+-- All four checked snapshots invoke "check". Resource failures during
+-- these commands have the same property. Core mismatches, missing files
+-- and syntax rejection are distinct properties, just as in Anvil.
+private def nap_failure (name issue : String) (checked : Bool) (process : NativeAnvilProcess) : AnvilTrial :=
+    match process with
+    | NativeAnvilStopped category _ _ => TrialFailed (if checked then "check" else name) category issue
+    | NativeAnvilExit _ _ _ =>
+      let property := if notb checked || str_eq issue "core differs" then name
+        else if str_eq issue "core-protocol" || str_eq issue "core-emitted" then issue
+        else if str_starts issue "unexpected exit " || str_eq issue "missing CHECK_OK" then "accepts-typed-source"
+        else "core-protocol" in
+      TrialFailed property "property-violation" issue
+    end;
+
+private def nap_invoke (unit : Bool) (image dir name file source : String) (expect : AnvilExpectation)
+    (next : String -> IO AnvilTrial) : IO AnvilTrial :=
+    let artifacts := fs_child dir name in
+    match native_sibling_command image (nap_worker expect) (nap_words file unit expect) with
+    | Left cause => do nman_fail nap_tag (native_sibling_error_message cause);
+                       io_pure AnvilTrial (TrialFailed name "spawn-error" "missing command")
+    | Right command =>
+      do nman_mkdir nap_tag artifacts;
+         nman_expect nap_tag file source;
+         let! start := nasr_time nap_tag;
+         let! observation := nasr_capture dir command;
+         let! stop := nasr_time nap_tag;
+         let process := native_anvil_process observation in
+         do let! result := if ltb_nat stop start then nap_outcome "process clock reversed" ""
+              else nap_assess expect process;
+            let (MkPair issue payload) := result in
+            do nasr_save nap_tag dir artifacts name command (sub stop start) observation issue;
+               nman_expect nap_tag file source;
+               nman_require nap_tag (notb (ltb_nat stop start)) "process clock reversed";
+               if str_null issue then next payload else io_pure AnvilTrial
+                 (nap_failure name issue (if let NapChecked _ _ := expect then True else False) process)
+    end;
+
+private def nap_step (image dir name file source : String) (expect : AnvilExpectation)
+    (next : String -> IO AnvilTrial) : IO AnvilTrial :=
+    nap_invoke False image dir name file source expect next;
+
+private def nap_variant (image dir name property source core : String) (next : String -> IO AnvilTrial)
+    : IO AnvilTrial :=
+    let path := fs_child dir (str_concat name ".ouro") in
+    let snapshot := fs_child dir (str_concat name ".checked") in
+    do nman_write nap_tag path source;
+       nap_step image dir property path source (NapChecked snapshot (Just String core)) next
+
+private def nap_variants (image dir core : String) (item : AnvilPositive) : IO AnvilTrial :=
+    let finish (_ : String) := io_pure AnvilTrial TrialPassed in
+    let alpha (_ : String) :=
+      nap_variant image dir "renamed" "alpha-core-equality" (AnvilPositive_renamed item) core finish in
+    nap_variant image dir "commented" "comment-core-equality" (AnvilPositive_commented item) core alpha;
+
+private def nap_roundtrip (image dir core : String) (item : AnvilPositive) : IO AnvilTrial :=
+    let messy := fs_child dir "messy.ouro" in
+    let dirty := AnvilPositive_dirty item in
+    let run := nap_step image dir in
+    let check (restored : String) :=
+      let snapshot := NapChecked (fs_child dir "messy.checked") (Just String core) in
+      let compare (_ : String) := nap_variants image dir core item in
+      let recheck (_ : String) := run "fmt-core-equality" messy restored snapshot compare in
+      do nman_write nap_tag messy restored;
+         run "fmt-idempotent" messy restored (NapLayout restored) recheck
+    in
+    let restore (_ : String) := run "fmt-roundtrip" messy dirty (NapLayout (AnvilPositive_source item)) check in
+    do nman_write nap_tag messy dirty;
+       run "fmt-check-dirty" messy dirty NapDirty restore
+
+private def nap_checked (image dir source final : String) (unit : Bool)
+    (accepted : String -> IO AnvilTrial) : IO AnvilTrial :=
+    let path := fs_child dir "main.ouro" in
+    do nman_mkdir nap_tag dir;
+       nman_write nap_tag path source;
+       let! verdict := nap_invoke unit image dir "check" path source (NapChecked (fs_child dir "main.checked") (Nothing String)) accepted;
+       -- Every invocation checks its own input again before returning.
+       -- A failed recheck can legitimately leave the formatted text in place.
+       if let TrialPassed := verdict then nman_expect nap_tag path final
+       else if str_eq source final then nman_expect nap_tag path source else io_unit;
+       io_pure AnvilTrial verdict
+
+private def nap_trial (image dir : String) (item : AnvilPositive) : IO AnvilTrial :=
+    let path := fs_child dir "main.ouro" in
+    let source := AnvilPositive_source item in
+    let run (key : String) := nap_step image dir key path source in
+    let accepted (core : String) :=
+      let messy (_ : String) := nap_roundtrip image dir core item in
+      let clean (_ : String) := run "fmt-check-clean" NapClean messy in
+      let layout (_ : String) := run "fmt-layout" (NapLayout source) clean in
+      run "lint-clean" NapSilent layout in
+    nap_checked image dir source source False accepted;
+
+-- forms.run_forms rechecks the formatted file, compares the checked core
+-- and formats once more. Keep the two checked artifacts distinct. Bind
+-- the formatted bytes to the exact body used by the runtime image.
+private def nap_form (image dir source layout : String) (unit : Bool) : IO AnvilTrial :=
+    let path := fs_child dir "main.ouro" in
+    let finish (_ : String) := io_pure AnvilTrial TrialPassed in
+    let accepted (core : String) :=
+      let recheck (formatted : String) :=
+        let target := fs_child dir "main.checked" in
+        let archive := fs_child dir "original.checked" in
+        let same := NapChecked target (Just String core) in
+        let again (_ : String) :=
+          nap_step image dir "form-format-idempotent" path formatted (NapLayout formatted) finish in
+        do let! before := selftest_fs_read (nman_prefix nap_tag) target;
+           selftest_fs_require (nman_prefix nap_tag) (fs_rename_checked target archive);
+           nman_expect nap_tag archive before;
+           nman_write nap_tag path formatted;
+           let! result := nap_invoke unit image dir "form-format-core" path formatted same again;
+           nman_expect nap_tag archive before;
+           io_pure AnvilTrial result
+      in
+      nap_step image dir "form-format" path source (NapLayout layout) recheck in
+    nap_checked image dir source layout unit accepted;
+
+-- Saved replay reports the original failure without shrinking a new seed.
+private def nap_saved_front (image work lambda_case : String) (item : AnvilPositive)
+    (form_case source : String) : IO Unit :=
+    let require (trial : AnvilTrial) := match trial with
+      | TrialPassed => io_unit
+      | TrialFailed property _ issue => nman_fail nap_tag (str_cat3 property " " issue)
+      end in
+    do nman_mkdir nap_tag work;
+       let! first := nap_trial image (fs_child work lambda_case) item;
+       require first;
+       let! second := nap_form image (fs_child work form_case) source source False;
+       require second
+
+private def nap_shrink (image dir : String) (item : AnvilPositive) (failure : AnvilTrial) : IO Unit :=
+    match failure with
+    | TrialPassed => println (str_concat "ANVIL_POSITIVE_OK " (nap_id item))
+    | TrialFailed property kind issue =>
+      let root := fs_child dir "shrink" in
+      let seed := AnvilPositive_seed item in
+      let probe (index : Nat) (candidate : AnvilExpr) :=
+        nap_trial image (fs_child root (str_of_nat index)) (nap_positive seed candidate) in
+      do nman_mkdir nap_tag root;
+         let! minimum := nash_minimize 40 failure (AnvilPositive_tree item) probe;
+         let original := nap_input item in
+         let result := nap_input (nap_positive seed (AnvilMinimum_term minimum)) in
+         let report := JObj [qr_jstr "case" (nap_id item), qr_jnum "seed" seed, qr_jstr "property" property,
+           qr_jstr "classification" kind, qr_jstr "reason" issue, qr_jnum "attempts" (AnvilMinimum_attempts minimum),
+           qr_jnum "original_size" (str_len (json_print original)), qr_jnum "shrunk_size" (str_len (json_print result)),
+           MkPair String Json "input" result] in
+         do nman_write nap_tag (fs_child root "finding.json") (str_concat (json_print report) "\n");
+            nman_fail nap_tag (str_cat3 property " " issue)
+    end;
+
+private def nap_run (image work : String) (item : AnvilPositive) : IO Unit :=
+    let dir := fs_child work (nap_id item) in
+    do let! verdict := nap_trial image dir item;
+       nap_shrink image dir item verdict
+
+private def nap_require_plan : IO Unit :=
+    let read := selftest_fs_read (nman_prefix nap_tag) in
+    do let! seeds := read "quality/smith/seeds.json";
+       let! registry := read "quality/smith/strategies.json";
+       let! contract := read "quality/smith/diagnostic_contract.json";
+       nman_require nap_tag (nap_plan (jsonx_parse_or_null seeds) (jsonx_parse_or_null registry)
+         (jsonx_parse_or_null contract)) "Anvil PR surface plan"
+
+private def nap_runtime (generate : Bool) (_image root : String) : IO Unit :=
+    do nap_require_plan;
+       nart_batch nap_tag root generate (nap_cases nas_seeds)
+
+private def nap_saved (generate : Bool) (image root : String) : IO Unit :=
+    do nap_require_plan;
+       naps_batch nap_tag root generate (nap_saved_front image)
+
+private def nap_forms (generate : Bool) (image root : String) : IO Unit :=
+    do nap_require_plan;
+       nafr_batch nap_tag root generate (nap_form image)
+
+private def nap_parity_runtime (generate : Bool) (_image root : String) : IO Unit :=
+    do nap_require_plan;
+       nprt_batch nap_tag root generate
+
+private def nap_parity (phase image root : String) : IO Unit :=
+    do nap_require_plan;
+       npar_batch nap_tag phase image root
+
+private def nap_depth (generate : Bool) (image root : String) : IO Unit :=
+    let check (dir source : String) :=
+      nap_checked image dir source source False (fun (_ : String) => io_pure AnvilTrial TrialPassed) in
+    do nap_require_plan;
+       nadp_batch nap_tag root generate check
+
+private def nap_fixer (generate : Bool) (image root : String) : IO Unit :=
+    let check (dir name file source : String) (expect : AnvilExpectation) :=
+      do let! result := nap_step image dir name file source expect (fun (_ : String) => io_pure AnvilTrial TrialPassed);
+         match result with
+         | TrialPassed => io_unit
+         | TrialFailed property _ issue => nman_fail nap_tag (str_cat3 property " " issue)
+         end in
+    do nap_require_plan;
+       nafx_batch nap_tag image root generate check
+
+private def nap_batch (image root : String) : IO Unit :=
+    let work := fs_child root "_build/anvil_positive" in
+    do nap_require_plan;
+       nman_mkdir nap_tag work;
+       let items := nap_cases nas_seeds in
+       let inputs := str_concat (nap_inputs items) "\n" in
+       let manifest := fs_child work "inputs.json" in
+       do nman_write nap_tag manifest inputs;
+          io_foreach AnvilPositive (nap_run image work) items;
+          nman_expect nap_tag manifest inputs;
+          println "ANVIL_POSITIVE_RUN: PASS scope=check,lint,fmt cases=40 processes=400"
+
+private def nap_workers : List String :=
+    ["ouro-anvil-check.exe", "ouro-fmt.exe", "ouro-lint.exe", "ouro-lint-style.exe",
+      "ouro-clippy-grade-firewall.exe", "ouro-clippy-structural.exe"];
+
+def main : IO Unit :=
+    do let! raw := argv;
+       let! path := env_or "PATH" "";
+       nman_require nap_tag (str_null path) "expected empty PATH";
+       let words := tail String raw in
+       if list_eq String str_eq words ["--self-test"] then
+         do let! shrunk := nash_laws;
+            nman_require nap_tag (nap_laws && shrunk && nart_laws && naps_laws && nafx_laws && nafr_laws && nadp_laws && npar_laws && nprt_laws &&
+              npar_requested ["--parity","inputs"] && notb (npar_requested ["--parity","eval","extra"]) &&
+              notb (npar_requested ["--parity","stage"])) "self-test";
+            println "ANVIL_POSITIVE_LAWS: PASS"
+       else if list_eq String str_eq words ["--positive-inputs"] then println (nap_inputs (nap_cases nas_seeds))
+       else if list_eq String str_eq words ["--run"] then nasr_launch nap_tag nap_workers nap_batch
+       else if list_eq String str_eq words ["--runtime-inputs"] then nasr_launch nap_tag [] (nap_runtime True)
+       else if list_eq String str_eq words ["--runtime"] then nasr_launch nap_tag [] (nap_runtime False)
+       else if list_eq String str_eq words ["--saved-inputs"] then nasr_launch nap_tag [] (nap_saved True)
+       else if list_eq String str_eq words ["--saved"] then nasr_launch nap_tag nap_workers (nap_saved False)
+       else if list_eq String str_eq words ["--parity-runtime-inputs"] then nasr_launch nap_tag [] (nap_parity_runtime True)
+       else if list_eq String str_eq words ["--parity-runtime"] then nasr_launch nap_tag [] (nap_parity_runtime False)
+       else if npar_requested words then
+         let phase := nth String "" 1 words in nasr_launch nap_tag (npar_workers phase) (nap_parity phase)
+       else if list_eq String str_eq words ["--depth-inputs"] then nasr_launch nap_tag [] (nap_depth True)
+       else if list_eq String str_eq words ["--depth"] then nasr_launch nap_tag ["ouro-anvil-check.exe"] (nap_depth False)
+       else if list_eq String str_eq words ["--forms-inputs"] then nasr_launch nap_tag [] (nap_forms True)
+       else if list_eq String str_eq words ["--forms"] then nasr_launch nap_tag
+         ["ouro-anvil-check.exe","ouro-fmt.exe"] (nap_forms False)
+       else if list_eq String str_eq words ["--fixer-inputs"] then nasr_launch nap_tag [] (nap_fixer True)
+       else if list_eq String str_eq words ["--fixer"] then
+         nasr_launch nap_tag (append String nap_workers ["ouro-fix.exe","ouro-fix-check.exe"]) (nap_fixer False)
+       else do eprintln "usage: ouro-suite-anvil-positive --self-test | --positive-inputs | --run | --runtime-inputs | --runtime | --saved-inputs | --saved | --fixer-inputs | --fixer | --forms-inputs | --forms | --depth-inputs | --depth | --parity-runtime-inputs | --parity-runtime | --parity inputs|direct|eval|replace|extras|print|expr";
+               exit 2

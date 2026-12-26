@@ -1,0 +1,536 @@
+-- @entry main
+-- Resolve the repository and test workers beside the current Windows image.
+import "../../std/process.ouro",
+  "../structural/report_check.ouro", "../structural/scan.ouro";
+import "../native_release_hash_windows.ouro", "native_shard_reader.ouro", "native_shard_summary.ouro",
+  "../../std/fs.ouro", "../../std/fs_bounded_model.ouro", "native_check_group.ouro", "coverage_reader.ouro",
+  "../native_release_pack_io.ouro", "../native_windows_paths.ouro",
+  "native_check_clients.ouro", "../native_release_cli.ouro",
+  "native_check_model.ouro", "native_host_bound_model.ouro", "host_bound.ouro",
+  "gates.ouro", "report.ouro", "../native_sibling_model.ouro", "../repo_gate/paths.ouro",
+  "../../std/args.ouro", "../../std/executable.ouro", "../../std/fs_bounded.ouro",
+  "../../std/processx.ouro", "../../std/report.ouro", "../../std/fs_create.ouro",
+  "../native_cli_args.ouro", "../native_toolchain_model.ouro";
+
+def native_check_usage : IO Unit :=
+    do eprintln (str_join ""
+        ["usage: ouro-ci-check [--profile pr-native|pr-native-full|host-bound|smoke|docs-native|project-native|",
+         "workflow-native|repo-native|compiler-boundary|selftest-pass|samples|compiler-checking|",
+         "doc-native|fmt-native|fix-native|pkg-native|platform-native|replace-native|user-native|runtime-io-native|imports-native|",
+         "repo-controls-native|ergonomics-native|check-manifest-native|tools-native|lsp-native|api-native|generated-native|hygiene-sources-native|",
+         "analyze-contracts-native|analyze-inputs-native|release-check-laws-native|admission-native|release-platform-native|assemble-native|eval-native|quickstart-native|structural-report-native|pack-native|zstd-native|package-cli-native|package-laws-native|shed-laws-native|strict-native|quality-laws-native|lint-native|syntax-native|retained-native]",
+         " [--root DIR] [--out DIR] [--shard SHARD | --verify-shards]",
+         " [--gate NAME] [--list] [--fail-fast] [--quiet] [--echo-output]"]);
+       exit 2
+
+def native_check_invoke (limits : ProcessCaptureLimits) (command : CommandSpec) : IO ProcResult :=
+    match! process_run_spec_captured_bounded_with_input limits command "" with
+    | Left cause => io_pure ProcResult (MkProcResult 127 "" (str_concat (process_capture_error_message cause) "\n"))
+    | Right child => io_pure ProcResult (process_capture_proc_result child)
+    end
+
+def native_check_validate (profile : String) (path : String) : IO Bool :=
+    match! fs_read_bounded_checked native_sibling_capture_bytes path with
+    | Left cause => do eprintln (str_cat3 path ": " (fs_bounded_read_error_message cause));
+                       io_pure Bool False
+    | Right body => io_pure Bool (native_check_report_ok profile body)
+    end
+
+def native_check_inventory (program : String) (root : String) (out : String) : IO ProcResult :=
+    let argv : List String := native_host_bound_validation_argv root out in
+    do let! result := native_check_invoke native_host_bound_limits (command_spec program argv);
+       let path : String := fs_child out "repo-gate.json";
+       let! valid := native_check_validate "control-plane-native" path;
+       let response : Bool := native_check_stream_ok "control-plane-native" path result in
+       let code : Nat := host_bound_effective_code response valid (proc_code result) in
+       do if code == 0 then io_unit else eprint (proc_stderr result);
+          io_pure ProcResult (MkProcResult code (proc_stdout result) (proc_stderr result))
+
+def native_check_message (args : Args) (text : String) : IO Unit :=
+    if args_flag args "quiet" then io_unit else println text;
+
+def native_check_log (command : CommandSpec) (child : ProcResult) : String :=
+    str_unlines [str_concat "command=" (command_render command),
+      str_concat "returncode=" (str_of_nat (proc_code child)),
+      "stdout:", proc_stdout child, "stderr:", proc_stderr child];
+
+inductive NativeCheckPaths : Type :=
+  | NativeCheckPathsOf : String -> String -> String -> NativeCheckPaths;
+
+def native_check_paths (out : String) (gate : CiGate) : NativeCheckPaths :=
+    let name : String := ci_gate_name gate in
+    NativeCheckPathsOf (fs_child out (str_concat name ".json"))
+      (fs_child out (str_concat name ".log"))
+      (fs_child (fs_child out (native_check_subdir gate)) "repo-gate.json");
+
+def native_check_clear (out : String) (gate : CiGate) : IO Unit :=
+    let (NativeCheckPathsOf receipt log report) := native_check_paths out gate in
+    io_foreach String ci_forget_report [receipt, log, report];
+
+def native_check_one (args : Args) (program : String) (root : String) (out : String)
+    (gate : CiGate) : IO CiResult :=
+    let command : CommandSpec := command_spec program (native_check_child_argv gate root out) in
+    let name : String := ci_gate_name gate in
+    let (NativeCheckPathsOf receipt log report) := native_check_paths out gate in
+    do native_check_message args (str_cat4 "CI_GATE_START " name " cmd=" (command_render command));
+       let! timed := time_elapsed ProcResult (native_check_invoke native_host_bound_limits command);
+       let (MkPair duration child) := timed in
+       do repo_write log (native_check_log command child);
+          if args_flag args "echo-output" then
+            (do print (proc_stdout child); eprint (proc_stderr child)) else io_unit;
+          let profile : String := native_check_child_profile gate;
+          let! valid := native_check_validate profile report;
+          let response : Bool := native_check_stream_ok profile report child in
+          let message : String := if proc_ok child then "unexpected repository gate output"
+              else str_concat "repository gate exited " (str_of_nat (proc_code child)) in
+          let issues : List String := append String (host_bound_bool_issue response message)
+            (host_bound_bool_issue valid (str_concat "missing, invalid or failing repository report: " report)) in
+          let status : String := host_bound_status (nullb String issues) in
+          let result : CiResult := MkCiResult name status (command_argv command) True True
+              (duration_ms duration) (Just Nat (proc_code child)) log receipt issues in
+          do write_ci_result_report (native_check_profile args) result;
+             native_check_message args (str_cat4 "CI_GATE_DONE " name " status=" status);
+             io_pure CiResult result
+
+def native_check_run (args : Args) (program : String) (root : String) (out : String)
+    : List CiGate -> List CiResult -> IO (List CiResult) :=
+  fix run (gates : List CiGate) (previous : List CiResult) : IO (List CiResult) :=
+    match gates with
+    | Nil => io_pure (List CiResult) previous
+    | Cons gate rest =>
+        do let! result := native_check_one args program root out gate;
+           let results : List CiResult := snoc CiResult previous result in
+           if andb (args_flag args "fail-fast") (ci_result_nonpass_blocking result)
+             then io_pure (List CiResult) results
+             else run rest results
+    end;
+
+def native_check_execute (args : Args) (root : String) (out : String) (gates : List CiGate) : IO Unit :=
+    let profile : String := native_check_profile args in
+    let summary : String := fs_child out "ci-summary.json" in
+    do repo_mkdir out;
+       ci_forget_report summary;
+       io_foreach CiGate (native_check_clear out) gates;
+       ci_root_check root;
+       let! image := executable_path_checked;
+       match native_sibling_command_checked image native_host_bound_sibling [] with
+       | Left error => do eprintln (native_sibling_error_message error); exit 1
+       | Right command =>
+           let program : String := command_program command in
+           if str_eq profile "host-bound" then
+             run_host_bound_profile_with profile root out (native_check_inventory program)
+           else do let! results := native_check_run args program root out gates [];
+                   repo_write summary (ci_report_string profile results);
+                   native_check_message args (ci_summary_text profile results summary);
+                   if ci_results_pass results then exit 0 else exit 1
+       end
+
+-- Keep the runner and both nested compiler tools in the loaded directory.
+-- Compare their complete bytes before and after the child. These snapshots
+-- establish stability during execution, not how the images were built.
+def native_check_images (image : String) : List String -> IO (Either String (List String)) :=
+  fix load (names : List String) : IO (Either String (List String)) :=
+    let fail (message : String) : IO (Either String (List String)) :=
+        io_pure (Either String (List String)) (Left String (List String) message) in
+    match names with
+    | Nil => io_pure (Either String (List String)) (Right String (List String) [])
+    | Cons name rest => match native_sibling_path image name with
+      | Nothing => fail "missing sibling directory"
+      | Just path => match! native_release_read_image_windows path (native_toolchain_image_cap native_toolchain_policy) with
+        | Left cause => fail (str_cat3 path ": " cause)
+        | Right body => if native_toolchain_supported_image body then
+            match! load rest with
+            | Left cause => fail cause
+            | Right images => io_pure (Either String (List String))
+                (Right String (List String) (Cons String body images))
+            end
+          else fail (str_concat "unsupported or signed native suite image: " path)
+        end
+      end
+    end;
+
+def native_check_suite_override : IO (Maybe String) :=
+    match! native_cli_read_test_hosted_override with
+    | Just name => io_pure (Maybe String) (Just String name)
+    | Nothing => match! prim_env_get "OURO_TEST_SUITE_DISPLAY_OUT" with
+      | Just _ => io_pure (Maybe String) (Just String "OURO_TEST_SUITE_DISPLAY_OUT")
+      | Nothing => io_pure (Maybe String) (Nothing String)
+      end
+    end
+
+def native_check_suite_block (issue : String) : IO Unit :=
+    do eprintln (str_concat "native suite: " issue); exit 1
+
+def native_check_suite_finish (args : Args) (out : String) (command : CommandSpec) (duration : Duration)
+    (child : ProcResult) (expected : String) (stable : Bool) (evidence : List String) : IO Unit :=
+    let name : String := native_check_profile args in
+    let log : String := fs_child out (str_concat name ".log") in
+    let receipt : String := fs_child out (str_concat name ".json") in
+    let summary : String := fs_child out "ci-summary.json" in
+    let timing : List String := host_bound_bool_issue (native_retained_time_ok name (duration_ms duration))
+        (str_cat4 "invalid or over-budget retained wall time " (duration_show_ms duration)
+          ", limit " (str_cat3 (str_of_nat native_retained_limit_ms) "ms in " native_retained_budget_path)) in
+    let issues : List String := append String (append String timing evidence) (append String
+      (host_bound_bool_issue stable "native suite image changed or became unreadable")
+      (host_bound_bool_issue (native_check_suite_ok child expected)
+        "native suite failed or did not produce the complete selected output")) in
+    let passed : Bool := nullb String issues in
+    let result : CiResult := MkCiResult name (host_bound_status passed) (command_argv command)
+      True True (duration_ms duration) (Just Nat (proc_code child)) log receipt issues in
+    do repo_write log (native_check_log command child);
+       write_ci_result_report name result;
+       repo_write summary (ci_report_string name [result]);
+       if args_flag args "echo-output" then
+         (do print (proc_stdout child); eprint (proc_stderr child)) else io_unit;
+       native_check_message args (ci_summary_text name [result] summary);
+       if passed then exit 0 else exit 1
+
+private def native_sample_selectors (program profile : String) : IO Unit :=
+    let parallel := str_eq profile "samples-parallel" in
+    let shards := if parallel then native_parallel_shards else ["1/2", "2/2"] in
+    let invalid := if parallel then native_parallel_invalid
+      else map String (List String) (fun (word : String) => [word]) native_sample_invalid in
+    let query (extra : List String) : IO ProcResult :=
+        native_check_invoke native_host_bound_limits
+          (command_spec program (append String [str_concat "--native-suite=" profile, "--list"] extra)) in
+    let verify (shard : String) : IO Unit :=
+        let suffix := if str_eq shard "all" then Nil String else [str_concat "--shard=" shard] in
+        match native_check_suite profile shard with
+        | Nothing => native_check_suite_block "invalid built-in sample inventory"
+        | Just plan =>
+          do let! result := query suffix;
+             if native_check_suite_ok result (native_check_listing plan) then io_unit
+             else native_check_suite_block (str_concat "unexpected sample selection: " shard)
+        end in
+    let refuse (options : List String) : IO Unit :=
+        do let! result := query options;
+           if (if parallel then native_parallel_refusal result else native_sample_refusal result) then io_unit
+           else native_check_suite_block (str_concat "unexpected response to invalid sample option: "
+             (str_join " " options)) in
+    do io_foreach String verify (Cons String "all" shards);
+       io_foreach (List String) refuse invalid
+
+def native_check_suite_execute (args : Args) (program : String) (out : String) (shard : String)
+    (plan : NativeCheckSuite) : IO Unit :=
+    let profile : String := native_check_profile args in
+    let listing : Bool := args_flag args "list" in
+    let names : List String := if listing then [native_cli_test_sibling]
+        else native_shard_images in
+    let cases : String := fs_child out "cases" in
+    let command (show : Bool) : CommandSpec :=
+        command_spec program (native_check_suite_args profile shard cases show) in
+    match! native_check_images program names with
+    | Left reason => native_check_suite_block reason
+    | Right images =>
+        do if elem String str_eq profile ["samples", "samples-parallel"]
+             then native_sample_selectors program "samples" else io_unit;
+           if str_eq profile "samples-parallel" then native_sample_selectors program profile else io_unit;
+           let! listed := native_check_invoke native_host_bound_limits (command True);
+           if native_check_suite_ok listed (native_check_listing plan) then
+             if listing then print (proc_stdout listed)
+             else match! fs_create_dir_exclusive_checked cases with
+               | Left error => native_check_suite_block (fs_create_dir_error_message error)
+               | Right _ =>
+                   let run : CommandSpec := command False in
+                   -- The outer Job includes the runner. Nested tests retain
+                   -- their own compile, execution and capture budgets.
+                   match! native_shard_snapshot program with
+                   | Left reason => native_check_suite_block reason
+                   | Right manifest =>
+                     do repo_write (fs_child out "images.sha256") manifest;
+                        let! timed := time_elapsed ProcResult (native_check_invoke native_check_suite_limits run);
+                        let! after := native_check_images program names;
+                        let! current := native_shard_snapshot program;
+                        let! stored := native_shard_images_match out manifest;
+                        let (MkPair duration child) := timed in
+                        let stable : Bool := match after with
+                          | Left _ => False
+                          | Right bodies => match current with
+                            | Left _ => False
+                            | Right hashes => andb stored (andb (prim_string_eq manifest hashes)
+                                (list_eq String prim_string_eq images bodies))
+                            end
+                          end in
+                        native_check_suite_finish args out run duration child
+                          (native_check_expected plan cases) stable []
+                   end
+               end
+           else do eprint (proc_stderr listed);
+                   native_check_suite_block "selection differs from the native test inventory"
+    end
+
+private def native_check_prepare (args : Args) (out : String) : IO Unit :=
+    let name : String := native_check_profile args in
+    if args_flag args "list" then io_unit else
+         (do repo_mkdir out;
+             io_foreach String ci_forget_report
+               [fs_child out "ci-summary.json", fs_child out (str_concat name ".json"),
+                fs_child out (str_concat name ".log")]);
+
+private def native_check_read_budget (profile : String) : IO String :=
+    if str_eq profile "retained-native" then
+      match! fs_read_bounded_checked native_sibling_capture_bytes native_retained_budget_path with
+      | Left cause => do native_check_suite_block (fs_bounded_read_error_message cause); io_pure String ""
+      | Right body => if native_retained_budget_ok body then io_pure String body
+          else do native_check_suite_block "unexpected retained execution limits in quality/kernel_budgets.json";
+                  io_pure String ""
+      end
+    else io_pure String "";
+
+-- Preserve the child's streams and exit code even if its evidence differs.
+private def native_lint_evidence (out shard : String) : IO (List String) :=
+    let root := fs_child out "cases" in
+    let read (leaf : String) := fs_read_bounded_checked native_sibling_capture_bytes (fs_child root leaf) in
+    let fail (name : String) := io_pure (List String) [str_concat "invalid production lint evidence: " name] in
+    let package : List (Pair String String) := [MkPair String String "production-package.status" "0",
+      MkPair String String "production-package.log" "installed greet 0.1.0\ninstalled hello 0.1.0\nwrote Ouro.lock\n",
+      MkPair String String "production-package.err" ""] in
+    let verify := fix go (pending : List (Pair String String)) : IO (List String) :=
+      match pending with
+      | Nil => io_pure (List String) []
+      | Cons item rest =>
+          let (MkPair leaf expected) := item in
+          match! read leaf with
+          | Left _ => fail leaf
+          | Right body => if str_eq body expected then go rest else fail leaf
+          end
+      end in
+    let check (inventory selection : String) : IO (List String) :=
+      if notb (native_group_lint_files root shard inventory selection) then fail "selection differs from inventory"
+      else match str_strip_suffix selection "\n" with
+        | Nothing => fail "selection.txt"
+        | Just body =>
+            let children := native_group_lint_logs (str_lines body) in
+            let logs := append (Pair String String) package children in
+            match! fs_list_checked root with
+            | Left _ => fail root
+            | Right entries =>
+                -- The other three entries are the package tree and the two selection records.
+                if length String entries == add 3 (length (Pair String String) logs)
+                  then verify logs else fail "unexpected production lint files"
+            end
+        end in
+    match! fs_kind_checked root with
+    | Left _ => fail root
+    | Right kind => if let FsDirectory := kind then
+        match! read "inventory.txt" with
+        | Left _ => fail "inventory.txt"
+        | Right inventory => match! read "selection.txt" with
+          | Left _ => fail "selection.txt"
+          | Right files => check inventory files
+          end
+        end
+      else fail root
+    end;
+
+private def native_check_client_run (args : Args) (out : String) (bin : String)
+    (command : CommandSpec) (images : List String) (expected : String) : IO Unit :=
+    let profile : String := native_check_profile args in
+    let limits : ProcessCaptureLimits := native_check_client_limits profile in
+    match! native_release_images_snapshot bin images with
+    | Left reason => native_check_suite_block reason
+    | Right before =>
+        do repo_write (fs_child out "images.sha256") before;
+           let! budget := native_check_read_budget profile;
+           if str_null budget then io_unit else repo_write (fs_child out "retained-native.budgets.json") budget;
+           let! timed := time_elapsed ProcResult (native_check_invoke limits command);
+           let! checked_budget := native_check_read_budget profile;
+           if prim_string_eq budget checked_budget then io_unit else native_check_suite_block "retained budget changed";
+           let! after := native_release_images_snapshot bin images;
+           let (MkPair duration child) := timed in
+           let stable : Bool := match after with
+             | Left _ => False
+             | Right current => prim_string_eq before current
+             end in
+           do let! evidence := if str_eq profile "lint-production" && native_check_suite_ok child expected
+                  then native_lint_evidence out (args_opt_or args "shard" "") else io_pure (List String) [];
+              native_check_suite_finish args out command duration child expected stable evidence
+    end
+
+private def native_check_client_dispatch (args : Args) (out : String) (client : NativeCheckClient) : IO Unit :=
+    let (NativeCheckClientOf name deps words expected) := client in
+    let command := command_spec name words in
+    if args_flag args "list" then
+      println (str_cat4 "BLOCKING " (native_check_profile args) " " (command_render command))
+    else do native_check_prepare args out;
+            if str_eq (native_check_profile args) "retained-native"
+              then ci_forget_report (fs_child out "retained-native.budgets.json") else io_unit;
+            ci_forget_report (fs_child out "images.sha256");
+            match! native_check_suite_override with
+            | Just key => native_check_suite_block (str_concat "refused environment override " key)
+            | Nothing => match! executable_path_checked with
+              | Left cause => native_check_suite_block (executable_path_error_message cause)
+              | Right path => match native_sibling_path path "" with
+                | Nothing => native_check_suite_block "missing sibling directory"
+                | Just bin => native_check_client_run args out bin (command_spec (str_concat bin name) words)
+                    (Cons String name deps) expected
+                end
+              end
+            end
+
+def native_check_suite_dispatch (args : Args) (out : String) (shard : String)
+    (plan : NativeCheckSuite) : IO Unit :=
+    do native_check_prepare args out;
+       if args_flag args "list" then io_unit else ci_forget_report (fs_child out "images.sha256");
+       match! native_check_suite_override with
+       | Just key => native_check_suite_block (str_concat "refused environment override " key)
+       | Nothing =>
+           do let! image := executable_path_checked;
+              match native_sibling_command_checked image native_cli_test_sibling [] with
+              | Left error => native_check_suite_block (native_sibling_error_message error)
+              | Right command => native_check_suite_execute args (command_program command) out shard plan
+              end
+       end
+
+private def native_check_verify_shards (profile root : String) : IO Unit :=
+    do let! image := executable_path_checked;
+       match native_sibling_command_checked image native_cli_test_sibling [] with
+       | Left error => native_check_suite_block (native_sibling_error_message error)
+       | Right command => match! native_shard_verify native_check_log profile (command_program command) root with
+         | Left reason => native_check_suite_block reason
+         | Right result =>
+           let rows := native_shard_rows result in
+           let shards := length CiResult (native_shard_results result) in
+           do io_foreach String println rows;
+              println (str_join "" ["NATIVE_SHARDS_OK ", profile, " shards=", str_of_nat shards,
+                " rows=", str_of_nat (length String rows)])
+         end
+       end
+
+private def native_check_suite_usage (profile : String) : IO Unit :=
+    if str_eq profile "samples-parallel" then
+      do eprintln "usage: ouro-ci-check --profile samples-parallel [--out DIR] [--shard=all|1/4|2/4|3/4|4/4 | --verify-shards] [--list]";
+         exit 2
+    else native_check_usage;
+
+def native_check_dispatch (args : Args) : IO Unit :=
+    let profile : String := native_check_profile args in
+    let root : String := args_opt_or args "root" "." in
+    let out : String := args_opt_or args "out" (str_concat "_build/ouro_ci/" profile) in
+    let selected : Maybe String := args_opt args "gate" in
+    let shard : String := args_opt_or args "shard" "all" in
+    if args_flag args "verify-shards" then
+      if native_check_verify_args args then native_check_verify_shards profile out else native_check_suite_usage profile
+    else if native_check_suite_profile profile then
+      if andb (str_eq root ".") (str_eq (args_opt_or args "gate" profile) profile) then
+        match native_check_suite profile shard with
+        | Nothing => native_check_suite_usage profile
+        | Just plan => native_check_suite_dispatch args out shard plan
+        end
+      else native_check_suite_usage profile
+    else if map_has String "shard" (args_opts args) then native_check_usage
+    else match native_check_client profile (fs_child out "cases") with
+    | Just client =>
+        if andb (str_eq root ".") (str_eq (args_opt_or args "gate" profile) profile) then
+          native_check_client_dispatch args out client
+        else native_check_usage
+    | Nothing => if str_eq profile "host-bound" then match selected with
+      | Just _ => native_check_usage
+      | Nothing => if args_flag args "list" then list_host_bound_profile
+          else native_check_execute args root out []
+      end
+    else let gates : List CiGate := native_check_select profile selected in
+      if native_check_selection_valid gates then
+        if args_flag args "list" then io_foreach CiGate
+          (fun (gate : CiGate) => println (str_cat4 "BLOCKING " (ci_gate_name gate) " "
+            (command_render (command_spec native_host_bound_sibling (native_check_child_argv gate root out))))) gates
+        else native_check_execute args root out gates
+      else native_check_usage
+    end;
+
+-- A checked plan selects one fixed suite partition. Never run commands
+-- from the plan or let additional CLI options narrow the selected group.
+private def native_group_launch (profile shard out : String) : IO Unit :=
+    let listing := str_null out in
+    let route : List String := ["ouro-ci-check", "--profile", profile, "--shard", shard] in
+    let options : List String := if listing then ["--list"] else ["--out", out] in
+    let args := args_of_argv_bools native_check_switches (append String route options) in
+    if str_eq profile "lint-production" then
+      -- A client listing shows the exact command without installing packages.
+      let root := if listing then str_concat "_build/lint-production-" (str_before shard "/") else out in
+      match native_group_lint_client shard (fs_child root "cases") with
+      | Nothing => native_check_suite_block "invalid production lint selection"
+      | Just client => native_check_client_dispatch args root client
+      end
+    else match native_check_suite profile shard with
+    | Nothing => native_check_suite_block "invalid native group selection"
+    | Just suite => native_check_suite_dispatch args out shard suite
+    end;
+
+private def native_group_run (name tested plan outputs out : String) : IO Unit :=
+    match native_check_group name tested plan outputs with
+    | Left reason => native_check_suite_block (native_check_group_error reason)
+    | Right selected =>
+      let (MkPair profile shard) := selected in
+      if str_null out then native_group_launch profile shard out else
+      -- Keep the exact, checked inputs beside the existing suite reports.
+      -- These files describe the selection even when the suite later fails.
+      let selection := str_join "\n" [tested, name, profile, shard, ""] in
+      let record_input (file text : String) : IO Unit :=
+          match! native_release_pack_write out file text with
+          | Left reason => native_check_suite_block reason
+          | Right _ => io_unit
+          end in
+      match! native_release_pack_prepare out with
+      | Left reason => native_check_suite_block reason
+      | Right _ =>
+        do record_input "plan.json" plan;
+           record_input "paths.txt" outputs;
+           record_input "selection.txt" selection;
+           native_group_launch profile shard out
+      end
+    end;
+
+private def native_group_read (name tested plan paths out : String) : IO Unit :=
+    let cap := pow_nat 2 22 in
+    let fail (path : String) (cause : FsBoundedReadError) : IO Unit :=
+        native_check_suite_block (str_cat3 path ": " (fs_bounded_read_error_message cause)) in
+    match! fs_read_bounded_checked cap plan with
+    | Left cause => fail plan cause
+    | Right text => match! fs_read_bounded_checked cap paths with
+      | Left cause => fail paths cause
+      | Right fields => native_group_run name tested text fields out
+      end
+    end;
+
+private def native_group_cli (words : List String) : IO Unit :=
+    let at := fun (i : Nat) => nth String "" i words in
+    let count := length String words in
+    let listing := eq_nat count 6 && str_eq (at 5) "--list" in
+    let run := eq_nat count 7 && str_eq (at 5) "--out" && native_release_pack_output_valid (at 6) in
+    let valid (word : String) := notb (str_null word || is_dashed word) in
+    if (listing || run) && all String valid [at 1, at 2, at 3, at 4] &&
+        native_release_path_valid (at 2) && native_release_path_valid (at 3)
+      then native_group_read (at 1) (at 4) (at 2) (at 3) (at 6)
+    else do eprintln "usage: ouro-ci-check --run-plan-group JOB PLAN PATHS TESTED_SHA (--list | --out NEW_DIR)"; exit 2
+
+private def native_coverage_file (path : String) : IO (Either String String) :=
+    match! fs_read_bounded_checked (pow_nat 2 22) path with
+    | Left cause => io_pure (Either String String)
+        (Left String String (str_cat3 path ": " (fs_bounded_read_error_message cause)))
+    | Right text => io_pure (Either String String) (Right String String text)
+    end
+
+private def native_coverage_cli (words : List String) : IO Unit :=
+    let at := fun (i : Nat) => nth String "" i words in
+    let reports := str_eq (at 0) "--verify-report-coverage" in
+    let valid (word : String) := notb (str_null word || is_dashed word) in
+    let paths := if reports then [at 1, at 2, at 3] else [at 1, at 2] in
+    if ci_coverage_arity words && all String valid (tail String words) && all String native_release_path_valid paths
+      then ci_coverage_command native_coverage_file words
+    else
+      let usage := if reports then " PLAN NEEDS_JSON REPORTS TESTED_SHA RUN_ID ATTEMPT"
+          else if str_eq (at 0) "--verify-workflow-results" then " PLAN NEEDS_JSON TESTED_SHA"
+          else " PLAN OUTPUTS TESTED_SHA" in
+      do eprintln (str_cat3 "usage: ouro-ci-check " (at 0) usage); exit 2
+
+def main : IO Unit :=
+    do let! raw := argv;
+       let words := tail String raw in
+       if ci_coverage_switch (head String "" words) then native_coverage_cli words else
+       if str_eq (head String "" words) "--run-plan-group" then native_group_cli words else
+       if str_eq (head String "" words) "--structural" then structural_scan_run words else
+       if str_eq (head String "" words) "--verify-structural" then structural_report_run words else
+       let args : Args := args_of_argv_bools native_check_switches raw in
+       if andb (native_check_cli_valid raw args) (notb (args_flag args "help"))
+         then native_check_dispatch args else native_check_usage

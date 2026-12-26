@@ -1,0 +1,146 @@
+-- Byte-for-byte token, location and symbol checks from StructuralContracts.
+-- The examples here are ASCII, so scalar and byte offsets coincide.
+import "native_structural_scan_model.ouro", "native_structural_scan_cases.ouro",
+  "../tools/structural/lex.ouro", "../tools/structural/imports.ouro", "../tools/structural/symbols.ouro",
+  "../tools/structural/references.ouro", "../tools/structural/errors.ouro", "../tools/quality/json_report.ouro",
+  "../std/collections.ouro", "../std/stringx.ouro", "../std/json.ouro";
+
+private def sst_span (source : String) (token : STTok) : Bool :=
+    let (MkSTTok value start stop _) := token in
+    str_eq value (str_slice source start (stop - start));
+
+private def sst_tokens (source lang : String) (words : List String) (lines : List Nat)
+    (comments : List (Pair Nat String)) : Bool :=
+    let equal (a b : Pair Nat String) := eq_nat (fst Nat String a) (fst Nat String b) &&
+      str_eq (snd Nat String a) (snd Nat String b) in
+    if let Right result := st_lex source lang then
+      let (MkPair tokens notes) := result in
+      list_eq String str_eq (map STTok String st_tok_value tokens) words &&
+        list_eq Nat eq_nat (map STTok Nat st_tok_line tokens) lines &&
+        list_eq (Pair Nat String) equal notes comments && all STTok (sst_span source) tokens
+    else False;
+
+private def sst_line (source lang : String) (words : List String) : Bool :=
+    sst_tokens source lang words (replicate Nat 1 (length String words)) [];
+
+private def sst_operators : Bool :=
+    let words : List String := ["<=", "<-", "<<", ">=", ">>", "...", ".", ":=", "::", str_concat "$" "{", "$("] in
+    let source := str_concat (str_unwords words) " -- tail\nnext" in
+    let run (lang : String) (extra : List String) :=
+      let first := append String words extra in
+      sst_tokens source lang (append String first ["next"]) (append Nat (replicate Nat 1 (length String first)) [2]) in
+    let punctuation : List String := ["(", ")", "[", "]", "{", "}", ",", ";"] in
+    run "ouro" [] [MkPair Nat String 1 "-- tail"] && run "c" ["--", "tail"] [] &&
+      sst_line (str_concat "()[]{},;" (str_unwords st_operators)) "c" (append String punctuation st_operators);
+
+private def sst_bad (source : String) (expected : Nat) : Bool :=
+    if let Left cause := st_lex source "ouro" then
+      if let StLexUnclosedString line := cause then eq_nat line expected else False
+    else False;
+
+private def sst_multiline : Bool :=
+    let quoted := "\"\"\"\r\n  import \"fake.ouro\"; -- @entry fake\r\n  mid\"\"\"line\r\n  \"\"\"" in
+    let source := str_cat3 "def text : String := " quoted ";" in
+    sst_tokens source "ouro" ["def", "text", ":", "String", ":=", quoted, ";"] [1,1,1,1,1,1,4] [] &&
+      sst_bad "\"\"\"\n  missing close" 1;
+
+private def sst_prefixes : Bool :=
+    let source := "b\"ok\" r#\"x\"# b r" in
+    sst_line source "ouro" ["b\"ok\"", "r#\"x\"#", "b", "r"] &&
+      sst_line source "c" ["b", "\"ok\"", "r", "#", "\"x\"", "#", "b", "r"] &&
+      sst_bad "previous\nb\"unfinished" 2;
+
+private def sst_quotes : Bool :=
+    let plain := "\"alpha\nbeta\"" in
+    let escaped := "\"before \\\" after\"" in
+    let shell := "'ends with backslash\\'" in
+    let source := str_join "" [plain, " ", escaped, " import\nnext"] in
+    sst_prefixes && sst_tokens source "ouro" [plain, escaped, "import", "next"] [1,2,2,3] [] &&
+      sst_tokens (str_concat shell " tail") "sh" [shell, "tail"] [1,1] [] &&
+      sst_bad "previous\n\"missing" 2 && sst_bad "previous\n\"escaped \\\"" 2;
+
+private def sst_projection : Bool :=
+    let source := str_join "" ["-- ignore import\r\ndef raw := r#\"\nimport \"raw.ouro\";\"#;\n",
+      "def multi := \"\"\"\n  import \"multi.ouro\";\n  \"\"\";\n",
+      "def quoted := \"\nimport\";\nimport \"a.ouro\", \"b.ouro\"; Model.import;\n"] in
+    let imports (t : STTok) := str_eq (st_tok_value t) "import" in
+    let syntax := st_lex (str_concat source "r#\"unfinished") "ouro" in
+    if let Right tokens := st_lex source "ouro" then
+      let selected := filter STTok imports (fst (List STTok) (List (Pair Nat String)) tokens) in
+      list_eq Nat eq_nat (map STTok Nat st_tok_line selected) [9,9] && all STTok (sst_span source) selected &&
+        (if let Right paths := st_structural_imports "main.ouro" source then list_eq String str_eq paths ["a.ouro","b.ouro"]
+         else False) &&
+        (if let Left cause := syntax then (if let StLexUnclosedRawString line := cause then eq_nat line 10 else False)
+         else False)
+    else False;
+
+private def sst_names : Bool :=
+    let name := "a_b'c'" in
+    all String (fun lang => sst_tokens "name' other''" lang ["name'", "other''"] [1,1] []) ["ouro","ml","mli"] &&
+      sst_line name "ouro" [name] && sst_line name "sh" ["a", "_b", "'c'"] &&
+      all String (fun lang => sst_line name lang ["a_b", "'c'"]) ["c","h"];
+
+-- These projects already run through st_supplied_project. Only inspect
+-- the additional fields that the compact report does not publish.
+private def sst_input (path : String) (check : String -> Bool) : Bool :=
+    let files (group : STSuiteGroup) :=
+      concat_map STSuiteCase (Pair String String) STSuiteCase_files (STSuiteGroup_cases group) in
+    let same (pair : Pair String String) := str_eq path (fst String String pair) in
+    let inputs := concat_map STSuiteGroup (Pair String String) files ss_policy_groups in
+    if let Cons pair rest := filter (Pair String String) same inputs then
+      nullb (Pair String String) rest && check (snd String String pair)
+    else False;
+
+private def sst_wide (ext : String) : Bool :=
+    let path := str_concat "valid." ext in
+    let good (source : String) :=
+      if let Right result := st_lexical_symbols path source then
+        let (MkSTLexicalSymbols symbols tokens comments) := result in
+        let selected (quote : String) := filter STTok (fun t => str_starts (st_tok_value t) quote) tokens in
+        let chars := selected "'" in
+        if let Cons symbol more := symbols then
+          nullb STSymbol more && str_eq (STSymbol_name symbol) "scalar" &&
+            eq_nat (STSymbol_line symbol) 1 && eq_nat (STSymbol_last_line symbol) 1 &&
+            nullb (Pair Nat String) comments && all STTok (sst_span source) tokens &&
+            list_eq String str_eq (map STTok String st_tok_value chars) ["'/'","'\\\\'","'x'"] &&
+            list_eq Nat eq_nat (map STTok Nat st_tok_line chars) [1,1,1] &&
+            list_eq String str_eq (map STTok String st_tok_value (selected "\"")) ["\"{ not a body } \\\"quoted\\\" \\\\\""]
+        else False
+      else False in
+    let malformed := st_lexical_symbols (str_concat "bad." ext) "int missing(void) { return L'\\\\';" in
+    sst_input path good && (if let Left cause := malformed then
+      (if let STUnbalancedRegions := cause then True else False) else False);
+
+private def sst_public (rows : List STSymbol) : List String :=
+    map STSymbol String STSymbol_name (filter STSymbol STSymbol_public rows);
+
+private def sst_visibility : Bool :=
+    let path := "runtime/visibility.c" in
+    let roots (source : String) :=
+      if let Right lexed := st_lexical_symbols path source then
+        if let Right facts := st_source_references path False [] lexed then
+          list_eq String str_eq (sst_public (STSourceReferences_declarations facts)) ["macro_target","literal_target"]
+        else False
+      else False in
+    sst_input path roots;
+
+private def sst_exports : Bool :=
+    let source := str_join "" ["static int early(void) { return 0; }\n/* @export early, entry; @entry listed */\n",
+      "static int entry(void) { return 0; }\n/* ouro-structural: detached invalid JSON */\n\n",
+      "static int internal(void) { return 0; }\n",
+      "/* ouro-structural: {\"rule\":\"first\"} */ /* ouro-structural: {\"rule\":\"second\"} */\n",
+      "static int listed(void) { return 0; }\n/* @api internal */\n"] in
+    let marked (s : STSymbol) :=
+      let tags : List String := if str_eq (STSymbol_name s) "listed" then ["first","second"] else [] in
+      list_eq String str_eq (map Json String (fun item => qr_str_or item "rule" "") (STSymbol_classifications s)) tags in
+    if let Right result := st_lexical_symbols "runtime/exports.c" source then
+      let rows := STLexicalSymbols_symbols result in
+      list_eq String str_eq (map STSymbol String STSymbol_name rows) ["early","entry","internal","listed"] &&
+        list_eq String str_eq (sst_public rows) ["entry","listed"] && all STSymbol marked rows
+    else False;
+
+def st_scan_token_laws : List (Pair String Bool) :=
+    let law (name : String) := MkPair String Bool (str_concat "structural/suite-" name) in
+    [law "operators" sst_operators, law "multiline" sst_multiline, law "quotes" sst_quotes,
+     law "projection" sst_projection, law "apostrophes" sst_names, law "wide-spans" (sst_wide "c" && sst_wide "h"),
+     law "c-visibility" sst_visibility, law "c-exports" sst_exports];

@@ -1,0 +1,111 @@
+-- These protocol cases exercise the supervisor without invoking a worker.
+import "native_analyze_production_model.ouro", "../tools/quality/json_report.ouro",
+  "../std/stringx.ouro", "../std/listx.ouro", "../std/collections.ouro";
+
+private def npa_example (roots entries : String) : String :=
+    str_join "" ["{\"kind\":\"ouro.analyze-production-policy.v1\",\"scopes\":", roots,
+      ",\"frontend_rejects\":", entries, "}"];
+
+private def npa_allowed : String := "[{\"path\":\"std/a.ouro\",\"reason\":\"parse\"}]";
+
+private def npa_valid_input (entries : String) : String := npa_example "[\"std\",\"compiler\"]" entries;
+
+private def npa_bad_policies : Bool :=
+    let deny (raw : String) := if let Left _ := npa_policy raw then True else False in
+    let invalid := npa_valid_input npa_allowed in
+    all String deny
+      [ "", "{}", str_concat invalid "!", str_replace invalid ".v1" ".v2", npa_example "[]" "[]"
+      , npa_example "[1]" "[]", npa_example "[\"../escape\"]" "[]", npa_example "[\"C:/std\"]" "[]"
+      , npa_example "[\"std\",\"std\"]" "[]", npa_valid_input "{}", npa_valid_input "[{}]"
+      , str_replace invalid "\"parse\"" "false", str_replace invalid "\"std/a.ouro\"" "3"
+      , str_replace invalid "parse" "not a token", str_replace invalid "std/a.ouro" "std/../a.ouro"
+      , str_replace invalid "parse\"}" "parse\"},{\"path\":\"std/a.ouro\",\"reason\":\"parse\"}" ];
+
+private def npa_banner (found rejects : String) : String :=
+    str_join "" ["ANALYZE_DRIVE files=2 findings=", found, " rejected=", rejects, " families=metrics,perf\n"];
+
+private def npa_case (policy : NpaPolicy) (strict : Bool) (result : ProcResult) : Either String NpaSweep :=
+    npa_sweep policy strict False 2 7 "metrics,perf" result;
+
+private def npa_ok (policy : NpaPolicy) (strict : Bool) (result : ProcResult) : Bool :=
+    match npa_case policy strict result with
+    | Left _ => False
+    | Right sweep => nullb String (npa_problems sweep)
+    end;
+
+private def npa_failure (policy : NpaPolicy) (strict : Bool) (result : ProcResult) (prefix : String) : Bool :=
+    match npa_case policy strict result with
+    | Left _ => False
+    | Right sweep => match npa_problems sweep with
+      | Cons issue _ => str_starts issue prefix
+      | Nil => False
+      end
+    end;
+
+private def npa_rejection_cases (plain allowed : NpaPolicy) : Bool :=
+    let reason := "std\\a.ouro: structured analyzer could not build the unit: parse\r\n" in
+    let reject (errors : String) := MkProcResult 1 (npa_banner "0" "1") errors in
+    let stale := MkProcResult 0 (npa_banner "0" "0") "" in
+    let both := MkProcResult 1 (npa_banner "0" "2") (str_concat reason (str_replace reason "\\" "/")) in
+    npa_ok allowed True (reject reason) &&
+      npa_failure plain False (reject reason) "sweep all: unexpected rejection std/a.ouro " &&
+      npa_failure allowed True (reject (str_replace reason "parse" "type")) "sweep strict: rejection reason drift " &&
+      npa_failure allowed False stale "sweep all: stale allowance std/a.ouro:" &&
+      (if let Left _ := npa_case allowed True both then True else False);
+
+private def npa_diagnostic (label : String) : String :=
+    str_join "" ["std/[a].ouro:2:7: warning[OURO-CX12] ", label, "/rule: text\n",
+      "  hint: std/d.ouro:1:1: error[OURO-ERR4] other/rule: decoy\n  witness: ok\n"];
+
+private def npa_diagnostic_cases (policy : NpaPolicy) : Bool :=
+    let result (label : String) := MkProcResult 1 (str_concat (npa_diagnostic label) (npa_banner "1" "0")) "" in
+    all String (fun (label : String) => npa_ok policy False (result label))
+      ["complexity", "bounds", "minimal", "perf"] &&
+      npa_failure policy False (result "other") "sweep all: 1 finding(s) labelled other/" &&
+      npa_failure policy True (result "complexity") "sweep strict: 1 finding(s) from the strict family set";
+
+private def npa_wire_cases (policy : NpaPolicy) : Bool :=
+    let clean := npa_banner "0" "0" in
+    let reject (result : ProcResult) := if let Left _ := npa_case policy True result then True else False in
+    let raw := MkProcResult 0 clean "" in
+    let reused (strict : Bool) (ms : Nat) :=
+      if let Left _ := npa_sweep policy strict True 2 ms "metrics,perf" raw then True else False in
+    all ProcResult reject
+      [ MkProcResult 0 "" "", MkProcResult 1 clean "", MkProcResult 0 clean "unreported\n"
+      , MkProcResult 0 (str_concat clean clean) "", MkProcResult 1 (npa_banner "1" "0") ""
+      , MkProcResult 0 (str_replace clean "files=2" "files=3") ""
+      , MkProcResult 0 (str_replace clean "metrics,perf" "perf,metrics") ""
+      , MkProcResult 1 (str_concat (str_replace (npa_diagnostic "perf") "  hint:" "?") (npa_banner "1" "0")) "" ] &&
+      reused True 0 && reused False 1;
+
+private def npa_result (value : Either String NpaSweep) : Maybe NpaSweep :=
+    match value with | Left _ => Nothing NpaSweep | Right sweep => Just NpaSweep sweep end;
+
+private def npa_report_cases (policy : NpaPolicy) : Bool :=
+    let clean := MkProcResult 0 (npa_banner "0" "0") "" in
+    let pair := MkProcResult 1
+      (str_join "" [npa_diagnostic "complexity", npa_diagnostic "minimal", npa_banner "2" "0"]) "" in
+    let check : Maybe Bool := let? (Nothing, Just) : Maybe Bool do
+      let strict : NpaSweep := (npa_result (npa_case policy True clean))?;
+      let reuse : NpaSweep := (npa_result (npa_sweep policy False True 2 0 "metrics,perf" clean))?;
+      let other : NpaSweep := (npa_result (npa_case policy False pair))?;
+      let doc : Json := (qr_parse_object (npa_report policy 1090 [strict, reuse]))?;
+      (let reused := qr_obj (qr_obj doc "sweeps") "all" in
+       let counts := NpaSweep_summary other in
+       qr_bool_or doc "pass" False && str_eq (qr_str_or reused "reused_from" "") "strict" &&
+         eq_nat (jsonx_get_nat (qr_obj counts "by_family") "metrics" ?? 0) 2 &&
+         eq_nat (jsonx_get_nat (qr_obj counts "by_code") "OURO-CX12" ?? 0) 2 &&
+         str_eq (native_report_duration 7) "0.007" && str_eq (native_report_duration 1090) "1.090" &&
+         str_eq (npa_success 2 [strict, reuse] "report.json")
+           "ANALYZE_PRODUCTION_OK files=2 strict_findings=0 rejected=0 sweeps=strict,all report=report.json")
+    end in fromMaybe Bool False check;
+
+def npa_laws : Bool := match npa_policy (npa_valid_input "[]") with
+    | Left _ => False
+    | Right plain => match npa_policy (npa_valid_input npa_allowed) with
+      | Left _ => False
+      | Right allowed => npa_bad_policies && list_eq String str_eq (npa_scopes plain) ["std", "compiler"] &&
+          npa_wire_cases plain && npa_rejection_cases plain allowed && npa_diagnostic_cases plain &&
+          npa_report_cases plain
+      end
+    end;

@@ -1,0 +1,118 @@
+-- Each case starts from the same checked registry. Keep the original field
+-- order, including both occurrences in the two duplicate-key inputs.
+import "../tools/native_shed_reports.ouro", "../tools/clippy/scan.ouro",
+  "../tools/quality/string_chunks.ouro", "../tools/quality/json_report.ouro",
+  "../std/jsonx.ouro", "../std/listx.ouro", "../std/collections.ouro";
+
+def native_closed_rule : String := "OURO-CLIPPY-REDUNDANT-001";
+
+private def ncr_frontend : String := "OURO-CLIPPY-FRONTEND-001";
+
+private def ncr_join (items : List String) : String :=
+    match items with | Nil => ""
+    | Cons first rest =>
+        let start := string_chunks_push [] first in
+        let chunks := foldl String (List (Maybe String))
+          (fun (parts : List (Maybe String)) (item : String) =>
+            string_chunks_push parts (str_concat ", " item)) start rest in
+        string_chunks_join chunks ""
+    end;
+
+private def ncr_field (key text : String) : String := str_cat3 (qt_py_escape key) ": " text;
+
+-- The checked decoder in shed_decode bounds nesting at 32 levels.
+private def ncr_render : Nat -> Json -> String :=
+    fix render (budget : Nat) (doc : Json) : String :=
+      match budget with | Z => qr_pretty_scalar doc
+      | S next => match doc with
+        | JObj fields =>
+            let pair (entry : Pair String Json) : String :=
+              let (MkPair key value) := entry in ncr_field key (render next value) in
+            str_cat3 "{" (ncr_join (map (Pair String Json) String pair fields)) "}"
+        | JArr items => str_cat3 "[" (ncr_join (map Json String (fun (item : Json) => render next item) items)) "]"
+        | JNull | JBool _ | JNum _ | JStr _ => qr_pretty_scalar doc
+        end
+      end;
+
+private def ncr_put (doc : Json) (name : String) (value : Json) : Json :=
+    JObj (map (Pair String Json) (Pair String Json) (fun (entry : Pair String Json) =>
+      let (MkPair key _) := entry in if str_eq key name then MkPair String Json name value else entry)
+      (qr_pairs doc));
+
+private def ncr_remove (doc : Json) (name : String) : Json :=
+    JObj (filter (Pair String Json) (fun (entry : Pair String Json) =>
+      notb (str_eq (fst String Json entry) name)) (qr_pairs doc));
+
+private def ncr_shadow (doc : Json) (name text : String) : Json :=
+    JObj (concat_map (Pair String Json) (Pair String Json) (fun (entry : Pair String Json) =>
+      if str_eq (fst String Json entry) name then [qr_jstr name text, entry] else [entry])
+      (qr_pairs doc));
+
+private def ncr_level (row : Json) (key value : String) : Json :=
+    ncr_put row "levels" (ncr_put (qr_obj row "levels") key (JStr value));
+
+private def ncr_last (doc : Json) (key : String) (value : Json) : Json :=
+    ncr_put doc key (JArr (snoc Json (init Json (qr_arr doc key)) value));
+
+private def ncr_rule_id (row : Json) : String := qr_str_or row "id" "";
+
+-- Encode unmodified rows once. Emit the real top-level fields, in order,
+-- even when the rules array itself was changed.
+private def ncr_body (doc : Json) (encoded : List String) : String :=
+    let field (entry : Pair String Json) : String :=
+      let (MkPair key value) := entry in
+      ncr_field key (if str_eq key "rules" then str_cat3 "[" (ncr_join encoded) "]"
+                     else ncr_render 33 value) in
+    str_cat3 "{" (ncr_join (map (Pair String Json) String field (qr_pairs doc))) "}";
+
+private def ncr_variants (doc first : Json) (rows : List Json) : List (Pair String String) :=
+    let rendered := map Json String (ncr_render 33) rows in
+    let row_text (row : Json) : String := ncr_body doc (Cons String (ncr_render 33 row) (tail String rendered)) in
+    let numbered := zip Json String rows rendered in
+    let changed (id profile : String) : String :=
+      ncr_body doc (map (Pair Json String) String (fun (pair : Pair Json String) =>
+        let (MkPair row text) := pair in
+        if str_eq (ncr_rule_id row) id then ncr_render 33 (ncr_level row profile "warn") else text)
+        numbered) in
+    let remaining := concat_map (Pair Json String) String (fun (pair : Pair Json String) =>
+      let (MkPair row text) := pair in if str_eq (ncr_rule_id row) native_closed_rule then [] else [text])
+      numbered in
+    let levels := qr_obj first "levels" in
+    let extra := JObj (snoc (Pair String Json) (qr_pairs levels) (qr_jstr "strcit" "deny")) in
+    let pair (key value : String) : Pair String String := MkPair String String key value in
+    [ pair "control" (ncr_body doc rendered)
+    , pair "invalid-json" "{"
+    , pair "wrong-root" "[]"
+    , pair "dropped-row" (ncr_body doc (snoc String rendered (ncr_render 33 (JObj [qr_jstr "family" "logic"]))))
+    , pair "duplicate-id" (ncr_body doc (snoc String rendered (head String "" rendered)))
+    , pair "invalid-level" (row_text (ncr_level first "strict" "denny"))
+    , pair "missing-level" (row_text (ncr_put first "levels" (ncr_remove levels "strict")))
+    , pair "unknown-profile" (row_text (ncr_put first "levels" extra))
+    , pair "empty-message" (row_text (ncr_put first "message" (JStr "  ")))
+    , pair "wrong-kind" (ncr_body (ncr_put doc "kind" (JStr "other.registry")) rendered)
+    , pair "missing-profiles" (ncr_body (ncr_remove doc "profiles") rendered)
+    , pair "duplicate-profile" (ncr_body (ncr_last doc "profiles" (JStr "strict")) rendered)
+    , pair "invalid-vocabulary" (ncr_body (ncr_last doc "levels" (JNum "7")) rendered)
+    , pair "release-weaker" (changed native_closed_rule "release")
+    , pair "frontend-not-fatal" (changed ncr_frontend "project")
+    , pair "duplicate-json-key" (row_text (ncr_shadow first "family" "shadow"))
+    , pair "duplicate-level-key" (row_text (ncr_put first "levels" (ncr_shadow levels "strict" "allow")))
+    , pair "missing-rule" (ncr_body doc remaining) ];
+
+def native_closed_variants (raw : String) : Either String (List (Pair String String)) :=
+    let reject := Left String (List (Pair String String)) in
+    match shed_decode raw with
+    | Nothing => reject "invalid registry JSON"
+    | Just doc => match cg_validate_registry doc (cg_load_rules doc) with
+      | Cons issue _ => reject issue
+      | Nil => match qr_arr doc "rules" with | Nil => reject "empty rule inventory"
+        | Cons first rest =>
+            let rows := Cons Json first rest in
+            let variants := ncr_variants doc first rows in
+            let bodies := map (Pair String String) String (snd String String) variants in
+            if eq_nat (length String (nub String str_eq bodies)) 18 then
+              Right String (List (Pair String String)) variants
+            else reject "missing or indistinguishable registry mutation"
+        end
+      end
+    end;

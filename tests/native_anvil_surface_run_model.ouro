@@ -1,0 +1,121 @@
+-- Decisions over the observed process, independent of the program generator.
+-- Follow the surface runner's diagnostic alternatives and right boundary.
+import "native_anvil_surface_inputs.ouro", "../tools/ci_gate/native_anvil_client.ouro",
+  "../std/stringx.ouro", "../std/fs.ouro";
+
+def nasr_marker (output marker : String) : Bool :=
+    let total := str_len output in
+    let size := str_len marker in
+    let boundary (end_pos : Nat) :=
+      if eq_nat end_pos total then True else
+        let byte := prim_string_byte_at output end_pos in
+        notb (is_alnum byte || eq_nat byte ch_under || eq_nat byte 45) in
+    if str_null marker then False else
+      (fix scan (fuel offset : Nat) : Bool :=
+        match fuel with
+        | Z => False
+        | S remaining => match str_index_from output marker offset with
+          | Nothing => False
+          | Just start => if boundary (add start size) then True else scan remaining (S start)
+          end
+        end) total 0;
+
+-- A lint family can report the expected marker while a later sibling
+-- fails to start. Infrastructure errors cannot satisfy the oracle.
+private def nasr_lint_failure (errors : String) : Bool :=
+    any String (str_contains errors)
+      ["LINT_FAIL:", "CLIPPY_GRADE_FIREWALL: FAIL ", "RULE_INVENTORY_ISSUE ", "companion unavailable:"];
+
+def nasr_issue (tool : String) (diagnostics : List String) (result : NativeAnvilProcess)
+    (artifact : Bool) : String :=
+    match result with
+    | NativeAnvilStopped category _ _ => str_concat "capture " category
+    | NativeAnvilExit code output errors =>
+        if str_eq (native_anvil_exit_category code) "crash" then "crash"
+        else if eq_nat code 0 then "wrong acceptance"
+        else if notb (eq_nat code 1) then "tool invocation"
+        else if str_eq tool "lint" && nasr_lint_failure errors then "lint infrastructure"
+        else if notb (any String (nasr_marker (str_concat errors output)) diagnostics) then "wrong diagnostic"
+        else if str_eq tool "check" && artifact then "unexpected checked program"
+        else ""
+    end;
+
+-- A malformed import has two distinct diagnostics. Language lint emits
+-- the marker and style reports the exact location through LsImportFailure.
+-- A companion startup error, another path or a second error must fail.
+def nasr_case_issue (dir : String) (item : AnvilNegative) (result : NativeAnvilProcess) (artifact : Bool) : String :=
+    let tool := AnvilNegative_tool item in
+    let markers := AnvilNegative_diagnostics item in
+    if str_eq tool "lint" && str_eq (AnvilNegative_name item) "lint-import-malformed" then
+      let file := str_replace (fs_child dir "bad.ouro") "\\" "/" in
+      let expected := str_cat3 "LINT_FAIL: " file ":18:26: malformed import declaration\n" in
+      match result with
+      | NativeAnvilExit code output errors =>
+          if eq_nat code 1 && list_eq String str_eq markers ["OURO-IMP-001"] &&
+              nasr_marker output "OURO-IMP-001" && str_eq errors expected then ""
+          else "malformed import diagnostics"
+      | NativeAnvilStopped category _ _ => str_concat "capture " category
+      end
+    else nasr_issue tool markers result artifact;
+
+def nasr_words (dir : String) (item : AnvilNegative) : List String :=
+    let (MkAnvilNegative _ _ deps tool fuel _) := item in
+    let path := fs_child dir "bad.ouro" in
+    let unit_args (name : String) : List String := ["--unit", fs_child dir name] in
+    let files := map (Pair String String) String (fst String String) deps in
+    let units : List String := if nullb String files then (Nil String) else concat_map String String unit_args (append String files ["bad.ouro"]) in
+    if str_eq tool "lint" then [path] else
+      flatten String [["check", path, str_of_nat fuel], units, ["--emit-checked-program", fs_child dir "bad.checked"]];
+
+def nasr_count (tool : String) : Nat := if str_eq tool "check" then 170 else 46;
+
+def nasr_cases (tool : String) (ordered : List AnvilNegative) : List AnvilNegative :=
+    filter AnvilNegative (fun (item : AnvilNegative) => str_eq (AnvilNegative_tool item) tool) ordered;
+
+def nasr_case_name (seed : Nat) (item : AnvilNegative) : String :=
+    str_cat4 "surface-" (str_of_nat seed) "-" (AnvilNegative_name item);
+
+private def nasr_words_laws : Bool :=
+    let row (tool : String) (files : List (Pair String String)) :=
+      MkAnvilNegative "missing" "source" files tool 0 ["CErr code=1"] in
+    let dir := "C:/with space" in
+    let check := row "check" in
+    let file := "C:/with space/bad.ouro" in
+    let tail_args : List String := ["--emit-checked-program", "C:/with space/bad.checked"] in
+    list_eq String str_eq (nasr_words dir (row "lint" [])) [file] &&
+      list_eq String str_eq (nasr_words dir (check [])) (append String ["check", file, "0"] tail_args) &&
+      list_eq String str_eq (nasr_words dir (check [nman_dep "mid.ouro" "a", nman_dep "dep.ouro" "b"]))
+        (append String ["check", file, "0", "--unit", "C:/with space/mid.ouro", "--unit",
+           "C:/with space/dep.ouro", "--unit", file] tail_args);
+
+private def nasr_rejections : Bool :=
+    let marker := "CErr code=1" in
+    let failed (p : NativeAnvilProcess) (exists : Bool) :=
+      notb (str_null (nasr_issue "check" [marker] p exists)) in
+    let result (n : Nat) := NativeAnvilExit n "" marker in
+    all Nat (fun (code : Nat) => failed (result code) False) [0,2,3,134,136,139,w32_of_bytes 192 0 0 5] &&
+      failed (result 1) True && failed (NativeAnvilExit 1 "" "CErr code=11") False &&
+      all String (fun (why : String) => failed (NativeAnvilStopped why "1" marker) False)
+        ["memory", "timeout", "spawn-error", "output-limit"] &&
+      failed (native_anvil_process (MkNativeAnvilObservation "ok" "" (Just Nat 1) (Nothing Nat) marker "MemoryError")) False &&
+      str_null (nasr_issue "check" ["other", marker] (NativeAnvilExit 1 (str_concat marker ".") "x") False) &&
+      notb (str_null (nasr_issue "lint" ["marker"]
+        (NativeAnvilExit 1 "marker" "CLIPPY_GRADE_FIREWALL: FAIL missing or unsafe quality input") False)) &&
+      str_null (nasr_issue "lint" ["marker"] (NativeAnvilExit 1 "" "marker") False);
+
+private def nasr_malformed_laws : Bool :=
+    let item := MkAnvilNegative "lint-import-malformed" "" [] "lint" 0 ["OURO-IMP-001"] in
+    let errors := "LINT_FAIL: C:/dir/bad.ouro:18:26: malformed import declaration\n" in
+    let ok (dir output stderr : String) :=
+      str_null (nasr_case_issue dir item (NativeAnvilExit 1 output stderr) False) in
+    let valid := ok "C:/dir" "OURO-IMP-001:" in
+    valid errors && notb (valid "") && notb (valid (str_concat errors "LINT_FAIL: style companion unavailable")) &&
+      notb (ok "C:/other" "OURO-IMP-001:" errors) && notb (ok "C:/dir" "OURO-IMP-001a" errors) &&
+      notb (str_null (nasr_case_issue "C:/dir" item (NativeAnvilStopped "timeout" "" errors) False));
+
+def nasr_laws : Bool :=
+    nasr_words_laws && nasr_rejections && nasr_malformed_laws &&
+      nasr_marker "tag11 tag1_ tag1a tag1- tag1" "tag1" &&
+      nasr_marker "aaab" "aab" && notb (nasr_marker "" "") &&
+      all String (fun (suffix : String) => notb (nasr_marker (str_concat "x" suffix) "x"))
+        ["a","Z","0","_","-"];

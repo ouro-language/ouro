@@ -26,14 +26,18 @@ def toolchain_protocol_context : IO Unit :=
        let! eof := prim_stdin_read_bytes 1;
        toolchain_protocol_expect (str_null eof);
 
+-- Windows STILL_ACTIVE is also a valid completed child exit code.
+private def toolchain_protocol_still_active : Nat := 259;
+private def toolchain_protocol_overflow_bytes : Nat := 1024;
+
 def toolchain_protocol_child_mode (mode : String) (output : String) : IO Unit :=
     match str_eq mode "exit259" with
-    | True => do print toolchain_protocol_binary; eprint toolchain_protocol_binary; exit 259
+    | True => do print toolchain_protocol_binary; eprint toolchain_protocol_binary; exit toolchain_protocol_still_active
     | False => match str_eq mode "timeout" with
       | True => match u32_from_nat (mul 8 250) with
         | Nothing => exit 91 | Just delay => do windows_capture_sleep delay; exit 91 end
       | False => match str_eq mode "output-cap" with
-        | True => do print (str_repeat "x" (mul 4 256)); exit 0
+        | True => do print (str_repeat "x" toolchain_protocol_overflow_bytes); exit 0
         | False => match str_eq mode "no-image" with
           | True => do println output; exit 0
           | False => match elem String str_eq mode
@@ -59,13 +63,41 @@ def toolchain_protocol_child_mode (mode : String) (output : String) : IO Unit :=
       end
     end;
 
+-- The same read action must consume fresh bytes at each invocation.
+-- Keep earlier results alive until the next read, including at EOF.
+private def toolchain_protocol_stdin (header : Bool) : IO Unit :=
+    let single := prim_stdin_read_bytes 1 in
+    let chunk := prim_stdin_read_bytes 8 in
+    do let! empty := prim_stdin_read_bytes 0;
+       toolchain_protocol_expect (str_null empty);
+       if header then
+         do let! zero := single;
+            let! cr := single;
+            let! lf := single;
+            let! high := single;
+            let! eof := single;
+            toolchain_protocol_expect (str_null eof && str_eq zero (str_of_codes [0]) &&
+              str_eq cr (str_of_codes [13]) && str_eq lf (str_of_codes [10]) && str_eq high (str_of_codes [255]));
+            print (str_join "" [zero, cr, lf, high])
+       else
+         do let! first := chunk;
+            let! second := chunk;
+            toolchain_protocol_expect (str_len first <= 8 && str_len second <= 8);
+            if str_len second < 8 then
+              do let! eof := single;
+                 toolchain_protocol_expect (str_null eof)
+            else io_unit;
+            print first;
+            print second
+
 -- @entry main
 def main : IO Unit :=
     do let! arguments := argv;
        match tail String arguments with
        | Nil => exit 91
        | Cons root rest => match rest with
-         | Nil => exit 91
+         | Nil => if str_eq root "--stdin-bytes" then toolchain_protocol_stdin False
+                  else if str_eq root "--stdin-header" then toolchain_protocol_stdin True else exit 91
          | Cons output units =>
              let mode : String := last String "" units in
              do toolchain_protocol_expect (prim_string_eq root native_toolchain_root);

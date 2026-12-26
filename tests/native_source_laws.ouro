@@ -1,0 +1,404 @@
+-- @entry main
+-- Run the Windows source laws as separate, bounded PE processes.
+-- Every mode owns a fixed set of siblings and exact result streams.
+import "native_release_tree.ouro", "native_anvil_process.ouro", "native_machine_results.ouro",
+  "../tools/test/native_pe_inspect.ouro", "../tools/test/process_model.ouro", "../std/fs_bounded.ouro",
+  "../std/num.ouro", "../std/stringx.ouro", "../std/text.ouro";
+import "native_managed/temp_directory_reused_gc.ouro" as TempFixture exposing (temp_directory_reused);
+import "native_managed/source_file_copy_reused.ouro" as CopyFixture exposing (source_file_copy_reused);
+
+private def nsl_tag : String := "NATIVE_SOURCE_LAWS";
+private def nsl_reader : String := "ouro-suite-toolchain-reader.exe";
+private def nsl_io : String := "ouro-suite-toolchain-io.exe";
+private def nsl_child : String := "ouro-suite-toolchain-child.exe";
+private def nsl_model : String := "ouro-suite-release-model.exe";
+private def nsl_stage : String := "ouro-suite-release-stage.exe";
+private def nsl_args : String := "ouro-suite-cli-args.exe";
+private def nsl_api : String := "ouro-suite-capture-laws.exe";
+private def nsl_fs : String := "ouro-suite-fs-bounded.exe";
+private def nsl_order : String := "ouro-suite-fs-order.exe";
+private def nsl_memory : Nat := 3072;
+private def nsl_timeout : Nat := 30000;
+private def nsl_limits : ProcessCaptureLimits :=
+    ProcessCaptureLimitsOf nsl_timeout nsl_memory 1 native_sibling_capture_bytes native_sibling_capture_bytes;
+
+private def nsl_expect : Bool -> String -> IO Unit := nman_require nsl_tag;
+
+private def nsl_absent (path : String) : IO Unit := match! fs_kind_checked path with
+    | Left cause => nman_fail nsl_tag (fs_error_message cause)
+    | Right kind => if let FsPathUnavailable := (kind : FsPathKind) then io_unit else nman_fail nsl_tag path
+    end;
+
+private def nsl_image (image name : String) : IO String :=
+    match native_sibling_path image name with
+    | Nothing => do nman_fail nsl_tag name; io_pure String ""
+    | Just path => io_pure String path
+    end;
+
+-- Match the ordered literal names in the same source units as the host.
+-- The Windows observer also pins the complete reference streams.
+private def nsl_stream (source label prefix : String) (count : Nat) : IO String :=
+    let marker := str_cat3 "MkPair String Bool \"" prefix "/" in
+    let row (chunk : String) := str_cat4 "PRECISION_OK " prefix "/" (head String "" (str_split chunk ch_quote)) in
+    let parts (line : String) := tail String (str_split_str line marker) in
+    let footer := str_join "" ["PRECISION_SUITE ", label, " rows=", str_of_nat count] in
+    do let! text := selftest_fs_read (nman_prefix nsl_tag) source;
+       let names := map String String row (concat_map String String parts (str_lines text)) in
+       do nsl_expect (eq_nat (length String names) count && eq_nat (length String (str_sort_uniq names)) count) label;
+          io_pure String (str_join "\n" (append String names [footer, ""]))
+
+private def nsl_record (limits : ProcessCaptureLimits) (binary : Bool) (file cwd : String)
+    (words : List String) (elapsed : Nat) (observed : NativeAnvilObservation) : IO Unit :=
+    let raw := native_capture_fields_with_limits limits words elapsed observed in
+    -- The binary stdin probes can return non-UTF-8 bytes. Keep those
+    -- streams in raw files only. Valid text can include escaped NUL.
+    let metadata (field : Pair String Json) := notb (elem String str_eq (fst String Json field) ["stdout", "stderr"]) in
+    let fields := if binary then filter (Pair String Json) metadata raw else raw in
+    let row := JObj (Cons (Pair String Json) (qr_jstr "cwd" cwd) fields) in
+    do nman_write nsl_tag (str_concat file ".out") (NativeAnvilObservation_output observed);
+       nman_write nsl_tag (str_concat file ".err") (NativeAnvilObservation_errors observed);
+       nman_write nsl_tag (str_concat file ".json") (str_concat (json_print row) "\n")
+
+private def nsl_measurement (observed : NativeAnvilObservation) : Bool :=
+    match NativeAnvilObservation_peak observed with
+    | Nothing => False
+    | Just peak => ltb_nat 0 peak && leb_nat peak (mul nsl_memory (pow_nat 2 20))
+    end;
+
+private def nsl_observe (limits : ProcessCaptureLimits) (program out cwd : String) (args : List String)
+    (label : String) (accept : String -> Bool) (errors : String) (status : Nat) : IO Unit :=
+    do let! start := nasr_time nsl_tag;
+       let! observation := native_capture_bounded limits cwd (command_spec program args);
+       let! stop := nasr_time nsl_tag;
+       nsl_record limits False (fs_child out label) cwd (Cons String program args) (sub stop start) observation;
+       nsl_expect (leb_nat start stop && nsl_measurement observation) (str_concat label " measurement");
+       match native_anvil_process observation with
+       | NativeAnvilStopped category _ _ => nman_fail nsl_tag (str_cat3 label " " category)
+       | NativeAnvilExit code _ _ =>
+         nsl_expect (eq_nat code status && prim_string_eq (NativeAnvilObservation_errors observation) errors &&
+           accept (NativeAnvilObservation_output observation)) label
+       end
+
+private def nsl_capture (limits : ProcessCaptureLimits) (program out cwd : String) (args : List String)
+    (label expected errors : String) (status : Nat) : IO Unit :=
+    nsl_observe limits program out cwd args label (prim_string_eq expected) errors status;
+
+private def nsl_check (image out cwd name : String) (args : List String)
+    (label expected : String) (status : Nat) : IO Unit :=
+    do let! program := nsl_image image name;
+       nsl_capture nsl_limits program out cwd args label expected "" status
+
+private def nsl_test (image out cwd name : String) (args : List String)
+    (source label prefix : String) (count : Nat) : IO Unit :=
+    do let! expected := nsl_stream source label prefix count;
+       nsl_check image out cwd name args label expected 0
+
+-- Keep both "capture cap" assertions. They cover different streams.
+private def nsl_api_stream : String :=
+    let names : List String :=
+      [ "child exit 0"
+      , "child exit 42"
+      , "child exit 73"
+      , "child exit 259"
+      , "child exit 4294967295"
+      , "OS code 259 stays OS error"
+      , "timeout is not child status"
+      , "cleanup timeout is not execution timeout"
+      , "invalid limits are explicit"
+      , "process memory event cannot pass expected73"
+      , "job memory event cannot pass expected73"
+      , "stdout overflow is not truncated success"
+      , "stderr overflow is not truncated success"
+      , "unknown outcome fails closed"
+      , "invalid exit width fails closed"
+      , "zero timeout"
+      , "INFINITE rejected"
+      , "zero memory"
+      , "memory scale overflow"
+      , "zero CPU"
+      , "multiple CPUs unsupported"
+      , "stdout allocation overflow"
+      , "stderr allocation overflow"
+      , "zero stream caps are valid"
+      , "capture cap"
+      , "capture cap"
+      , "binary stdin request remains exact"
+      , "default empty stdin request"
+      , "3GiB oneCPU policy remains explicit"
+      , "cwd drive backslash absolute"
+      , "cwd drive slash absolute"
+      , "cwd UNC absolute"
+      , "cwd Unicode and spaces literal"
+      , "cwd four-byte scalar literal"
+      , "cwd short path rejected"
+      , "cwd relative path rejected"
+      , "cwd drive-relative path rejected"
+      , "cwd root-relative path rejected"
+      , "cwd NUL rejected"
+      , "cwd stray continuation rejected"
+      , "cwd overlong UTF8 rejected"
+      , "cwd truncated UTF8 rejected"
+      , "cwd UTF8 surrogate rejected"
+      , "cwd scalar beyond Unicode rejected"
+      , "cwd invalid UTF8 lead rejected"
+      , "cwd OS error wrapper"
+      , "cwd timeout wrapper"
+      , "cwd cleanup wrapper"
+      , "cwd invalid limits wrapper"
+      , "cwd resource wrapper"
+      , "cwd output cap wrapper"
+      , "cwd protocol wrapper"
+      , "cwd child binary and full exit retained" ] in
+    str_join "" (map String String (fun (item : String) => str_cat3 "ok " item "\n") names);
+
+private def nsl_pure (image root out : String) : IO Unit :=
+    let check := nsl_test image out root in
+    let fault (marker : String) :=
+      let mode := str_concat marker "-failure" in
+      let line := str_cat3 "FS_BOUNDED_CLEANUP_REACHED " marker "\n" in
+      nsl_check image out root nsl_order [mode] mode line 73 in
+    do check nsl_args [] "tests/native_cli_args_tests.ouro" "native-cli-args" "native-cli-args" 149;
+       nsl_check image out root nsl_api [] "process-capture" nsl_api_stream 0;
+       check nsl_fs [] "tests/fs_bounded_tests.ouro" "fs-bounded" "fs-bounded" 10;
+       check nsl_order [] "tests/native_fs_bounded_order_tests.ouro" "fs-bounded-order" "fs-bounded" 6;
+       io_foreach String fault ["close", "release", "close-payload"]
+
+private def nsl_release (image out cwd fixture : String) : IO Unit :=
+    let check := nsl_test image out cwd in
+    do check nsl_model [] "tests/native_release_tests.ouro" "native-release-model" "native-release" 71;
+       nsl_absent fixture;
+       check nsl_stage [fixture] "tests/native_managed/release_stage.ouro" "native-release-stage" "native-release-stage" 12;
+       nrt_verify fixture
+
+private def nsl_toolchain (image root out cwd fixture : String) : IO Unit :=
+    do let! protocol := env_or "OURO_TOOLCHAIN_PROTOCOL" "";
+       nsl_expect (str_eq protocol "owned 雪") "toolchain protocol";
+       let! child := nsl_image image nsl_child;
+       nsl_test image out root nsl_reader [] "tests/native_toolchain_reader_tests.ouro"
+         "native-toolchain-reader" "native-toolchain-reader" 18;
+       nsl_absent fixture;
+       nsl_test image out cwd nsl_io [child, fixture] "tests/native_toolchain_io_tests.ouro"
+         "native-toolchain-io" "native-toolchain-io" 19
+
+-- Match the 23 payloads in fs_read_suite.stdin_cases. A separate pipe
+-- supplies the four one-byte reads that the C observer feeds with ungetc.
+private def nsl_stdin_cases : List (Pair String String) :=
+    let row := MkPair String String in
+    let nul := str_of_codes [0] in
+    let reused := str_cat3 "A" nul "BCDEFG12345678" in
+    let block (id : Nat) := row (str_concat "byte-values-" (str_pad_left (str_of_nat id) 2 48))
+      (str_of_codes (nat_range_count (mul 16 id) 16)) in
+    append (Pair String String)
+      [ row "single-header" (str_of_codes [0,13,10,255])
+      , row "empty-eof" ""
+      , row "short-eof" (str_of_codes [0,65,255,13,10,26,90])
+      , row "second-short-eof" (str_concat "12345678x" (str_of_codes [0,255]))
+      , row "deferred-reuse" reused
+      , row "all-nul" (str_repeat nul 16)
+      , row "binary-controls" (str_of_codes [0,255,128,13,10,26,0,65,66,0,67,255,13,10,128,90])
+      , row "bounded-prefix" (str_cat3 reused nul "excess") ]
+      (map Nat (Pair String String) block (nat_range_count 0 16));
+
+private def nsl_stdin_timeout : Nat := 10000;
+private def nsl_stdin_limits : ProcessCaptureLimits := ProcessCaptureLimitsOf nsl_stdin_timeout nsl_memory 1 16 16;
+
+private def nsl_stdin_case (program out cwd : String) (item : Pair String String) : IO Unit :=
+    let (MkPair label input) := item in
+    let file := fs_child out label in
+    let flag := if str_eq label "single-header" then "--stdin-header" else "--stdin-bytes" in
+    do nsl_expect (str_len input <= 23) label;
+       nman_write nsl_tag (str_concat file ".in") input;
+       let! start := nasr_time nsl_tag;
+       let! observed := native_capture_bounded_input nsl_stdin_limits cwd (command_spec program [flag]) input;
+       let! stop := nasr_time nsl_tag;
+       nsl_record nsl_stdin_limits True file cwd [program, flag] (sub stop start) observed;
+       nsl_expect (start <= stop && nsl_measurement observed) (str_concat label " measurement");
+       match native_anvil_process observed with
+       | NativeAnvilStopped category _ _ => nman_fail nsl_tag (str_cat3 label " " category)
+       | NativeAnvilExit code _ _ =>
+         nsl_expect (eq_nat code 0 && str_null (NativeAnvilObservation_errors observed) &&
+           prim_string_eq (NativeAnvilObservation_output observed) (str_take input 16)) label
+       end
+
+private def nsl_stdin (image out cwd : String) (cases : List (Pair String String)) : IO Unit :=
+    let names := map (Pair String String) String (fst String String) cases in
+    do nsl_expect (eq_nat (length String names) 24 && eq_nat (length String (str_sort_uniq names)) 24) "stdin inventory";
+       let! child := nsl_image image nsl_child;
+       io_foreach (Pair String String) (nsl_stdin_case child out cwd) cases
+
+-- Only the Windows observer supplies this startup environment. A missing
+-- value and a present empty value must remain distinguishable.
+private def nsl_startup_environment : IO Unit :=
+    do let! unicode := env_get "OURO_STARTUP_TEST_ПУТЬ";
+       let! empty := env_get "OURO_STARTUP_TEST_EMPTY";
+       let! missing := env_get "OURO_STARTUP_TEST_MISSING";
+       let! unnamed := env_get "";
+       nsl_expect (if let Just text := unicode then prim_string_eq text "owned 雪 😀" else False) "Unicode environment";
+       nsl_expect (if let Just text := empty then str_null text else False) "empty environment value";
+       nsl_expect (if let Nothing := missing then True else False) "unexpected environment value";
+       nsl_expect (if let Nothing := unnamed then True else False) "empty environment name"
+
+-- Compare the returned paths against a complete listing before using them.
+private def nsl_temp_inventory (dir : String) (paths : List String) : IO Unit :=
+    match! fs_list_checked dir with
+    | Left cause => nman_fail nsl_tag (fs_error_message cause)
+    | Right names =>
+        let actual := map String String (fs_child (path_from_host dir)) names in
+        let expected := map String String path_from_host paths in
+        nsl_expect (list_eq String str_eq (str_sort actual) (str_sort expected)) "temporary file inventory"
+    end
+
+private def nsl_remove (path : String) : IO Unit :=
+    do fs_remove path;
+       nsl_absent path
+
+-- Exercise the existing renamed intrinsic, including partial application.
+private def nsl_copy_reused (dir : String) : IO Unit :=
+    let source := fs_child dir "reused-source" in
+    let target := fs_child dir "reused-target" in
+    let observe (bytes : String) : IO Unit :=
+      do nman_expect nsl_tag source bytes;
+         nman_expect nsl_tag target bytes in
+    do nsl_absent source;
+       nsl_absent target;
+       CopyFixture.source_file_copy_reused source target observe;
+       nsl_remove target;
+       nsl_remove source
+
+private def nsl_startup_files (temp : String) : IO Unit :=
+    let reserve (path : String) : IO Unit :=
+      do nsl_temp_inventory temp [path];
+         nman_expect nsl_tag path "" in
+    let observe (dir first second : String) : IO Unit :=
+      do nrt_directory dir;
+         nsl_temp_inventory dir [first, second];
+         nman_expect nsl_tag second "";
+         nsl_copy_reused dir;
+         nsl_temp_inventory dir [first, second] in
+    do nrt_directory temp;
+       nsl_temp_inventory temp [];
+       TempFixture.temp_directory_reused reserve observe;
+       nsl_temp_inventory temp []
+
+-- Compile the checked machine cases from the checkout. The compiler's own
+-- collector must resolve their imports, including the numeric operators.
+private def nsl_programs : List String :=
+    ["source_boxed_words", "source_checked_words", "source_numeric_types", "source_typed_literals",
+     "source_operators", "source_static_arrays", "source_browser_u64", "source_checked_erased_apply",
+     "source_checked_erased_function", "source_heap_observer_reused", "source_immutable_views",
+     "source_immutable_index", "source_machine_word_edges", "source_conversion_bits",
+     "source_checked_usize", "source_checked_usize_gc", "source_raw_fn_deferred", "source_raw_fn_stdio",
+     "source_parallel_u32", "source_binary64"];
+
+private def nsl_rejections : List String :=
+    ["reject_literal_nominal_type", "reject_literal_signed_underflow", "reject_literal_unsigned_overflow",
+     "reject_operator_unchecked_division", "reject_operator_width"];
+
+private def nsl_pe_bytes (path : String) : IO String :=
+    match! fs_read_bounded_checked (pow_nat 2 24) path with
+    | Left cause => do nman_fail nsl_tag (fs_bounded_read_error_message cause); io_pure String ""
+    | Right bytes => io_pure String bytes
+    end;
+
+private def nsl_binary64 (path out root label : String) : IO Unit :=
+    let run := nsl_capture nsl_limits path out root in
+    let one : String := "3ff0000000000000" in
+    do let! text := selftest_fs_read (nman_prefix nsl_tag) "tests/native_stage/binary64.golden";
+       let words := nmach_binary64_args text in
+       do nsl_expect (eq_nat (length String words) 57) "expected 19 binary64 vectors";
+          run words label "" "" 0;
+          run [one, one, one] "wrong-sum" ""
+            (str_join "" ["binary64: incorrect sum for ", one, " + ", one, ", expected ", one, "\n"]) 1;
+          run [] "missing-operands" "" "usage: source_binary64 LEFT_HEX RIGHT_HEX SUM_HEX [...]\n" 2
+
+private def nsl_execute (out root name path : String) : IO Unit :=
+    let label := str_concat "run-" name in
+    if str_eq name "source_parallel_u32" then nsl_observe nsl_limits path out root [] label nmach_threads "" 0
+    else if str_eq name "source_binary64" then nsl_binary64 path out root label
+    else let output := if str_eq name "source_checked_erased_function" then "ERASED_TELESCOPE\n"
+           else if str_eq name "source_heap_observer_reused" then "HEAP_OBSERVER_REUSED\n"
+           else if str_eq name "source_checked_usize_gc" then "CHECKED_USIZE_RETAINED\n"
+           else if str_eq name "source_raw_fn_stdio" then str_of_codes [66,10,65,0,90,10,67,0,90,10,68,10]
+           else "" in
+      nsl_capture test_runtime_limits path out root [] label output "" 42;
+
+private def nsl_pe_run (out root name path : String) : IO Unit :=
+    do let! before := nsl_pe_bytes path;
+       match native_pe_inspect_imports before with
+       | Left cause => nman_fail nsl_tag (str_cat3 name " " (native_pe_inspect_error_code cause))
+       | Right libraries =>
+           let names := map NativePeImportLibrary String native_pe_import_library_name libraries in
+           let expected := if str_eq name "source_binary64" then ["kernel32.dll", "shell32.dll"]
+              else ["kernel32.dll"] in
+           do nsl_expect (list_eq String str_eq (str_sort names) expected) (str_concat name " imports");
+              nsl_execute out root name path;
+              let! after := nsl_pe_bytes path;
+              nsl_expect (prim_string_eq before after) (str_concat name " executable changed")
+       end
+
+private def nsl_machine_case (compiler root out : String) (accept : Bool) (name : String) : IO Unit :=
+    let entry := str_cat3 "tests/native_managed/" name ".ouro" in
+    let target := fs_child out (str_concat name ".exe") in
+    let build := nsl_capture test_compile_limits compiler out root [entry, target] (str_concat "build-" name) in
+    do nsl_absent target;
+       if accept then
+         do build (str_concat target "\n") "" 0;
+            nsl_pe_run out root name target
+       else
+         do let! errors := selftest_fs_read (nman_prefix nsl_tag) (str_cat3 "tests/native_stage/" name ".golden");
+            nsl_expect (notb (str_null errors)) (str_concat name " missing diagnostic");
+            build "" errors 1;
+            nsl_absent target
+
+private def nsl_compiler : String := "ouro-native-build.exe";
+
+private def nsl_machine (image root out : String) : IO Unit :=
+    do let! compiler := nsl_image image nsl_compiler;
+       nsl_expect nmach_thread_laws "thread protocol";
+       io_foreach String (nsl_machine_case compiler root out True) nsl_programs;
+       io_foreach String (nsl_machine_case compiler root out False) nsl_rejections
+
+private def nsl_run (section : String) (startup : Bool) (image root : String) : IO Unit :=
+    let pure := str_eq section "pure" in
+    let machine := str_eq section "machine" in
+    let input := str_eq section "stdin" in
+    let results := fs_child root "_build/results" in
+    let parent := fs_child results "source-laws" in
+    let out := fs_child parent section in
+    let cwd := fs_child out "unrelated cwd 雪" in
+    let fixture := fs_child out "io inputs 雪" in
+    do nrt_directory results;
+       nrt_directory parent;
+       nman_mkdir nsl_tag out;
+       if pure || machine then io_unit else nman_mkdir nsl_tag cwd;
+       nsl_absent fixture;
+       if startup then nsl_startup_files (fs_child parent "toolchain-tmp") else io_unit;
+       if pure then nsl_pure image root out
+       else if machine then nsl_machine image root out
+       else if str_eq section "release-stage" then nsl_release image out cwd fixture
+       else if input then nsl_stdin image out cwd nsl_stdin_cases
+       else nsl_toolchain image root out cwd fixture;
+       let rows := if machine then str_concat " rows=" (str_of_nat (add (mul 2 (length String nsl_programs))
+         (add 2 (length String nsl_rejections)))) else if pure then " rows=7" else if input then " rows=24" else " rows=2" in
+       println (str_cat3 "SOURCE_LAWS_OK " section rows)
+
+def main : IO Unit :=
+    do let! raw := argv;
+       let! path := env_or "PATH" "";
+       nsl_expect (str_null path) "expected empty PATH";
+       let! override := prim_env_get "OURO_HOSTED_FMT";
+       nsl_expect (if let Nothing := override then True else False) "refused OURO_HOSTED_FMT";
+       let args := tail String raw in
+       let startup := list_eq String str_eq args ["--toolchain", "--startup"] in
+       if list_eq String str_eq args ["--release-stage"] then
+         nasr_launch nsl_tag [nsl_model, nsl_stage] (nsl_run "release-stage" False)
+       else if startup || list_eq String str_eq args ["--toolchain"] then
+         do if startup then nsl_startup_environment else io_unit;
+            nasr_launch nsl_tag [nsl_reader, nsl_io, nsl_child] (nsl_run "toolchain" startup)
+       else if list_eq String str_eq args ["--stdin"] then
+         nasr_launch nsl_tag [nsl_child] (nsl_run "stdin" False)
+       else if list_eq String str_eq args ["--pure"] then
+         nasr_launch nsl_tag [nsl_args, nsl_api, nsl_fs, nsl_order] (nsl_run "pure" False)
+       else if list_eq String str_eq args ["--machine"] then
+         nasr_launch nsl_tag [nsl_compiler] (nsl_run "machine" False)
+       else do eprintln "usage: ouro-suite-source-laws --toolchain | --stdin | --release-stage | --pure | --machine"; exit 2

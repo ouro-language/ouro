@@ -55,19 +55,22 @@ private def execution_check_targets (limits : MirLimits) (program : MirProgram)
       match execution_contract_check limits program rule id with | Right _ => check rest
       | Left cause => Left NativeBuildFailure Unit (execution_build_error rule name (execution_failure_message cause)) end end;
 
+-- A local mapper at the call site would capture the checked program and
+-- lowering metadata for the entire duration of image generation.
+private def execution_backend_error (error : NativeCodegenError) : NativeBuildFailure :=
+    NativeBuildSource (NativeSourceLowerError (LowerBackendFailure error));
+
 private def execution_compile (limits : MirLimits) (program : MirProgram) (targets : List ExecutionTarget)
     : Either NativeBuildFailure NativeImage :=
-    let backend_error (error : NativeCodegenError) : NativeBuildFailure :=
-      NativeBuildSource (NativeSourceLowerError (LowerBackendFailure error)) in
     let roots : List Nat := map ExecutionTarget Nat (fun (target : ExecutionTarget) =>
       let (ExecutionTargetOf _ _ id) := target in id) targets in
     match mir_validate limits program with
-    | Left cause => Left NativeBuildFailure NativeImage (backend_error (NativeMirError cause))
+    | Left cause => Left NativeBuildFailure NativeImage (execution_backend_error (NativeMirError cause))
     | Right checked => match codegen_optimize_with roots limits checked with
-      | Left cause => Left NativeBuildFailure NativeImage (backend_error (NativeMirError cause))
+      | Left cause => Left NativeBuildFailure NativeImage (execution_backend_error (NativeMirError cause))
       | Right verified => match execution_check_targets limits verified targets with
         | Left error => Left NativeBuildFailure NativeImage error
-        | Right _ => mapLeft NativeCodegenError NativeImage NativeBuildFailure backend_error (codegen_checked verified)
+        | Right _ => mapLeft NativeCodegenError NativeImage NativeBuildFailure execution_backend_error (codegen_checked verified)
         end end end;
 
 private def execution_kernel (fuel : Nat) (contracts : NativeBuildContracts) (checked : CheckedProgram)
@@ -79,26 +82,31 @@ private def execution_kernel (fuel : Nat) (contracts : NativeBuildContracts) (ch
         let? (Left, Right) : Either NativeBuildFailure NativeImage do
           let targets : List ExecutionTarget := (execution_targets lowered contracts)?;
           let _requirements : Unit := (execution_check_targets native_build_limits program targets)?;
-          (mapLeft NativeCodegenError NativeImage NativeBuildFailure
-            (fun (error : NativeCodegenError) => NativeBuildSource (NativeSourceLowerError (LowerBackendFailure error)))
+          (mapLeft NativeCodegenError NativeImage NativeBuildFailure execution_backend_error
             (codegen_kernel_program native_build_limits program))?
         end
     end;
 
-def native_build_checked_image (request : NativeBuildRequest) (checked : CheckedProgram)
-    : Either NativeBuildFailure NativeImage :=
+def native_build_checked_bytes (request : NativeBuildRequest) (checked : CheckedProgram)
+    : Either NativeBuildFailure String :=
     let fuel : Nat := native_build_request_fuel request in
-    let entry : List Nat := prim_string_to_char_codes (native_build_request_entry request) in
     let contracts : NativeBuildContracts := native_build_request_contracts request in
     let (NativeBuildContractsOf noalloc tailrec) := contracts in
     let specified (name : Maybe String) : Bool := match name with | Nothing => False | Just _ => True end in
-    if native_build_kernel_target (native_build_request_target request) then execution_kernel fuel contracts checked
-    else match orb (specified noalloc) (specified tailrec) with | False =>
-      mapLeft NativeSourceError NativeImage NativeBuildFailure NativeBuildSource
-        (native_compile_checked_auto fuel native_build_limits entry checked)
-    | True => match native_lower_checked_by_name fuel native_build_limits entry checked with
-      | Left error => Left NativeBuildFailure NativeImage (NativeBuildSource error)
-      | Right lowered => match execution_targets lowered contracts with
-        | Left error => Left NativeBuildFailure NativeImage error
-        | Right targets => let (NativeLoweredOf _ _ program) := lowered in
-          execution_compile native_build_limits program targets end end end;
+    let finish := mapRight NativeBuildFailure NativeImage String native_build_image_bytes in
+    if native_build_kernel_target (native_build_request_target request) then
+      finish (execution_kernel fuel contracts checked)
+    else
+      let entry : List Nat := prim_string_to_char_codes (native_build_request_entry request) in
+      match native_lower_checked_by_name fuel native_build_limits entry checked with
+      | Left error => Left NativeBuildFailure String (NativeBuildSource error)
+      | Right lowered =>
+        let (NativeLoweredOf _ _ program) := lowered in
+        if orb (specified noalloc) (specified tailrec) then
+          match execution_targets lowered contracts with
+          | Left error => Left NativeBuildFailure String error
+          | Right targets => finish (execution_compile native_build_limits program targets)
+          end
+        else mapLeft NativeCodegenError String NativeBuildFailure execution_backend_error
+          (codegen_program_bytes native_build_limits program)
+      end;

@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 
-from frontend_native_process import inspect_image, require
+from frontend_native_process import inspect_image, native_section_report, require
 from frontend_regen import ImportBytesParser, SourceBytesReader, capture_unit_inputs
 from ourosmith.limits import clean_env, run_limited
 from repo_support import decode_source_text, sha256_bytes, sha256_file, write_json_atomic
@@ -170,7 +170,7 @@ def run_section(producer, work, run, build_timeout, _probe_timeout, verify_input
         return verify_builds(directory, before, producer, producer_hash, receipts,
                              complete=False, parse_bytes=parse_bytes)
 
-    try:
+    with native_section_report(directory, report):
         freeze_sources(directory, before, parse_bytes=parse_bytes)
         for variant in VARIANTS:
             unchanged()
@@ -213,11 +213,6 @@ def run_section(producer, work, run, build_timeout, _probe_timeout, verify_input
         unchanged()
         report.update(status="passed", source_lineage_confirmed=True, images=images, runtime=evidence,
                       observer=observer, spec_sha256=spec_hash)
-    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
-        report.update(status="failed", error=str(error))
-        raise
-    finally:
-        write_json_atomic(directory / "report.json", report)
     return report
 
 

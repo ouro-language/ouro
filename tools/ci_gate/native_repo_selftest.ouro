@@ -1,11 +1,13 @@
 -- Native fixture and compatibility assertions for repository control-plane migration.
 
 import "../repo_gate/paths.ouro",
+  "native_repo_controls.ouro",
   "gates.ouro",
   "report.ouro",
   "../repo_gate/selftest_checks.ouro",
   "../repo_gate/selftest_parity.ouro",
   "../repo_gate/report.ouro",
+  "../quality/json_surface.ouro",
   "../../std/io.ouro",
   "../../std/args.ouro",
   "../../std/collections.ouro",
@@ -44,21 +46,6 @@ def native_bool_eq (a : Bool) (b : Bool) : Bool :=
     match a with | True => b | False => notb b end
 
 
-def nrs_copy_file (src : String) (dst : String) : IO Unit :=
-    match! fs_copy_checked src dst with
-    | Left e => do eprintln (fs_error_message e); exit 1
-    | Right _ => io_unit
-    end
-
-
-def nrs_copy_tree (src : String) (dst : String) : IO Unit :=
-    do let! files := fs_walk src;
-       io_foreach String
-         (fun (path : String) =>
-           nrs_copy_file(path, path_join ([ dst, path_relative src path ] : List String)))
-         files
-
-
 def nrs_copy_visible_repo_file (root : String) (dst : String) (rel : String)
     : IO Unit :=
     match str_null (str_trim rel) with
@@ -76,36 +63,12 @@ def nrs_repo_copy (root : String) (dst : String) : IO Unit :=
     match! fs_mkdir_p_checked dst with
     | Left e => do eprintln (fs_error_message e); exit 1
     | Right _ =>
-      do let! listed := process_run_spec (command_spec "git"
-           ([ "-C", root, "ls-files", "--cached", "--others", "--exclude-standard" ]
-             : List String));
-         match proc_ok listed with
-         | False => do eprintln "native selftest: git ls-files failed"; exit 1
-         | True => io_foreach String (nrs_copy_visible_repo_file root dst)
-             (str_lines (proc_stdout listed))
+      do let! listed := repo_git_inventory root;
+         match repo_git_inventory_paths listed with
+         | Nothing => do eprintln "native selftest: git ls-files failed"; exit 1
+         | Just paths => io_foreach String (nrs_copy_visible_repo_file root dst) paths
          end
     end
-
-
-def nrs_remove_file (path : String) : IO Unit :=
-    do fs_remove path;
-       match! fs_exists path with
-       | False => io_unit
-       | True => do eprintln (str_concat "native selftest: failed to remove " path); exit 1
-       end
-
-
-def native_make_fixture (root : String) : IO Unit :=
-    do repo_write (path_join ([root, "samples/hello.ouro"] : List String))
-         "-- @entry main\n\nimport \"../../std/io.ouro\";\n\ndef main : IO Unit := println \"hello\"\n";
-       repo_write (path_join ([root, "README.md"] : List String))
-         "# Fixture\n\n<!-- readme-example: samples/hello.ouro -->\n```ouro\n-- @entry main\n\nimport \"../../std/io.ouro\";\n\ndef main : IO Unit := println \"hello\"\n```\n";
-       repo_write (path_join ([root, "docs/README.md"] : List String))
-         "# Fixture docs\n\n- [Guide](guide.md)\n";
-       repo_write (path_join ([root, "docs/guide.md"] : List String))
-         "# Guide\n\nSee [root](../README.md), docs/guide.md, and samples/*.ouro.\n";
-       repo_write (path_join ([root, ".github/workflows/fixture.yml"] : List String))
-         "name: Fixture\n\non:\n  pull_request:\n    branches: [ main ]\n\npermissions:\n  contents: read\n\nconcurrency:\n  group: fixture\n  cancel-in-progress: true\n\njobs:\n  fixture:\n    name: fixture gate\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - name: Upload report\n        uses: actions/upload-artifact@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v1.0.0\n        with:\n          name: report\n          path: _build/report.json\n"
 
 
 def native_profile_pass (profile : String) (root : String) : IO Bool :=
@@ -151,30 +114,6 @@ def native_text_policy_free (path : String) (tokens : List String) : IO Bool :=
     | Left _ => io_pure Bool False
     | Right text => io_pure(Bool, all String (fun (token : String) => notb (str_contains text token)) tokens)
     end
-
-
-def native_prepare_small_fixtures (out : String) : IO Unit :=
-    let valid : String := path_join ([out, "fixture-valid"] : List String) in
-    do native_make_fixture valid;
-       io_foreach String
-         (fun (name : String) =>
-           nrs_copy_tree(valid, path_join ([out, name] : List String)))
-         ([ "fixture-missing", "fixture-broken-link", "fixture-missing-docpath",
-            "fixture-retired", "fixture-missing-phrase",
-            "fixture-dangerous-workflow" ] : List String);
-       nrs_remove_file (path_join ([out, "fixture-missing/docs/guide.md"] : List String));
-       repo_write (path_join ([out, "fixture-broken-link/docs/guide.md"] : List String))
-         "# Broken\n[Abs](/README.md)\n";
-       repo_write (path_join ([out, "fixture-missing-docpath/docs/guide.md"] : List String))
-         "# Guide\n\nSee docs/missing.md\n";
-       repo_write (path_join ([out, "fixture-retired/docs/retired.md"] : List String))
-         "# Retired\n";
-       repo_write (path_join ([out, "fixture-missing-phrase/docs/README.md"] : List String))
-         "# Docs\n\n- [Guide](guide.md)\n";
-       repo_write
-         (path_join ([out, "fixture-dangerous-workflow/.github/workflows/fixture.yml"]
-           : List String))
-         "name: Bad\non:\n  pull_request_target:\npermissions: write-all\njobs:\n  bad:\n    name: bad\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - run: echo bad\n"
 
 
 def native_prepare_docs_fixtures (root : String) (out : String) : IO Unit :=
@@ -411,6 +350,33 @@ def native_ci_list_rows (state : NativeRepoSelftestState) : IO NativeRepoSelftes
        native_selftest_row s35 "ci-test-suite-command" test_ok
 
 
+-- Look up each public entry on its own row. A reporter named in the
+-- evidence, or a replacement for a different script, cannot satisfy it.
+private def native_host_entry (rows : List Json) (path target : String) : Bool :=
+    let field (row : Json) (key : String) := gate_jsonx_get_string row key ?? "" in
+    match filter Json (fun row => str_eq (field row "path") path) rows with
+    | Cons row rest => nullb Json rest && str_eq (field row "native_replacement") target &&
+        elem String str_eq (field row "parity_status") ["partial","full"]
+    | Nil => False
+    end;
+
+private def native_host_entries (text : String) : Bool :=
+    if let Just report := gate_parse_json text then
+    if let Just rows := gate_jsonx_get_array report "paths" then
+      native_host_entry rows "scripts/structural_quality.py" "tools/structural/scan.ouro" &&
+      native_host_entry rows "scripts/shed.py" "tools/native_shed.ouro" &&
+      native_host_entry rows "scripts/strict_quality_firewall.py" "tools/strict/main.ouro" &&
+      native_host_entry rows "scripts/analyze_bounded.py" "tools/analyze/native_main.ouro" &&
+      native_host_entry rows "scripts/syntax_quality_fix.py" "tools/fix/main.ouro" &&
+      native_host_entry rows "scripts/ci_results.py" "tools/ci_gate/coverage_reader.ouro" &&
+      native_host_entry rows "scripts/hygiene.sh" "tools/native_hygiene.ouro" &&
+      native_host_entry rows "scripts/lsp_suite.sh" "tests/native_lsp_suite.ouro" &&
+      native_host_entry rows "scripts/pkg_suite.sh" "tests/native_pkg_suite.ouro" &&
+      native_host_entry rows "scripts/docs_text_gate.py" "tools/repo_gate/main.ouro#docs-native" &&
+      native_host_entry rows "scripts/release_package.py" "tools/native_release_check_main.ouro" &&
+      native_host_entry rows "scripts/release_admission.py" "tools/native_release_admission_main.ouro"
+    else False else False;
+
 def native_host_pass_schema (loaded : Either FsError String) : Bool :=
     match loaded with
     | Left _ => False
@@ -419,7 +385,8 @@ def native_host_pass_schema (loaded : Either FsError String) : Bool :=
         (andb (str_contains text "\"pass\":true")
           (andb (str_contains text "\"validation\":{")
             (andb (str_contains text "\"migration_status\":\"host-bound\"")
-              (str_contains text "\"removal_eligibility\":\"wrapper-only\""))))
+              (andb (str_contains text "\"removal_eligibility\":\"wrapper-only\"")
+                (native_host_entries text)))))
     end;
 
 
@@ -604,58 +571,20 @@ def native_policy_route_rows (state : NativeRepoSelftestState)
        native_python_route_rows registry python
 
 
-inductive NativeManifestCase : Type :=
-  | MkNativeManifestCase : String -> String -> String -> Nat -> String -> String
-      -> NativeManifestCase;
-
-
-def native_manifest_cases (out : String) : List NativeManifestCase :=
-    let valid_out : String := path_join ([out,"manifest","manifest-valid"] : List String) in
-    [ MkNativeManifestCase "manifest-valid" "valid.tsv" "SELF." Z
-        (str_concat("SELF_SUITE: PASS rows=2 out=", str_concat valid_out "\n")) ""
-    , MkNativeManifestCase "manifest-malformed" "malformed.tsv" "BAD"
-        (S (S Z)) ""
-        "MANIFEST_ERROR line 1: expected exactly six tab-separated columns\n"
-    , MkNativeManifestCase "manifest-duplicate" "duplicate.tsv" "DUP"
-        (S (S Z)) "" "MANIFEST_ERROR duplicate id: DUP\n"
-    , MkNativeManifestCase "manifest-unsafe" "unsafe.tsv" "UNSAFE"
-        (S (S Z)) "" "MANIFEST_ERROR line 1: unsafe or empty path\n"
-    , MkNativeManifestCase "manifest-unsupported" "unsupported.tsv" "UNSUPPORTED"
-        (S (S Z)) ""
-        "MANIFEST_ERROR unsupported selected tool for UNSUPPORTED: lint\n"
-    , MkNativeManifestCase "manifest-missing" "missing.tsv" "MISSING"
-        (S Z) ""
-        "SELF_SUITE_FAIL MISSING missing file\nSELF_SUITE: FAIL rows=1 failures=1\n"
-    , MkNativeManifestCase "manifest-zero-selected" "valid.tsv" "NONE."
-        (S (S Z)) "" "MANIFEST_ERROR no rows selected\n"
-    ];
-
-
 def native_manifest_case_args (out : String) (name : String) (fixture : String)
     (prefix : String) (fixtures : String) : List String :=
-    ([ "scripts/ouro1.sh", "test",
-       str_cat4 "--manifest=" fixtures "/" fixture,
-       str_concat "--prefix=" prefix, str_concat "--root=" fixtures,
-       str_concat("--out=", path_join ([out,"manifest",name] : List String)),
-       "--suite-label=SELF_SUITE" ] : List String);
+    append String ["scripts/ouro1.sh", "test"] (native_manifest_probe_args out name fixture prefix fixtures);
 
 
-def native_manifest_case_ok (result : ProcResult) (expected_code : Nat)
-    (expected_stdout : String) (expected_stderr : String) : Bool :=
-    andb (eq_nat(proc_code result, expected_code))
-      (andb (str_eq(proc_stdout result, expected_stdout))
-        (str_eq(proc_stderr result, expected_stderr)));
-
-
-def native_run_manifest_cases (fixtures : String) : List NativeManifestCase -> String
+def native_run_manifest_cases (fixtures : String) : List NativeManifestProbe -> String
     -> NativeRepoSelftestState -> IO NativeRepoSelftestState :=
-  fix native_run_manifest_cases (cases : List NativeManifestCase) (out : String)
+  fix native_run_manifest_cases (cases : List NativeManifestProbe) (out : String)
       (state : NativeRepoSelftestState) : IO NativeRepoSelftestState :=
     match cases with
     | Nil => io_pure NativeRepoSelftestState state
     | Cons c rest =>
         match c with
-        | MkNativeManifestCase name fixture prefix expected_code
+        | MkNativeManifestProbe name fixture prefix expected_code
             expected_stdout expected_stderr =>
             do let! result := process_run_spec (command_spec "sh"
                  (native_manifest_case_args out name fixture prefix fixtures));

@@ -1,0 +1,171 @@
+-- Lexical fallback evidence. Inspect candidates in source order, including
+-- nested branches. Repeated matches in a symbol keep the same finding ID.
+import "../../std/json_types.ouro",
+  "symbols.ouro", "lex.ouro", "metrics_finding.ouro", "../quality/json_report.ouro",
+  "../../std/collections.ouro", "../../std/char.ouro", "../../std/text.ouro";
+
+private def stf_named (word : String) : Bool :=
+    let parts := str_split (str_lower (str_replace word "K" "k")) 95 in
+    any String (fun (part : String) => elem String str_eq part ["legacy", "compat", "fallback", "old"]) parts;
+
+private def stf_historical (symbol : STSymbol) (evidence : Json) (reason suggestion : String) : Json :=
+    st_make_finding "STRUCT_LEGACY_FALLBACK" "fallback" symbol [] evidence reason suggestion "high" True;
+
+private def stf_each (keyword : String) (inspect : List String -> Maybe Json) (tokens : List String)
+    : List Json :=
+    (fix scan (words : List String) (rev : List Json) : List Json := match words with
+      | Nil => reverse_lin Json rev
+      | Cons word more =>
+        let next := if str_eq word keyword then
+          match inspect more with | Nothing => rev | Just row => Cons Json row rev end
+          else rev in
+        scan more next
+      end) tokens [];
+
+private def stf_ouro (symbol : STSymbol) (words : List String) : Maybe Json :=
+    let miss := Nothing Json in
+    let boundary (word : String) := elem String str_eq word ["|", "end"] in
+    match words with
+    | Nil => miss
+    | Cons tag pattern =>
+      if notb (elem String str_eq tag ["Left", "Nothing", "Error", "False"]) then miss else
+      let arm := drop_while String (fun (word : String) => notb (boundary word || str_eq word "=>")) pattern in
+      match arm with
+      | Nil => miss
+      | Cons arrow body =>
+        if notb (str_eq arrow "=>") then miss else
+        match body with
+        | Nil => miss
+        | Cons name args =>
+          if nullb String args || boundary name || boundary (head String "" args) ||
+              elem String str_eq name (STSymbol_bindings symbol) || notb (stf_named name) then miss else
+          Just Json (stf_historical symbol (JObj [qr_jstr "failure_constructor" tag, qr_jstr "alternate_call" name])
+            "A failed result selects a named compatibility implementation."
+            "Propagate the failure or classify this exact compatibility boundary.")
+        end
+      end
+    end;
+
+-- The opening token has already been consumed. Keep nested delimiters.
+-- With no closing token the body extends to EOF and no suffix remains.
+private def stf_enclosed (opening closing : String) (tokens : List String) : Pair (List String) (List String) :=
+    let result (rev rest : List String) := MkPair (List String) (List String) (reverse_lin String rev) rest in
+    (fix scan (words rev : List String) (depth : Nat) : Pair (List String) (List String) := match words with
+      | Nil => result rev []
+      | Cons word rest =>
+        if str_eq word closing && eq_nat depth 0 then result rev rest else
+        let next := if str_eq word opening then S depth else if str_eq word closing then pred depth else depth in
+        scan rest (Cons String word rev) next
+      end) tokens [] 0;
+
+private def stf_calls (words : List String) : List String :=
+    (fix scan (items rev : List String) : List String := match items with
+      | Nil => reverse_lin String rev
+      | Cons name rest => scan rest
+          (if str_eq (head String "" rest) "(" && stf_named name then Cons String name rev else rev)
+      end) words [];
+
+private def stf_c (symbol : STSymbol) (words : List String) : Maybe Json :=
+    let miss := Nothing Json in
+    if notb (str_eq (head String "" words) "(") then miss else
+    let (MkPair condition rest) := stf_enclosed "(" ")" (tail String words) in
+    let has (word : String) := elem String str_eq word condition in
+    if notb (has "!" || (has "==" && has "0")) || any String has ["defined", "platform", "_WIN32"] then miss else
+    let body := if str_eq (head String "" rest) "{" then
+      fst (List String) (List String) (stf_enclosed "{" "}" (tail String rest))
+      else take_while String (fun (word : String) => notb (str_eq word ";")) rest in
+    let calls := stf_calls body in
+    if nullb String calls then miss else
+    Just Json (stf_historical symbol (JObj [st_finding_strings "failure_condition" condition,
+      st_finding_strings "alternate_calls" calls])
+      "A failed native operation selects a named historical implementation."
+      "Propagate the original typed error through the canonical owner.");
+
+-- A newline ends the alternate only outside a group and without a
+-- continuation. Separate counts preserve unmatched closing braces too.
+private def stf_command (tokens : List String) (lines : List Nat) : List String :=
+    (fix scan (words : List String) (positions : List Nat) (rev : List String)
+        (opens closes previous : Nat) : List String :=
+      match words, positions with
+      | Cons word rest, Cons line more =>
+        let newline := notb (eq_nat previous line || str_eq (head String "" rev) "\\") in
+        if notb (nullb String rev) && eq_nat opens closes &&
+            (newline || elem String str_eq word [";", "&&", "||", "}"]) then reverse_lin String rev
+        else scan rest more (Cons String word rev)
+          (if elem String str_eq word ["{", "${"] then S opens else opens)
+          (if str_eq word "}" then S closes else closes) line
+      | Nil, Nil => reverse_lin String rev
+      | Nil, Cons _ _ => reverse_lin String rev
+      | Cons _ _, Nil => reverse_lin String rev
+      end) tokens lines [] 0 0 0;
+
+private def stf_parallel (symbol : STSymbol) (tokens : List String) (lines : List Nat) : List Json :=
+    let alternate_name (word : String) := any String (str_contains word) ["legacy", "compat", "fallback", ".py"] in
+    (fix scan (words : List String) (positions : List Nat) (prior : List String) (rev : List Json) : List Json :=
+      match words, positions with
+      | Cons word rest, Cons _ more =>
+        let next := if notb (str_eq word "||") then rev else
+          let alternate := stf_command rest more in
+          if notb (any String alternate_name alternate) then rev else
+          let evidence := JObj [st_finding_strings "primary" (reverse_lin String (take String 8 prior)),
+            st_finding_strings "alternate" alternate] in
+          Cons Json (st_make_finding "STRUCT_PARALLEL_BACKEND_FALLBACK" "fallback" symbol [] evidence
+            "Command failure selects a second named implementation/backend."
+            "Propagate failure or classify the exact platform/bootstrap boundary." "high" True) rev in
+        scan rest more (Cons String word prior) next
+      | Nil, Nil => reverse_lin Json rev
+      | Nil, Cons _ _ => reverse_lin Json rev
+      | Cons _ _, Nil => reverse_lin Json rev
+      end) tokens lines [] [];
+
+-- The outer else starts at the saved offset. Only a matching outer fi
+-- ends the selection. In a negated test the failure arm precedes else.
+private def stf_failure_arm (negated : Bool) (tokens : List String) : List String :=
+    let select (start stop : Nat) := if negated then
+        take String (if eq_nat start 0 then stop else pred start) tokens
+      else if eq_nat start 0 then [] else take String (sub stop start) (drop String start tokens) in
+    (fix scan (words : List String) (index depth start : Nat) : List String := match words with
+      | Nil => select start index
+      | Cons word rest =>
+        if str_eq word "fi" && eq_nat depth 0 then select start index else
+        let next := if str_eq word "if" then S depth else if str_eq word "fi" then pred depth else depth in
+        let found := if str_eq word "else" && eq_nat depth 0 then S index else start in
+        scan rest (S index) next found
+      end) tokens 0 0 0;
+
+private def stf_shell_word (word : String) : Bool :=
+    let lowered := str_lower (str_replace (str_replace word "K" "k") "İ" "i ") in
+    let letters := str_map (fun (byte : Nat) => if is_lower byte then byte else 32) lowered in
+    any String (fun (key : String) => elem String str_eq key ["legacy", "compat", "fallback"]) (str_tokens letters);
+
+private def stf_if (symbol : STSymbol) (words : List String) : Maybe Json :=
+    let test := head String "" words in
+    if elem String str_eq test ["[", "test"] then Nothing Json else
+    let (MkPair condition rest) := span String (fun (word : String) =>
+      notb (elem String str_eq word ["then", "fi"])) words in
+    if notb (str_eq (head String "" rest) "then") then Nothing Json else
+    let alternate := stf_failure_arm (str_eq test "!") (tail String rest) in
+    if notb (any String stf_shell_word alternate) then Nothing Json else
+    Just Json (stf_historical symbol (JObj [st_finding_strings "primary_condition" condition,
+      st_finding_strings "alternate" (take String 12 alternate)])
+      "A failed shell command selects a named historical implementation."
+      "Propagate failure or classify this exact bootstrap/platform boundary.");
+
+private def stf_symbol (rev : List Json) (symbol : STSymbol) : Either STError (List Json) :=
+    let language := STSymbol_language symbol in
+    let tokens := STSymbol_tokens symbol in
+    let ok (rows : List Json) := Right STError (List Json) (rev_append Json rows rev) in
+    let missing (cause : String -> STError) := Left STError (List Json) (cause (st_symbol_key symbol)) in
+    if str_eq language "py" then missing STMissingPythonFacts
+    else if str_eq language "ouro" then ok (stf_each "|" (stf_ouro symbol) tokens)
+    else if st_is_c language then ok (stf_each "if" (stf_c symbol) tokens)
+    else if st_is_sh language && str_eq (STSymbol_kind symbol) "script" then
+      let lines := STSymbol_token_lines symbol in
+      if eq_nat (length Nat lines) (length String tokens) then
+        ok (append Json (stf_parallel symbol tokens lines) (stf_each "if" (stf_if symbol) tokens))
+      else missing STIncompleteShellLines
+    else ok [];
+
+def st_fallback_findings (symbols : List STSymbol) : Either STError (List Json) :=
+    mapRight STError (List Json) (List Json) (reverse_lin Json)
+      (list_try_fold_result STError STSymbol (List Json) stf_symbol [] symbols);

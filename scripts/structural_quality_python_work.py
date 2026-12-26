@@ -19,7 +19,6 @@ _SCANS = {"count", "find", "rfind", "index", "rindex", "split", "rsplit",
           "strip", "lstrip", "rstrip", "replace"}
 _TYPES = {"str", "bytes", "int", "float", "bool", "list", "tuple", "set", "dict"}
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
-_COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 
 
 def _scope_nodes(node):
@@ -146,7 +145,7 @@ class _Loop:
 
 class _WorkAnalyzer(ast.NodeVisitor):
     def __init__(self, path, source, tree):
-        self.path, self.source, self.tree = path, source, tree
+        self.path, self.source = path, source
         self.findings = []
         self.facts, self.loops, self.symbol = _scope_facts(tree), [], "<module>"
         self.aliases = _aliases(tree)
@@ -237,23 +236,20 @@ class _WorkAnalyzer(ast.NodeVisitor):
         root = self.aliases.get(name, name)
         return any(self.aliases.get(value, value) == root for value in loop.mutated)
 
-    def visit_FunctionDef(self, node):
+    def _definition(self, node):
         previous = self.facts, self.loops, self.symbol, self.aliases
-        self.facts, self.loops, self.symbol = _scope_facts(node), [], node.name
-        self.aliases = _aliases(node)
+        if isinstance(node, ast.ClassDef):
+            self.facts, self.aliases = {}, {}
+        else:
+            self.facts, self.aliases = _scope_facts(node), _aliases(node)
+        self.loops, self.symbol = [], node.name
         for statement in node.body:
             self.visit(statement)
         self.facts, self.loops, self.symbol, self.aliases = previous
 
-    visit_AsyncFunctionDef = visit_FunctionDef
-
-    def visit_ClassDef(self, node):
-        previous = self.facts, self.loops, self.symbol, self.aliases
-        self.facts, self.loops, self.symbol = {}, [], node.name
-        self.aliases = {}
-        for statement in node.body:
-            self.visit(statement)
-        self.facts, self.loops, self.symbol, self.aliases = previous
+    visit_FunctionDef = _definition
+    visit_AsyncFunctionDef = _definition
+    visit_ClassDef = _definition
 
     def visit_Lambda(self, node):
         # Unknown argument types and late binding do not establish loop facts.
@@ -262,33 +258,33 @@ class _WorkAnalyzer(ast.NodeVisitor):
         self.visit(node.body)
         self.facts, self.loops = previous
 
-    def visit_For(self, node):
-        self.visit(node.iter)
-        frame = _Loop(node, frozenset(_names(node.target)), frozenset(_bound_names(node)), _mutations(node))
-        self.loops.append(frame)
+    def _loop(self, node):
+        is_while = isinstance(node, ast.While)
+        if is_while:
+            bound = frozenset()
+        else:
+            self.visit(node.iter)
+            bound = frozenset(_names(node.target))
+        self.loops.append(_Loop(node, bound, frozenset(_bound_names(node)), _mutations(node)))
+        if is_while:
+            self.visit(node.test)
         for statement in node.body:
             self.visit(statement)
         self.loops.pop()
         for statement in node.orelse:
             self.visit(statement)
 
-    visit_AsyncFor = visit_For
-
-    def visit_While(self, node):
-        self.loops.append(_Loop(node, frozenset(), frozenset(_bound_names(node)), _mutations(node)))
-        self.visit(node.test)
-        for statement in node.body:
-            self.visit(statement)
-        self.loops.pop()
-        for statement in node.orelse:
-            self.visit(statement)
+    visit_For = _loop
+    visit_AsyncFor = _loop
+    visit_While = _loop
 
     def _comprehension(self, node):
         previous = len(self.loops)
+        written = frozenset(_bound_names(node))
+        mutated = _mutations(node)
         for generator in node.generators:
             self.visit(generator.iter)
-            bound = _names(generator.target)
-            self.loops.append(_Loop(node, frozenset(bound), frozenset(_bound_names(node)), _mutations(node)))
+            self.loops.append(_Loop(node, frozenset(_names(generator.target)), written, mutated))
             for condition in generator.ifs:
                 self.visit(condition)
         if isinstance(node, ast.DictComp):

@@ -17,7 +17,7 @@ import subprocess
 import sys
 import time
 
-from frontend_native_process import inspect_image, require
+from frontend_native_process import checked_source_snapshot, inspect_image, native_section_report, require
 from frontend_regen import ImportBytesParser, SourceBytesReader, capture_unit_inputs
 from kernel_scale import pin_one_cpu
 from ourosmith.limits import clean_env, run_limited
@@ -47,13 +47,7 @@ CASES = ("positive", "duplicate-directory", "duplicate-file", "missing-parent-ca
 
 def source_snapshot(*, parse_bytes: ImportBytesParser | None = None, read_source: SourceBytesReader | None = None):
     closures, captured = capture_unit_inputs((API, PROBE), parse_bytes=parse_bytes, read_source=read_source)
-    for entry, units in closures.items():
-        require(units and units[-1] == entry and len(units) == len(set(units)),
-                "incomplete exclusive-directory source closure: " + entry)
-    names = sorted({name for units in closures.values() for name in units})
-    require(all((ROOT / name).resolve().is_relative_to(ROOT) for name in names),
-            "exclusive-directory source escapes the repository")
-    return {"closures": closures, "sources": {name: captured[name].sha256 for name in names}}
+    return checked_source_snapshot(ROOT, closures, captured, "exclusive-directory")
 
 
 def inspect_entry(path, entry):
@@ -161,7 +155,7 @@ def run_section(producer, work, run, build_timeout, probe_timeout, verify_inputs
             require(inspect_entry(ROOT / row["path"], entry) == row["image"],
                     "exclusive-directory image changed: " + entry)
 
-    try:
+    with native_section_report(directory, report):
         for entry in (API, PROBE):
             unchanged()
             output = directory / (Path(entry).stem + ".exe")
@@ -191,12 +185,6 @@ def run_section(producer, work, run, build_timeout, probe_timeout, verify_inputs
         verify_supervisor_report(report["supervisor"], binaries[PROBE]["image"]["sha256"])
         unchanged()
         report["status"] = "passed"
-    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
-        report["status"] = "failed"
-        report["error"] = str(error)
-        raise
-    finally:
-        write_json_atomic(directory / "report.json", report)
     return report
 
 def worker(args):

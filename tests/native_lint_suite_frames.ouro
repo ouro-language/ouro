@@ -1,0 +1,137 @@
+-- An independent byte oracle for structural worker replies. Do not reuse
+-- the reporter's decoder here. Preserve source, proof and error bytes when
+-- comparing one-shot responses against multi-root sessions.
+import "native_lint_suite_support.ouro", "../std/parse.ouro", "../std/num.ouro";
+
+inductive NativeLintFrame : Type :=
+  | NativeLintFrameOf : String -> String -> NativeLintFrame;
+
+private def nlint_number (text : String) : Maybe Nat :=
+    if ltb_nat 8 (str_len text) then Nothing Nat else
+    match parse_nat text with
+    | Nothing => Nothing Nat
+    | Just n => if str_eq text (str_of_nat n) then Just Nat n else Nothing Nat
+    end;
+
+private def nlint_span (start stop : String) : Bool :=
+    if str_eq start "-" then str_eq stop "-" else
+    match nlint_number start with
+    | Nothing => False
+    | Just left => match nlint_number stop with
+      | Nothing => False | Just right => leb_nat left right
+      end
+    end;
+
+private def nlint_field (s : String) : Bool := notb (str_null (str_trim s));
+
+private def nlint_proof (fields : List String) : Bool :=
+    let field := fun (index : Nat) => nth String "" index fields in
+    match nlint_number (field 2) with
+    | Nothing => False
+    | Just node => leb_nat node (500 * 1000) && nlint_field (field 0) && nlint_field (field 1)
+        && nlint_span (field 3) (field 4) && nlint_field (field 5)
+    end;
+
+private def nlint_proofs : Nat -> List String -> Bool :=
+    fix walk (count : Nat) (fields : List String) : Bool := match count with
+      | Z => nullb String fields
+      | S rest => if nlint_proof fields then walk rest (drop String 6 fields) else False
+      end;
+
+private def nlint_snapshot_ok (text source : String) : Bool :=
+    let size := str_of_nat (str_len source) in
+    let prefix := str_cat4 "ouro.clippy-semantic.v3\nok\n" size "\n" (str_concat source "\n") in
+    match str_strip_prefix text prefix with
+    | Nothing => False
+    | Just suffix => match str_strip_suffix suffix "\n" with
+      | Nothing => False
+      | Just payload => match str_lines payload with
+        | Nil => False
+        | Cons count fields => match nlint_number count with
+          | Nothing => False
+          | Just n => if leb_nat n (500 * 1000) then nlint_proofs n fields else False
+          end
+        end
+      end
+    end;
+
+private def nlint_snapshot_error (text marker : String) : Bool :=
+    match str_strip_prefix text "ouro.clippy-semantic.v3\nerror\n" with
+    | Nothing => False
+    | Just raw => match str_strip_suffix raw "\n" with
+      | Nothing => False
+      | Just line => nlint_field line && notb (str_contains line "\n") && (str_null marker || str_contains line marker)
+      end
+    end;
+
+private def nlint_header (count : Nat) : String :=
+    str_cat3 "ouro.clippy-session.v2\n" (str_of_nat count) "\n";
+
+private def nlint_root (index : Nat) (path : String) : String :=
+    str_join "\n" ["root", str_of_nat index, str_of_nat (str_len path), path, ""];
+
+private def nlint_footer (count : Nat) (status : String) : String :=
+    str_cat4 "done\n" (str_of_nat count) "\n" (str_concat status "\n");
+
+private def nlint_unwrap (path text : String) : String :=
+    match str_strip_prefix text (str_concat (nlint_header 1) (nlint_root 0 path)) with
+    | Nothing => ""
+    | Just suffix => fromMaybe String "" (str_strip_suffix suffix (nlint_footer 1 "ok"))
+    end;
+
+private def nlint_validate (label root path text : String) (error : Maybe String) : IO Unit :=
+    match error with
+    | Just marker => nlint_expect label (nlint_snapshot_error text marker)
+    | Nothing =>
+        do let! source := fs_read (fs_child root path);
+           nlint_expect label (nlint_field source && nlint_snapshot_ok text source)
+    end;
+
+def nlint_single (out label root path : String) (session : Bool) (error : Maybe String)
+    : IO NativeLintFrame :=
+    let args : List String := if session then (["--session", root, path] : List String)
+      else ([root, path] : List String) in
+    do let! result := nlint_run out label "ouro-clippy-structural.exe" args 0;
+       let! _clean := nlint_expect label (str_null (proc_stderr result));
+       let text := if session then nlint_unwrap path (proc_stdout result) else proc_stdout result in
+       do let! _ok := nlint_validate label root path text error;
+          io_pure NativeLintFrame (NativeLintFrameOf path text);
+
+private def nlint_path (frame : NativeLintFrame) : String :=
+    let (NativeLintFrameOf path _) := frame in path;
+
+-- Consume only complete cold frames in strict order. A recycled session
+-- must end at the matching count, with at least one completed request.
+private def nlint_prefix (failed : Bool) : List NativeLintFrame -> Nat -> String -> Nat :=
+    fix walk (frames : List NativeLintFrame) (index : Nat) (text : String) : Nat := match frames with
+      | Nil => if str_eq text (nlint_footer index (if failed then "error" else "ok")) then index else 0
+      | Cons frame rest =>
+          if notb failed && str_eq text (nlint_footer index "recycle") then index else
+          let (NativeLintFrameOf path snapshot) := frame in
+          match str_strip_prefix text (str_concat (nlint_root index path) snapshot) with
+          | Nothing => 0
+          | Just suffix => walk rest (S index) suffix
+          end
+      end;
+
+def nlint_session (out label root : String) (frames : List NativeLintFrame) (failed : Bool) : IO Nat :=
+    let paths := map NativeLintFrame String nlint_path frames in
+    let args := Cons String "--session" (Cons String root paths) in
+    do let! result := nlint_run out label "ouro-clippy-structural.exe" args (if failed then 1 else 0);
+       let count := match str_strip_prefix (proc_stdout result) (nlint_header (length String paths)) with
+         | Nothing => 0 | Just text => nlint_prefix failed frames 0 text
+         end in
+       do let! _framing := nlint_expect (str_concat label " framing") (str_null (proc_stderr result) && ltb_nat 0 count);
+          io_pure Nat count;
+
+def nlint_frame_laws : IO Unit :=
+    let header := "ouro.clippy-semantic.v3\nok\n2\nx\n\n" in
+    let snapshot := str_concat header "1\ncode\nowner\n32\n0\n1\nproof\n" in
+    let frame := NativeLintFrameOf "x" snapshot in
+    let row := str_concat (nlint_root 0 "x") snapshot in
+    do nlint_expect "frame length" (nlint_snapshot_ok snapshot "x\n" && notb (nlint_snapshot_ok snapshot "x"));
+       nlint_expect "proof range" (notb (nlint_snapshot_ok (str_replace snapshot "\n0\n1\n" "\n3\n1\n") "x\n"));
+       nlint_expect "proof count" (notb (nlint_snapshot_ok (str_concat header "01\n") "x\n"));
+       nlint_expect "footer" (eq_nat 1 (nlint_prefix False [frame] 0 (str_concat row (nlint_footer 1 "ok")))
+         && eq_nat 0 (nlint_prefix False [frame] 0 (str_concat row (nlint_footer 1 "recycle")))
+         && eq_nat 0 (nlint_prefix False [frame] 0 (str_concat row (nlint_footer 2 "ok"))));

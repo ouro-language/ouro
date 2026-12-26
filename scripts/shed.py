@@ -41,10 +41,7 @@ class ScanPlan:
 
 
 def _native_env() -> dict[str, str]:
-    env = dict(os.environ)
-    env["OURO_ROOT"] = ROOT.as_posix()
-    env["OURO_REPRODUCIBLE"] = "1"
-    return env
+    return {**os.environ, "OURO_ROOT": ROOT.as_posix(), "OURO_REPRODUCIBLE": "1"}
 
 
 def _int_env(name: str, default: int, *, minimum: int, maximum: int) -> int:
@@ -80,6 +77,8 @@ def _argv(options: list[tuple[str, str | None]]) -> list[str]:
 
 
 def _process_exit(result) -> int:
+    sys.stdout.write(result.stdout)
+    sys.stderr.write(result.stderr)
     if result.status == "ok" and result.returncode is not None:
         return int(result.returncode)
     sys.stderr.write(f"CLIPPY_GRADE_FIREWALL: FAIL process {result.status} exit={result.returncode}\n")
@@ -147,12 +146,20 @@ def _findings(report: dict, chunk: list[str]) -> tuple[list[dict], list[str]]:
 
 
 def _verdict(findings: list[dict], issues: list[str], warn_only: bool) -> tuple[int, int, bool, int]:
-    visible = [row for row in findings if row["suppressed_by"] is None]
-    blocking = sum(row["severity"] == "fatal" or (row["severity"] == "deny" and row["suppressed_by"] is None)
-                   for row in findings)
-    fatal = any(row["severity"] == "fatal" for row in findings)
+    visible = len(findings)
+    denied = 0
+    fatal = 0
+    for row in findings:
+        mark = row["suppressed_by"]
+        if mark is not None:
+            visible -= 1
+        if row["severity"] == "fatal":
+            fatal += 1
+        elif mark is None and row["severity"] == "deny":
+            denied += 1
+    blocking = denied + fatal
     passed = not blocking and not issues
-    return len(visible), blocking, passed, int(not passed and (not warn_only or fatal or bool(issues)))
+    return visible, blocking, passed, int(not passed and (not warn_only or fatal > 0 or bool(issues)))
 
 
 def _sarif(findings: list[dict], source_root: str) -> dict:
@@ -218,12 +225,15 @@ def _partition(files: list[str], jobs: int) -> list[list[str]]:
 
 
 def _run_native(executable: Path, argv: Sequence[str], *, timeout_s: float,
-                memory_mb: int):
+                memory_mb: int, semantic: Path | None = None):
     from ourosmith.limits import run_limited
 
+    env = _native_env()
+    if semantic is not None:
+        env["OURO_LINT_SEMANTIC_EXE"] = str(semantic)
     return run_limited(
         [str(executable), *argv],
-        cwd=ROOT, env=_native_env(), timeout_s=timeout_s, memory_mb=memory_mb,
+        cwd=ROOT, env=env, timeout_s=timeout_s, memory_mb=memory_mb,
     )
 
 
@@ -234,27 +244,18 @@ def _load_json(path: Path) -> dict[str, Any]:
     return data
 
 
-def _run_lint_semantic(argv: Sequence[str], *, timeout_s: float,
-                       memory_mb: int) -> int:
+def _run_lint_semantic(options: list[tuple[str, str | None]], *, profile: str,
+                       timeout_s: float, memory_mb: int) -> int:
     from ourosmith.host import prepare_entry
-    from ourosmith.limits import run_limited
 
-    options = _options(argv)
-    scopes = [value for key, value in options if key == "--scope"]
+    scopes = [value for key, value in options if key == "--scope" and value is not None]
     if not scopes:
         scopes = ["std", "compiler", "tools", "samples"]
-    profile = dict(options).get("--profile", "project")
     lint = prepare_entry("tools/lint.ouro", "ouro-lint")
-    semantic = _firewall_executable()
-    env = _native_env()
-    env["OURO_LINT_SEMANTIC_EXE"] = str(semantic)
-    result = run_limited(
-        [str(lint), "--deny", "--family", "semantic", "--profile", profile,
-         *scopes],
-        cwd=ROOT, env=env, timeout_s=timeout_s, memory_mb=memory_mb,
+    result = _run_native(
+        lint, ["--deny", "--family", "semantic", "--profile", profile, *scopes],
+        timeout_s=timeout_s, memory_mb=memory_mb, semantic=_firewall_executable(),
     )
-    sys.stdout.write(result.stdout)
-    sys.stderr.write(result.stderr)
     return _process_exit(result)
 
 
@@ -326,7 +327,6 @@ def _dispatch(argv: list[str]) -> int:
     from local_scheduler import MEMORY_ENV, available_memory_mib, bounded_jobs
 
     options = _options(argv)
-    raw = _argv(options)
     flags = dict(options)
     timeout_s = _int_env("OURO_CLIPPY_TIMEOUT_S", 7200, minimum=1, maximum=86400)
     memory_mb = _int_env("OURO_CLIPPY_MEMORY_MB", 3072, minimum=512, maximum=12288)
@@ -334,14 +334,13 @@ def _dispatch(argv: list[str]) -> int:
     if MEMORY_ENV in os.environ:
         jobs = min(jobs, max(1, available_memory_mib() // memory_mb))
     if flags.keys() <= {"--profile", "--scope"}:
-        return _run_lint_semantic(raw, timeout_s=timeout_s, memory_mb=memory_mb)
+        return _run_lint_semantic(options, profile=flags.get("--profile") or "project",
+                                  timeout_s=timeout_s, memory_mb=memory_mb)
     executable = _firewall_executable()
     if flags.keys() & {"--list-rules", "--validate-rules", "--lint-companion"}:
         if "--print-files" in flags:
             raise ValueError("--print-files requires a scan scope")
-        result = _run_native(executable, raw, timeout_s=timeout_s, memory_mb=memory_mb)
-        sys.stdout.write(result.stdout)
-        sys.stderr.write(result.stderr)
+        result = _run_native(executable, _argv(options), timeout_s=timeout_s, memory_mb=memory_mb)
         return _process_exit(result)
     args = _argv([(k, v) for k, v in options if k != "--print-files"])
     plan = _scan_plan(executable, args, options, timeout_s=timeout_s, memory_mb=memory_mb)

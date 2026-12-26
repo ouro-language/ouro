@@ -1,0 +1,191 @@
+-- Ordered process protocols from scripts/kernel_scale.py. The runner owns
+-- image identity, source and receipt checks, containment and measured times.
+import "../../std/io.ouro", "../../std/stringx.ouro", "../../std/collections.ouro";
+
+-- Profile, group scope, operation and depth. Inventory is a separate process.
+inductive NativeKernelProbe : Type :=
+  | NativeKernelProbeOf : String -> String -> String -> Nat -> NativeKernelProbe;
+
+inductive NativeKernelPlanError : Type :=
+  | NativeKernelUnknownProfile : String -> NativeKernelPlanError
+  | NativeKernelUnknownScope : String -> NativeKernelPlanError;
+
+def native_kernel_plan_error_message (error : NativeKernelPlanError) : String :=
+    match error with
+    | NativeKernelUnknownProfile profile => str_concat "unknown kernel probe profile: " profile
+    | NativeKernelUnknownScope scope => str_concat "unknown kernel probe scope: " scope
+    end;
+
+-- Construction-owned input work is factor * depth + offset. It does not
+-- establish what the checker returned.
+private inductive KernelProbeWork : Type :=
+  | KernelProbeWorkOf : String -> Nat -> Nat -> KernelProbeWork;
+
+private def nkp_scale : List KernelProbeWork :=
+    [ KernelProbeWorkOf "let-chain" 3 3
+    , KernelProbeWorkOf "lam-chain" 4 3
+    , KernelProbeWorkOf "app-spine" 4 4
+    , KernelProbeWorkOf "nested-app" 4 4
+    , KernelProbeWorkOf "domain-deep-pi" 2 2
+    , KernelProbeWorkOf "const-chain" 3 2
+    ];
+
+private def nkp_depth : List KernelProbeWork :=
+    [ KernelProbeWorkOf "check-lam" 4 3
+    , KernelProbeWorkOf "infer-pi-sort" 2 2
+    , KernelProbeWorkOf "infer-domain-sort" 2 2
+    , KernelProbeWorkOf "check-let" 3 3
+    , KernelProbeWorkOf "infer-app" 2 2
+    , KernelProbeWorkOf "normalize-let" 3 1
+    , KernelProbeWorkOf "normalize-app" 2 1
+    , KernelProbeWorkOf "whnf-lam" 2 1
+    , KernelProbeWorkOf "normalize-lam" 2 1
+    , KernelProbeWorkOf "convert-lam" 4 2
+    , KernelProbeWorkOf "recheck-lam" 4 3
+    , KernelProbeWorkOf "recheck-let" 3 3
+    , KernelProbeWorkOf "recheck-app" 2 3
+    , KernelProbeWorkOf "recheck-axiom-pi" 2 2
+    , KernelProbeWorkOf "recheck-axiom-domain" 2 2
+    ];
+
+-- The work cap and full-profile depths are multiples of one thousand.
+private def nkp_thousand : Nat := 1000;
+private def nkp_work_thousands : Nat := 500;
+private def nkp_limit : Nat := mul nkp_work_thousands nkp_thousand;
+private def nkp_deep : Nat := mul nkp_thousand nkp_thousand;
+
+private def nkp_group (profile scope : String) : List NativeKernelProbe :=
+    let scale := str_eq profile "scale" in
+    let operations := if scale then nkp_scale else nkp_depth in
+    let row := NativeKernelProbeOf profile scope in
+    let at_depth (depth : Nat) := map KernelProbeWork NativeKernelProbe (fun (item : KernelProbeWork) =>
+        let (KernelProbeWorkOf name _ _) := item in row name depth) operations in
+    let include_inventory (depth : Nat) := if scale then Cons NativeKernelProbe (row "inventory" depth)
+        (at_depth depth) else at_depth depth in
+    if str_eq scope "contracts" then append NativeKernelProbe (include_inventory 2)
+        [row (if scale then "lam-chain" else "check-lam") 0]
+    else if scale then include_inventory (mul 20 nkp_thousand)
+    else append NativeKernelProbe (at_depth (mul 10 nkp_thousand)) (at_depth nkp_deep);
+
+def native_kernel_plan (profile scope : String) : Either NativeKernelPlanError (List NativeKernelProbe) :=
+    if notb (elem String str_eq profile ["scale", "depth"]) then
+      Left NativeKernelPlanError (List NativeKernelProbe) (NativeKernelUnknownProfile profile)
+    else if notb (elem String str_eq scope ["full", "contracts"]) then
+      Left NativeKernelPlanError (List NativeKernelProbe) (NativeKernelUnknownScope scope)
+    else let contracts := nkp_group profile "contracts" in
+      Right NativeKernelPlanError (List NativeKernelProbe) (if str_eq scope "full" then
+        append NativeKernelProbe (nkp_group profile scope) contracts else contracts);
+
+private def nkp_same (a b : NativeKernelProbe) : Bool :=
+    let (NativeKernelProbeOf profile scope name depth) := a in
+    let (NativeKernelProbeOf p s n d) := b in
+    andb (str_eq profile p) (andb (str_eq scope s) (andb (str_eq name n) (eq_nat depth d)));
+
+def native_kernel_order_ok (profile scope : String) (rows : List NativeKernelProbe) : Bool :=
+    match native_kernel_plan profile scope with
+    | Left _ => False
+    | Right expected => list_eq NativeKernelProbe nkp_same expected rows
+    end;
+
+-- The runner supplies the fixed executable. No fuel override is permitted.
+def native_kernel_probe_args (row : NativeKernelProbe) : List String :=
+    let (NativeKernelProbeOf _ _ name depth) := row in
+    ["--operation", name, "--depth", str_of_nat depth];
+
+def native_kernel_probe_label (row : NativeKernelProbe) : String :=
+    let (NativeKernelProbeOf _ scope name depth) := row in
+    if str_eq name "inventory" then
+      if str_eq scope "contracts" then "contracts-constant-inventory" else "constant-inventory"
+    else str_cat3 name "-" (str_of_nat depth);
+
+def native_kernel_probe_timeout_s (row : NativeKernelProbe) : Nat :=
+    let (NativeKernelProbeOf profile _ name _) := row in
+    if str_eq name "inventory" then 60 else if str_eq profile "scale" then 15 else 30;
+
+def native_kernel_probe_budget_s (row : NativeKernelProbe) : Maybe Nat :=
+    let (NativeKernelProbeOf profile scope name _) := row in
+    if andb (str_eq profile "scale") (andb (str_eq scope "full") (notb (str_eq name "inventory")))
+      then Just Nat 10 else Nothing Nat;
+
+-- Python splitlines accepts one optional final separator. Check expected
+-- byte spans in place so the 20,000-item inventory needs no repeated suffix
+-- copies, and an embedded NUL can never hide trailing output.
+private def nkp_break (text : String) (pos : Nat) : Maybe Nat :=
+    let byte := prim_string_byte_at text pos in
+    if eq_nat byte 10 then Just Nat (S pos)
+    else if eq_nat byte 13 then Just Nat (if eq_nat (prim_string_byte_at text (S pos)) 10
+      then add pos 2 else S pos)
+    else if elem Nat eq_nat byte [11, 12, 28, 29, 30] then Just Nat (S pos)
+    else if str_eq (str_slice text pos 2) (str_of_codes [194, 133]) then Just Nat (add pos 2)
+    else if elem String str_eq (str_slice text pos 3) [str_of_codes [226, 128, 168], str_of_codes [226, 128, 169]]
+      then Just Nat (add pos 3) else Nothing Nat;
+
+private def nkp_line (text : String) (pos : Nat) (expected : String) : Maybe Nat :=
+    let size := str_len expected in
+    if str_eq (str_slice text pos size) expected then
+      let after := add pos size in
+      if eq_nat after (str_len text) then Just Nat after else nkp_break text after
+    else Nothing Nat;
+
+private def nkp_last (text : String) (pos : Nat) (expected : String) : Bool :=
+    match nkp_line text pos expected with
+    | Nothing => False
+    | Just after => eq_nat after (str_len text)
+    end;
+
+private def nkp_inventory (count : Nat) (text : String) : Bool :=
+    let start := str_concat "KERNEL_SCALE_INVENTORY_START count=" (str_of_nat count) in
+    match nkp_line text 0 start with
+    | Nothing => False
+    | Just offset =>
+        (fix scan (left name : Nat) (previous : String) (pos : Nat) : Bool := match left with
+         | Z => nkp_last text pos "KERNEL_SCALE_INVENTORY_COMPLETE"
+         | S rest =>
+             let current := str_of_nat name in
+             let item := str_cat4 "KERNEL_SCALE_ITEM name=" current " predecessor=" previous in
+             match nkp_line text pos item with
+             | Nothing => False
+             | Just after => scan rest (S name) current after
+             end
+         end) count 100 "zero" offset
+    end;
+
+private def nkp_operation (profile name : String) (depth : Nat) (text : String) : Bool :=
+    let scale := str_eq profile "scale" in
+    let matches (work : KernelProbeWork) := let (KernelProbeWorkOf op _ _) := work in str_eq op name in
+    match find KernelProbeWork matches (if scale then nkp_scale else nkp_depth) with
+    | Nothing => False
+    | Just work =>
+        let (KernelProbeWorkOf _ factor offset) := work in
+        let required := add (mul factor depth) offset in
+        let prefix := if scale then "KERNEL_SCALE" else "KERNEL_DEPTH" in
+        let start := str_join "" [prefix, "_START operation=", name, " depth=", str_of_nat depth] in
+        let audit := str_join "" [prefix, "_INPUT limit=", str_of_nat nkp_limit, " visited=",
+          str_of_nat (minNat nkp_limit required), " exhausted=", if ltb_nat nkp_limit required then "true" else "false"] in
+        match nkp_line text 0 start with
+        | Nothing => False
+        | Just first => match nkp_line text first audit with
+          | Nothing => False
+          | Just second =>
+              let outcome (suffix : String) := nkp_last text second
+                  (str_cat4 prefix "_RESULT operation=" name suffix) in
+              -- The checked plan contains depth zero only for an unbound lambda.
+              if eq_nat depth 0 then outcome " outcome=failure code=6"
+              else if outcome " outcome=success code=0" then True
+              else andb (andb (notb scale) (eq_nat depth nkp_deep)) (outcome " outcome=resource code=4")
+          end
+        end
+    end;
+
+def native_kernel_probe_ok (row : NativeKernelProbe) (actual_args : List String) (child : ProcResult) : Bool :=
+    let (NativeKernelProbeOf profile scope name depth) := row in
+    match native_kernel_plan profile scope with
+    | Left _ => False
+    | Right plan =>
+        if notb (elem NativeKernelProbe nkp_same row plan) then False
+        else if notb (list_eq String str_eq (native_kernel_probe_args row) actual_args) then False
+        else if notb (str_null (proc_stderr child)) then False
+        else if notb (eq_nat (proc_code child) (if eq_nat depth 0 then 1 else 0)) then False
+        else if str_eq name "inventory" then nkp_inventory depth (proc_stdout child)
+        else nkp_operation profile name depth (proc_stdout child)
+    end;

@@ -5,8 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from lab_syntax import definition_heads
-from structural_quality import IDENT, lex
+from lab_syntax import definition_heads, read_source
+from structural_quality import IDENT
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -92,11 +92,7 @@ def _specialize(words: list[str], input_name: str) -> str:
 def generate(path: Path, name: str) -> str:
     if not IDENT.fullmatch(name) or name == "_":
         raise ValueError(f"{path}: invalid program name {name!r}")
-    try:
-        tokens, _ = lex(path.read_bytes().decode("utf-8"), "ouro", collect_comments=False)
-    except (OSError, ValueError) as error:
-        raise ValueError(f"{path}: cannot read source: {error}") from error
-    words = [token.value for token in tokens]
+    tokens, words = read_source(path)
     definitions = [(start, pos) for start, pos, label in definition_heads(words) if label == name]
     if not definitions:
         raise ValueError(f"{path}: no definition of {name!r}")

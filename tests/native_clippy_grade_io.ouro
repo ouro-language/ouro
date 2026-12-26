@@ -1,0 +1,167 @@
+-- The caller owns a stable checkout and a private output tree. No operation
+-- deletes or replaces an existing path. Recheck after the Shed invocations.
+import "native_clippy_grade_model.ouro", "../tools/selftest_fs.ouro", "../tools/native_windows_paths.ouro",
+  "../tools/quality/order.ouro", "../std/fs.ouro", "../std/io.ouro", "../std/stringx.ouro",
+  "../std/pathx.ouro", "../std/collections.ouro", "../std/listx.ouro";
+
+def native_grade_prefix : String := "NATIVE_CLIPPY_GRADE: FAIL ";
+
+def native_grade_require (ok : Bool) (message : String) : IO Unit :=
+    if ok then io_unit else do eprintln (str_concat native_grade_prefix message); exit 1
+
+private def ng_kind (path : String) : IO FsPathKind :=
+    match! fs_kind_checked path with
+    | Left cause => do native_grade_require False (fs_error_message cause); io_pure FsPathKind FsUnsafeEntry
+    | Right kind => io_pure FsPathKind kind
+    end;
+
+private def ng_directory (path : String) : IO Unit :=
+    match! ng_kind path with
+    | FsDirectory => io_unit
+    | FsPathUnavailable | FsRegularFile | FsUnsafeEntry =>
+        native_grade_require False (str_concat "missing or unsafe directory " path)
+    end;
+
+def native_grade_absent (path : String) : IO Unit :=
+    match! ng_kind path with
+    | FsPathUnavailable => io_unit
+    | FsRegularFile | FsDirectory | FsUnsafeEntry => native_grade_require False (str_concat "existing path " path)
+    end;
+
+def native_grade_input (path : String) : IO String :=
+    match! ng_kind path with
+    | FsRegularFile => selftest_fs_read native_grade_prefix path
+    | FsDirectory | FsPathUnavailable | FsUnsafeEntry =>
+        do native_grade_require False (str_concat "missing or unsafe source " path); io_pure String ""
+    end;
+
+def native_grade_read_named (path : String) : IO String :=
+    do io_foreach String ng_directory ["quality", "quality/fixtures", "quality/fixtures/clippy_grade"];
+       native_grade_input path
+
+def native_grade_read : IO String := native_grade_read_named native_grade_manifest;
+
+private def ng_children (base relative : String) : IO (List String) :=
+    let path := if str_null base then relative else if str_null relative then base else fs_child base relative in
+    match! fs_list_checked path with
+    | Left cause => do native_grade_require False (fs_error_message cause); io_pure (List String) []
+    | Right names =>
+        let join (name : String) := if str_null relative then name else fs_child relative name in
+        do native_grade_require (all String native_release_segment_valid names) (str_concat "unsafe child in " path);
+           io_pure (List String) (map String String join names)
+    end;
+
+-- For checkout sources inventory only *.ouro. For the private output, count
+-- every file and every directory, including empty and unexpected directories.
+private def ng_walk (base : String) (initial : List String) : IO (List String) :=
+    let checkout := str_null base in
+    (fix scan (fuel : Nat) (pending names : List String) : IO (List String) :=
+      match pending with
+      | Nil => io_pure (List String) (quality_sort String str_le names)
+      | Cons relative rest => match fuel with
+        | Z => do native_grade_require False "fixture walk limit"; io_pure (List String) []
+        | S next =>
+            let path := if checkout then relative else fs_child base relative in
+            match! ng_kind path with
+            | FsUnsafeEntry | FsPathUnavailable =>
+                do native_grade_require False (str_concat "unsafe entry " path); io_pure (List String) []
+            | FsRegularFile =>
+                scan next rest (if checkout && notb (str_ends relative ".ouro") then names else Cons String relative names)
+            | FsDirectory =>
+                do let! children := ng_children base relative;
+                   scan next (append String children rest)
+                     (if checkout then names else Cons String (str_concat relative "/") names)
+            end
+        end
+      end) 4096 initial [];
+
+private def ng_sources : IO (List String) :=
+    do ng_directory "std";
+       ng_directory "runtime";
+       ng_walk "" ["std", "runtime"]
+
+private def ng_parents (name : String) : List String :=
+    (fix walk (parts : List String) (parent : String) : List String :=
+      match parts with
+      | Nil => []
+      | Cons part rest =>
+        let folder := if str_null parent then part else fs_child parent part in
+        if nullb String rest then [] else Cons String folder (walk rest folder)
+      end) (path_split name) "";
+
+private def ng_create (create : String -> IO Unit) (path : String) : IO Unit :=
+    do ng_directory (path_dirname path);
+       native_grade_absent path;
+       create path;
+       ng_directory path
+
+private def ng_file (write : Bool) (root name text : String) : IO Unit :=
+    let path := fs_child root name in
+    let store := if write then
+        do ng_directory (path_dirname path);
+           native_grade_absent path;
+           selftest_fs_require native_grade_prefix (fs_write_checked path text)
+      else io_unit in
+    do store;
+       let! observed := native_grade_input path;
+       native_grade_require (str_eq text observed) (str_concat "fixture bytes changed " path)
+
+def native_grade_store (path text : String) : IO Unit :=
+    ng_file True (path_dirname path) (path_basename path) text;
+
+private def ng_transfer (write : Bool) (root : String) (sources : List String) (items : List NativeGradeItem) : IO Unit :=
+    let copy (name : String) : IO Unit := do let! body := native_grade_input name; ng_file write root name body in
+    let fixture (item : NativeGradeItem) : IO Unit :=
+      let (NativeGradeItemOf name body _) := item in ng_file write root name body in
+    do io_foreach String copy sources;
+       io_foreach NativeGradeItem fixture items
+
+inductive NativeGradePlan : Type :=
+  | NativeGradePlanOf : String -> String -> List String -> List NativeGradeItem -> List String -> NativeGradePlan;
+
+def native_grade_verify (plan : NativeGradePlan) : IO Unit :=
+    let (NativeGradePlanOf root raw sources items catalog) := plan in
+    do let! current := native_grade_read;
+       native_grade_require (str_eq current raw) "changed grade manifest";
+       let! fresh := ng_sources;
+       native_grade_require (list_eq String str_eq fresh sources) "changed standard or runtime sources";
+       ng_directory root;
+       let! children := ng_children root "";
+       let! names := ng_walk root children;
+       native_grade_require (list_eq String str_eq names catalog) "changed grade fixture inventory";
+       ng_transfer False root sources items
+
+-- On Windows create is fs_create_dir_exclusive_checked with fatal errors.
+-- Only this procedure authorizes file writes and it always claims out first.
+private def ng_claim (create : String -> IO Unit) (out raw : String) : IO NativeGradePlan :=
+    match native_grade_files raw with
+    | Left cause =>
+        do native_grade_require False cause;
+           io_pure NativeGradePlan (NativeGradePlanOf "" "" [] [] [])
+    | Right items =>
+        let root := fs_child out "fixtures" in
+        do let! actual := native_grade_read;
+           native_grade_require (str_eq actual raw) "changed grade manifest";
+           let! sources := ng_sources;
+           let files := append String sources (map NativeGradeItem String native_grade_path items) in
+           let folders := nub String str_eq (concat_map String String ng_parents files) in
+           let entries := map String String (fun (name : String) => str_concat name "/") folders in
+           let catalog := quality_sort String str_le (append String entries files) in
+           let plan := NativeGradePlanOf root raw sources items catalog in
+           do native_grade_require (all String (fun (name : String) =>
+                elem String str_eq name sources) native_grade_standard &&
+                any String (fun (name : String) => str_starts name "runtime/") sources) "missing standard sources";
+              ng_create create out;
+              ng_create create root;
+              io_foreach String (fun (folder : String) => ng_create create (fs_child root folder)) folders;
+              ng_transfer True root sources items;
+              native_grade_verify plan;
+              io_pure NativeGradePlan plan
+    end;
+
+
+def native_grade_materialize (create : String -> IO Unit) (out raw : String) : IO NativeGradePlan :=
+    do native_grade_require (native_grade_output_valid out) "expected _build/NEW_DIR";
+       ng_directory "_build";
+       native_grade_absent out;
+       ng_claim create out raw

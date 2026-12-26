@@ -26,7 +26,7 @@ import pack_frontend as packer
 from local_scheduler import JOBS_ENV, MEMORY_ENV, available_memory_mib, bounded_jobs, positive_integer
 from pack_frontend import static_symbol_matches
 from repo_support import (
-    configure_native_stack, decode_source_text, hash_json, read_json_object_or_none,
+    C_TOOLCHAIN_ENV_KEYS, configure_native_stack, decode_source_text, hash_json, read_json_object_or_none,
     sha256_bytes, sha256_file, write_json_atomic,
 )
 from scoped_host_export_consumers import current_native_scoped_aliases, current_native_scoped_original
@@ -247,8 +247,7 @@ def tool_inputs(entry: str, compiler: Path, fuel: int, cfg: build.ResolvedConfig
         # PROCESSOR_ARCHITECTURE; Python's build platform remains stable.
         "platform": sys.platform, "machine": sysconfig.get_platform(),
         "cflags": build.profile_cflags(cfg), "link_flags": build.host_link_flags(cfg),
-        "environment": {name: os.environ.get(name, "") for name in
-                        ("CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "SOURCE_DATE_EPOCH")},
+        "environment": {name: os.environ.get(name, "") for name in C_TOOLCHAIN_ENV_KEYS},
         "sources": {name: captured[name].sha256 if name in captured else sha256_file(ROOT / name)
                     for name in sources},
     }
@@ -383,18 +382,33 @@ def verify_installed_getter(text: str, export_name: str, getter: str, replacemen
         raise RuntimeError(f"missing, malformed or duplicate installed {export_name} getter")
 
 
-def named_getter_parts(getter: str, wrapper: str) -> tuple[str, str, str]:
+def _getter_closure_parts(getter: str) -> tuple[str, str, str]:
     gid = getter[len("ouro_g"):]
     head = (f"static ouro_v *{getter}(void){{ouro_env *env=0;(void)env;"
             f"if(ouro_c{gid}==0){{ouro_static_begin();ouro_c{gid}=")
     closure = f"ouro_clos(ouro_f{gid}_,env)"
     tail = f";ouro_static_end();}}return ouro_c{gid};}}"
+    return head, closure, tail
+
+
+def named_getter_parts(getter: str, wrapper: str) -> tuple[str, str, str]:
+    head, closure, tail = _getter_closure_parts(getter)
     if wrapper in {"ouro_wrap_quality_io", "ouro_wrap_quality_heap", "ouro_wrap_quality_pure"}:
         # IO scopes must cover thunk execution.
         declaration = '#include "ouro_quality_scope.h"\n'
     else:
         declaration = f"ouro_v *{wrapper}(ouro_v *raw);\n"
     return head + closure + tail, head + f"{wrapper}({closure})" + tail, declaration
+
+
+def _generated_export_getter(text: str, export_name: str, *, name_label: str, value_label: str) -> str:
+    name = re.search(rf'case\s+(\d+):\s*return\s+"{re.escape(export_name)}"', text)
+    if name is None:
+        raise RuntimeError(f"generated C has no {export_name} {name_label}")
+    value = re.search(rf'case\s+{name.group(1)}:\s*return\s+(ouro_g\d+)\(\)', text)
+    if value is None:
+        raise RuntimeError(f"generated C has no {export_name} {value_label}")
+    return value.group(1)
 
 
 def hook_named_getter(text: str, export_name: str, wrapper: str, *, installed: bool = False,
@@ -404,15 +418,7 @@ def hook_named_getter(text: str, export_name: str, wrapper: str, *, installed: b
         _view = installed_hook_view(text) if _view is None else _view
         getter = installed_export_getter(text, export_name, _view)
     elif getter is None:
-        name_match = re.search(
-            rf'case\s+(\d+):\s*return\s+"{re.escape(export_name)}"', text)
-        if name_match is None:
-            raise RuntimeError(f"generated C has no {export_name} export name")
-        idx = name_match.group(1)
-        value_match = re.search(rf'case\s+{idx}:\s*return\s+(ouro_g\d+)\(\)', text)
-        if value_match is None:
-            raise RuntimeError(f"generated C has no {export_name} export value")
-        getter = value_match.group(1)
+        getter = _generated_export_getter(text, export_name, name_label="export name", value_label="export value")
     raw, replacement, decl = named_getter_parts(getter, wrapper)
     if installed:
         verify_installed_getter(text, export_name, getter, replacement, decl, _view=_view,
@@ -464,97 +470,47 @@ def _install_named_getters(text: str, hooks: list[tuple[str, str]]) -> str:
     return packer.replace_spans(text, edits)
 
 
-def _rewrite_checked_getter(text: str, match: re.Match[str], replacement: str, wrapper: str) -> str:
-    start, end = match.span()
-    replacements = [(start, end, replacement)]
-    # The replacement keeps the getter marker that ends the preamble.
-    preamble_end = _host_preamble_end(text)
-    if text.find(wrapper, 0, preamble_end) >= 0:
-        return packer.replace_spans(text, replacements)
-
-    include = '#include "ouro_rt.h"\n'
+def _hook_checked_getter(text: str, export_name: str, installed: bool, view: dict | None) -> str:
+    if installed:
+        view = installed_hook_view(text) if view is None else view
+        getter = installed_export_getter(text, export_name, view)
+    else:
+        getter = _generated_export_getter(text, export_name, name_label="export", value_label="getter")
+    gid = getter[len("ouro_g"):]
+    wrapper = f"ouro_fe_{export_name}_clos"
+    replacement = (
+        f"static ouro_v *{getter}(void){{"
+        f"if(ouro_c{gid}==0)ouro_c{gid}={wrapper}();"
+        f"return ouro_c{gid};}}"
+    )
     declaration = f"ouro_v *{wrapper}(void);\n"
-    include_start = text.find(include, 0, preamble_end)
-    if include_start >= 0:
-        position = include_start + len(include)
-        replacements.append((position, position, declaration))
-        return packer.replace_spans(text, replacements)
+    if installed:
+        verify_installed_getter(text, export_name, getter, replacement, declaration, _view=view)
+        return text
 
-    return packer.replace_spans(text, replacements).replace(include, include + declaration, 1)
+    raw = "".join(_getter_closure_parts(getter))
+    start = text.find(raw)
+    if start < 0:
+        raise RuntimeError(f"could not hook {export_name} getter {getter}")
+    replacements = [(start, start + len(raw), replacement)]
+    # The replacement keeps the getter marker that ends the preamble.
+    if text.find(wrapper, 0, _host_preamble_end(text)) < 0:
+        include = '#include "ouro_rt.h"\n'
+        include_start = text.find(include)
+        if include_start >= 0:
+            position = include_start + len(include)
+            replacements.append((position, position, declaration))
+    return packer.replace_spans(text, replacements)
 
 
 def hook_checked_units_getter(text: str, *, installed: bool = False, _view: dict | None = None) -> str:
     """Replace the checked-units entry while preserving its strict host path."""
-    if installed:
-        _view = installed_hook_view(text) if _view is None else _view
-        getter = installed_export_getter(text, "compile_checked_units", _view)
-    else:
-        name_match = re.search(r'case\s+(\d+):\s*return\s+"compile_checked_units"', text)
-        if name_match is None:
-            raise RuntimeError("generated C has no compile_checked_units export")
-        idx = name_match.group(1)
-        value_match = re.search(rf'case\s+{idx}:\s*return\s+(ouro_g\d+)\(\)', text)
-        if value_match is None:
-            raise RuntimeError("generated C has no compile_checked_units getter")
-        getter = value_match.group(1)
-    gid = getter[len("ouro_g"):]
-    pattern = (
-        rf"static ouro_v \*{getter}\(void\)\{{"
-        rf"ouro_env \*env=0;\(void\)env;"
-        rf"if\(ouro_c{gid}==0\)\{{"
-        rf"ouro_static_begin\(\);ouro_c{gid}=ouro_clos\(ouro_f{gid}_,env\);"
-        rf"ouro_static_end\(\);}}return ouro_c{gid};}}"
-    )
-    replacement = (
-        f"static ouro_v *{getter}(void){{"
-        f"if(ouro_c{gid}==0)ouro_c{gid}=ouro_fe_compile_checked_units_clos();"
-        f"return ouro_c{gid};}}"
-    )
-    if installed:
-        verify_installed_getter(text, "compile_checked_units", getter, replacement,
-                                "ouro_v *ouro_fe_compile_checked_units_clos(void);\n", _view=_view)
-        return text
-    match = re.search(pattern, text)
-    if match is None:
-        raise RuntimeError(f"could not hook compile_checked_units getter {getter}")
-    return _rewrite_checked_getter(text, match, replacement, "ouro_fe_compile_checked_units_clos")
+    return _hook_checked_getter(text, "compile_checked_units", installed, _view)
 
 
 def hook_checked_source_packet_getter(text: str, *, installed: bool = False, _view: dict | None = None) -> str:
     """Retain the complete typed packet through the strict host compiler path."""
-    if installed:
-        _view = installed_hook_view(text) if _view is None else _view
-        getter = installed_export_getter(text, "compile_checked_units_with_source_packet", _view)
-    else:
-        name_match = re.search(r'case\s+(\d+):\s*return\s+"compile_checked_units_with_source_packet"', text)
-        if name_match is None:
-            raise RuntimeError("generated C has no compile_checked_units_with_source_packet export")
-        idx = name_match.group(1)
-        value_match = re.search(rf'case\s+{idx}:\s*return\s+(ouro_g\d+)\(\)', text)
-        if value_match is None:
-            raise RuntimeError("generated C has no compile_checked_units_with_source_packet getter")
-        getter = value_match.group(1)
-    gid = getter[len("ouro_g"):]
-    pattern = (
-        rf"static ouro_v \*{getter}\(void\)\{{"
-        rf"ouro_env \*env=0;\(void\)env;"
-        rf"if\(ouro_c{gid}==0\)\{{"
-        rf"ouro_static_begin\(\);ouro_c{gid}=ouro_clos\(ouro_f{gid}_,env\);"
-        rf"ouro_static_end\(\);}}return ouro_c{gid};}}"
-    )
-    replacement = (
-        f"static ouro_v *{getter}(void){{"
-        f"if(ouro_c{gid}==0)ouro_c{gid}=ouro_fe_compile_checked_units_with_source_packet_clos();"
-        f"return ouro_c{gid};}}"
-    )
-    if installed:
-        verify_installed_getter(text, "compile_checked_units_with_source_packet", getter, replacement,
-                                "ouro_v *ouro_fe_compile_checked_units_with_source_packet_clos(void);\n", _view=_view)
-        return text
-    match = re.search(pattern, text)
-    if match is None:
-        raise RuntimeError(f"could not hook compile_checked_units_with_source_packet getter {getter}")
-    return _rewrite_checked_getter(text, match, replacement, "ouro_fe_compile_checked_units_with_source_packet_clos")
+    return _hook_checked_getter(text, "compile_checked_units_with_source_packet", installed, _view)
 
 
 def hook_compile_checked_units(generated: Path, units: list[str] | tuple[str, ...] = (), *,

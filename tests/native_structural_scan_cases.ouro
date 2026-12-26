@@ -1,0 +1,115 @@
+-- C, shell, policy and runtime projects from structural_quality_suite.py.
+import "native_structural_scan_model.ouro", "../std/stringx.ouro", "../std/collections.ouro";
+
+private def ss_literals : List STSuiteCase :=
+    let broken (path : String) := map String STSuiteCase
+      (fun source => ss_bad path source STSuiteUnclosed) ["L'\\\\", "L'unterminated", "L\"unterminated", "name'"] in
+    let valid := str_concat "int scalar(int value) { if (value == L'/') value = L'\\\\'; return 'x'; }\n"
+      "const wchar_t *text = L\"{ not a body } \\\"quoted\\\" \\\\\";\n" in
+    append STSuiteCase (concat_map String STSuiteCase broken ["bad.c", "bad.h"])
+      [ss_one "valid.c" valid [], ss_one "valid.h" valid []];
+
+private def ss_c_sources : List STSuiteCase :=
+    let src := str_join "" ["static int macro_target(void) { return 1; }\n",
+      "static int internal_target(void) { return 2; }\n", "static int caller(void) { return internal_target(); }\n",
+      "static int same_line(void) { return 3; } int (*same_line_ref)(void) = same_line;\n",
+      "static int literal_target(void) { return 4; }\n#define ENTRY macro_target\n",
+      "const char *dynamic_entries = \"literal_target\";\n"] in
+    [ss_case [ss_file "a.c" "int first(int x) { int y = x + 2; if (y < 3) return x; return y * 4; }",
+       ss_file "b.c" "int second(int input) { int result = input + 2; if (result < 3) return input; return result * 4; }"]
+       ["error DUPLICATE_IMPLEMENTATION a.c#first b.c#second"],
+     ss_one "runtime/visibility.c" src (map String String (str_concat "error UNUSED_DEF runtime/visibility.c#")
+       ["internal_target", "caller", "same_line"])];
+
+private def ss_encoded : List STSuiteCase :=
+    let worker := ss_file "runtime/helper.ouro" "def raw_helper (value : Nat) : Nat := add value 1;" in
+    let name := "runtime/helper.ouro#raw_helper" in
+    let module_row := str_concat "info UNUSED_MODULE " name in
+    let dead : List String := [str_concat "error UNUSED_DEF " name, module_row] in
+    let project (source symbol : String) (tail_rows : List String) :=
+      let owner := str_concat "compiler/names.ouro#" symbol in
+      let extra : List String := if str_null symbol then [] else
+        [str_concat "error UNUSED_DEF " owner, str_concat "info UNUSED_MODULE " owner] in
+      ss_case [worker, ss_file "compiler/names.ouro" source] (append String extra tail_rows) in
+    let bytes := "[114,97,119,95,104,101,108,112,101,114" in
+    let live (expr : String) := project (str_cat3 "def selected : List Nat := " expr ";") "selected" [module_row] in
+    let invalid (suffix : String) := project (str_cat3 "def broken : List Nat := " bytes suffix) "broken" dead in
+    let text (s : String) := project (str_cat3 "def text : List Nat := b\"" s "\";") "text" dead in
+    [live (str_concat bytes "]"), live "b\"raw_helper\"", live "b\"raw\\x5Fhelper\"",
+     project (str_cat3 "-- " bytes "]") "" dead, project (str_cat3 "def text : String := \"" bytes "]\";") "text" dead,
+     invalid ",999];", invalid ", other];", project "-- b\"raw_helper\"" "" dead,
+     text "use raw_helper", text "raw_helper\\x00", text "raw\\\\x5Fhelper"];
+
+private def ss_managed : List STSuiteCase :=
+    let worker := ss_file "runtime/platform/windows_thread_worker.ouro" "private def worker : Nat := 0;" in
+    let lookup (source : String) := ss_case [worker, ss_file "compiler/native/managed_parallel_u32.ouro" source] in
+    let dead : List String := ["error UNUSED_DEF runtime/platform/windows_thread_worker.ouro#worker",
+      "info UNUSED_MODULE runtime/platform/windows_thread_worker.ouro#worker"] in
+    let pre := "import \"managed_runtime_symbols.ouro\";\n" in
+    let call := "def main := managed_runtime_symbol \"worker\";" in
+    [lookup (str_concat pre call) [], lookup (str_concat pre "def main := \"worker\";") dead,
+     lookup (str_concat "import \"other.ouro\";\n" call) dead,
+     lookup (str_cat3 pre "private def managed_runtime_symbol (s : String) := s;\n" call) dead];
+
+private def ss_runtime : List STSuiteCase :=
+    let c := ss_one "runtime/runtime.c" in
+    let dispatch (fn : String) := str_join "" ["void *dispatch(char *name) { if (strcmp(name, \"old\") == 0) ",
+      "v = ouro_clos(f, 0); else if (strcmp(name, \"new\") == 0) v = ouro_clos(", fn, ", 0); return v; }"] in
+    [ss_one "std/runtime.ouro" "axiom prim_unused : Nat -> Nat;"
+       ["info UNUSED_RUNTIME_PRIMITIVE std/runtime.ouro#prim_unused"],
+     ss_case [ss_file "std/runtime.ouro" "axiom prim_used : Nat -> Nat;",
+       ss_file "tools/a.ouro" "def main : Nat := prim_used 1;"] [],
+     c (dispatch "f") ["info REDUNDANT_RUNTIME_PRIMITIVE runtime/runtime.c#dispatch"], c (dispatch "g") [],
+     c "void *read_manifest(void) { return parse(\"Ouro.seal\"); }" ["info POLICY_IN_RUNTIME runtime/runtime.c#read_manifest"],
+     c "void *read_file(char *path) { return fopen(path, \"r\"); }" []];
+
+private def ss_backend : List STSuiteCase :=
+    let inventory := "def inventory(root):\n    try:\n        return list(os.scandir(root))\n    except OSError:\n        " in
+    let run := "def run(x):\n    try:\n        return native(x)\n    except OSError:\n        return " in
+    let legacy := str_concat run "legacy(x)\n" in
+    let marker := ss_mark "STRUCT_LEGACY_FALLBACK" "platform-adapter" "" in
+    let c (body : String) := ss_one "a.c" (str_cat3 "int compile(int input) { if (" body "); return check(input); }") in
+    [ss_py (str_concat inventory "return list(root.glob(\"*\"))\n") ["error PARALLEL_BACKEND_FALLBACK a.py#inventory"],
+     ss_py (str_concat inventory "raise\n") [],
+     ss_py legacy ["error LEGACY_FALLBACK a.py#run"],
+     ss_py (str_concat marker legacy) ["error/platform-adapter LEGACY_FALLBACK a.py#run"],
+     ss_py (str_concat run "posix_adapter(x)\n") [],
+     ss_one "a.ouro" "def run (x : Nat) : Nat := match native x with | Left e => legacy_parse x | Right v => v end;"
+       ["error LEGACY_FALLBACK a.ouro#run"],
+     ss_one "a.ouro" "def run (x : Nat) (fallback : Nat) : Nat := match native x with | Left e => fallback | Right v => v end;" [],
+     c "!parse(input)) return compile_legacy(input" ["error LEGACY_FALLBACK a.c#compile"],
+     c "!parse(input)) return parse_error(input" [], c "platform == 0) return compile_legacy(input" []];
+
+private def ss_shell : List STSuiteCase :=
+    let sh := ss_one "a.sh" in
+    let run (tail_text : String) := sh (str_concat "native \"$@\" || " tail_text) in
+    let verify (sep : String) := run (str_cat3 "native_status=$?" sep "python3 verify.py\nexit \"$native_status\"\n") [] in
+    let fail (text : String) := run text ["error PARALLEL_BACKEND_FALLBACK a.sh#<module>"] in
+    [verify "\n", verify "; ", fail "\npython3 legacy.py\n", fail "\\\npython3 legacy.py\n",
+     fail "{\npython3 legacy.py\n}\n", fail "python3 --isolated --verbose legacy.py\n",
+     ss_py "def run():\n    try:\n        native()\n    except:\n        pass\n" ["error SILENT_FALLBACK a.py#run"],
+     fail "python3 legacy.py \"$@\"\n", run "exit 1\n" [],
+     sh "if native \"$@\"; then exit 0; else legacy \"$@\"; fi\n" ["error LEGACY_FALLBACK a.sh#<module>"],
+     sh "if [ \"$platform\" = old ]; then legacy \"$@\"; else native \"$@\"; fi\n" []];
+
+private def ss_wrappers : List STSuiteCase :=
+    let py := ss_one "tools/a.py" in
+    let chain := str_concat "def _a(x):\n    return _b(x)\ndef _b(x):\n    return work(x)\n"
+      "def work(x):\n    return x + 1\n_a(1)\n" in
+    let validated := str_replace chain "return _b(x)" "if x < 0:\n        raise ValueError(x)\n    return _b(x)" in
+    let wrapper := "error PASS_THROUGH_WRAPPER tools/a.py#_b tools/a.py#work" in
+    let sh (guard : String) := ss_one "scripts/a.sh" (str_cat3 "_a() { " guard
+      "_b \"$@\"; }\n_b() { work \"$@\"; }\nwork() { printf \"%s\" \"$1\"; }\n_a \"$@\"\n") in
+    let extra : List String := ["info UNUSED_SCRIPT scripts/a.sh#_a", "error PASS_THROUGH_WRAPPER scripts/a.sh#_b scripts/a.sh#work"] in
+    [py chain ["error WRAPPER_CHAIN tools/a.py#_a tools/a.py#_b tools/a.py#work", wrapper],
+     py validated [wrapper], py (str_replace chain "_" "public_") [],
+     sh "" (Cons String "error SCRIPT_WRAPPER_CHAIN scripts/a.sh#_a scripts/a.sh#_b scripts/a.sh#work" extra),
+     sh "test -n \"$1\" || exit 1; " extra];
+
+def ss_policy_groups : List STSuiteGroup :=
+    [MkSTSuiteGroup "wide-literals" 10 ss_literals, MkSTSuiteGroup "c-roots" 2 ss_c_sources,
+     MkSTSuiteGroup "encoded-roots" 11 ss_encoded, MkSTSuiteGroup "managed-worker" 4 ss_managed,
+     MkSTSuiteGroup "runtime" 6 ss_runtime, MkSTSuiteGroup "backend" 10 ss_backend,
+     MkSTSuiteGroup "shell" 11 ss_shell, MkSTSuiteGroup "wrappers" 5 ss_wrappers,
+     MkSTSuiteGroup "incomplete" 3 [ss_bad "a.py" "def broken(" STSuiteSyntax,
+       ss_bad "a.c" "int f(void) {" STSuiteBraces, ss_bad "a.ouro" "def broken := \"unterminated" STSuiteUnclosed]];

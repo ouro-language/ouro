@@ -1,0 +1,174 @@
+-- Kernel-only projection of ourosmith.inventory. The caller supplies raw
+-- compiler sources, the typed test source, observed file presence for the
+-- fixed suite paths and (for a full run) actual kernel coverage.
+import "native_anvil_surface_inventory.ouro", "native_anvil_kernel_registry.ouro";
+
+inductive AnvilKernelGroup : Type :=
+  | AnvilKernelFamily : String -> String -> String -> String -> AnvilKernelGroup;
+
+def naki_source (core model primitives : String) : Either AnvilInventoryError Json :=
+    let tree := nas_mask model in
+    let ids := nas_mask primitives in
+    let group := AnvilKernelFamily "compiler/file_check_model.ouro" tree in
+    let primitive := AnvilKernelFamily "compiler/primitive_model.ouro" ids in
+    let families : List AnvilKernelGroup := [AnvilKernelFamily "compiler/core.ouro" (nas_mask core) "CoreTerm" "term_constructors",
+      group "CheckTypeFault" "type_faults", group "CheckCoreFault" "core_faults",
+      group "CheckFailure" "failure_kinds", group "FileItem" "declaration_kinds",
+      primitive "PrimitiveId" "primitives", primitive "PrimitiveStringOp" "string_operations"] in
+    (fix scan (pending : List AnvilKernelGroup) (rows : List (Pair String Json)) : Either AnvilInventoryError Json :=
+      match pending with
+      | Nil => Right AnvilInventoryError Json (JObj (reverse_lin (Pair String Json) rows))
+      | Cons family rest =>
+          let (AnvilKernelFamily path text name key) := family in
+          match nas_constructors text name with
+          | Nothing => Left AnvilInventoryError Json (AnvilMissingInductive name path)
+          | Just values => scan rest (Cons (Pair String Json) (qr_jarr key (qr_str_items values)) rows)
+          end
+      end) families [];
+
+private def naki_word (c : Nat) : Bool :=
+    is_alnum c || eq_nat c ch_under || eq_nat c ch_dot || eq_nat c ch_squote || leb_nat 128 c;
+
+private def naki_label_char (c : Nat) : Bool := is_lower c || is_digit c || eq_nat c ch_minus;
+
+-- Match the source pattern's complete string literals. Any escape prevents
+-- the raw contents from being an [a-z0-9-]+ protocol label.
+private def naki_string : List Nat -> List Nat -> Maybe (Pair String (List Nat)) :=
+    fix scan (codes rev : List Nat) : Maybe (Pair String (List Nat)) :=
+      match codes with
+      | Nil => Nothing (Pair String (List Nat))
+      | Cons c rest =>
+          if eq_nat c ch_quote then
+            let value := if all Nat naki_label_char rev then str_of_codes (reverse_lin Nat rev) else "" in
+            Just (Pair String (List Nat)) (MkPair String (List Nat) value rest)
+          else if eq_nat c ch_bslash then
+            match rest with
+            | Nil => Nothing (Pair String (List Nat))
+            | Cons escaped after => if is_lf escaped then Nothing (Pair String (List Nat))
+                else scan after (Cons Nat c rev)
+            end
+          else scan rest (Cons Nat c rev)
+      end;
+
+inductive AnvilLabelPhase : Type :=
+  | AnvilNoLabel : AnvilLabelPhase
+  | AnvilAfterName : AnvilLabelPhase
+  | AnvilAfterParen : AnvilLabelPhase;
+
+-- A bare function name may be followed by trivia and one optional
+-- opening parenthesis. Ignore strings, unrelated calls and comments.
+def naki_labels (source : String) : List String :=
+    let calls : List String := ["smith_negative_body", "smith_negative_one", "smith_negative_nested", "SmithNegativeOf"] in
+    let line (c : Nat) := notb (is_lf c || is_cr c) in
+    (fix scan (fuel : Nat) (codes : List Nat) (phase : AnvilLabelPhase) (labels : List String) : List String :=
+      match fuel with
+      | Z => nas_sorted_unique labels
+      | S left => match codes with
+        | Nil => nas_sorted_unique labels
+        | Cons c rest =>
+            if eq_nat c ch_minus && eq_nat (head Nat ch_nul rest) ch_minus then
+              scan left (drop_while Nat line rest) phase labels
+            else if is_ws c || between 11 12 c then scan left rest phase labels
+            else if naki_word c then
+              let (MkPair word after) := span Nat naki_word codes in
+              let state := if elem String str_eq (str_of_codes word) calls then AnvilAfterName else AnvilNoLabel in
+              scan left after state labels
+            else if eq_nat c ch_quote then match naki_string rest [] with
+              | Nothing => scan left rest AnvilNoLabel labels
+              | Just literal =>
+                  let (MkPair label after) := literal in
+                  let ignore := if let AnvilNoLabel := phase then True else str_null label in
+                  scan left after AnvilNoLabel (if ignore then labels else Cons String label labels)
+              end
+            else
+              let grouped := if let AnvilAfterName := phase then eq_nat c ch_lparen else False in
+              scan left rest (if grouped then AnvilAfterParen else AnvilNoLabel) labels
+        end
+      end) (str_len source) (str_codes source) AnvilNoLabel [];
+
+def naki_paths : List String :=
+    nas_sorted_unique (map (Pair String String) String (snd String String) naki_owners);
+
+private def naki_strings_at (value : Json) (name : String) : List String :=
+    filter_map Json String qr_as_str (qr_arr value name);
+
+private def naki_missing (expected present : List String) : List String :=
+    filter String (fun (item : String) => notb (elem String str_eq item present)) expected;
+
+private def naki_group (observed : Json) (external : List String) (key : String)
+    (registered : List String) (shared : Bool) : List String :=
+    let names := naki_strings_at observed key in
+    let missing := naki_missing (naki_missing names registered) external in
+    let extra := if shared then ([] : List String) else naki_missing registered names in
+    append String
+      (map String String (fun (name : String) =>
+        str_cat4 key " " name " has no native strategy or explicit canonical suite owner") missing)
+      (map String String (fun (name : String) => str_cat4 "stale " key " strategy " name) extra);
+
+private def naki_domains (observed strategy_layer : Json) : List String :=
+    let owners := jsonx_object_keys (qr_obj strategy_layer "external_owners") in
+    let group := naki_group observed owners in
+    let keys (name : String) := jsonx_object_keys (qr_obj strategy_layer name) in
+    let negatives := qr_obj strategy_layer "negative_strategies" in
+    let targets (row : Pair String Json) := naki_strings_at (snd String Json row) "faults" in
+    let faults := nas_sorted_unique (concat_map (Pair String Json) String targets (qr_pairs negatives)) in
+    flatten String [group "term_constructors" (keys "term_tag_features") False,
+      group "declaration_kinds" (naki_strings_at strategy_layer "declaration_kinds") False,
+      group "failure_kinds" (naki_strings_at strategy_layer "failure_kinds") False,
+      group "primitives" (keys "primitives") False, group "string_operations" (keys "string_operations") False,
+      group "type_faults" faults True, group "core_faults" faults True];
+
+private def naki_verify_owners (strategy_layer : Json) (files : List String) : List String :=
+    let owners := qr_obj strategy_layer "external_owners" in
+    let problem (name : String) : Maybe String :=
+      let path := qr_str_or owners name "" in
+      let valid := match lookup String String str_eq name naki_owners with
+        | Nothing => False
+        | Just expected => str_eq expected path && elem String str_eq path files
+        end in
+      if valid then Nothing String
+      else Just String (str_concat "external canonical owner is missing or changed for " name) in
+    filter_map String String problem (jsonx_object_keys owners);
+
+private def naki_verify_rules (strategy_layer : Json) (labels : List String) : List String :=
+    let features := naki_strings_at strategy_layer "generator_features" in
+    let terms := qr_obj strategy_layer "term_tag_features" in
+    let term (key : String) : Maybe String :=
+      let used := naki_strings_at terms key in
+      if nullb String used || notb (nullb String (naki_missing used features)) then
+        Just String (str_cat3 "term constructor " key " references missing generator features")
+      else Nothing String in
+    let negatives := qr_obj strategy_layer "negative_strategies" in
+    let laws := jsonx_object_keys negatives in
+    let targets (key : String) := notb (nullb String (naki_strings_at (qr_obj negatives key) "faults")) in
+    let complete := list_eq String str_eq (nas_sorted_unique laws) (nas_sorted_unique naki_negatives) &&
+      all String targets laws in
+    flatten String [filter_map String String term (jsonx_object_keys terms),
+      if complete then ([] : List String) else
+        ["native negative strategy names or exact typed fault mappings are incomplete"],
+      if nullb String (naki_missing native_anvil_kernel_negatives labels) then ([] : List String)
+      else ["native negative protocol differs from the typed source fixtures"]];
+
+-- The Python inventory checks key presence, including for custom coverage
+-- objects. A separate observer must derive the counts from real transcripts.
+def naki_coverage (strategy_layer coverage : Json) : List String :=
+    let check (key label : String) (names : List String) :=
+      let missing := naki_missing names (jsonx_object_keys (qr_obj coverage key)) in
+      map String String (fun (name : String) => str_cat3 label name " was not exercised")
+        (nas_sorted_unique missing) in
+    flatten String [check "features" "declared generator feature " (naki_strings_at strategy_layer "generator_features"),
+      check "negative_kinds" "declared negative strategy " naki_negatives,
+      check "properties" "declared native property " (naki_strings_at strategy_layer "properties")];
+
+-- Includes inventory.stale's kernel equality, never surface equality.
+-- Read owner files only from naki_paths. files records paths observed to
+-- be regular files by the external caller.
+def naki_problems (observed registry : Json) (labels files : List String) (coverage : Maybe Json) : List String :=
+    let strategy_layer := qr_obj (qr_obj registry "layers") "kernel" in
+    let current := str_eq (qr_str_or registry "kind" "") "ouro.smith-strategies.v2" &&
+      str_eq (qr_dumps strategy_layer) (qr_dumps naki_registry) in
+    let stale := if current then ([] : List String) else
+      ["strategies.json native kernel contracts differ from current sources (run inventory --write)"] in
+    let exercised := match coverage with | Nothing => ([] : List String) | Just counts => naki_coverage strategy_layer counts end in
+    flatten String [stale, naki_verify_owners strategy_layer files, naki_domains observed strategy_layer,
+      naki_verify_rules strategy_layer labels, exercised];

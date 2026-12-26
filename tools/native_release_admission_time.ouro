@@ -1,0 +1,114 @@
+-- Validate GitHub job and step intervals consumed by ci_timing_report.py.
+-- Timestamps in API observations have an explicit offset. Compare UTC days
+-- and minutes separately so neither a large epoch nor a float is needed.
+import "native_release_policy.ouro", "quality/json_report.ouro",
+  "../std/parse.ouro", "../std/text.ouro", "../std/json.ouro";
+
+private inductive AdmissionInstant : Type :=
+  | AdmissionAbsent : AdmissionInstant
+  | AdmissionInvalid : AdmissionInstant
+  | AdmissionInstantAt : Nat -> Nat -> String -> AdmissionInstant;
+
+private def admission_time_number (text : String) (start width : Nat) : Nat :=
+    fromMaybe Nat 100 (parse_nat (str_slice text start width));
+
+-- March-based Gregorian day number. The release calendar checks the date
+-- itself, including month lengths, century exceptions and year zero.
+private def admission_time_day (text : String) : Nat :=
+    let month := admission_time_number text 5 2 in
+    let y := sub (admission_time_number text 0 4) (if leb_nat month 2 then 1 else 0) in
+    let m := mod_nat (add month 9) 12 in
+    let leap := add (sub (div_nat y 4) (div_nat y 100)) (div_nat y release_gregorian_cycle) in
+    let days := add (mul y release_common_year_days) leap in
+    add days (add (div_nat (add (mul 153 m) 2) 5) (admission_time_number text 8 2));
+
+private def admission_hm (time : String) : Maybe Nat :=
+    let hour := admission_time_number time 0 2 in
+    let minute := admission_time_number time 3 2 in
+    if andb (str_eq (str_slice time 2 1) ":") (andb (ltb_nat hour 24) (ltb_nat minute 60)) then
+      Just Nat (add (mul hour 60) minute)
+    else Nothing Nat;
+
+private def admission_utc (text : String) (zone local : Nat) (fraction : String) : AdmissionInstant :=
+    let per_day := mul 24 60 in
+    let offset := if str_ends text "Z" then Just Nat 0
+      else if elem String str_eq (str_slice text zone 1) ["+", "-"] then admission_hm (str_drop text (S zone))
+      else Nothing Nat in
+    match offset with
+    | Nothing => AdmissionInvalid
+    | Just amount =>
+        let shifted := add per_day local in
+        let utc := if str_eq (str_slice text zone 1) "-" then add shifted amount else sub shifted amount in
+        let (MkPair carry minute) := divmod_nat utc per_day in
+        let suffix := str_concat (str_slice text 17 2) (str_take (str_pad_right fraction 6 48) 6) in
+        AdmissionInstantAt (add (admission_time_day text) carry) minute suffix
+    end;
+
+private def admission_parse_instant (text : String) : AdmissionInstant :=
+    let size := str_len text in
+    let zone := sub size (if str_ends text "Z" then 1 else 6) in
+    if orb (ltb_nat zone 19) (ltb_nat 64 size) then AdmissionInvalid else
+    let fraction := str_slice text 20 (sub zone 20) in
+    let delimiter := str_slice text 19 1 in
+    let decimal := orb (eq_nat zone 19)
+      (andb (elem String str_eq delimiter [".", ","]) (str_is_digits fraction)) in
+    if all Bool (fun (item : Bool) => item)
+        [ decimal, elem String str_eq (str_slice text 10 1) ["T", " "]
+        , str_eq (str_slice text 16 1) ":", ltb_nat (admission_time_number text 17 2) 60 ] then
+      match native_release_snapshot_due (str_take text 10) with
+      | Nothing => AdmissionInvalid
+      | Just _ => match admission_hm (str_slice text 11 5) with
+        | Nothing => AdmissionInvalid
+        | Just minutes => admission_utc text zone minutes fraction
+        end
+      end
+    else AdmissionInvalid;
+
+private def admission_time_field (row : Json) (name : String) : AdmissionInstant :=
+    let value := qr_get_or row name JNull in
+    if let JNull := value then AdmissionAbsent
+    else if let JStr text := value then admission_parse_instant text
+    else AdmissionInvalid;
+
+private def admission_interval (start finish : AdmissionInstant) : Bool :=
+    match start with
+    | AdmissionInvalid => False
+    | AdmissionAbsent => if let AdmissionInvalid := finish then False else True
+    | AdmissionInstantAt first minutes suffix => match finish with
+      | AdmissionInvalid => False
+      | AdmissionAbsent => True
+      | AdmissionInstantAt last_day end_minutes end_suffix =>
+          if eq_nat first last_day then
+            if eq_nat minutes end_minutes then prim_string_le suffix end_suffix
+            else ltb_nat minutes end_minutes
+          else ltb_nat first last_day
+      end
+    end;
+
+private def admission_unassigned (row : Json) (created start : AdmissionInstant) : Bool :=
+    let zero (key : String) := if let JNum n := qr_get_or row key JNull then str_eq n "0" else False in
+    let waiting := if let AdmissionAbsent := start then True else
+      if let AdmissionInstantAt _ _ _ := created then admission_interval start created else False in
+    all Bool (fun (ok : Bool) => ok)
+      [ str_eq (qr_str_or row "status" "") "completed", str_eq (qr_str_or row "conclusion" "") "cancelled"
+      , zero "runner_id", zero "runner_group_id", str_eq (qr_str_or row "runner_name" "?") ""
+      , if let JArr steps := qr_get_or row "steps" JNull then nullb Json steps else False, waiting ];
+
+def admission_timed_row (job : Bool) (row : Json) : Bool :=
+    let optional (key : String) :=
+      let value := qr_get_or row key JNull in
+      if let JStr _ := value then True else if let JNull := value then True else False in
+    let executing := andb (elem String str_eq (qr_str_or row "status" "") ["in_progress", "completed"])
+      (notb (str_eq (qr_str_or row "conclusion" "") "skipped")) in
+    let start := if executing then admission_time_field row "started_at" else AdmissionAbsent in
+    let finish := admission_time_field row "completed_at" in
+    if all Bool (fun (ok : Bool) => ok)
+        [ notb (str_null (qr_str_or row "name" "")), optional "status", optional "conclusion"
+        , admission_interval start finish ] then
+      if job then
+        let created := admission_time_field row "created_at" in
+        if admission_interval created start then
+          if admission_unassigned row created start then admission_interval created finish else True
+        else False
+      else True
+    else False;

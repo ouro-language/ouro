@@ -1,5 +1,5 @@
 -- Exact checked Nat definitions keep ordinary global and unary closure ABI.
-import "managed_closures.ouro", "managed_nat_binary.ouro", "managed_nat_shapes.ouro", "managed_model.ouro",
+import "managed_closures.ouro", "managed_nat.ouro", "managed_nat_binary.ouro", "managed_nat_shapes.ouro", "managed_model.ouro",
   "mir_model.ouro", "x64.ouro", "pe_model.ouro", "lower_model.ouro", "codegen_model.ouro",
   "../primitive_model.ouro", "../file_check_model.ouro", "../pipeline_abi.ouro";
 
@@ -42,7 +42,7 @@ def managed_fast_nat_binary_value (compiler : ManagedCompiler) (step : ManagedNa
         lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_symbol state)
           (fun (fresh : Pair Nat ManagedState) => match fresh with | MkPair symbol reserved =>
             lower_bind (Pair ManagedScope ManagedState) ManagedResult
-              (managed_capture_scope (map(MirValue, Maybe MirValue, Just MirValue, captures)) 0
+              (managed_source_capture compiler (map(MirValue, Maybe MirValue, Just MirValue, captures)) 0
                 (managed_with_flow(reserved, lower_empty_state 2)))
               (fun (captured : Pair ManagedScope ManagedState) => match captured with | MkPair environment entered =>
                 managed_then (partial rest (append(MirValue, managed_values environment, [MirUse 1] : List MirValue)) entered)
@@ -50,9 +50,80 @@ def managed_fast_nat_binary_value (compiler : ManagedCompiler) (step : ManagedNa
                     let function : MirFunction := managed_finish_function symbol
                       b"ouro_nat_binary"
                       ([MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirManagedPtr] : List MirLocal) value after in
-                    managed_emit_callable compiler 3 symbol False captures
+                    managed_source_callable compiler 3 symbol False captures
                       (managed_with_flow(managed_add_function function after, caller))) end) end) end;
 
 def managed_fast_nat_value (compiler : ManagedCompiler) (operation : ManagedNatOperation)
     (remaining : Nat) (captures : List MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     managed_fast_nat_binary_value compiler (managed_fast_nat_result compiler operation) remaining captures state;
+
+-- A binary operation has exactly one immutable managed capture at its
+-- second stage. The ordinary kind-3 environment slot traces that pointer
+-- directly. Indirect invocation still checks the closure descriptor and passes
+-- (environment, argument), which here is exactly the worker's (left, right).
+private def managed_binary_partial (compiler : ManagedCompiler) (id : Nat) (left : MirValue)
+    (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    managed_emit_callable compiler 3 id False [left] state;
+
+-- Source IDs are below managed descriptor and accessor ranges. Callers must
+-- exclude raw contracts. U32 workers require word binders, disjoint from the
+-- inductive binders selected here.
+def managed_binary_worker (compiler : ManagedCompiler) (id : Nat) (step : ManagedNatBinaryStep)
+    (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    let caller := managed_flow state in
+    managed_then (step (MirUse 0) (MirUse 1) (managed_with_flow state (lower_empty_state 2)))
+      (fun value after =>
+        let worker := managed_finish_function id b"ouro_binary"
+          [MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirManagedPtr] value after in
+        managed_unary compiler b"ouro_binary" (managed_binary_partial compiler id)
+          (managed_with_flow (managed_add_function worker after) caller));
+
+-- Offset 24 lies after the entry adapters and all object descriptors
+-- and below the first global accessor. The scalar helper is emitted once,
+-- only when a fully prepared comparison definition is compiled.
+private def managed_order_symbol (compiler : ManagedCompiler) : Nat :=
+    managed_descriptor compiler 24;
+
+def managed_order_call (compiler : ManagedCompiler) (left right : MirValue)
+    (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    managed_fresh MirUSize (fun (local : Nat) =>
+      MirCall MirMayGc (Just Nat local) (MirDirect (managed_order_symbol compiler)) [left, right]) state;
+
+private def managed_order_support (compiler : ManagedCompiler) (state : ManagedState)
+    : Either NativeLowerError ManagedState :=
+    let symbol := managed_order_symbol compiler in
+    let (ManagedStateOf _ functions _ _ _ _ _) := state in
+    if let Just _ := mir_find_function symbol functions then Right NativeLowerError ManagedState state else
+    let entered := managed_with_flow state (lower_empty_state 2) in
+    let left := MirUse 0 in
+    let right := MirUse 1 in
+    let body := managed_then (managed_nat_count_body compiler left entered) (fun first next =>
+      managed_then (managed_nat_count_body compiler right next) (fun second ready =>
+        managed_nat_compare_loop left right first second ready)) in
+    lower_map ManagedResult ManagedState (fun (result : ManagedResult) =>
+      let (ManagedResultOf value after) := result in
+      let flow := managed_flow after in
+      let (LowerStateOf _ locals _ _) := flow in
+      let worker := MirFunctionDef symbol b"ouro_nat_order"
+        [MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirManagedPtr] (reverse_lin MirLocal locals)
+        (Just MirType MirUSize) 0 (lower_finish_blocks (MirReturn (Just MirValue value)) flow) in
+      managed_add_function worker (managed_with_flow after (managed_flow state))) body;
+
+private def managed_boxed_order (compiler : ManagedCompiler) (id : Nat)
+    (box : MirValue -> ManagedState -> Either NativeLowerError ManagedResult) (state : ManagedState)
+    : Either NativeLowerError ManagedResult :=
+    lower_bind ManagedState ManagedResult (managed_order_support compiler state)
+      (managed_binary_worker compiler id
+        (fun left right entered => managed_then (managed_order_call compiler left right entered) box));
+
+def managed_fast_nat_global (compiler : ManagedCompiler) (id : Nat) (operation : ManagedNatOperation)
+    (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    match managed_compiler_contract compiler id with
+    | Just _ => managed_fast_nat_value compiler operation 2 [] state
+    | Nothing => match operation with
+      | ManagedNatEqual family => managed_boxed_order compiler id (managed_fast_nat_equal compiler family) state
+      | ManagedNatCompare family => managed_boxed_order compiler id
+          (fun (order : MirValue) => managed_constructor compiler family order ([] : List MirValue)) state
+      | ManagedNatAdd | ManagedNatSubtract =>
+          managed_binary_worker compiler id (managed_fast_nat_result compiler operation) state end
+    end;

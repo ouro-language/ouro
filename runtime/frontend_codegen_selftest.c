@@ -2011,18 +2011,27 @@ static int test_tail_successors(void)
 	ouro_v *target = ouro_ctor(0, 3, (ouro_v *[]){ouro_nat(7), moves, ret});
 	ouro_v *entries[] = {target};
 	cgb_block_context blocks = { .entries = entries, .count = 1 };
+	const struct {
+		unsigned long fuel, value;
+		ouro_v *instructions, *term;
+		int expected;
+		const char *error;
+	} cases[] = {
+		{2, 1, moves, ret, 1, "tail continuation rejected ordered moves"},
+		{1, 1, moves, ret, 0, "tail continuation exceeded fuel"},
+		{2, 2, moves, ret, 0, "tail continuation changed move order"},
+		{2, 2, test_cons(second, ouro_ctor(2, 0, 0)), ret, 0,
+			"tail continuation accepted a malformed move list"},
+		{2, 1, test_nil(), jump, 0, "tail continuation followed a cycle past fuel"},
+	};
+	size_t i;
 
-	if (!cgb_tail_return(&blocks, 2, 1, jump)
-	    || cgb_tail_return(&blocks, 1, 1, jump)
-	    || cgb_tail_return(&blocks, 2, 2, jump))
-		return test_fail("tail continuation changed move order or fuel");
-	OURO_F(target, 1) = test_cons(second, ouro_ctor(2, 0, 0));
-	if (cgb_tail_return(&blocks, 2, 2, jump))
-		return test_fail("tail continuation accepted a malformed move list");
-	OURO_F(target, 1) = test_nil();
-	OURO_F(target, 2) = jump;
-	if (cgb_tail_return(&blocks, 2, 1, jump))
-		return test_fail("tail continuation followed a cycle past fuel");
+	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		OURO_F(target, 1) = cases[i].instructions;
+		OURO_F(target, 2) = cases[i].term;
+		if (cgb_tail_return(&blocks, cases[i].fuel, cases[i].value, jump) != cases[i].expected)
+			return test_fail(cases[i].error);
+	}
 	return 0;
 }
 

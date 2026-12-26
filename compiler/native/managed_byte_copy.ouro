@@ -1,0 +1,93 @@
+-- Fuse the checked byte-at-a-time Runtime action into a single owned String.
+-- No display name, path or caller authorizes this operation.
+import "managed_model.ouro", "managed_terms_common.ouro", "managed_array_fold_shape.ouro",
+  "managed_actions.ouro", "managed_nat.ouro", "managed_strings.ouro", "managed_string_ops.ouro",
+  "lower_model.ouro", "lower_types.ouro", "mir_model.ouro", "../core.ouro",
+  "../primitive_model.ouro", "../primitive_contracts.ouro", "../file_check_model.ouro",
+  "../file_check_environment.ouro", "../file_elab_core.ouro", "../../std/listx.ouro";
+
+private def copy_intrinsic (env : CheckEnvironment) (term : CoreTerm) (expected : PrimitiveId) : Bool :=
+    if let Just actual := managed_array_intrinsic env term then primitive_id_equal actual expected else False;
+
+private def copy_load (env : CheckEnvironment) (id : Nat) (byte : CoreTerm) : Bool :=
+    if let Just entry := check_environment_lookup id env then
+    if let Just binding := lower_entry_primitive entry then
+    if let PrimitiveIntrinsicBinding actual _ _ spec := binding then
+    if let Just storage := (spec : Maybe CoreTerm) then
+      primitive_id_equal actual PrimitiveRawLoad && eqTerm 1 storage byte
+    else False else False else False else False;
+
+-- Global occurrences are candidate IDs only. Reconstruct the entire term,
+-- including the recursive call, byte order, empty result and unit stride.
+private def copy_template (nat_id list_id : Nat) (pointer result signature : CoreTerm)
+    (ref : Nat -> CoreTerm) : CoreTerm :=
+    let number := CInd nat_id in
+    let text := ref 1 in
+    let byte := ref 4 in
+    let pure (value : CoreTerm) := mk_app (ref 0) [text, value] in
+    let bind (domain action body : CoreTerm) := mk_app (ref 3) [domain, text, action, CLam domain body] in
+    let empty := CApp (CConstruct list_id 0 1) number in
+    let code := CApp (ref 21) (CRel 2) in
+    let prefix := CApp (ref 2) (mk_app (CConstruct list_id 1 1) [number, code, empty]) in
+    let emit := pure (mk_app (ref 19) [prefix, CRel 0]) in
+    let suffix := bind text (mk_app (CRel 5) [CRel 2, CRel 0]) emit in
+    let one := CApp (CConstruct nat_id 1 0) (CConstruct nat_id 0 0) in
+    let advance := mk_app (ref 11) [byte, CRel 2, CApp (ref 13) one] in
+    let read := bind byte (CApp (ref 6) (CRel 1)) (bind pointer advance suffix) in
+    let cases := CCase (MkCaseInfo nat_id 0 [0, 1]) (CLam number result) (CRel 1)
+      [pure (CApp (ref 2) empty), CLam number read] in
+    CFix 0 0 2 signature (CLam number (CLam pointer cases));
+
+private def copy_candidate (compiler : ManagedCompiler) (fuel nat_id : Nat)
+    (signature pointer runtime text body : CoreTerm) (ids : List Nat) : Bool :=
+    let env := managed_compiler_environment compiler in
+    let ref (index : Nat) := CConst (nth Nat 0 index ids) in
+    let same := copy_intrinsic env in
+    let entries := managed_compiler_entries compiler in
+    if eqNat (length Nat ids) 22 && eqTerm fuel pointer (CApp (ref 8) (ref 4)) &&
+        eqTerm fuel text (ref 1) then
+      if let Right family := lower_role_identity entries PrimitiveListRole then
+        eqTerm fuel body (copy_template nat_id family pointer (CApp runtime text) signature ref) &&
+          lower_is_role entries (CInd nat_id) PrimitiveNatRole &&
+          same runtime PrimitiveRuntimeType && same text PrimitiveStringType &&
+          same (ref 0) PrimitiveRuntimePure && same (ref 2) (PrimitiveStringOperation PrimitiveStringOfCodes) &&
+          same (ref 3) PrimitiveRuntimeBind && same (ref 4) PrimitiveU8Type &&
+          copy_load env (nth Nat 0 6 ids) (ref 4) && same (ref 8) PrimitiveRawPtrType &&
+          same (ref 11) PrimitiveRawAddWrap && same (ref 13) (PrimitiveWordLiteral PrimitiveWordUSize) &&
+          same (ref 19) (PrimitiveStringOperation PrimitiveStringConcat) &&
+          same (ref 21) (PrimitiveWordToNat PrimitiveWordU8)
+      else False
+    else False;
+
+def managed_byte_copy_recognize (compiler : ManagedCompiler) (fuel : Nat)
+    (signature body : CoreTerm) : Bool :=
+    if let CFix _ _ _ _ _ := body then
+    if let CPi count rest := signature then
+    if let CInd number := (count : CoreTerm) then
+    if let CPi pointer result := (rest : CoreTerm) then
+    if let CApp runtime text := (result : CoreTerm) then
+    if let CConst _ := (runtime : CoreTerm) then
+    if let Right ids := managed_core_globals fuel body then
+      copy_candidate compiler fuel number signature pointer runtime text body ids
+    else False else False else False else False else False else False else False;
+
+-- Unbox only when the action is executed. The caller owns a readable raw
+-- span for its duration. The byte loop neither widens nor rounds the loads.
+private def copy_body (compiler : ManagedCompiler) (captures : List MirValue) (state : ManagedState)
+    : Either NativeLowerError ManagedResult :=
+    lower_bind (Pair MirValue MirValue) ManagedResult (lower_pair MirValue captures)
+      (fun (pair : Pair MirValue MirValue) =>
+        let (MkPair count pointer) := pair in
+        lower_bind ManagedNatWordResult ManagedResult (managed_nat_checked_word compiler PrimitiveWordUSize count state)
+          (fun (word : ManagedNatWordResult) =>
+            let (ManagedNatWordOf fits size next) := word in
+            lower_bind ManagedState ManagedResult (managed_guard fits next)
+              (fun (checked : ManagedState) =>
+                managed_then (managed_string_allocate compiler size checked) (fun target allocated =>
+                  managed_then (managed_unbox_pointer compiler pointer allocated) (fun source ready =>
+                    lower_map ManagedState ManagedResult (fun (after : ManagedState) => ManagedResultOf target after)
+                      (managed_bytes_copy source (managed_bits MirUSize 0) target (managed_bits MirUSize 40) size ready))))));
+
+def managed_byte_copy_value (compiler : ManagedCompiler) (count pointer : MirValue)
+    (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    managed_callable compiler 5 b"ouro_copy_bytes" [count, pointer] (copy_body compiler) state;

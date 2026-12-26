@@ -1,0 +1,191 @@
+-- Ownership across actual parsed files, including repeated Python keys
+-- and nominal declarations reached through multiple grouped imports.
+import "native_structural_scan_model.ouro", "native_structural_python_project_tests.ouro",
+  "../tools/structural/analyze.ouro", "../tools/structural/errors.ouro", "../tools/structural/imports.ouro",
+  "../tools/structural/references.ouro", "../tools/structural/symbols.ouro", "../tools/structural/lex.ouro",
+  "../tools/structural/metrics_owners.ouro", "../tools/structural/metrics_rows.ouro",
+  "../tools/structural/python_project.ouro", "../tools/structural/python_source.ouro",
+  "../tools/structural/python_references.ouro", "../tools/structural/python_ast_bindings.ouro",
+  "../tools/structural/python_bindings.ouro", "../tools/structural/python_convergence.ouro",
+  "../tools/quality/json_report.ouro", "../std/collections.ouro", "../std/jsonx.ouro",
+  "../std/json.ouro", "../std/stringx.ouro";
+
+private def sso_nominal : String := "inductive Item : Type := | One : Item;\n";
+
+private def sso_choice (path imports : String) : Pair String String :=
+    ss_file path (str_concat imports "def choose (x : Item) : Item := match x with | One => One end;\n");
+
+private def sso_owners (files : List (Pair String String)) (same : Bool) : Bool :=
+    let edges (item : STProjectUnit) := MkPair String (List String) (STProjectUnit_path item) (STProjectUnit_imports item) in
+    let declarations (item : STProjectUnit) := STSourceReferences_declarations (STProjectUnit_refs item) in
+    if let Right units := list_traverse_result STError (Pair String String) STProjectUnit st_lexical_unit files then
+      let refs := map STProjectUnit (Pair String (List String)) edges units in
+      let symbols := concat_map STProjectUnit STSymbol declarations units in
+      if let Right bodies := stm_owned_bodies symbols refs then
+        let choose (s : STSymbol) (body : List String) : List String :=
+          if str_eq (STSymbol_name s) "choose" then body else [] in
+        let rows := zip_with STSymbol (List String) (List String) choose symbols bodies in
+        let relevant := filter (List String) (fun xs => notb (nullb String xs)) rows in
+        let first := head (List String) [] relevant in
+        let second := last (List String) [] relevant in
+        let equivalent := list_eq String str_eq first second in
+        eq_nat (length (List String) relevant) 2 && (if same then equivalent else notb equivalent)
+      else False
+    else False;
+
+private def sso_layout (layout : String) : Bool :=
+    let using (owner : String) := str_replace layout "{owner}" owner in
+    let left := using "left.ouro" in
+    let check (other : String) := sso_owners
+      [ss_file "common.ouro" "def common : Type := Type;\n", ss_file "left.ouro" sso_nominal,
+       ss_file "right.ouro" sso_nominal, sso_choice "a.ouro" left, sso_choice "b.ouro" other] in
+    check (using "right.ouro") False && check left True;
+
+private def sso_grouped : Bool :=
+    all String sso_layout ["import \"common.ouro\";\nimport \"{owner}\";\n", "import \"common.ouro\", \"{owner}\";\n",
+      "import \"common.ouro\", -- the nominal dependency is second\n  \"{owner}\",\n;\n"];
+
+private def sso_escaped : Bool :=
+    let broken := st_structural_imports "a.ouro" "import \"first.ouro\", missing;\n" in
+    sso_owners [ss_file "common.ouro" "", ss_file "a\"b.ouro" sso_nominal,
+      sso_choice "a.ouro" "import \"common.ouro\", \"a\\\"b.ouro\";\n",
+      sso_choice "b.ouro" "import \"a\\\"b.ouro\";\n"] True &&
+      (if let Left cause := broken then (if let STMalformedImport path := cause then str_eq path "a.ouro" else False)
+       else False);
+
+private def sso_shared : Bool :=
+    sso_owners [ss_file "types.ouro" sso_nominal, ss_file "bridge.ouro" "import \"types.ouro\";\n",
+      sso_choice "a.ouro" "import \"bridge.ouro\", \"types.ouro\";\n",
+      sso_choice "b.ouro" "import \"bridge.ouro\";\n"] True;
+
+private def sso_async : Bool :=
+    let source := str_join "" ["async def task(item, /, *, retry=default()):\n    try:\n",
+      "        result = await client.fetch(item)\n    except Failure as error:\n        backup = report(error)\n",
+      "    if retry:\n        return backup\n    return result\n\nnotify(config.path, 'external')\n"] in
+    if let Right file := st_python_source_file "worker.py" source then
+      let refs := STPythonSourceAnalysis_refs (STPythonSourceFile_analysis file) in
+      let rows := STSourceReferences_declarations refs in
+      let equal := list_eq String str_eq in
+      if let Cons task rest := rows then
+        if let Cons top more := rest then
+          nullb STSymbol more && str_eq (STSymbol_name task) "task" && str_eq (STSymbol_name top) "<module>" &&
+            equal (STSymbol_calls task) ["default","client.fetch","report"] &&
+            equal (str_sort (STSymbol_refs task)) ["Failure","client","default","report"] &&
+            equal (STSymbol_controls task) ["try","if"] && equal (STSymbol_calls top) ["notify"] &&
+            equal (str_sort (STSymbol_refs top)) ["config","notify"]
+        else False
+      else False
+    else False;
+
+private record SSOModule : Type where
+    scope : Pair String STPythonOwnership;
+    declarations : List STPythonDeclaration;
+end;
+
+private def sso_extract (item : Pair String String) : Maybe SSOModule :=
+    let (MkPair path source) := item in
+    let fail := Nothing SSOModule in
+    if let Right parsed := st_python_source_file path source then
+      let entries := STPythonSourceAnalysis_declarations (STPythonSourceFile_analysis parsed) in
+      let tree := STPythonSourceFile_tree parsed in
+      if let Right scope := st_python_ast_ownership path tree entries (fun _path => False) then
+        Just SSOModule (MkSSOModule (MkPair String STPythonOwnership path scope) entries)
+      else fail
+    else fail;
+
+private def sso_refresh (facts : List STPythonMetric) : Bool :=
+    let rows (key : String) := filter STPythonMetric (fun m => str_eq (STPythonMetric_key m) key) facts in
+    let project (key : String) := map STPythonMetric String STPythonMetric_resolved (rows key) in
+    let same (name : String) :=
+      let left := project (str_cat3 "a.py#" name "_left") in
+      let right := project (str_cat3 "b.py#" name "_right") in
+      (if let Cons _ rest := left then nullb String rest else False) && list_eq String str_eq left right in
+    let repeated := rows "rebind.py#repeated" in
+    let original := map STPythonMetric String STPythonMetric_normalized repeated in
+    let final := last String "" original in
+    all String same ["leaf","middle","outer"] && eq_nat (length String original) 2 &&
+      notb (str_eq (head String "" original) final) &&
+      list_eq String str_eq (map STPythonMetric String STPythonMetric_resolved repeated) [final,final];
+
+private def sso_chain : Bool :=
+    let chain (side : String) := str_join "" ["def leaf_", side, "(x):\n    return x + 1\ndef middle_", side,
+      "(x):\n    return leaf_", side, "(x) + 2\ndef outer_", side, "(x):\n    return middle_", side, "(x) + 3\n"] in
+    let repeated := "def repeated(x):\n    return x + 19\n\ndef repeated(x):\n    return x + 23\n" in
+    let files : List (Pair String String) :=
+      [ss_file "a.py" (chain "left"), ss_file "b.py" (chain "right"), ss_file "rebind.py" repeated] in
+    if let Just parsed := list_traverse_maybe (Pair String String) SSOModule sso_extract files then
+      let scopes := map SSOModule (Pair String STPythonOwnership) SSOModule_scope parsed in
+      let entries := concat_map SSOModule STPythonDeclaration SSOModule_declarations parsed in
+      if let Right result := st_python_resolve_metrics scopes entries then
+        eq_nat (STPythonResolution_projections result) (length STPythonDeclaration entries + 2) &&
+          sso_refresh (STPythonResolution_facts result)
+      else False
+    else False;
+
+-- Reuse the complete generated and fixture inventory; replace only the
+-- semantic selectors. A listed fixture contributes coverage, never a clone.
+private def sso_manifest : String := "tests/clippy_semantic/cases.json";
+private def sso_selected : String := "tests/clippy_semantic/fixtures/selected.ouro";
+private def sso_ordinary : List String :=
+    ["tools/owner.ouro","tests/clippy_semantic/laws.ouro","tests/clippy_semantic/fixtures/unlisted.ouro"];
+
+private def sso_source : String :=
+    "def compute (value : Nat) : Nat := match value with | Z => 0 | S smaller => add smaller 4 end;\n";
+
+private def sso_project (selected : Json) (source : String) : Either STProjectProblem Json :=
+    let row := JObj [MkPair String Json "path" selected, qr_jarr "codes" []] in
+    let manifest := JObj [qr_jstr "kind" "ouro.clippy-semantic-precision.v1", qr_jarr "cases" [row]] in
+    let replace (item : Pair String String) := if str_eq (fst String String item) sso_manifest then
+      ss_file sso_manifest (json_print manifest) else item in
+    let others := map String (Pair String String) (fun path => ss_file path sso_source) sso_ordinary in
+    let items := st_project_checkout_inputs (Cons (Pair String String) (ss_file sso_selected source) others) in
+    let inputs := map (Pair String String) (Pair String String) replace items in
+    match st_project_order inputs with
+    | Left cause => Left STProjectProblem Json (STProjectFailure cause)
+    | Right files => st_inventory_project (map (Pair String String) String (fst String String) files) files
+    end;
+
+private def sso_fixture : Bool :=
+    if let Right doc := sso_project (JStr sso_selected) sso_source then
+      let files := qr_arr doc "files" in
+      let rows (path : String) := filter Json (fun f => str_eq (qr_str_or f "path" "") path) files in
+      let selected := head Json JNull (rows sso_selected) in
+      let boundary := qr_obj selected "boundary" in
+      let plain (path : String) := if let JNull := qr_get_or (head Json JNull (rows path)) "boundary" (JBool False)
+        then True else False in
+      let duplicates := filter Json (fun f => str_eq (qr_str_or f "rule_id" "") "STRUCT_DUPLICATE_IMPLEMENTATION")
+        (qr_arr doc "findings") in
+      let names := map String String (fun path => str_concat path "#compute") sso_ordinary in
+      let actual := map Json String (fun j => if let JStr value := j then value else "")
+        (qr_arr (head Json JNull duplicates) "members") in
+      qr_bool_or doc "complete" False && notb (qr_bool_or doc "pass" True) &&
+        str_eq (qr_str_or boundary "kind" "") "fixture-input" && str_eq (qr_str_or boundary "owner" "") sso_manifest &&
+        (if let Just count := jsonx_get_nat selected "symbols" then ltb_nat 0 count else False) &&
+        all String plain sso_ordinary && (if let Cons _ rest := duplicates then nullb Json rest else False) &&
+        list_eq String str_eq (str_sort names) (str_sort actual)
+    else False;
+
+private def sso_invalid : Bool :=
+    let invalid (selector : Json) : Bool :=
+      if let Left problem := sso_project selector sso_source then
+        if let STProjectFailure failure := problem then
+          if let STInvalidSelector owner := failure then str_eq owner sso_manifest else False
+        else False
+      else False in
+    let broken := sso_project (JStr sso_selected) "def broken := \"unterminated" in
+    all Json invalid [JStr "tests/clippy_semantic/fixtures/missing.ouro", JStr "tools/owner.ouro", JNull] &&
+      (if let Left problem := broken then
+        if let STProjectFailure failure := problem then
+          if let STInputFailure path cause := failure then
+            if let STLexicalFailure why := cause then
+              if let StLexUnclosedString line := why then str_eq path sso_selected && eq_nat line 1 else False
+            else False
+          else False
+        else False
+      else False);
+
+def st_scan_owner_laws : List (Pair String Bool) :=
+    let law (name : String) := MkPair String Bool (str_concat "structural/suite-" name) in
+    [law "grouped-owners" sso_grouped, law "escaped-owner" sso_escaped, law "shared-owner" sso_shared,
+     law "async-references" sso_async, law "owner-refresh" sso_chain, law "semantic-fixtures" sso_fixture,
+     law "semantic-errors" sso_invalid];

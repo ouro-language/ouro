@@ -416,6 +416,13 @@ heap. Alignment overflow fails before allocation. Clone
 ownership, allocation counters, checker authority and native acceptance remain
 separate from this reserved-block policy.
 
+For an ordinary constructor, the C runtime passes fields to the selected
+branch from left to right. It returns a nullary value unchanged or forces
+the selected thunk once. The last field application is in tail position.
+Optimized GCC builds enable sibling calls for `ouro_case` even at `-O1`,
+so recursive matches can release the dispatch frame before descending.
+The branch, field order, heap release rules and compiler limits stay fixed.
+
 The C runtime shares chains of up to 255 unary tag-1 constructors rooted at
 the shared tag-0 nullary. It allocates the table on first use in the static
 bank. Each cell keeps its original tag, arity and child pointer, including
@@ -498,6 +505,16 @@ message schedule and round values. The builder resolves the original
 source-owned getter and verifies the installed wrapper. Only the in-place
 hook resolves the private getter. Export aliases require public declarations.
 The SHA-256 algorithm and its inputs stay in Ouro.
+
+The [word library](../std/word.ouro) uses existing `U32` primitives.
+It narrows literals to their low bits for bitwise operations
+and byte packing. A zero shift keeps the original natural number. A
+nonzero right shift on a wider input still uses natural number division.
+The [digest implementation](../std/crypto.ouro) stores the standard
+constants as bytes and derives their hexadecimal text on request.
+[Regression checks](../tests/quality_crypto_regressions.ouro) cover
+wide values, shift counts, byte order and both constant tables. These
+library changes add no primitive or platform dependency.
 
 The C-host synthesis worker uses the same private getter checks for
 `synthesis_cached_packet`. Each multi-file probe or substitution borrows
@@ -782,6 +799,51 @@ result of the safepoint itself. This preserves the old value of a destination
 also read as a call argument. No assumption about cleared slots crosses
 a block boundary.
 
+The [managed call selector](../compiler/native/managed_arity.ouro) checks
+the literal binders against the checked telescope before using up to eight
+data arguments. A single transparent constant whose type is a sort and
+whose body is a product can supply a callback or recursive signature.
+The selector can recognize a nested application in a constructor or
+global call, or a local fixpoint applied at its exact arity. These shapes
+only select how the enclosing function receives its arguments. The worker
+must still lower the original head and every operand, with the original
+depth budgets. Direct and curried calls share the worker and the ordinary
+GC rules. [Selection tests](../tests/native_managed_workers_tests.ouro)
+cover the arity and result-type boundaries.
+[Capture tests](../tests/native_managed/source_capture_environment.ouro)
+compare direct, partial and escaping calls across collection.
+
+The [capture scan](../compiler/native/managed_capture.ouro) must preserve
+all free references, including those beneath local binders and inside
+annotations and branches. The body of a lambda or fixpoint starts one
+level under the incoming scope. A retained value keeps its lexical slot.
+Recursive self is supplied separately. On depth exhaustion the complete
+environment survives. Only the linked traversal can omit unused captures.
+
+The [Win64 word selector](../compiler/native/codegen_word_access.ouro)
+indexes checked, single-block, rootless accessors once per program. It
+excludes the startup function. After body emission, a direct call immediately
+followed by its boundary can use the accessor's single load or store. The
+block, instruction index and target must match a direct `MirNoGc` call in
+the checked caller. A conservative `MirMayGc` annotation keeps the call.
+
+The existing Win64 moves supply RCX, RDX and, for stores, R8. Scaling the
+index by eight and adding it to the base wrap at 64 bits. Loads write RAX.
+The payload must be a machine size or raw pointer. A shift that mutates a
+parameter or an address computation that overwrites the stored value
+precludes selection. Managed pointer results and payloads stay excluded.
+The result spill and boundary stay in place. Assembly recomputes offsets
+after selection. Indirect calls, imports, tail jumps and allocator sequences
+retain their original instructions. Both producers apply the same Ouro
+selection after the body adapter. This change extends the trusted emitter
+without changing MIR validation, pointer obligations or the collector.
+
+The [collector index](../runtime/managed_index.ouro) validates a nonzero
+power-of-two capacity before probing. Incrementing modulo that capacity
+visits each slot once. The predecessor of the start slot is the last
+legal read, including at capacity one. A collision there fails before
+revisiting any entry. Every comparison uses the full address.
+
 The host delegates both entry initialization and safepoint clearing to
 the [Ouro root emitter](../compiler/native/codegen_roots.ouro).
 `codegen_clear_planned_roots` selects managed slots in frame order.
@@ -814,10 +876,22 @@ body that matches its template, an exact checked addition dependency, and the
 registered Nat shape. Both operands and their product must fit `U64` for
 machine multiplication. For a right operand above one, the upper bound on
 the left is `U64_MAX / right`. Otherwise the product always fits if both
-operands fit. On overflow the native backend calls the captured original
-body, which recurses on its first argument. When only the right operand fits
-`U32`, the backend passes it first. Both operands have already been evaluated
-in source order. The checker still reduces the original term.
+operands fit. If an operand or the product exceeds this range, the backend
+emits a [limb product](../compiler/native/managed_nat_product.ouro) for the
+same checked body. Both operands have already been evaluated in source
+order. The checker still reduces the original term.
+
+The helper validates the two managed Nat counts before allocating and
+clearing a fresh result with room for their sum. Each count fits a payload
+of four-byte limbs, so the sum fits the target size type. The allocator
+checks the combined size including the header and alignment. For base
+`B = 2^32`, a digit product plus the previous digit and carry is at most
+`(B-1)^2 + 2(B-1) = 2^64-1`. The low digit goes to position `i+j` and the
+high digit becomes the next carry. For a right operand of length `m`, no
+earlier row touched position `i+m`. The last carry goes there. The helper
+trims high zeros before returning and never mutates an operand. Only the
+recognized body uses these loops. Altered multiplication or addition
+definitions still follow ordinary lowering.
 
 The native quotient and remainder specialization checks exact repeated-
 subtraction Core bodies, their subtraction and comparison dependencies, and
@@ -1085,6 +1159,43 @@ authorize generated C or replace compiler-owned acceptance. The former OCaml
 and Python replay owners are retired;
 their historical schema and corpus are documented in
 [Core artifacts](kernel_core_artifact.md).
+
+The [native release checker](tooling.md#native-release-checks) trusts the
+Windows CNG SHA-256 provider in `bcrypt.dll`. The release adapter opens
+a regular file without following its final reparse point, denies write
+and delete sharing, bounds the size and checks the byte count, EOF and
+size again before hashing. It keeps the handle open for PE inspection
+through the managed file API. This assumes immutable parent directories.
+Two matching scans detect drift between observations. They cannot establish
+the origin of the expected manifest or authenticate the publisher.
+
+The bounded reader owns a readable span until its deferred copy completes.
+It checks the size conversion, unit stride and offset addition. The native
+lowerer recognizes the entire replayed recursive action, including its type,
+the Nat and List roles, specialized U8 load, pointer step, byte conversion,
+empty result and concatenation order. A mismatch retains ordinary lowering.
+The fused action captures the count and pointer, checks the count at
+execution, allocates a managed string and copies exactly that many bytes.
+No read is widened. The recognizer and equivalence of this copy with the
+checked action are part of the native execution trust boundary.
+The caller remains responsible for the lifetime and bounds of raw storage.
+
+The inbound Windows adapter uses Winsock 2.2 through `ws2_32.dll`.
+Only the checked `ouro.loopback.serve` identity selects the closure. The
+backend resolves a unique ordinary `windows_loopback_serve` definition
+and checks its body is present and its normalized type matches the
+replayed annotation, including both callback types. A matching type
+does not authenticate the transport implementation. The adapter source
+and Windows API behavior belong to the execution trust boundary.
+
+The adapter owns the scratch allocation, noninheritable sockets and
+Winsock startup lifetime. It binds exclusively to IPv4 `127.0.0.1` and
+checks the bound address before announcing the port. Nonblocking calls
+and polls use elapsed ticks from the start of the operation. Read and
+write share one deadline per connection. The scoped read action may
+only be used by the synchronous exchange. Its result exposes status and
+bytes, with no socket or pointer. The compiler's own import policy remains
+unchanged.
 
 ### Executable path and timed actions
 

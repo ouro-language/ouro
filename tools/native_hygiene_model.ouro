@@ -1,0 +1,127 @@
+-- Source and bootstrap wiring from scripts/hygiene.sh. Artifact checks
+-- belong to release check. The packer self-test executes the actual C
+-- packer in its own job and cannot be established by scanning its source.
+import "../std/stringx.ouro";
+
+inductive HygieneProbe : Type :=
+  | HygieneText : String -> List String -> List String -> HygieneProbe
+  | HygieneAbsent : String -> HygieneProbe
+  | HygieneCollectorRoute : HygieneProbe;
+
+record HygieneCheck : Type where
+    label : String;
+    probes : List HygieneProbe;
+end;
+
+inductive HygieneObservation : Type :=
+  | HygienePresent : String -> HygieneObservation
+  | HygieneMissing : HygieneObservation
+  | HygieneUnknown : String -> HygieneObservation;
+
+private def hygiene_sources : List String :=
+    ["compiler/extract.ouro", "compiler/pipeline.ouro", "compiler/desugar_record.ouro",
+     "compiler/preprocess_record.ouro", "compiler/preprocess_import.ouro", "tools/collect.ouro",
+     "compiler/backend.ouro", "compiler/print_c.ouro", "scripts/stage_loop.sh", "scripts/stage_loop.py",
+     "scripts/frontend_regen.py", "scripts/parity_suite.sh"];
+
+private def hygiene_pipeline : List HygieneCheck :=
+    [ MkHygieneCheck "type-erasure"
+        [ HygieneText "compiler/extract.ouro" ["normalize_ir"] []
+        , HygieneText "runtime/bootstrap.c" [] ["ctor_type_drop", "fun_type_drop", "strip_jsir",
+            "g_extract_strips", "static int shadowed"]
+        , HygieneText "scripts/pack_frontend.py" [] ["text, dropped = strip_poly_type_apps"]
+        , HygieneAbsent "runtime/ouro1_main.c" ]
+    , MkHygieneCheck "checked-pipeline"
+        [ HygieneText "compiler/pipeline.ouro" ["compile_checked_from_decls"] []
+        , HygieneText "compiler/driver.ouro" ["pipeline_compile_checked_source", "pipeline_compile_checked_units",
+            "checked_program_erase (compile_checked_source", "checked_program_erase (compile_checked_units"] []
+        , HygieneText "compiler/pipeline_support.ouro" ["check_module fuel selected resolved"] [] ]
+    , MkHygieneCheck "packed-stitcher"
+        [ HygieneText "scripts/frontend_regen.py" ["(\"pl\", \"_pl\", \"compiler/pipeline.ouro\", \"pl.c\")"] []
+        , HygieneText "scripts/emit_frontend.sh" ["scripts/frontend_regen.py"] []
+        , HygieneText "scripts/stage_loop.py" ["emit_frontend(prev"] []
+        , HygieneText "runtime/frontend_link.c"
+            [ "FIND_OPTIONAL(pl, \"compile_checked_from_decls_with_origin_using_decl_types\")"
+            , "FIND(pl, \"compile_checked_from_decls_with_origin\")"
+            , "FIND_OPTIONAL(pl, \"compile_checked_from_decls_with_source_packet_using_decl_types\")"
+            , "FIND(pl, \"compile_checked_from_decls_with_source_packet\")"
+            , "parse_units_incremental(fuel"
+            , "FIND(pl, \"stitch_checked_source_with_origin\")", "ouro_fe_compile_checked_units" ]
+            ["compile_units_legacy_impl"]
+        , HygieneAbsent "runtime/ouro_fe_glue.c" ]
+    , MkHygieneCheck "record-expansion"
+        [ HygieneText "compiler/desugar_record.ouro" ["expand_records"] []
+        , HygieneText "compiler/preprocess_record.ouro" ["preprocess_records_reg"] [] ]
+    ];
+
+private def hygiene_routes : List HygieneCheck :=
+    [ MkHygieneCheck "collect"
+        [ HygieneCollectorRoute
+        , HygieneText "scripts/build_tool.sh" ["scripts/native_tool_build.py"] []
+        , HygieneText "scripts/native_tool_build.py" ["frontend.collect_units"] [] ]
+    , MkHygieneCheck "analyze"
+        [ HygieneText "scripts/ouro1.sh"
+            ["BIN=$(prepare_tool tools/analyze/main.ouro \"$C_BUILD_DIR/ouro-analyze\" native)"] ["ouro1_host"]
+        , HygieneText "tools/analyze/main.ouro" [] []
+        , HygieneAbsent "runtime/ouro_analyze_families.c", HygieneAbsent "runtime/ouro1_host.c" ]
+    , MkHygieneCheck "eval"
+        [ HygieneAbsent "runtime/ouro1_host.c"
+        , HygieneText "scripts/ouro1.sh" ["def __ouro_eval", "ouro_eval_main.c"] ["ouro1_host"] ]
+    , MkHygieneCheck "rebuild"
+        [ HygieneAbsent "runtime/ouro8_rebuild.c", HygieneAbsent "scripts/o8_rebuild.sh"
+        , HygieneText "scripts/ouro1.sh" ["stage_loop.sh"] []
+        , HygieneText "scripts/stage_loop.py" [] ["frontend emit skipped"] ]
+    , MkHygieneCheck "packed-dispatch"
+        [ HygieneText "scripts/frontend_regen.py" ["(\"pi\", \"_pi\", \"compiler/preprocess_import.ouro\", \"pi.c\")"] []
+        , HygieneText "runtime/frontend_link.c"
+            ["FIND(pi, \"preprocess_imports_reg\")", "FIND(pf, \"closed_parse_file_visibility\")"]
+            ["src_has_record_keyword", "preprocess_files", "print_ergo_diags", "is_core_mode"]
+        , HygieneText "compiler/preprocess_import.ouro" ["preprocess_imports_reg"] []
+        , HygieneText "compiler/pipeline.ouro" ["preprocess_file_list", "classify_ergo"] []
+        , HygieneText "compiler/parser_file.ouro" ["closed_parse_file_visibility"] []
+        , HygieneText "scripts/ouro_build.py" ["def ensure_fe_link"] [] ]
+    , MkHygieneCheck "no-frontend-skip"
+        [ HygieneAbsent "runtime/ouro8_rebuild.c"
+        , HygieneText "scripts/stage_loop.py" [] ["frontend emit skipped"] ]
+    ];
+
+def hygiene_checks : List HygieneCheck :=
+    let presence := map String HygieneCheck (fun (path : String) =>
+      MkHygieneCheck (str_concat "present " path) [HygieneText path [] []]) hygiene_sources in
+    append HygieneCheck presence (append HygieneCheck hygiene_pipeline hygiene_routes);
+
+def hygiene_path (probe : HygieneProbe) : String := match probe with
+    | HygieneText path _ _ => path
+    | HygieneAbsent path => path
+    | HygieneCollectorRoute => "scripts/ouro1.sh"
+    end;
+
+private def hygiene_text_issue (text : String) (required forbidden : List String) : Maybe String :=
+    match find String (fun (needle : String) => notb (str_contains text needle)) required with
+    | Just needle => Just String (str_concat "missing " needle)
+    | Nothing => match find String (str_contains text) forbidden with
+      | Just needle => Just String (str_concat "unexpected " needle)
+      | Nothing => Nothing String
+      end
+    end;
+
+-- Match HOST.*collect on one line, in that order. The wrapper's current
+-- assignment must prepare the native collector and name the expected image.
+private def hygiene_collector_issue (text : String) : Maybe String :=
+    let through_host := str_contains text "HOST" &&
+      any String (fun (line : String) => str_contains (str_after line "HOST") "collect") (str_lines text) in
+    if through_host then Just String "host collector route"
+    else hygiene_text_issue text
+      ["COLLECT=$(prepare_tool tools/collect.ouro \"$C_BUILD_DIR/ouro-collect\" native)",
+       "ensure_collect", "collect_unit_lines"] ["ouro1_host collect"];
+
+def hygiene_issue (probe : HygieneProbe) (observed : HygieneObservation) : Maybe String :=
+    match observed with
+    | HygieneUnknown cause => Just String cause
+    | HygieneMissing => if let HygieneAbsent _ := probe then Nothing String else Just String "missing file"
+    | HygienePresent text => match probe with
+      | HygieneAbsent _ => Just String "retired file present"
+      | HygieneText _ required forbidden => hygiene_text_issue text required forbidden
+      | HygieneCollectorRoute => hygiene_collector_issue text
+      end
+    end;

@@ -1,0 +1,106 @@
+-- @entry main
+-- Exercise the drive executor's capture boundary in a new directory.
+-- These scripted worker responses do not replace production worker runs.
+import "native_analyze_aggregation_model.ouro", "../tools/analyze/native_drive_executor.ouro",
+  "../tools/analyze/native_request.ouro", "../tools/native_windows_paths.ouro", "../tools/selftest_fs.ouro",
+  "../std/fs_create.ouro", "../std/fs.ouro", "../std/process.ouro", "../std/collections.ouro";
+
+private def nag_prefix : String := "NATIVE_ANALYZE_AGGREGATION: FAIL ";
+
+private def nag_fail (reason : String) : IO Unit := do eprintln (str_concat nag_prefix reason); exit 1
+
+private def nag_expect (ok : Bool) (reason : String) : IO Unit := if ok then io_unit else nag_fail reason;
+
+private def nag_create (path : String) : IO Unit := match! fs_create_dir_exclusive_checked path with
+    | Left cause => nag_fail (str_cat3 path " " (fs_create_dir_error_message cause))
+    | Right _ => io_unit
+    end;
+
+private def nag_source (rel : String) (changed : Bool) : String :=
+    str_cat4 "-- " rel "\ndef token : Nat := " (if changed then "1;\n" else "0;\n");
+
+private def nag_put (root rel : String) (changed : Bool) : IO Unit :=
+    let path := fs_child root rel in
+    let bytes := nag_source rel changed in
+    do selftest_fs_require nag_prefix (fs_write_checked path bytes);
+       let! observed := selftest_fs_read nag_prefix path;
+       nag_expect (prim_string_eq bytes observed) (str_concat "wrong source bytes " rel)
+
+private def nag_answer (root : String) (reply : NagReply) : IO (Either NativeAnalyzeProcessError ProcResult) :=
+    let deliver (result : ProcResult) := io_pure (Either NativeAnalyzeProcessError ProcResult)
+          (Right NativeAnalyzeProcessError ProcResult result) in
+    match reply with
+    | NagReturn result => deliver result
+    | NagRewrite rel result => do nag_put root rel True; deliver result
+    | NagUnavailable cause => io_pure (Either NativeAnalyzeProcessError ProcResult)
+        (Left NativeAnalyzeProcessError ProcResult (NativeAnalyzeDirectoryFailure (ProcessDirectoryCapture cause)))
+    end;
+
+private def nag_capture (root log : String) (trial : NagTrial) : NativeAnalyzeCapture :=
+    fun (directory : String) (worker : NativeAnalyzeWorker) (words : List String) =>
+      do nag_expect (str_eq root directory) "unexpected worker directory";
+         nag_expect (str_eq (native_analyze_worker_name worker) "ouro-analyze-drive.exe") "unexpected worker";
+         selftest_fs_require nag_prefix (fs_append_checked log (str_concat (str_join " " words) "\n"));
+         if list_eq String str_eq words ["--enable-dataflow", "--print-families"] then
+           nag_answer root (NagTrial_query trial)
+         else if list_eq String str_eq words ["--enable-dataflow", "--scope", nag_first] then
+           nag_answer root (NagTrial_first trial)
+         else if list_eq String str_eq words ["--enable-dataflow", "--scope", nag_second] then
+           nag_answer root (NagTrial_second trial)
+         else do nag_fail "unexpected worker arguments";
+                 nag_answer root (NagUnavailable (ProcessCaptureProtocolError 0))
+
+private def nag_trace (calls : Nat) : String :=
+    str_join "" (take String calls
+      ["--enable-dataflow --print-families\n", "--enable-dataflow --scope std/io.ouro\n",
+       "--enable-dataflow --scope std/fs.ouro\n"]);
+
+private def nag_run (root : String) (trial : NagTrial) : IO Unit :=
+    let label := NagTrial_label trial in
+    let log := fs_child root (str_concat label ".calls") in
+    let source (rel : String) := MkNativeAnalyzeSource rel (fs_child root rel) (nag_source rel False) in
+    do nag_put root nag_first False;
+       nag_put root nag_second False;
+       selftest_fs_require nag_prefix (fs_write_checked log "");
+       let! actual := native_analyze_drive_execute (nag_capture root log trial)
+         root ["--enable-dataflow"] [source nag_first, source nag_second];
+       let! trace := selftest_fs_read nag_prefix log;
+       nag_expect (prim_string_eq trace (nag_trace (NagTrial_calls trial))) (str_concat label " capture sequence");
+       nag_expect (nag_matches (NagTrial_expected trial) actual)
+         (str_cat3 label ": " (match actual with
+           | Left failure => native_analyze_executor_message failure
+           | Right result => str_concat "unexpected aggregate or streams, exit=" (str_of_nat (proc_code result))
+           end));
+       println (str_concat "NATIVE_ANALYZE_AGGREGATION_OK " label)
+
+private def nag_suite (out : String) (trials : List NagTrial) : IO Unit :=
+    let names := map NagTrial String NagTrial_label trials in
+    let valid (rel : String) :=
+      let original := nag_source rel False in
+      let replacement := nag_source rel True in
+      eq_nat (str_len original) (str_len replacement) && notb (prim_string_eq original replacement) in
+    do nag_expect (eq_nat (length String names) 42 && eq_nat (length String (nub String str_eq names)) 42)
+         "incomplete trial inventory";
+       nag_expect (valid nag_first && valid nag_second) "invalid same-size replacement";
+       match! fs_kind_checked "_build" with
+       | Left cause => nag_fail (fs_error_message cause)
+       | Right kind => if let FsDirectory := kind then
+           do nag_create out;
+              nag_create (fs_child out "std");
+              match! native_analyze_root_directory out with
+              | Left cause => nag_fail (native_analyze_root_error_message cause)
+              | Right directory =>
+                  do io_foreach NagTrial (nag_run directory) trials;
+                     println "NATIVE_ANALYZE_AGGREGATION: PASS rows=42"
+              end
+         else nag_fail "missing or unsafe output parent"
+       end
+
+def main : IO Unit :=
+    do let! args := argv;
+       let words := tail String args in
+       let out := path_from_host (nth String "" 1 words) in
+       if eq_nat (length String words) 2 && str_eq (head String "" words) "--out" &&
+           str_starts out "_build/" && native_release_segment_valid (str_drop out 7) && native_release_path_valid out
+         then nag_suite out nag_trials
+       else do eprintln "usage: ouro-suite-analyze-aggregation --out _build/NEW_DIR"; exit 2

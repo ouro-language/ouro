@@ -2,7 +2,7 @@
 
 Runtime surface: checked String identities and composable Runtime actions. Streams, exit, startup, clock and binary files have checked native adapters.
 
-[Module index](README.md) · 34 declarations
+[Module index](README.md) · 28 declarations
 
 ## def prim_json_string_parse
 
@@ -16,38 +16,6 @@ Decode a quoted string with the single-byte JSON escapes. A Unicode escape fails
 
 ```ouro
 inductive ProcResult : Type
-```
-
-## def IO
-
-```ouro
-def IO (A : Type) : Type
-```
-
-IO and raw system actions share one checked effect constructor.
-
-## def io_pure
-
-```ouro
-def io_pure (A : Type) (value : A) : IO A
-```
-
-## def io_bind
-
-```ouro
-def io_bind (A : Type) (B : Type) (action : IO A) (next : A -> IO B) : IO B
-```
-
-## intrinsic prim_stdout_write
-
-```ouro
-intrinsic prim_stdout_write : String -> IO Unit
-```
-
-## intrinsic prim_stderr_write
-
-```ouro
-intrinsic prim_stderr_write : String -> IO Unit
 ```
 
 ## intrinsic prim_stdin_read_line
@@ -70,12 +38,6 @@ Reads at most n bytes; a short result means end of input. Native input preserves
 
 ```ouro
 intrinsic prim_stdout_flush : IO Unit
-```
-
-## intrinsic prim_exit
-
-```ouro
-intrinsic prim_exit : Nat -> IO Unit
 ```
 
 ## intrinsic prim_argv

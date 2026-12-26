@@ -1,0 +1,126 @@
+-- fs_read_suite.py --mode drive. Hold an actual read handle with
+-- sharing disabled during the locked-file probe. Close it and release
+-- temporary storage before inspecting the result, including on failure.
+import "native_analyze_inputs_support.ouro", "../tools/analyze/native_composition.ouro",
+  "../runtime/native_types.ouro", "../runtime/platform/windows_common.ouro",
+  "../runtime/platform/windows_file.ouro", "../runtime/platform/windows_file_bounded.ouro",
+  "../runtime/platform/windows_fs_bounded.ouro", "../runtime/platform/windows_path.ouro",
+  "../runtime/platform/windows_text.ouro", "../runtime/platform/windows_x64.ouro",
+  "../std/fs_bounded_model.ouro", "../std/fs.ouro", "../std/json.ouro", "../std/json_types.ouro";
+
+private def AnalyzeReadResult : Type := Either NativeAnalyzeProcessError ProcResult;
+
+private def anip_no_read : IO (Maybe AnalyzeReadResult) :=
+    io_pure (Maybe AnalyzeReadResult) (Nothing AnalyzeReadResult);
+
+private def anip_exclusive (wide : RawPtr U8) (invoke : Unit -> IO AnalyzeReadResult)
+    : IO (Maybe AnalyzeReadResult) :=
+    let access := u32_shift_left (u32_literal 1) (u32_literal 31) in
+    let flags := u32_shift_left (u32_literal 1) (u32_literal 21) in
+    do let! file_handle := windows_create_file wide access (u32_literal 0) (raw_null U8)
+         (u32_literal 3) flags (raw_null U8);
+       let! valid := raw_windows_handle_valid file_handle (usize_literal 1);
+       if valid then
+         do let! observed := invoke MkUnit;
+            let! status := raw_windows_file_close file_handle;
+            if u32_equal status (u32_literal 0)
+              then io_pure (Maybe AnalyzeReadResult) (Just AnalyzeReadResult observed)
+              else anip_no_read
+       else anip_no_read
+
+-- Zeroed VirtualAlloc pages contain a count, UTF-8 bytes and UTF-16
+-- code units with one spare NUL. The file adapter checks the path length.
+private def anip_lock_path (owner : RawPtr U8) (path : String) (bytes capacity limit : USize)
+    (invoke : Unit -> IO AnalyzeReadResult) : IO (Maybe AnalyzeReadResult) :=
+    let one := usize_literal 1 in
+    do let! count := raw_cast U8 U32 owner;
+       let! input := raw_add U8 owner (usize_literal 8);
+       let! wide := raw_add U8 input limit;
+       match! windows_fs_bounded_copy path input one (str_len path) 0 (usize_literal 0) with
+       | WindowsBoundedReadGuard => anip_no_read
+       | WindowsBoundedReadValue result => match result with
+         | Left _ => anip_no_read
+         | Right _ =>
+             do let! converted := raw_windows_utf8_to_utf16 input bytes wide (usize_sub capacity one) count;
+                if u32_equal converted (u32_literal 0) then
+                  do let! actual := raw_load_u32 count;
+                     let units := raw_u32_to_size actual in
+                     if raw_bool_and (usize_less (usize_literal 0) units) (usize_less units capacity) then
+                       do let! valid := raw_windows_path_valid wide units one;
+                          if valid then anip_exclusive wide invoke else anip_no_read
+                     else anip_no_read
+                else anip_no_read
+         end
+       end
+
+private def anip_lock (path : String) (invoke : Unit -> IO AnalyzeReadResult)
+    : IO (Maybe AnalyzeReadResult) :=
+    let capacity := usize_shift_left (usize_literal 1) (u32_literal 15) in
+    let wide_bytes := usize_add capacity capacity in
+    let limit := usize_add wide_bytes capacity in
+    let allocation := usize_add (usize_literal 8) (usize_add limit wide_bytes) in
+    match fs_bounded_read_path_length path (bounded_file_usize_to_nat limit) with
+    | Left _ => anip_no_read
+    | Right length => match usize_from_nat length with
+      | Nothing => anip_no_read
+      | Just bytes =>
+          do let! owner := raw_pages_allocate allocation (usize_literal 8);
+             let! bits := raw_to_bits U8 owner;
+             if usize_equal bits (usize_literal 0) then anip_no_read
+             else do let! result := anip_lock_path owner path bytes capacity limit invoke;
+                     let! released := raw_pages_release owner;
+                     if released then io_pure (Maybe AnalyzeReadResult) result else anip_no_read
+      end
+    end;
+
+private def anip_field : String -> Json -> Pair String Json := MkPair String Json;
+
+private def anip_read_result (out name : String) (status : Nat) (stdout stderr : String)
+    (result : AnalyzeReadResult) : IO Json :=
+    do anip_record out name status stdout stderr result;
+       println (str_concat "FS_READ_OK " name);
+       io_pure Json (JObj [anip_field "name" (JStr name), anip_field "exit" (JNum (str_of_nat status)),
+         anip_field "status" (JStr "pass")])
+
+private def anip_read_rows (folder : String) : IO (List Json) :=
+    let path := fs_child folder "input.ouro" in
+    let content := "inductive Nat : Type := | Z : Nat;\ndef retained_value : Nat := Z;\n" in
+    let run (file : String) := anip_capture folder NativeAnalyzeDriveWorker 90
+        ["--strict", "--enable-all", "--scope", file] in
+    let accept (name : String) : IO Json :=
+        do let! captured := run "input.ouro";
+           anip_read_result folder name 0 (anip_banner 1 0 anip_all) "" captured in
+    let reject (name file error : String) : IO Json :=
+        do let! captured := run file;
+           anip_read_result folder name 2 "" error captured in
+    do let! metadata := anip_capture folder NativeAnalyzeDriveWorker 30 ["--strict", "--enable-all", "--print-families"];
+       anip_record folder "families" 0 (anip_families anip_all) "" metadata;
+       anip_write path "";
+       let! empty := accept "empty-file";
+       anip_expect path "";
+       anip_write path content;
+       let! complete := accept "complete-file";
+       let! missing := reject "missing-file" "missing.ouro" (anip_missing "missing.ouro");
+       anip_create (fs_child folder "empty");
+       let! directory := reject "empty-directory" "empty" anip_empty_error;
+       let! invalid := reject "empty-path" "" (anip_missing "");
+       match! anip_lock path (fun (_ : Unit) => run "input.ouro") with
+       | Nothing => do anip_fail "locking or closing input.ouro failed"; io_pure (List Json) []
+       | Just captured =>
+           do let! locked := anip_read_result folder "locked-file" 2 ""
+                "ANALYZE_FAIL: filesystem read OS status=32 failed: input.ouro\n" captured;
+              anip_expect path content;
+              let! retry := accept "read-after-refusal";
+              anip_expect path content;
+              io_pure (List Json) [empty, complete, missing, directory, invalid, locked, retry]
+       end
+
+def anip_read_checks (out digest : String) (verify : Unit -> IO Unit) : IO Unit :=
+    do let! folder := anip_folder out "source-reading";
+       let! rows := anip_read_rows folder;
+       verify MkUnit;
+       let report := JObj [anip_field "kind" (JStr "ouro.fs-read.v1"), anip_field "complete" (JBool True),
+           anip_field "mode" (JStr "drive"), anip_field "driver_sha256" (JStr digest),
+           anip_field "checks" (JArr rows)] in
+       do anip_write (fs_child folder "report.json") (str_concat (json_print report) "\n");
+          println "FS_READ_SUITE: PASS checks=7"

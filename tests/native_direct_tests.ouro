@@ -1,0 +1,387 @@
+-- Checked Nat definitions and the actual managed global scheduler. The small
+-- synthetic allocator/collector signatures are used only for MIR validation.
+import "native_fast_nat_fixtures.ouro", "native_word_checked_fixtures.ouro",
+  "../compiler/native/managed_source.ouro", "../compiler/native/mir_reachable.ouro",
+  "../compiler/native/mir_managed.ouro", "../std/collections.ouro";
+
+private def direct_source : String := prim_string_concat fast_nat_fixture_canonical
+    r#"def one : Nat := S Z;
+       def two : Nat := S one;
+       def saturated : Nat := sub two one;
+       def alias : Nat -> Nat -> Nat := sub;
+       def saved : Nat -> Nat := sub two;
+       def invoke (f : Nat -> Nat) : Nat := f one;
+       def escaped : Nat := invoke saved;
+       def test_order (left right : Nat) : Bool :=
+         match compareNat right left with | LT => True | EQ => True | GT => False end;
+       def both (left right : Bool) : Bool := match left with | True => right | False => False end;
+       def predicate : Bool := both (test_order two one) True;
+       def predicate_saved : Bool -> Bool := both (test_order one two);
+       def predicate_escaped : Bool := predicate_saved False;"#;
+
+private def direct_data_source : String := prim_string_concat direct_source
+    r#"def choose_three (a b : Nat) (flag : Bool) : Nat :=
+         match flag with | True => a | False => b end;
+       def choose_four (w x y : Nat) (use_x : Bool) : Nat :=
+         match use_x with | True => x | False => sub w y end;
+       def choose_generic (T : Type) (flag : Bool) (x y : T) : T :=
+         match flag with | True => x | False => y end;
+       def choose_unary (flag : Bool) : Nat :=
+         match flag with | True => one | False => two end;
+       def changed_eq (x y : Nat) : Bool := match x with | Z => False | S _ => eqNat x y end;"#;
+
+private def direct_fuel : Nat := 5000;
+
+private def direct_wide_source : String := prim_string_concat direct_source
+    r#"def Eight : Type := Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat;
+       def wide : Eight :=
+         fix again (a b c d e f g h : Nat) : Nat :=
+           match a with | Z => h | S prev => again prev b c d e f g h end;
+       def callback (action : Eight) (x : Nat) : Nat :=
+         match x with | Z => Z | S prev => action prev x x x x x x x end;
+       def Alias : Type := Eight;
+       def nested_alias (action : Alias) (x : Nat) : Nat :=
+         match x with | Z => Z | S prev => action prev x x x x x x x end;
+       def nine : Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat :=
+         fix again (a b c d e f g h i : Nat) : Nat :=
+           match a with | Z => i | S prev => again prev b c d e f g h i end;"#;
+
+private def direct_check (source : String) (test : ManagedCompiler -> Bool) : Bool :=
+    match compile_checked_source direct_fuel (prim_string_to_char_codes source) with
+    | CErr _ => False | COk program => match lower_recheck_program direct_fuel program with
+      | Left _ => False | Right checked => match checked_word_source_compiler direct_fuel checked with
+        | CErr _ => False | COk compiler => test compiler end end end;
+
+private def direct_instructions (function : MirFunction) : List MirInstruction :=
+    mir_program_instructions (MirProgramDef [function] [] [] (mir_function_id function));
+
+private def direct_call (id : Nat) (instruction : MirInstruction) : Bool :=
+    if let MirCall gc _ target operands := instruction then
+      if let MirMayGc := (gc : MirGc) then
+        if let MirDirect symbol := (target : MirCallTarget) then
+          andb (eqNat symbol id) (list_eq MirValue
+            (fun (expected actual : MirValue) =>
+              if let MirUse local := expected then checked_word_use local actual else False)
+            [MirUse 0, MirUse 1] operands)
+        else False
+      else False
+    else False;
+
+private def direct_indirect (instruction : MirInstruction) : Bool :=
+    if let MirCall _ _ target _ := instruction then
+      if let MirIndirect _ _ := (target : MirCallTarget) then True else False
+    else False;
+
+-- A saturated call on two already evaluated operands requires only one MIR
+-- instruction. Mismatches and aliases still request and invoke the getter.
+private def direct_shape (expected : Bool) (compiler : ManagedCompiler) (name : String) : Bool :=
+    if let Just id := compiler_test_name (managed_compiler_program compiler) name then
+      let scope : List (Maybe MirValue) := [Just MirValue (MirUse 1), Just MirValue (MirUse 0)] in
+      let term := CApp (CApp (CConst id) (CRel 1)) (CRel 0) in
+      match managed_expression compiler 128 scope term (checked_word_state 2) with
+      | Left _ => False | Right lowered =>
+          let (ManagedResultOf value state) := lowered in
+          let (ManagedStateOf _ _ _ pending known _ _) := state in
+          -- Each checked indirect call starts a new block after a descriptor guard.
+          let instructions := direct_instructions (managed_finish_function 0 [99]
+            [MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirManagedPtr] value state) in
+          andb (andb (list_eq Nat eqNat pending [id]) (list_eq Nat eqNat known [id]))
+            (if expected then
+               andb (checked_word_use 2 value)
+                 (andb (eqNat (length MirInstruction instructions) 1) (any MirInstruction (direct_call id) instructions))
+             else eqNat (length MirInstruction (filter MirInstruction direct_indirect instructions)) 2)
+      end
+    else False;
+
+private def direct_store (closure offset local : Nat) (instruction : MirInstruction) : Bool :=
+    if let MirStore base displacement value := instruction then
+      andb (andb (checked_word_use closure base) (checked_word_use local value))
+        (match x64_displacement_bytes displacement with | Left _ => False
+         | Right bytes => pe_bytes_equal bytes [offset, 0, 0, 0] end)
+    else False;
+
+private def direct_partial (compiler : ManagedCompiler) (id : Nat) (function : MirFunction) : Bool :=
+    let instructions := direct_instructions function in
+    if let Just first := compiler_nth MirInstruction instructions 0 then
+      if let MirManagedAlloc closure _ _ descriptor _ := (first : MirInstruction) then
+        if let Just address := compiler_nth MirInstruction instructions 1 then
+          if let MirAddress code worker := (address : MirInstruction) then
+            andb (andb (eqNat descriptor (managed_descriptor compiler 3)) (eqNat worker id))
+              (andb (any MirInstruction (direct_store closure 32 code) instructions)
+                (any MirInstruction (direct_store closure 40 1) instructions))
+          else False
+        else False
+      else False
+    else False;
+
+-- The reachability pass must keep a direct worker and a worker whose address
+-- escapes through a partial closure. Only the latter needs the getter.
+private def direct_valid (compiler : ManagedCompiler) (id : Nat) (entry : MirFunction)
+    (functions : List MirFunction) (escaped : Bool) : Bool :=
+    let (MirProgramDef stubs data libraries _) := checked_word_validation_program entry in
+    let start := mir_function_id entry in
+    let rest := filter MirFunction (fun (f : MirFunction) => notb (eqNat (mir_function_id f) start)) functions in
+    let objects := map Nat MirData (fun (kind : Nat) =>
+      MirDataDef (managed_descriptor compiler kind) False (mir_managed_descriptor_bytes kind)) [2, 3, 8] in
+    let program := MirProgramDef (append MirFunction stubs rest) (append MirData data objects) libraries start in
+    match mir_annotate_calls mir_default_limits program with
+    | Left _ => False | Right annotated => match mir_validate mir_default_limits annotated with
+      | Left _ => False | Right checked => match mir_reachable_program_with [] mir_default_limits checked with
+        | Left _ => False | Right selected =>
+            let (MirProgramDef retained _ _ _) := maybe MirProgram MirProgram annotated (fun (p : MirProgram) => p) selected in
+            let present (symbol : Nat) : Bool := if let Just _ := mir_find_function symbol retained then True else False in
+            let getter := present (managed_global_symbol compiler id) in
+            andb (present id) (if escaped then getter else notb getter)
+        end end end;
+
+private def direct_origin (id : Nat) (row : NativeFunctionOrigin) : Bool :=
+    let (NativeFunctionOriginOf symbol owner) := row in
+    if let NativeFunctionSource source managed := owner then
+      andb managed (andb (eqNat symbol id) (eqNat source id))
+    else False;
+
+private def direct_graph (compiler : ManagedCompiler) (name root : String) (escaped : Bool) : Bool :=
+    let find := compiler_test_name (managed_compiler_program compiler) in
+    if let Just id := find name then
+      if let Just entry := find root then
+        let initial := ManagedStateOf 300 [] [] [entry] [entry] (lower_empty_state 0)
+          (NativeOriginsEnabled (Nothing Nat) []) in
+        match managed_global_functions compiler direct_fuel 16 initial with
+        | Left _ => False | Right state =>
+            let (ManagedStateOf _ functions _ pending _ _ capture) := state in
+            if let Just start := mir_find_function (managed_global_symbol compiler entry) functions then
+              andb (andb (nullb Nat pending) (any NativeFunctionOrigin (direct_origin id) (native_origins_rows capture)))
+                (andb (any MirFunction (direct_partial compiler id) functions)
+                  (direct_valid compiler id start functions escaped))
+            else False
+        end
+      else False
+    else False;
+
+-- A synthetic raw reservation must own its source ID, even when the managed
+-- getter is also required. Its arity cannot dispatch the two-argument call.
+private def direct_reserved (compiler : ManagedCompiler) : Bool :=
+    if let Just id := compiler_test_name (managed_compiler_program compiler) "sub" then
+      let typ := LowerTypeOf (CSort 0) (Just MirType MirU32) False in
+      let reserved := managed_compiler_with_raw compiler
+        [LowerContractOf id (CSort 0) [] typ (Nothing PrimitiveBinding)] in
+      match managed_global_function reserved direct_fuel id (checked_word_state 0) with
+      | Left _ => False | Right state =>
+          let (ManagedStateOf _ functions _ _ _ _ _) := state in
+          if let Just _ := mir_find_function id functions then False else direct_shape False reserved "sub"
+      end
+    else False;
+
+private def direct_nested (natural : Nat) : Nat -> CoreTerm :=
+    fix nest (depth : Nat) : CoreTerm :=
+      match depth with | Z => CRel 0 | S prior => CLetIn (CRel 0) (CInd natural) (nest prior) end;
+
+private def direct_budget_case (compiler : ManagedCompiler) (id natural fuel left right : Nat)
+    (success : Bool) : Bool :=
+    let term : CoreTerm := CApp (CApp (CConst id) (direct_nested natural left)) (direct_nested natural right) in
+    let scope : List (Maybe MirValue) := [Just MirValue (MirUse 0)] in
+    match managed_expression compiler fuel scope term (checked_word_state 1) with
+    | Left error => if let LowerResourceExhausted := (error : NativeLowerError) then notb success else False
+    | Right _ => success end;
+
+private def direct_budget (compiler : ManagedCompiler) : Bool :=
+    let find := compiler_test_name (managed_compiler_program compiler) in
+    if let Just id := find "sub" then
+      if let Just natural := find "Nat" then
+        let check := direct_budget_case compiler id natural in
+        -- The outer spine needs three steps and the inner spine needs two.
+        -- With 64 fuel, the first operand receives 62 and the second 63.
+        andb (andb (check 3 0 0 False) (check 4 0 0 True))
+          (andb (check 64 61 62 True) (andb (check 64 62 62 False) (check 64 61 63 False)))
+      else False
+    else False;
+
+-- Check the exact call direction in a case over a literal Nat operation.
+-- A different body still has to call its own fully prepared definition.
+private def direct_compare_case (compiler : ManagedCompiler) (name result : String) (is_order fused : Bool) : Bool :=
+    let find := compiler_test_name (managed_compiler_program compiler) in
+    if let Just id := find name then
+    if let Just family := find result then
+      let arities : List Nat := if is_order then ([0,0,0] : List Nat) else ([0,0] : List Nat) in
+      let info : CaseInfo := MkCaseInfo family 0 arities in
+      let subject := CApp (CApp (CConst id) (CRel 1)) (CRel 0) in
+      let branches : List CoreTerm := if is_order then ([CRel 0,CRel 1,CRel 0] : List CoreTerm)
+        else ([CRel 1,CRel 0] : List CoreTerm) in
+      let term := CCase info (CSort 0) subject branches in
+      let scope : List (Maybe MirValue) := [Just MirValue (MirUse 1), Just MirValue (MirUse 0)] in
+      match managed_expression compiler 128 scope term (checked_word_state 2) with
+      | Left _ => False | Right lowered =>
+        let (ManagedResultOf value state) := lowered in
+        let instructions := direct_instructions (managed_finish_function 0 [99]
+          [MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirManagedPtr] value state) in
+        let scalar := any MirInstruction (direct_call (managed_descriptor compiler 24)) instructions in
+        let boxed := any MirInstruction (direct_call id) instructions in
+        if fused then scalar && notb boxed else boxed && notb scalar
+      end
+    else False else False;
+
+private def direct_arguments (compiler : ManagedCompiler) (name : String) (erased : Bool)
+    (indices : List Nat) (saturated : Bool) : Bool :=
+    let find := compiler_test_name (managed_compiler_program compiler) in
+    if let Just id := find name then
+    if let Just natural := find "Nat" then
+      let head := if erased then CApp (CConst id) (CInd natural) else CConst id in
+      let term := foldl Nat CoreTerm (fun (f : CoreTerm) (i : Nat) => CApp f (CRel i)) head indices in
+      let slots : List Nat := [0,1,2,3,4,5,6,7] in
+      let scope := map Nat (Maybe MirValue) (fun (i : Nat) => Just MirValue (MirUse i)) slots in
+      match managed_expression compiler 128 scope term (checked_word_state 8) with
+      | Left _ => False | Right lowered =>
+        let (ManagedResultOf value state) := lowered in
+        let params := map Nat MirLocal (fun (i : Nat) => MirLocalDef i MirManagedPtr) slots in
+        let code := direct_instructions (managed_finish_function 0 [99] params value state) in
+        let matches (op : MirInstruction) : Bool :=
+          if let MirCall gc _ target args := op then
+            if let MirMayGc := (gc : MirGc) then
+              if let MirDirect symbol := (target : MirCallTarget) then
+                eqNat symbol id && list_eq MirValue
+                  (fun (expected found : MirValue) =>
+                    if let MirUse local := expected then checked_word_use local found else False)
+                  (map Nat MirValue MirUse indices) args
+              else False
+            else False
+          else False in
+        if saturated then eqNat (length MirInstruction code) 1 && any MirInstruction matches code
+        else notb (any MirInstruction matches code) && any MirInstruction direct_indirect code
+      end
+    else False else False;
+
+-- The first argument is under eight applications. With fuel 64 it has
+-- 56 levels left, including the final variable. The last operand has 63.
+private def direct_wide_budget (compiler : ManagedCompiler) : Bool :=
+    let find := compiler_test_name (managed_compiler_program compiler) in
+    if let Just id := find "wide" then
+    if let Just natural := find "Nat" then
+      let check (left right : Nat) (ok : Bool) : Bool :=
+        let term := foldl CoreTerm CoreTerm CApp (CConst id)
+          [direct_nested natural left, CRel 0, CRel 0, CRel 0, CRel 0, CRel 0, CRel 0, direct_nested natural right] in
+        let scope : List (Maybe MirValue) := [Just MirValue (MirUse 0)] in
+        match managed_expression compiler 64 scope term (checked_word_state 1) with
+        | Left error => if let LowerResourceExhausted := (error : NativeLowerError) then notb ok else False
+        | Right _ => ok end in
+      check 55 62 True && check 56 62 False && check 55 63 False
+    else False else False;
+
+private def direct_wide_worker (compiler : ManagedCompiler) : Bool :=
+    -- Only a linked traversal can assume that its recursive target exists.
+    if let Just id := compiler_test_name (managed_compiler_program compiler) "wide" then
+    if let Right state := managed_global_function (managed_compiler_for_link compiler)
+        direct_fuel id (checked_word_state 0) then
+      let (ManagedStateOf _ functions _ _ _ _ _) := state in
+      if let Just worker := mir_find_function id functions then
+        let (MirFunctionDef _ _ parameters _ _ _ _) := worker in
+        let recurs (instruction : MirInstruction) : Bool :=
+          if let MirCall gc _ target operands := instruction then
+          if let MirMayGc := (gc : MirGc) then
+          if let MirDirect symbol := (target : MirCallTarget) then
+            eqNat symbol id && eqNat (length MirValue operands) 8
+          else False else False else False in
+        eqNat (length MirLocal parameters) 8 && any MirInstruction recurs (direct_instructions worker)
+      else False
+    else False else False;
+
+-- Exercise the isolated and complete traversals on exactly the same
+-- declarations. A caller in the latter can use the worker only if it is
+-- present, and the linked source closure must still contain its traced slot.
+private def direct_linked_layout (compiler : ManagedCompiler) : Bool :=
+    let find := compiler_test_name (managed_compiler_program compiler) in
+    if let Just caller := find "call_choice" then
+    if let Just target := find "choose_unary" then
+    if let Just identity := find "keep_input" then
+      let code (id : Nat) (state : ManagedState) : List MirInstruction :=
+        let (ManagedStateOf _ functions _ _ _ _ _) := state in
+        if let Just function := mir_find_function (managed_global_symbol compiler id) functions then
+          direct_instructions function
+        else [] in
+      let invokes (symbol count : Nat) (op : MirInstruction) : Bool :=
+        if let MirCall gc _ callee args := op then
+        if let MirMayGc := (gc : MirGc) then
+        if let MirDirect id := (callee : MirCallTarget) then
+          eqNat id symbol && eqNat (length MirValue args) count
+        else False else False else False in
+      let allocated (op : MirInstruction) : List Nat :=
+        if let MirManagedAlloc _ _ _ descriptor _ := op then [descriptor] else [] in
+      let layout (state : ManagedState) (ids : List Nat) : Bool :=
+        pe_bytes_equal (concat_map MirInstruction Nat allocated (code identity state))
+          (map Nat Nat (managed_descriptor compiler) ids) in
+      let isolated (id : Nat) := managed_global_function compiler direct_fuel id (checked_word_state 0) in
+      let initial := ManagedStateOf 300 [] [] [caller, identity] [caller, identity]
+        (lower_empty_state 0) NativeOriginsDisabled in
+      if let Right first := isolated caller then
+      if let Right second := isolated identity then
+      if let Right linked := managed_global_functions compiler direct_fuel 32 initial then
+        let (ManagedStateOf _ functions _ pending _ _ _) := linked in
+        let original := code caller first in
+        let complete := code caller linked in
+        if let Just _ := mir_find_function target functions then
+          nullb Nat pending && any MirInstruction direct_indirect original &&
+          any MirInstruction (invokes (managed_global_symbol compiler target) 0) original &&
+          notb (any MirInstruction direct_indirect complete) &&
+          any MirInstruction (invokes target 1) complete &&
+          layout second [2,3] && layout linked [3]
+        else False
+      else False else False else False
+    else False else False else False;
+
+def native_direct_tests (_ : Unit) : List (Pair String Bool) :=
+    let test : String -> Bool -> Pair String Bool := MkPair String Bool in
+    [test "Only the complete traversal pairs direct peer calls with compact source closures"
+       (direct_check (prim_string_concat direct_data_source
+         "def call_choice : Nat := choose_unary True; def keep_input (x : Nat) : Nat := x;")
+         direct_linked_layout),
+     test "a recursive alias re-enters the linked eight-argument worker"
+       (direct_check direct_wide_source direct_wide_worker),
+     test "eight arguments preserve register and stack order through a recursive alias"
+       (direct_check direct_wide_source (fun (compiler : ManagedCompiler) =>
+         direct_arguments compiler "wide" False [6,4,1,0,3,7,5,2] True)),
+     test "partial application and a ninth recursive argument retain the closure path"
+       (direct_check direct_wide_source (fun (compiler : ManagedCompiler) =>
+         direct_arguments compiler "wide" False [0,1,2,3,4,5,6] False &&
+         direct_arguments compiler "nine" False [0,1,2,3,4,5,6,7] False)),
+     test "a callback may have one transparent telescope alias"
+       (direct_check direct_wide_source (fun (compiler : ManagedCompiler) =>
+         direct_arguments compiler "callback" False [0,1] True &&
+         direct_arguments compiler "nested_alias" False [0,1] False)),
+     test "a wide direct call retains the exact application depth budget"
+       (direct_check direct_wide_source direct_wide_budget),
+     test "one to four data arguments retain the source operand order"
+       (direct_check direct_data_source (fun (compiler : ManagedCompiler) =>
+         direct_arguments compiler "choose_unary" False [3] True &&
+         direct_arguments compiler "choose_three" False [1,3,2] True &&
+         direct_arguments compiler "choose_four" False [2,0,3,1] True)),
+     test "type erasure keeps the leading hole and all live arguments"
+       (direct_check direct_data_source (fun (compiler : ManagedCompiler) =>
+         direct_arguments compiler "choose_generic" True [3,0,2] True)),
+     test "undersaturated data calls still produce a curried result"
+       (direct_check direct_data_source (fun (compiler : ManagedCompiler) =>
+         direct_arguments compiler "choose_four" False [0,1] False)),
+     test "checked equality and comparison cases consume unboxed orders"
+       (direct_check direct_data_source (fun (compiler : ManagedCompiler) =>
+         direct_compare_case compiler "compareNat" "Ordering" True True &&
+         direct_compare_case compiler "eqNat" "Bool" False True)),
+     test "another equality definition keeps its own boxed result"
+       (direct_check direct_data_source (fun (compiler : ManagedCompiler) =>
+         direct_compare_case compiler "changed_eq" "Bool" False False)),
+     test "exact Nat calls preserve argument order and request the checked global once"
+       (direct_check direct_source (fun (compiler : ManagedCompiler) =>
+         all String (direct_shape True compiler) ["eqNat", "add", "sub", "compareNat"])),
+     test "direct Nat worker survives MIR validation while the unused getter drops"
+       (direct_check direct_source (fun (compiler : ManagedCompiler) => direct_graph compiler "sub" "saturated" False)),
+     test "escaped partial Nat closure keeps its worker and traced operand"
+       (direct_check direct_source (fun (compiler : ManagedCompiler) => direct_graph compiler "sub" "escaped" True)),
+     test "Bool-valued cases keep their original bodies in shared direct workers"
+       (direct_check direct_source (fun (compiler : ManagedCompiler) =>
+         andb (all String (direct_shape True compiler) ["test_order", "both"])
+           (andb (direct_graph compiler "test_order" "predicate" False)
+             (direct_graph compiler "both" "predicate_escaped" True)))),
+     test "alias and raw ownership retain the original managed convention"
+       (direct_check direct_source (fun (compiler : ManagedCompiler) =>
+          andb (direct_shape False compiler "alias") (direct_reserved compiler))),
+     test "saturated Nat retains both application depth budgets" (direct_check direct_source direct_budget),
+     test "altered Nat recursion retains both unary calls"
+       (direct_check fast_nat_fixture_changed_sub (fun (compiler : ManagedCompiler) =>
+          direct_shape False compiler "sub"))];

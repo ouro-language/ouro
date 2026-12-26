@@ -1,0 +1,113 @@
+-- Compare the common module projection and require actual new keys for
+-- the edited graph. Changed reports cannot stand in for changed programs.
+import "native_anvil_cache_commands.ouro", "../std/text.ouro", "native_anvil_imports.ouro", "native_anvil_positive_model.ouro";
+
+def namv_workers : List String := ["ouro-anvil-cache.exe","ouro-anvil-check.exe"];
+
+def namv_jobs (label jobs frontend : String) : Bool :=
+    let expected := if elem String str_eq label ["cold","disabled"] then "1" else "4" in
+    elem String str_eq label namc_labels && str_eq jobs expected && str_eq frontend expected;
+
+private def namv_name (path : String) : String := fs_child namc_dir path;
+
+def namv_leaf (seed : Nat) (changed : Bool) : String :=
+    let start := mod_nat seed 5 in
+    str_cat4 nman_prelude "def cached : Nat := " (str_of_nat (if changed then S start else start)) ";\n";
+
+def namv_cases (seed : Nat) (changed : Bool) : List (Pair String String) :=
+    [nman_dep "leaf.ouro" (namv_leaf seed changed),
+     nman_dep "root.ouro" "import \"leaf.ouro\";\ndef result : Nat := S cached;\n"];
+
+def namv_inventory (seed : Nat) : String :=
+    let file (value : Pair String String) := let (MkPair name text) := value in JArr [JStr name,JStr text] in
+    let doc := JObj [qr_jstr "recipe" "module_cache",qr_jnum "seed" seed,
+      qr_jarr "files" (map (Pair String String) Json file (namv_cases seed False)),qr_jstr "changed" (namv_leaf seed True)] in
+    str_concat (json_print doc) "\n";
+
+private def namv_digest (row : Json) (key : String) : Bool :=
+    let text := qr_str_or row key "" in eq_nat (str_len text) 64 && str_char_all is_hex text;
+
+private def namv_identity (row : Json) : Json :=
+    let pick (key : String) (fallback : Json) := MkPair String Json key (qr_get_or row key fallback) in
+    let original := qr_get_or (qr_obj row "source") "sha256" JNull in
+    JObj [pick "path" JNull,MkPair String Json "nested_source_sha256" original,pick "imports" (JArr []),
+      pick "decls" (JArr []),pick "direct_key" JNull,pick "closure_key" JNull,pick "source_sha256" JNull];
+
+private def namv_mode (label : String) : String :=
+    if str_eq label "disabled" then "disabled" else if str_eq label "warm" then "hit" else "miss";
+
+private def namv_module (label : String) (leaf : Bool) (row : Json) : Bool :=
+    let filename := if leaf then "leaf.ouro" else "root.ouro" in
+    let imports := if leaf then "[]" else json_print (JArr [JStr (namv_name "leaf.ouro")]) in
+    let eq (key value : String) := str_eq (qr_str_or row key "") value in
+    let mode := namv_mode label in
+    let direct := if notb leaf && str_eq label "changed" then "hit" else mode in
+    eq "path" (namv_name filename) && str_eq (json_print (qr_get_or row "imports" JNull)) imports &&
+      all String (namv_digest row) ["direct_key","closure_key","source_sha256"] &&
+      eq "direct_cache" direct && eq "closure_cache" mode;
+
+private def namv_counts (label : String) (summary : Json) : Bool :=
+    let count (key : String) (expected : Nat) :=
+      str_eq (json_print (qr_get_or summary key JNull)) (str_of_nat expected) in
+    let warm := str_eq label "warm" in
+    let direct := if warm then 2 else if str_eq label "changed" then 1 else 0 in
+    let closure := if warm then 2 else 0 in
+    count "modules" 2 && count "direct_hits" direct && count "direct_misses" (sub 2 direct) &&
+      count "closure_hits" closure && count "closure_misses" (sub 2 closure);
+
+private def namv_rows (doc : Json) : List Json := qr_arr doc "modules";
+
+def namv_parse (label raw : String) : Maybe Json :=
+    let size := str_len raw in
+    let limits := MkJsonCodecLimits size json_max_depth size size size size (mul size 64) in
+    let none := Nothing Json in
+    match parse_json_checked limits raw with
+    | Left _ => none
+    | Right doc =>
+      let rows := namv_rows doc in
+      let enabled := if str_eq label "disabled" then "false" else "true" in
+      if str_eq (qr_str_or doc "kind" "") "ouro.anvil-module-cache.v1" && namv_digest doc "tool_hash" &&
+        str_eq (json_print (qr_get_or doc "cache_enabled" JNull)) enabled &&
+        str_is_digits (qr_str_or doc "fuel" "") && namv_counts label (qr_obj doc "summary") &&
+        eq_nat (length Json rows) 2 && namv_module label True (head Json JNull rows) &&
+        namv_module label False (nth Json JNull 1 rows) then Just Json doc else none
+    end;
+
+private def namv_delta (old fresh : Json) (leaf : Bool) : Bool :=
+    let same (key : String) := str_eq (qr_str_or old key "") (qr_str_or fresh key "") in
+    let changed := notb (same "closure_key") in
+    changed && (if leaf then notb (same "direct_key") && notb (same "source_sha256")
+      else same "direct_key" && same "source_sha256");
+
+def namv_equal (label : String) (early latest : Json) : Bool :=
+    let before := namv_rows early in
+    let after := namv_rows latest in
+    let same (key : String) := str_eq (qr_str_or early key "") (qr_str_or latest key "") in
+    let view (rows : List Json) := qr_dumps (JArr (map Json Json namv_identity rows)) in
+    same "tool_hash" && same "fuel" &&
+      (if str_eq label "changed" then namv_delta (head Json JNull before) (head Json JNull after) True &&
+        namv_delta (nth Json JNull 1 before) (nth Json JNull 1 after) False else str_eq (view before) (view after));
+
+def namv_core (previous : Maybe String) (raw : String) : String :=
+    match nap_snapshot raw with
+    | Nothing => "core-protocol"
+    | Just current => match previous with
+      | Nothing => ""
+      | Just earlier => match nap_snapshot earlier with
+        | Nothing => "core-protocol"
+        | Just first => if prim_string_eq first current then "module-cache-changed-artifact" else ""
+        end
+      end
+    end;
+
+def namv_laws : Bool :=
+    let first := "ouro.checked-program.v1\n1 2 \n" in
+    let second := "ouro.checked-program.v1\n1 3 \n" in
+    let compare := namv_core (Just String first) in
+    namv_jobs "cold" "1" "1" && namv_jobs "warm" "4" "4" &&
+      namv_jobs "disabled" "1" "1" && namv_jobs "changed" "4" "4" &&
+      notb (namv_jobs "cold" "1" "4") && notb (namv_jobs "warm" "1" "1") &&
+      notb (namv_jobs "random" "4" "4") && str_null (compare second) &&
+      str_eq (compare (str_replace first "\n" "\r\n")) "module-cache-changed-artifact" &&
+      str_eq (compare "ouro.checked-program.v1\n01 3 \n") "core-protocol" &&
+      (if let Nothing := namv_parse "warm" "{\"summary\":{}}" then True else False);

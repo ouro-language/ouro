@@ -1,0 +1,214 @@
+-- Parse a single f-string token. Only the scanner locates replacement
+-- fields. Parse their expressions in Load context, without evaluating them.
+import "python_ast.ouro", "python_primary.ouro", "python_quoted.ouro", "python_scan.ouro", "python_tokens.ouro", "lex.ouro",
+  "../../std/collections.ouro", "../../std/listx.ouro", "../../std/stringx.ouro";
+
+private def stfmt_normal (source : String) : String :=
+    str_replace (str_replace source "\r\n" "\n") "\r" "\n";
+
+-- After the scanner identifies a debug '=', the display text includes
+-- source trivia up to the conversion, colon or closing brace. It is not
+-- a quoted literal and must never be escape-decoded. CPython 3.12 drops
+-- comment-like text here, even for '#' in a quoted operand. Decline that
+-- spelling until the same source transformation can be reproduced.
+private def stfmt_label (word : String) (left cut marker : Nat) : Maybe (Pair Nat String) :=
+    let byte := prim_string_byte_at word in
+    let result (pos : Nat) (text : String) := Just (Pair Nat String) (MkPair Nat String pos text) in
+    if notb (eq_nat (byte cut) 61) then result cut "" else
+    let start := S left in
+    if str_contains (str_slice word start (marker - start)) "#" then Nothing (Pair Nat String) else
+    let suffix :=
+      (fix seek (fuel pos : Nat) : Nat := match fuel with
+       | Z => marker
+       | S rest => if eq_nat (byte pos) 33 then pos else seek rest (S pos)
+       end) (marker - (S cut)) (S cut) in
+    -- With a bare format specifier, CPython 3.12 may truncate a debug
+    -- label at an earlier != rather than the colon. Do not invent text.
+    let text := str_slice word start (suffix - start) in
+    if eq_nat suffix marker && eq_nat (byte marker) 58 && str_contains text "!=" then Nothing (Pair Nat String)
+    else result suffix (stfmt_normal text);
+
+private def stfmt_text (source label : String) (raw : Bool) (line : Nat) (rev : List STPythonValue)
+    : Maybe (Pair Nat (List STPythonValue)) :=
+    let text := stfmt_normal source in
+    let reject := Nothing (Pair Nat (List STPythonValue)) in
+    if let Just value := st_python_formatted_text text raw then
+      let row := line + str_count text "\n" in
+      let empty := if let STPyString word := value then str_null word else False in
+      let result (values : List STPythonValue) :=
+        Just (Pair Nat (List STPythonValue)) (MkPair Nat (List STPythonValue) row values) in
+      if empty && str_null label then result rev else
+      let combined := if str_null label then Just STPythonValue value
+        else st_python_join_text [value,STPyString label] in
+      if let Just joined := combined then
+        let first := if empty then row else line in
+        let stop := row + str_count label "\n" in
+        let field := MkPair String STPythonValue in
+        let node := STPyLocated first stop "Constant" [field "value" joined,field "kind" STPyNone] in
+        result (Cons STPythonValue node rev)
+      else reject
+    else reject;
+
+-- The opening brace counts as a grouping delimiter for line continuations.
+-- Replace it and its closer with parentheses just for tokenization, remove
+-- that outer pair, then restore offsets in the original UTF-8 bytes.
+def stfmt_tokens (source : String) (offset line : Nat) : Maybe (List STTok) :=
+    let reject := Nothing (List STTok) in
+    if let Right found := st_python_token_inventory (str_cat3 "(" source ")") then
+      if let Cons row more := STPythonTokenInventory_rows found then
+        if notb (nullb (List STTok) more) then reject else
+        if let Right tokens := st_python_lexemes row then
+          let rev := tail STTok (reverse_lin STTok (tail STTok tokens)) in
+          let rebase (acc : List STTok) (token : STTok) :=
+            let (MkSTTok word start stop current) := token in
+            Cons STTok (MkSTTok word (offset + start) (offset + stop) (line + (current - 1))) acc in
+          Just (List STTok) (foldl STTok (List STTok) rebase [] rev)
+        else reject
+      else reject
+    else reject;
+
+-- A conversion may be followed by whitespace or a comment in the field.
+private def stfmt_conversion (word : String) (cut marker : Nat) (debug : Bool) : Maybe String :=
+    let byte := prim_string_byte_at word in
+    if eq_nat cut marker then Just String (if debug && eq_nat (byte marker) 125 then "114" else "-1")
+    else if eq_nat (byte cut) 33 && elem Nat eq_nat (byte (cut + 1)) [97,114,115] then
+      Just String (str_of_nat (byte (cut + 1)))
+    else Nothing String;
+
+-- A plain format specification is a JoinedStr, including an empty one.
+-- Nested fields, escapes and physical line breaks require their own
+-- tokenizer semantics. Never treat them as verbatim format text.
+private def stfmt_spec (word : String) (marker line : Nat) : Maybe (Pair Nat STPythonValue) :=
+    let byte := prim_string_byte_at word in
+    let finish (stop : Nat) (spec : STPythonValue) :=
+      Just (Pair Nat STPythonValue) (MkPair Nat STPythonValue stop spec) in
+    let reject := Nothing (Pair Nat STPythonValue) in
+    if eq_nat (byte marker) 125 then finish marker STPyNone else
+    if notb (eq_nat (byte marker) 58) then reject else
+    let start := S marker in
+    (fix scan (fuel pos : Nat) : Maybe (Pair Nat STPythonValue) :=
+      match fuel with
+      | Z => reject
+      | S rest =>
+        let c := byte pos in
+        if eq_nat c 125 then
+          let field := MkPair String STPythonValue in
+          let text := str_slice word start (pos - start) in
+          let part := STPyLocated line line "Constant" [field "value" (STPyString text),field "kind" STPyNone] in
+          let values := if str_null text then Nil STPythonValue else singleton STPythonValue part in
+          finish pos (STPyLocated line line "JoinedStr" [field "values" (STPyList values)])
+        else if elem Nat eq_nat c [123,92,10,13] then reject
+        else scan rest (S pos)
+      end) (str_len word - start) start;
+
+private def stfmt_value (parse : List STTok -> Either STPythonScanError STPythonValue)
+    (source : String) (offset line stop : Nat) (conversion : String) (spec : STPythonValue) : Maybe STPythonValue :=
+    let reject := Nothing STPythonValue in
+    if let Just tokens := stfmt_tokens source offset line then
+      if let Right value := parse tokens then
+        let field := MkPair String STPythonValue in
+        Just STPythonValue (STPyLocated line stop "FormattedValue"
+          [field "value" value,field "conversion" (STPyNumber conversion),field "format_spec" spec])
+      else reject
+    else reject;
+
+def st_python_formatted (parse : List STTok -> Either STPythonScanError STPythonValue)
+    (item : STTok) : Maybe STPythonValue :=
+    let (MkSTTok word base _ first) := item in
+    let reject := Nothing STPythonValue in
+    if let Just ranges := st_python_format_ranges word then
+      let (MkSTPythonFormatRanges raw start stop fields) := ranges in
+      (fix scan (pending : List STPyFormatField) (pos line : Nat) (rev : List STPythonValue) : Maybe STPythonValue :=
+        let (STPFField left cut marker) := head STPyFormatField (STPFField stop stop stop) pending in
+        if let Just heading := stfmt_label word left cut marker then
+          let (MkPair suffix_start label) := heading in
+          if let Just prefix := stfmt_text (str_slice word pos (left - pos)) label raw line rev then
+            let (MkPair row values) := prefix in
+            match pending with
+            | Nil => Just STPythonValue (STPyLocated first row "JoinedStr"
+                [MkPair String STPythonValue "values" (STPyList (reverse_lin STPythonValue values))])
+            | Cons _ rest =>
+              if let Just conversion := stfmt_conversion word suffix_start marker (notb (str_null label)) then
+                let source := str_slice word (left + 1) (cut - (left + 1)) in
+                let text := str_slice word left (marker - left) in
+                let last_line := row + str_count (stfmt_normal text) "\n" in
+                if let Just suffix := stfmt_spec word marker last_line then
+                  let (MkPair close spec) := suffix in
+                  if let Just node := stfmt_value parse source (base + left) row last_line conversion spec then
+                    scan rest (S close) last_line (Cons STPythonValue node values)
+                  else reject
+                else reject
+              else reject
+            end
+          else reject
+        else reject) fields start first []
+    else reject;
+
+-- A plain literal contributes a Constant even if its value is empty.
+-- In contrast, an empty formatted literal has no values to contribute.
+private def stfmt_parts (parse : List STTok -> Either STPythonScanError STPythonValue)
+    (item : STTok) : Maybe (List STPythonValue) :=
+    let reject := Nothing (List STPythonValue) in
+    let word := st_tok_value item in
+    if st_python_fstring word then
+      if let Just node := st_python_formatted parse item then
+        if let STPyList values := stpa_field node "values" then Just (List STPythonValue) values else reject
+      else reject
+    else if let Just value := st_python_quoted [word] then
+      if let STPyBytes _ := value then reject else
+      let kind := if str_starts word "u" then STPyString "u" else STPyNone in
+      let field := MkPair String STPythonValue in
+      let node := STPyLocated (st_tok_line item) (st_python_token_end_line item) "Constant"
+        [field "value" value,field "kind" kind] in
+      Just (List STPythonValue) [node]
+    else reject;
+
+-- Coalesce each run of Constants once. Its first token supplies both
+-- the starting line and the kind, and its last token supplies the end.
+private def stfmt_flush (chunks rev : List STPythonValue) : Maybe (List STPythonValue) :=
+    let ok := Just (List STPythonValue) in
+    let reject := Nothing (List STPythonValue) in
+    if let Cons final prior := chunks then
+      let first := last STPythonValue final prior in
+      if let STPyLocated start _ _ _ := first then
+        if let STPyLocated _ stop _ _ := final then
+          let combined := if nullb STPythonValue prior then Just STPythonValue (stpa_field final "value")
+            else st_python_join_text (map STPythonValue STPythonValue (fun item => stpa_field item "value")
+              (reverse_lin STPythonValue chunks)) in
+          if let Just value := combined then
+            let empty := if let STPyString text := value then str_null text else False in
+            let field := MkPair String STPythonValue in
+            let node := STPyLocated start stop "Constant" [field "value" value,field "kind" (stpa_field first "kind")] in
+            if empty then ok rev else ok (Cons STPythonValue node rev)
+          else reject
+        else reject
+      else reject
+    else ok rev;
+
+private def stfmt_merge (values : List STPythonValue) : Maybe (List STPythonValue) :=
+    let reject := Nothing (List STPythonValue) in
+    (fix scan (pending chunks rev : List STPythonValue) : Maybe (List STPythonValue) :=
+      match pending with
+      | Nil => if let Just parts := stfmt_flush chunks rev then
+          Just (List STPythonValue) (reverse_lin STPythonValue parts) else reject
+      | Cons item rest =>
+        if stpa_is item "Constant" then scan rest (Cons STPythonValue item chunks) rev
+        else if stpa_is item "FormattedValue" then
+          if let Just parts := stfmt_flush chunks rev then scan rest [] (Cons STPythonValue item parts)
+          else reject
+        else reject
+      end) values [] [];
+
+def st_python_joined (parse : List STTok -> Either STPythonScanError STPythonValue)
+    (first : STTok) (more : List STTok) : Maybe STPythonValue :=
+    if nullb STTok more then st_python_formatted parse first else
+    let items := Cons STTok first more in
+    let reject := Nothing STPythonValue in
+    if let Just groups := list_traverse_maybe STTok (List STPythonValue) (stfmt_parts parse) items then
+      let values := flatten STPythonValue groups in
+      if let Just parts := stfmt_merge values then
+        let stop := st_python_token_end_line (last STTok first more) in
+        Just STPythonValue (STPyLocated (st_tok_line first) stop "JoinedStr"
+          [MkPair String STPythonValue "values" (STPyList parts)])
+      else reject
+    else reject;

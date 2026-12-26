@@ -1,68 +1,34 @@
 """Check the partial comparator against the bounded conversion worker."""
 from __future__ import annotations
 
-import argparse
-from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
-import json
-from pathlib import Path
-from tempfile import TemporaryDirectory
-import unittest
-
-from conversion_differential_test import CORE_TAGS, SORT_ONE, SORT_ZERO, query_records
-from conversion_trace import NAT
-import conversion_trace_replay as replay
-from conversion_trace_selftest import jsonl
+from conversion_differential_test import QueryFixture, QueryNodes, SORT_ONE, SORT_ZERO, query_records
 
 
 def add_constant_entry(rows: list[list], name: int, annotation: tuple, body: tuple | None) -> None:
     query, trailer = rows[-2:]
     del rows[-2:]
-
-    def constructor(tag: int, *fields: int) -> int:
-        ref = len(rows)
-        rows.append(["node", ref, tag, len(fields), list(fields)])
-        return ref
-
-    def nat(value: int) -> int:
-        ref = len(rows)
-        rows.append(["node", ref, NAT, value, None])
-        return ref
-
-    def core(term: tuple) -> int:
-        kind, *fields = term
-        refs = [core(value) if isinstance(value, tuple) else nat(value) for value in fields]
-        return constructor(CORE_TAGS[kind], *refs)
+    nodes = QueryNodes(rows)
 
     # Reuse the old environment node to keep every wire node reachable.
     empty_index = query[4]
     empty_entries = rows[empty_index][4][0]
     rows[empty_index][2:] = [0, 0, []]
-    key = nat(name)
-    definition = empty_entries if body is None else constructor(1, core(body))
-    entry = constructor(0, key, core(annotation), definition)
-    entries = constructor(1, entry, empty_entries)
-    index = constructor(1, nat(1), key, constructor(1, entry), empty_index, empty_index)
-    query[4] = constructor(0, entries, index)
+    key = nodes.nat(name)
+    definition = empty_entries if body is None else nodes.constructor(1, nodes.core(body))
+    entry = nodes.constructor(0, key, nodes.core(annotation), definition)
+    entries = nodes.constructor(1, entry, empty_entries)
+    index = nodes.constructor(1, nodes.nat(1), key, nodes.constructor(1, entry), empty_index, empty_index)
+    query[4] = nodes.constructor(0, entries, index)
     trailer[1] = len(rows) - 1
     rows.extend((query, trailer))
 
 
-class ConversionQueryFragmentTests(unittest.TestCase):
-    executable: Path
-
-    def setUp(self) -> None:
-        temporary = TemporaryDirectory(prefix="ouro-conversion-query-")
-        self.addCleanup(temporary.cleanup)
-        self.path = Path(temporary.name) / "query.jsonl"
+class ConversionQueryFragmentTests(QueryFixture):
+    temp_prefix = "ouro-conversion-query-"
+    trace_name = "query.jsonl"
 
     def check_records(self, rows: list[list], candidate: str) -> None:
-        self.path.write_bytes(jsonl(rows))
-        stdout, stderr = StringIO(), StringIO()
-        with redirect_stdout(stdout), redirect_stderr(stderr):
-            code = replay.main(["--replay", str(self.executable), "--trace", str(self.path), "--timeout", "10"])
-        self.assertEqual(code, 0, stderr.getvalue())
-        counts = json.loads(stdout.getvalue())["traces"][0]["coverage"]["candidate"]
+        counts = self.replay_coverage(rows)["candidate"]
         self.assertEqual(counts[candidate], 1, f"expected {candidate}, got {counts}")
 
     def check_query(self, fuel: int, left: tuple, right: tuple, outcome: str, candidate: str, *,
@@ -178,12 +144,7 @@ class ConversionQueryFragmentTests(unittest.TestCase):
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--replay", type=Path, required=True, help="built offline replay executable")
-    options = parser.parse_args()
-    ConversionQueryFragmentTests.executable = options.replay
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(ConversionQueryFragmentTests)
-    return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
+    return ConversionQueryFragmentTests.run_tests(__doc__)
 
 
 if __name__ == "__main__":

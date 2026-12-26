@@ -1,0 +1,121 @@
+-- Extended style cases from scripts/analyze_precision_suite.sh. Run the public
+-- analyzer, fixer and formatter in the checkout, with their normal child limits.
+import "native_analyze_inputs_support.ouro", "native_analyze_style_report.ouro",
+  "../tools/analyze/native_workspace.ouro", "../tools/native_sibling.ouro",
+  "../std/fs.ouro", "../std/pathx.ouro", "../std/process.ouro", "../std/stringx.ouro";
+
+private def anip_style_run (out name image : String) (words : List String) (code : Nat) : IO ProcResult :=
+    let seconds := if str_eq image "ouro-fix.exe" then 150 else 300 in
+    let log := fs_child out name in
+    match! native_sibling_capture (native_sibling_limits (mul seconds 1000)) image words "" with
+    | Left cause => do anip_fail (str_cat3 name " " (native_sibling_error_message cause));
+                       io_pure ProcResult (MkProcResult 127 "" "")
+    | Right child =>
+        do anip_write (str_concat log ".out") (proc_stdout child);
+           anip_write (str_concat log ".err") (proc_stderr child);
+           anip_write (str_concat log ".code") (str_concat (str_of_nat (proc_code child)) "\n");
+           anip_require (eq_nat code (proc_code child)) (str_cat3 name " exit=" (str_of_nat (proc_code child)));
+           io_pure ProcResult child
+    end
+
+private def anip_style_ok (name : String) : IO Unit := println (str_concat "NATIVE_ANALYZE_OK " name)
+
+private def anip_style_observe (out name : String) (flags : List String) (scope rel : String)
+    (codes : List String) : IO String :=
+    let words := append String flags ["--scope", scope] in
+    let expected := if nullb String codes then 0 else 1 in
+    do let! before := anip_read rel;
+       let! child := anip_style_run out name "ouro-analyze.exe" ["--strict", "--include-fixtures", ..words] expected;
+       anip_require (anip_style_report_guard rel codes child) (str_concat name " report or diagnostic mismatch");
+       anip_expect rel before;
+       io_pure String (proc_stdout child)
+
+private def anip_style_profiles (out : String) : IO Unit :=
+    let bad := "tests/analyze/style_bad" in
+    let good := "tests/analyze/style_good" in
+    let probe (name : String) (flags : List String) := anip_style_observe out name flags bad
+        (fs_child bad "main.ouro") ["OURO-DF001", "OURO-NAME001", "OURO-SIMP005"] in
+    do let! expected := probe "style_explicit"
+            ["--enable-dataflow", "--enable-metrics", "--enable-simplify", "--enable-perf", "--enable-naming"];
+       anip_style_ok "style_explicit";
+       let! actual := probe "style_profile" ["--enable-style"];
+       anip_require (prim_string_eq expected actual) "style profile differs from its explicit family union";
+       anip_style_ok "style_profile";
+       let! repeated := probe "style_repeated" ["--enable-style", "--enable-style", "--enable-naming"];
+       anip_require (prim_string_eq actual repeated) "repeated style profile changed the report";
+       anip_style_ok "style_repeated";
+       let! _ := anip_style_observe out "style_good" ["--enable-style"] good (fs_child good "main.ouro") [];
+       anip_style_ok "style_good"
+
+private def anip_style_refusals (out : String) : IO Unit :=
+    let reject (name : String) (args : List String) (reason : String) :=
+        do let! child := anip_style_run out name "ouro-analyze.exe"
+             ["--strict", "--include-fixtures", "--enable-style", ..args] 2;
+           anip_require (andb (str_null (proc_stdout child)) (prim_string_eq (proc_stderr child) reason))
+             (str_concat name " wrong refusal");
+           anip_style_ok name in
+    let good := "tests/analyze/style_good" in
+    let bad := "--unknown-style-option" in
+    let unknown := "ANALYZE_FAIL: unsupported analyzer option: --unknown-style-option\n" in
+    do reject "style_unknown" [bad, "--scope", good] unknown;
+       reject "style_unknown_value" [bad, "value", "--scope", good] unknown;
+       reject "style_unknown_last" ["--scope", good, bad] unknown;
+       reject "style_scope_without_value" ["--scope"] "ANALYZE_FAIL: missing value for --scope\n";
+       reject "style_baseline_without_value" ["--api-baseline"] "ANALYZE_FAIL: missing value for --api-baseline\n";
+       let! full := prim_fs_realpath out;
+       let missing := fs_child (path_from_host full) "nonexistent-style-scope" in
+       do anip_require (path_is_abs full) "cannot resolve style output";
+          reject "style_missing" ["--scope", missing] (anip_missing missing)
+
+private def anip_style_roundtrip (out path rel original : String) : IO Unit :=
+    let analyze (name : String) (codes : List String) :=
+        do let! _ := anip_style_observe out name ["--enable-style"] path rel codes;
+           anip_style_ok name in
+    let review (name mode : String) (code : Nat) :=
+        do let! child := anip_style_run out name "ouro-fix.exe" [mode, path] code;
+           anip_require (andb (str_null (proc_stdout child))
+             (str_contains (proc_stderr child) "review-required suggestions (not applied)"))
+             (str_concat name " expected review-only suggestion");
+           anip_expect path original;
+           anip_style_ok name in
+    let check (formatted name image : String) :=
+        do let! child := anip_style_run out name image ["--check", path] 0;
+           anip_require (andb (str_null (proc_stdout child)) (str_null (proc_stderr child)))
+             (str_concat name " expected clean check");
+           anip_expect path formatted;
+           anip_style_ok name in
+    do analyze "style_fix_before" ["OURO-DF001"];
+       review "style_fix_write" "--write" 0;
+       analyze "style_review_retained" ["OURO-DF001"];
+       review "style_review_check" "--check" 1;
+       -- Apply the reviewed discard explicitly. It is never an automatic fix.
+       anip_write path (str_replace original "(unused : Nat)" "(_unused : Nat)");
+       let! child := anip_style_run out "style_fmt_write" "ouro-fmt.exe" ["--write", path] 0;
+       let! formatted := anip_read path;
+       anip_require (andb (str_null (proc_stderr child)) (str_contains formatted "(_unused : Nat)"))
+         "style_fmt_write lost reviewed discard";
+       anip_style_ok "style_fmt_write";
+       check formatted "style_fix_check" "ouro-fix.exe";
+       check formatted "style_fmt_check" "ouro-fmt.exe";
+       analyze "style_fix_after" []
+
+-- A private depth-two directory keeps the import stable for any --out.
+def anip_style_checks (out : String) : IO Unit :=
+    let source := "import \"../../std/data.ouro\";\ndef style_unused (unused : Nat) : Nat := 0;\n" in
+    let fail (error : NativeAnalyzeWorkspaceError) := anip_fail (native_analyze_workspace_error_message error) in
+    do anip_style_profiles out;
+       anip_style_refusals out;
+       match! native_analyze_workspace_create "_build" with
+       | Left error => fail error
+       | Right workspace => match! native_analyze_workspace_write workspace "input.ouro" source with
+         | Left error => fail error
+         | Right path =>
+             let rel := path_join ["_build", path_basename (native_analyze_workspace_path workspace), "input.ouro"] in
+             do anip_expect rel source;
+                anip_style_roundtrip out (path_from_host path) rel source;
+                match! native_analyze_workspace_cleanup workspace with
+                | Left error => fail error
+                | Right _ => println "ANALYZE_NATIVE_STYLE_SUITE rows=18"
+                end
+         end
+       end

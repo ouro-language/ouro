@@ -1,0 +1,79 @@
+-- Read-only source-presence and compiler-wiring checks. Every path is
+-- repository-relative, fixed by the model and observed once per run.
+import "native_hygiene_model.ouro", "../std/fs.ouro", "../std/collections.ouro";
+
+private def HygieneSnapshot : Type := List (Pair String HygieneObservation);
+
+-- A failed metadata query alone is not evidence that a retired file is gone.
+private def hygiene_confirm_missing (path : String) : IO HygieneObservation :=
+    let folder := path_dirname path in
+    let name := str_lower (path_basename path) in
+    match! fs_list_checked folder with
+    | Left error => io_pure HygieneObservation (HygieneUnknown (fs_error_message error))
+    | Right entries =>
+        let exists := any String (fun (item : String) => str_eq (str_lower item) name) entries in
+        io_pure HygieneObservation (if exists then HygieneUnknown "inaccessible entry" else HygieneMissing)
+    end;
+
+private def hygiene_observe (needed : List String) (path : String) : IO HygieneObservation :=
+    match! fs_kind_checked path with
+    | Left error => io_pure HygieneObservation (HygieneUnknown (fs_error_message error))
+    | Right kind => match kind with
+      | FsPathUnavailable => hygiene_confirm_missing path
+      | FsDirectory => io_pure HygieneObservation (HygieneUnknown "unexpected directory")
+      | FsUnsafeEntry => io_pure HygieneObservation (HygieneUnknown "unsafe entry")
+      | FsRegularFile =>
+          if elem String str_eq path needed then match! fs_read_checked path with
+            | Left failure => io_pure HygieneObservation (HygieneUnknown (fs_error_message failure))
+            | Right text => io_pure HygieneObservation (HygienePresent text)
+            end
+          else io_pure HygieneObservation (HygienePresent "")
+      end
+    end;
+
+private def hygiene_needs_text (probe : HygieneProbe) : Bool := match probe with
+    | HygieneText _ required forbidden => notb (nullb String required && nullb String forbidden)
+    | HygieneCollectorRoute => True
+    | HygieneAbsent _ => False
+    end;
+
+private def hygiene_snapshot (checks : List HygieneCheck) : IO HygieneSnapshot :=
+    let probes := concat_map HygieneCheck HygieneProbe HygieneCheck_probes checks in
+    let paths := str_sort_uniq (map HygieneProbe String hygiene_path probes) in
+    let needed := map HygieneProbe String hygiene_path (filter HygieneProbe hygiene_needs_text probes) in
+    io_fold String HygieneSnapshot (fun (acc : HygieneSnapshot) (path : String) =>
+      do let! observed := hygiene_observe needed path;
+         io_pure HygieneSnapshot (Cons (Pair String HygieneObservation)
+           (MkPair String HygieneObservation path observed) acc)) (Nil (Pair String HygieneObservation)) paths;
+
+private def hygiene_reason (snapshot : HygieneSnapshot) (reason : Maybe String)
+    (probe : HygieneProbe) : Maybe String :=
+    if let Just _ := reason then reason else
+      let path := hygiene_path probe in
+      let value := lookup String HygieneObservation str_eq path snapshot in
+      match hygiene_issue probe (fromMaybe HygieneObservation (HygieneUnknown "not observed") value) with
+      | Nothing => Nothing String
+      | Just error => Just String (str_cat3 path " " error)
+      end;
+
+private def hygiene_report (snapshot : HygieneSnapshot) (failures : Nat) (check : HygieneCheck) : IO Nat :=
+    let (MkHygieneCheck label probes) := check in
+    match foldl HygieneProbe (Maybe String) (hygiene_reason snapshot) (Nothing String) probes with
+    | Nothing => do println (str_concat "NATIVE_HYGIENE_OK " label); io_pure Nat failures
+    | Just message =>
+        do eprintln (str_cat4 "NATIVE_HYGIENE_FAIL " label " " message); io_pure Nat (S failures)
+    end;
+
+private def hygiene_run : IO Unit :=
+    let checks := hygiene_checks in
+    do let! snapshot := hygiene_snapshot checks;
+       let! failures := io_fold HygieneCheck Nat (hygiene_report snapshot) 0 checks;
+       if eq_nat failures 0 then
+         println (str_concat "NATIVE_HYGIENE_SOURCES_OK checks=" (str_of_nat (length HygieneCheck checks)))
+       else do eprintln (str_concat "NATIVE_HYGIENE_SOURCES_FAIL checks=" (str_of_nat failures)); exit 1;
+
+-- @entry main
+def main : IO Unit :=
+    do let! args := argv;
+       if list_eq String str_eq (tail String args) ["--check"] then hygiene_run
+       else do eprintln "usage: native-hygiene --check"; exit 2;

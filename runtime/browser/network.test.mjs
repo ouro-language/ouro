@@ -24,12 +24,6 @@ function fixture(t, options = {}) {
   return { scheduler, transport };
 }
 
-function deferred() {
-  let resolve;
-  const promise = new Promise((notify) => { resolve = notify; });
-  return { promise, resolve };
-}
-
 function body(chunks, cancel) {
   return new ReadableStream({
     pull(controller) {
@@ -219,8 +213,8 @@ test('Fetch distinguishes HTTP status, redirects, transport errors, UTF-8 and li
 
 test('Fetch cancellation and deadline stop the active stream', { timeout: 1000 }, async (t) => {
   for (const trigger of ['cancelled', 'timeout']) {
-    const reading = deferred();
-    const cancelled = deferred();
+    const reading = Promise.withResolvers();
+    const cancelled = Promise.withResolvers();
     const cancellation = createCancelToken();
     const { scheduler, transport } = fixture(t, {
       fetchImpl(_url, { signal }) {
@@ -243,8 +237,8 @@ test('Fetch cancellation and deadline stop the active stream', { timeout: 1000 }
 
 test('default Fetch enforces the transport policy on loopback HTTP', { timeout: 5000 }, async (t) => {
   const requests = [];
-  const started = deferred();
-  const aborted = deferred();
+  const started = Promise.withResolvers();
+  const aborted = Promise.withResolvers();
   const server = createServer((request, response) => {
     requests.push(request.url);
     switch (request.url) {
@@ -331,7 +325,7 @@ class Socket extends EventTarget {
 }
 
 function socketFixture(t, options, endpoint = socketUrl) {
-  let connected = deferred();
+  let connected = Promise.withResolvers();
   const { scheduler, transport } = fixture(t, {
     endpoints: { events: endpoint },
     openSocket(url, options) {
@@ -347,7 +341,7 @@ function socketFixture(t, options, endpoint = socketUrl) {
     scheduler,
     transport,
     async start(options) {
-      connected = deferred();
+      connected = Promise.withResolvers();
       const task = transport.connect('events', options);
       const socket = await connected.promise;
       return { task, socket };

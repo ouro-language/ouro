@@ -1,0 +1,193 @@
+-- Local evidence for Python work diagnostics. Gather facts in lexical
+-- preorder. A write inside a nested scope contributes only when the binding escapes.
+import "python_ast.ouro", "../../std/json.ouro", "../../std/assoc.ouro", "../../std/collections.ouro",
+  "../../std/listx.ouro", "../../std/stringx.ouro";
+
+def STWorkFacts : Type := List (Pair String (Pair String Nat));
+def STWorkAliases : Type := List (Pair String String);
+
+def stwf_line (node : STPythonValue) : Nat :=
+    if let STPyLocated line _ _ _ := node then line else 0;
+
+def stwf_stop (node : STPythonValue) : Nat :=
+    if let STPyLocated _ stop _ _ := node then stop else 0;
+
+def stwf_defined (node : STPythonValue) : Bool :=
+    elem String str_eq (stpa_tag node) ["FunctionDef","AsyncFunctionDef","ClassDef"];
+
+def stwf_id (node : STPythonValue) : String :=
+    if stpa_is node "Name" then stpa_string node "id" else "";
+
+private def stwf_write (node : STPythonValue) : Bool :=
+    elem String str_eq (stpa_tag (stpa_field node "ctx")) ["Store","Del"];
+
+-- The caller checks the full tree with stpa_walk before taking subtrees.
+def stwf_nodes (roots : List STPythonValue) (local_only : Bool) : List STPythonValue :=
+    let walk : Nat -> STPythonValue -> List STPythonValue :=
+      fix visit (depth : Nat) (node : STPythonValue) : List STPythonValue :=
+        match depth with
+        | Z => Nil STPythonValue
+        | S remaining =>
+        let nested := stwf_defined node || stpa_is node "Lambda" in
+        let children := if local_only && nested then Nil STPythonValue else
+          concat_map STPythonValue STPythonValue (fun item => visit remaining item) (stpa_children node) in
+        Cons STPythonValue node children end in
+    concat_map STPythonValue STPythonValue (walk json_max_depth) roots;
+
+private def stwf_local (node : STPythonValue) : List STPythonValue :=
+    if let STPyList body := stpa_field node "body" then stwf_nodes body True else stwf_nodes [node] True;
+
+private def stwf_escapes (node : STPythonValue) : List String :=
+    if elem String str_eq (stpa_tag node) ["Global","Nonlocal"] then
+      map STPythonValue String (fun item => if let STPyString name := item then name else "") (stpa_list node "names")
+    else [];
+
+private def stwf_import (node : STPythonValue) : String :=
+    let alias := stpa_string node "asname" in
+    if str_null alias then head String "" (str_split (stpa_string node "name") (str_head ".")) else alias;
+
+private def stwf_bindings (node : STPythonValue) : List String :=
+    let tag := stpa_tag node in
+    if stpa_is node "Name" && stwf_write node then [stwf_id node] else
+    if stwf_defined node then [stpa_string node "name"] else
+    if stpa_is node "arg" then [stpa_string node "arg"] else
+    if elem String str_eq tag ["Import","ImportFrom"] then map STPythonValue String stwf_import (stpa_list node "names") else
+    if stpa_is node "ExceptHandler" && notb (str_null (stpa_string node "name")) then [stpa_string node "name"] else [];
+
+def stwf_bound (nodes : List STPythonValue) : List String :=
+    stpa_set (concat_map STPythonValue String stwf_bindings nodes);
+
+def stwf_dynamic (node : STPythonValue) : Bool :=
+    (stpa_is node "ImportFrom" &&
+       any STPythonValue (fun item => str_eq (stpa_string item "name") "*") (stpa_list node "names")) ||
+    (stpa_is node "Call" && elem String str_eq (stwf_id (stpa_field node "func")) ["exec","eval","globals","locals"]);
+
+def stwf_names (node : STPythonValue) : List String :=
+    map STPythonValue String stwf_id (filter STPythonValue (fun n => stpa_is n "Name") (stwf_nodes [node] False));
+
+private def stwf_annotation (node : STPythonValue) : String :=
+    let name := stwf_id (if stpa_is node "Subscript" then stpa_field node "value" else node) in
+    if elem String str_eq name ["str","bytes","int","float","bool","list","tuple","set","dict"] then name else "";
+
+def stwf_fact (facts : STWorkFacts) (key : String) : Pair String Nat :=
+    if let Just entry := assoc_get String (Pair String Nat) str_eq key facts then entry else MkPair String Nat "" 0;
+
+private def stwf_constant (value : STPythonValue) : String :=
+    match value with
+    | STPyString _ | STPyCodepoints _ => "str"
+    | STPyNumber n => if str_contains n "." || str_contains n "e" then "float" else "int"
+    | STPyBoolean _ => "bool"
+    | STPyBytes _ => "bytes"
+    | STPyNone => "NoneType"
+    | STPyEllipsis => "ellipsis"
+    | STPyComplex _ => "complex"
+    | STPyMissing | STPyNode _ _ | STPyLocated _ _ _ _ | STPyList _ => ""
+    end;
+
+private def stwf_infer (facts : STWorkFacts) : STPythonValue -> String :=
+  (fix infer (depth : Nat) (node : STPythonValue) : String :=
+    match depth with
+    | Z => ""
+    | S remaining =>
+    let tag := stpa_tag node in
+    if stpa_is node "Constant" then stwf_constant (stpa_field node "value") else
+    if elem String str_eq tag ["List","Tuple","Set","Dict"] then str_lower tag else
+    if stpa_is node "Name" then fst String Nat (stwf_fact facts (stwf_id node)) else
+    let fn := stpa_field node "func" in
+    if stpa_is node "Call" && stpa_is fn "Attribute" then
+      let receiver := infer remaining (stpa_field fn "value") in
+      let method := stpa_string fn "attr" in
+      if str_eq receiver "str" && str_eq method "encode" then "bytes" else
+      if str_eq receiver "bytes" && str_eq method "decode" then "str" else ""
+    else "" end) json_max_depth;
+
+private def stwf_add (facts : STWorkFacts) (name kind : String) (line : Nat) : STWorkFacts :=
+    if str_null kind then facts else Cons (Pair String (Pair String Nat))
+      (MkPair String (Pair String Nat) name (MkPair String Nat kind line)) facts;
+
+private def stwf_from_assignment (single_assignment : String -> Bool) (facts : STWorkFacts) (node : STPythonValue) : STWorkFacts :=
+    let target :=
+      if stpa_is node "AnnAssign" then stpa_field node "target" else
+      if stpa_is node "Assign" then
+        if let Cons first more := stpa_list node "targets" then
+          if nullb STPythonValue more then first else STPyMissing
+        else STPyMissing
+      else STPyMissing in
+    let name := stwf_id target in
+    if str_null name || notb (single_assignment name) then facts else
+    let inferred := stwf_infer facts (stpa_field node "value") in
+    let kind := if str_null inferred then stwf_annotation (stpa_field node "annotation") else inferred in
+    stwf_add facts name kind (stwf_line node);
+
+private def stwf_parameter (line : Nat) (excluded : List String) (facts : STWorkFacts)
+    (argument : STPythonValue) : STWorkFacts :=
+    let name := stpa_string argument "arg" in
+    if str_set_mem name excluded then facts else
+      stwf_add facts name (stwf_annotation (stpa_field argument "annotation")) line;
+
+private def stwf_initial (node : STPythonValue) (excluded : List String) : STWorkFacts :=
+    let args := stpa_field node "args" in
+    let parameters := concat_map String STPythonValue (stpa_list args) ["posonlyargs","args","kwonlyargs"] in
+    foldl STPythonValue STWorkFacts (stwf_parameter (stwf_line node) excluded)
+      (Nil (Pair String (Pair String Nat))) parameters;
+
+-- Stop after a second write. Materializing all matching writes and
+-- taking their length spends time and memory on discarded evidence.
+private def stwf_once (name : String) : List String -> Bool :=
+    fix scan (items : List String) : Bool :=
+      match items with
+      | Nil => False
+      | Cons item rest => if str_eq item name then notb (str_set_mem name rest) else scan rest
+      end;
+
+private def stwf_facts (node : STPythonValue) (nodes : List STPythonValue) : STWorkFacts :=
+    let write_ids := map STPythonValue String stwf_id
+      (filter STPythonValue (fun item => stpa_is item "Name" && stwf_write item) nodes) in
+    let capture_ids := concat_map STPythonValue String stwf_escapes (stwf_nodes [node] False) in
+    let single_assignment (name : String) := notb (str_set_mem name capture_ids) &&
+      stwf_once name write_ids in
+    let initial := stwf_initial node (append String write_ids capture_ids) in
+    foldl STPythonValue STWorkFacts (stwf_from_assignment single_assignment) initial nodes;
+
+def stwf_root (links : STWorkAliases) (key : String) : String :=
+    (fix follow (remaining : STWorkAliases) (name : String) : String :=
+      match remaining with
+      | Nil => name
+      | Cons _ rest => if let Just next := str_assoc_get name links then follow rest next else name
+      end) links key;
+
+private def stwf_join (links : STWorkAliases) (node : STPythonValue) : STWorkAliases :=
+    let src := stwf_id (stpa_field node "value") in
+    if notb (stpa_is node "Assign") || str_null src then links else
+    let join (known : STWorkAliases) (target : STPythonValue) :=
+      if notb (stpa_is target "Name") then known else
+      let left := stwf_root known (stwf_id target) in
+      let right := stwf_root known src in
+      if str_eq left right then known else Cons (Pair String String) (MkPair String String left right) known in
+    foldl STPythonValue STWorkAliases join links (stpa_list node "targets");
+
+def stwf_scope (node : STPythonValue) : Pair STWorkFacts STWorkAliases :=
+    let local_nodes := stwf_local node in
+    MkPair STWorkFacts STWorkAliases (stwf_facts node local_nodes)
+      (foldl STPythonValue STWorkAliases stwf_join (Nil (Pair String String)) local_nodes);
+
+private def stwf_mutations (node : STPythonValue) : List String :=
+    let attribute (item : STPythonValue) := elem String str_eq (stpa_tag item) ["Attribute","Subscript"] in
+    if attribute node && stwf_write node then
+      let origin := (fix base (depth : Nat) (value : STPythonValue) : String :=
+        match depth with | Z => ""
+        | S remaining => if attribute value then base remaining (stpa_field value "value") else stwf_id value
+        end) json_max_depth node in
+      if str_null origin then [] else [origin]
+    else if stpa_is node "Call" then
+      let fn := stpa_field node "func" in
+      let receiver := if stpa_is fn "Attribute" then stwf_id (stpa_field fn "value") else "" in
+      let args := append STPythonValue (stpa_list node "args")
+        (map STPythonValue STPythonValue (fun kw => stpa_field kw "value") (stpa_list node "keywords")) in
+      let passed : List String := if elem String str_eq (stwf_id fn) ["list","tuple","set","dict","len"] then []
+        else map STPythonValue String stwf_id (filter STPythonValue (fun parameter => stpa_is parameter "Name") args) in
+      if str_null receiver then passed else Cons String receiver passed
+    else [];
+
+def stwf_mutated (nodes : List STPythonValue) : List String :=
+    stpa_set (concat_map STPythonValue String stwf_mutations nodes);

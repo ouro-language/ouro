@@ -1,0 +1,105 @@
+-- Checked and low-level read status cases. The invoker holds the same
+-- no-share handle across both locked reads. Never serialize binary streams
+-- as JSON strings. The Job receipts refer to their original .bin files.
+import "native_fs_read.ouro";
+
+inductive NativeReadReply : Type :=
+  | NfrBytes : String -> NativeReadReply
+  | NfrOsFailure : NativeReadReply
+  | NfrChecked : String -> NativeReadReply
+  | NfrTerminal : NativeReadReply;
+
+inductive NativeReadCase : Type :=
+  | NfrCase : String -> String -> String -> NativeReadReply -> NativeReadCase;
+
+private def nfr_removed : String := str_concat "constructed before removal" (str_of_codes [0, 255]);
+private def nfr_reused : String := str_of_codes [65, 0, 255, 128, 10, 13, 90];
+
+private def nfr_cases (files content : String) : List NativeReadCase :=
+    let path := nfb_child files in
+    let source := path "input.ouro" in
+    let missing := path "missing.ouro" in
+    let unicode := nfb_child (path nfr_unicode_dir) "путь пробелы.ouro" in
+    let ordinary (name : String) := NfrCase name "--read-status" in
+    [ ordinary "empty-file" source (NfrBytes "")
+    , ordinary "complete-file" source (NfrBytes content)
+    , ordinary "missing-file" missing NfrOsFailure
+    , ordinary "empty-directory" (path "empty") NfrOsFailure
+    , ordinary "empty-path" "" NfrTerminal
+    , NfrCase "nul-path" "--read-status-nul-path" source NfrTerminal
+    , ordinary "unicode-path" unicode (NfrBytes nfr_utf8)
+    , NfrCase "malformed-utf8-path" "--read-status-invalid-utf8-path" unicode NfrTerminal
+    , NfrCase "deferred-removal" "--read-deferred-status" (path "deferred.bin") NfrOsFailure
+    , NfrCase "checked-missing-file" "--read-checked" missing (NfrChecked (str_concat "path not found: " missing))
+    , ordinary "locked-file" source NfrOsFailure
+    , NfrCase "checked-locked-file" "--read-checked" source (NfrChecked (str_concat "filesystem read OS status=32 failed: " source))
+    , ordinary "read-after-refusal" source (NfrBytes content)
+    , NfrCase "reused-action" "--read-reuse-status" source (NfrBytes nfr_reused) ];
+
+private def nfr_timeout (command : String) : Nat :=
+    if str_starts command "--read-status" then mul 3 nfb_timeout else nfb_timeout;
+
+-- Match the whole byte string read OS status=[1-9][0-9]*\r?\n without
+-- converting an untrusted, potentially very long decimal string to Nat.
+private def nfr_os_failure (text : String) : Bool :=
+    let head := "read OS status=" in
+    let start := str_len head in
+    let width := if str_ends text "\r\n" then 2 else 1 in
+    let count := sub (str_len text) (add start width) in
+    if str_starts text head && str_ends text "\n" && ltb_nat 0 count then
+      notb (eq_nat (prim_string_byte_at text start) ch_zero) &&
+      (fix valid (remaining i : Nat) : Bool := match remaining with
+        | Z => True
+        | S rest => if is_digit (prim_string_byte_at text i) then valid rest (S i) else False
+        end) count start
+    else False;
+
+private def nfr_accept (reply : NativeReadReply) (observed : NativeAnvilObservation) : Bool :=
+    let stderr := NativeAnvilObservation_errors observed in
+    match reply with
+    | NfrBytes expected => nfb_accepted observed 0 expected ""
+    | NfrOsFailure => nfb_accepted observed 1 "" stderr && nfr_os_failure stderr
+    | NfrChecked expected => nfb_accepted observed 1 "" (str_concat expected "\n") ||
+        nfb_accepted observed 1 "" (str_concat expected "\r\n")
+    -- Terminal raw path failures have no specified diagnostic bytes.
+    | NfrTerminal => nfb_accepted observed 73 "" stderr
+    end;
+
+private def nfr_effect (name path : String) : IO Bool :=
+    if str_eq name "deferred-removal" then match! fs_kind_checked path with
+    | Left _ => io_pure Bool False
+    | Right kind => io_pure Bool (if let FsPathUnavailable := (kind : FsPathKind) then True else False)
+    end
+    else if str_eq name "reused-action" then match! fs_read_checked path with
+    | Left _ => io_pure Bool False
+    | Right body => io_pure Bool (prim_string_eq body nfr_reused)
+    end
+    else io_pure Bool True;
+
+private def nfr_step (root out driver digest content : String) (rows : List Json) (item : NativeReadCase)
+    : IO (List Json) :=
+    let (NfrCase name command path reply) := item in
+    do if str_eq name "deferred-removal" then nman_write nfb_tag path nfr_removed
+       else if str_eq name "reused-action" then do nfr_confirm "status" path content; nman_write nfb_tag path "first"
+       else nfr_before "status" out content name path;
+       let! observed := nfr_capture root out driver name (nfr_timeout command) [command, path];
+       if str_eq name "checked-locked-file" then nfbs_signal out "lock-done" "lock-closed" else io_unit;
+       let! verified := nfr_effect name path;
+       nfr_checkpoint "status" out digest name True (verified && nfr_accept reply observed) observed rows
+
+private def nfr_pass : String := "FS_READ_SUITE: PASS checks=14";
+
+def native_fs_status_output : String :=
+    let line (item : NativeReadCase) := let (NfrCase name _ _ _) := item in str_cat3 "FS_READ_OK " name "\n" in
+    str_cat3 (str_join "" (map NativeReadCase String line (nfr_cases "" ""))) nfr_pass "\n";
+
+def native_fs_status (root out driver : String) : IO Unit :=
+    let files := nfb_child out "files" in
+    let content := nfb_expand 15 nfb_block in
+    do let! digest := nfr_begin "status" out driver;
+       let! rows := io_fold NativeReadCase (List Json) (nfr_step root out driver digest content) [] (nfr_cases files content);
+       nfb_absent (nfb_child files "missing.ouro");
+       nfb_absent (nfb_child files "deferred.bin");
+       nman_expect nfb_tag (nfb_child files "input.ouro") nfr_reused;
+       nfr_end "status" out driver digest rows 14;
+       println nfr_pass

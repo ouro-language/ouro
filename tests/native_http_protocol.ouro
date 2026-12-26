@@ -1,0 +1,98 @@
+-- Byte-for-byte validate-http exchanges from scripts/http_loopback_suite.py.
+-- Socket errors and an orderly EOF are distinguished by the caller.
+import "../std/stringx.ouro", "../std/collections.ouro";
+
+private def validate_post_head : String :=
+    "POST /validate HTTP/1.1\r\nHost: localhost\r\nContent-Length: ";
+
+private def validate_post (body : String) : String :=
+    str_cat4 validate_post_head (str_of_nat (str_len body)) "\r\n\r\n" body;
+
+def native_http_requests : List String :=
+    [ validate_post "{\"port\":8080}"
+    , validate_post "{"
+    , validate_post "{\"port\":65536}"
+    , str_concat validate_post_head "4097\r\n\r\n"
+    , str_concat validate_post_head "0\r\nContent-Length: 0\r\n\r\n"
+    , "POST /validate HTTP/1.1\r\nHost:"
+    , validate_post "{\"port\":1}" ];
+
+-- A full header line includes both CRLFs. Adjacent copies share a CRLF,
+-- so start the second search just after the opening delimiter.
+private def validate_one_line (head line : String) : Bool :=
+    let framed := str_cat3 "\r\n" line "\r\n" in
+    match str_index head framed with
+    | Nothing => False
+    | Just offset => notb (str_contains (str_drop head (add offset 2)) framed)
+    end;
+
+private def validate_reply (response status body : String) : Bool :=
+    match str_split_first response "\r\n\r\n" with
+    | Nothing => False
+    | Just pair =>
+      let (MkPair head actual) := pair in
+      let lines := str_concat head "\r\n" in
+      str_starts head (str_cat3 "HTTP/1.1 " status " ") && str_eq actual body &&
+        validate_one_line lines (str_concat "Content-Length: " (str_of_nat (str_len body))) &&
+        validate_one_line lines "Connection: close"
+    end;
+
+def native_http_response (index : Nat) (response : String) (elapsed_ms : Nat) : Bool :=
+    if orb (ltb_nat 5000 elapsed_ms) (ltb_nat 16384 (str_len response)) then False
+    else if eq_nat index 5 then andb (leb_nat 1500 elapsed_ms) (str_null response)
+    else if orb (eq_nat index 0) (eq_nat index 6) then validate_reply response "200" "{\"ok\":true}"
+    else if eq_nat index 1 then validate_reply response "400" "{\"error\":\"invalid JSON or JSON limits exceeded\"}"
+    else if eq_nat index 2 then validate_reply response "422" "{\"errors\":[\"port must be an integer from 1 to 65535\"]}"
+    else if eq_nat index 3 then validate_reply response "413" ""
+    else if eq_nat index 4 then validate_reply response "400" ""
+    else False;
+
+private def validate_request_bytes : Bool :=
+    let prefix := "POST /validate HTTP/1.1\r\nHost: localhost\r\n" in
+    list_eq String str_eq native_http_requests
+      [ str_concat prefix "Content-Length: 13\r\n\r\n{\"port\":8080}"
+      , str_concat prefix "Content-Length: 1\r\n\r\n{"
+      , str_concat prefix "Content-Length: 14\r\n\r\n{\"port\":65536}"
+      , str_concat prefix "Content-Length: 4097\r\n\r\n"
+      , str_concat prefix "Content-Length: 0\r\nContent-Length: 0\r\n\r\n"
+      , "POST /validate HTTP/1.1\r\nHost:"
+      , str_concat prefix "Content-Length: 10\r\n\r\n{\"port\":1}" ];
+
+private def validate_response_limit : Bool :=
+    let prefix := "HTTP/1.1 413 Too Large\r\nContent-Length: 0\r\nX-Pad: " in
+    let suffix := "\r\nConnection: close\r\n\r\n" in
+    let padding := (fix grow (steps : Nat) (text : String) : String :=
+        match steps with | Z => text | S rest => grow rest (str_concat text text) end) 14 "x" in
+    let n := sub (str_len padding) (add (str_len prefix) (str_len suffix)) in
+    let frame (length : Nat) := str_cat3 prefix (str_take padding length) suffix in
+    native_http_response 3 (frame n) 0 && notb (native_http_response 3 (frame (S n)) 0);
+
+def native_http_protocol_tests : List (Pair String Bool) :=
+    let law := MkPair String Bool in
+    let ok := "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}" in
+    let bad := str_concat "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 48\r\n\r\n"
+        "{\"error\":\"invalid JSON or JSON limits exceeded\"}" in
+    let invalid := str_concat "HTTP/1.1 422 Invalid\r\nContent-Type: application/json\r\nContent-Length: 54\r\nConnection: close\r\n\r\n"
+        "{\"errors\":[\"port must be an integer from 1 to 65535\"]}" in
+    let empty (status : String) := str_cat3 "HTTP/1.1 " status " Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" in
+    let refuses (before after : String) := notb (native_http_response 0 (str_replace ok before after) 0) in
+    [ law "validate-http/request-bytes" validate_request_bytes
+    , law "validate-http/accepted" (native_http_response 0 ok 0)
+    , law "validate-http/bad-json" (native_http_response 1 bad 10)
+    , law "validate-http/invalid-port" (native_http_response 2 invalid 10)
+    , law "validate-http/payload-limit" (native_http_response 3 (empty "413") 10)
+    , law "validate-http/repeated-length" (native_http_response 4 (empty "400") 10)
+    , law "validate-http/read-deadline" (native_http_response 5 "" 1500 && native_http_response 5 "" 5000)
+    , law "validate-http/recovery" (native_http_response 6 ok 5000)
+    , law "validate-http/status-prefix" (refuses "200 " "2000 " && refuses "HTTP/1.1" "HTTP/1.0")
+    , law "validate-http/framing" (refuses "\r\n\r\n" "\r\n" && refuses "\r\n" "\n")
+    , law "validate-http/content-length" (refuses ": 11" ": 12" && refuses "Content-Length" "X-Content-Length")
+    , law "validate-http/adjacent-headers"
+        (refuses "11" "11\r\nContent-Length: 11" && refuses "close" "close\r\nConnection: close")
+    , law "validate-http/connection" (refuses "Connection: close" "Connection: keep-alive")
+    , law "validate-http/body" (refuses "true" "null" && notb (native_http_response 0 (str_snoc ok 0) 10))
+    , law "validate-http/early-or-nonempty" (notb (native_http_response 5 "" 1499) &&
+        notb (native_http_response 5 ok 2000))
+    , law "validate-http/timeout" (notb (native_http_response 6 ok 5001) && notb (native_http_response 5 "" 5001))
+    , law "validate-http/transport-limit" validate_response_limit
+    , law "validate-http/unknown-request" (notb (native_http_response 7 ok 0)) ];

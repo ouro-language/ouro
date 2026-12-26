@@ -1,0 +1,83 @@
+-- RFC 8878 predefined sequence distributions and per-block modes.
+-- Literal length, offset and match length have distinct alphabets.
+import "native_zstd_fse.ouro", "native_zstd_bits.ouro",
+  "../std/string.ouro", "../std/listx.ouro", "../std/collections.ouro";
+
+inductive ZstdTables : Type :=
+  | ZstdTablesOf : ZstdTable -> ZstdTable -> ZstdTable -> ZstdTables;
+
+inductive ZstdSection : Type :=
+  | ZstdSectionOf : Nat -> ZstdTables -> String -> ZstdSection;
+
+private def zstd_default_with (field low : Nat) : Maybe ZstdTable :=
+    if eq_nat field 0 then zstd_table 6
+      [4,3,2,2,2,2,2,2,2,2,2,2,2,1,1,1,2,2,2,2,2,2,2,2,2,3,2,1,1,1,1,1,low,low,low,low]
+    else if eq_nat field 1 then zstd_table 5
+      [1,1,1,1,1,1,2,2,2,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,low,low,low,low,low]
+    else zstd_table 6 (flatten Nat [[1,4,3],replicate Nat 2 6,replicate Nat 1 37,replicate Nat low 7]);
+
+private def zstd_default (field : Nat) : Maybe ZstdTable :=
+    zstd_default_with field zstd_low_frequency;
+
+private def zstd_previous (field : Nat) (saved : Maybe ZstdTables) : Maybe ZstdTable :=
+    match saved with
+    | Nothing => Nothing ZstdTable
+    | Just tables =>
+      let (ZstdTablesOf literals offsets matches) := tables in
+      Just ZstdTable (if eq_nat field 0 then literals else if eq_nat field 1 then offsets else matches)
+    end;
+
+private def zstd_read_distribution (s : String) (saved : Maybe ZstdTables)
+    (mode field pos : Nat) : Maybe (Pair ZstdTable Nat) :=
+    let bad := Nothing (Pair ZstdTable Nat) in
+    let ok (table : ZstdTable) (next : Nat) := Just (Pair ZstdTable Nat) (MkPair ZstdTable Nat table next) in
+    let alphabet := if eq_nat field 0 then 36 else if eq_nat field 1 then 32 else 53 in
+    if leb_nat (str_len s) pos then bad
+    else if eq_nat mode 1 then
+      let code := zstd_byte s pos in
+      if ltb_nat code alphabet then ok (zstd_singleton code) (S pos) else bad
+    else if eq_nat mode 2 then
+      let data := str_slice s pos (sub (str_len s) pos) in
+      match zstd_parse_table data (if eq_nat field 1 then 8 else 9) alphabet with
+      | Nothing => bad
+      | Just parsed => let (MkPair table used) := parsed in ok table (add pos used)
+      end
+    else
+      let selected := if eq_nat mode 0 then zstd_default field else zstd_previous field saved in
+      match selected with | Nothing => bad | Just table => ok table pos end;
+
+private def zstd_sequence_tables (s : String) (start count : Nat) (saved : Maybe ZstdTables) : Maybe ZstdSection :=
+    let bad := Nothing ZstdSection in
+    let at := mul 8 start in
+    let read (shift field : Nat) := zstd_read_distribution s saved (zstd_bits s (add at shift) 2) field in
+    if neb_nat (zstd_bits s at 2) 0 then bad else
+      match read 6 0 (S start) with
+      | Nothing => bad
+      | Just a =>
+        let (MkPair literals second) := a in
+        match read 4 1 second with
+        | Nothing => bad
+        | Just b =>
+          let (MkPair offsets third) := b in
+          match read 2 2 third with
+          | Nothing => bad
+          | Just c =>
+            let (MkPair matches pos) := c in
+            if ltb_nat pos (str_len s) then
+              let data := str_slice s pos (sub (str_len s) pos) in
+              Just ZstdSection (ZstdSectionOf count (ZstdTablesOf literals offsets matches) data)
+            else bad
+          end
+        end
+      end;
+
+-- Each sequence emits at least three bytes in addition to the literals.
+-- The zero-sequence case has no modes or bitstream and is handled separately.
+def zstd_section (s : String) (cap : Nat) (saved : Maybe ZstdTables) : Maybe ZstdSection :=
+    let code := zstd_byte s 0 in
+    let start := if ltb_nat code 128 then 1 else if eq_nat code 255 then 3 else 2 in
+    let count := if eq_nat start 1 then code else if eq_nat start 2 then
+        add (mul zstd_radix (sub code 128)) (zstd_byte s 1)
+      else add (mul 127 zstd_radix) (zstd_u16 s 1) in
+    if andb (ltb_nat 0 count) (leb_nat (mul count 3) cap) then zstd_sequence_tables s start count saved
+    else Nothing ZstdSection;

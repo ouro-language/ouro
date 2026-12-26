@@ -1,0 +1,139 @@
+-- Independent surface.user_test_runner generators and process oracles.
+-- A stopped capture or a failed nested invocation is never a test failure.
+import "native_user_suite_inputs.ouro", "../tools/ci_gate/native_anvil_kernel_model.ouro",
+  "../tools/quality/json_report.ouro", "../std/text.ouro";
+
+inductive AnvilUserStep : Type :=
+  | NauBuild : Bool -> AnvilUserStep
+  | NauRun : Bool -> AnvilUserStep
+  | NauDirect : Bool -> AnvilUserStep
+  | NauDiscover : AnvilUserStep
+  | NauEmpty : AnvilUserStep
+  | NauLiteral : AnvilUserStep
+  | NauGolden : AnvilUserStep;
+
+def nau_steps (phase : String) : List AnvilUserStep :=
+    if str_eq phase "programs" then [NauBuild False,NauRun False,NauBuild True,NauRun True]
+    else if str_eq phase "runner" then [NauDirect False,NauDirect True]
+    else if str_eq phase "discovery" then [NauDiscover,NauEmpty,NauLiteral]
+    else if str_eq phase "golden" then [NauGolden] else [];
+
+def nau_program (failure : Bool) : String := if failure then "failure" else "success";
+
+def nau_name (step : AnvilUserStep) : String :=
+    match step with
+    | NauBuild failed => str_concat "test-program-build-" (nau_program failed)
+    | NauRun failed => str_concat "test-program-run-" (nau_program failed)
+    | NauDirect failed => if failed then "test-runner-fail" else "test-runner-pass"
+    | NauDiscover => "test-runner-discovery"
+    | NauEmpty => "test-runner-empty"
+    | NauLiteral => "test-runner-literal"
+    | NauGolden => "test-runner-golden"
+    end;
+
+def nau_seconds (step : AnvilUserStep) : Nat :=
+    match step with
+    | NauBuild _ | NauGolden => 120
+    | NauRun _ => 20
+    | NauDirect _ | NauDiscover | NauEmpty | NauLiteral => 180
+    end;
+
+def nau_literal : String := "literal [case] 雪.ouro";
+
+def nau_file (failure : Bool) : String := str_concat (nau_program failure) "_test.ouro";
+
+def nau_image (dir : String) (failure : Bool) : String :=
+    str_cat3 dir "/" (str_concat (nau_program failure) ".exe");
+
+def nau_args (dir : String) (step : AnvilUserStep) : List String :=
+    let source (failed : Bool) := str_cat3 dir "/" (nau_file failed) in
+    match step with
+    | NauBuild failed => ["build",source failed,"--out",nau_image dir failed]
+    | NauRun _ => []
+    | NauDirect failed => if failed then [source False,source True] else [source False]
+    | NauDiscover => ["test"]
+    | NauEmpty => ["test","empty"]
+    | NauLiteral => ["test",nau_literal]
+    | NauGolden => [source False,nau_literal]
+    end;
+
+private def nau_labels (seed : Nat) : List String :=
+    let count := add 2 (mod_nat seed 4) in
+    map Nat String (fun (n : Nat) => str_concat "case" (str_of_nat n)) (take Nat count [0,1,2,3,4]);
+
+def nau_source (prefix : String) (seed : Nat) (failed : Bool) : String :=
+    let row (name : String) := str_cat3 "test_ok \"" name "\"" in
+    let passing := map String String row (nau_labels seed) in
+    let rows := if failed then snoc String passing "test_fail \"broken\" \"intentional\"" else passing in
+    str_join "" [nuser_import prefix "std/test.ouro","-- @entry main\n",if failed then "def  main" else "def main",
+      " : IO Unit :=\n  do let! label := io_pure String \"seed",str_of_nat seed,"\";\n",
+      "     println label;\n     test_run ([",str_join ", " rows,"] : List Test)\n"];
+
+def nau_expected (seed : Nat) (failed : Bool) : String :=
+    let row (name : String) := str_cat3 "ok " name "\n" in
+    str_join "" ["seed",str_of_nat seed,"\n",str_join "" (map String String row (nau_labels seed)),
+      if failed then "FAIL broken intentional\n" else ""];
+
+def nau_literal_source : String := "axiom OnlyCheck : Type;\n";
+
+def nau_wrong : String := "deliberately wrong golden\n";
+
+def nau_required : String := "requires a runnable program\n";
+
+def nau_inputs (prefix : String) (seed : Nat) : String :=
+    let files : List (Pair String Json) := [qr_jstr (nau_file False) (nau_source prefix seed False),
+      qr_jstr "success_test.golden" (nau_expected seed False), qr_jstr (nau_file True) (nau_source prefix seed True),
+      qr_jstr nau_literal nau_literal_source] in
+    let edits : List (Pair String Json) := [qr_jstr "success_test.golden" nau_wrong, qr_jstr "literal [case] 雪.golden" nau_required] in
+    let doc := JObj [qr_jstr "recipe" "user_test_runner", qr_jnum "seed" seed,
+      qr_jobj "files" files, qr_jobj "golden" edits] in
+    str_concat (json_print doc) "\n";
+
+private def nau_golden (errors : String) : Bool :=
+    let lines := str_lines (str_replace errors "\r" "\n") in
+    let failed (phase : String) := elem String str_eq (str_cat4 "FAIL " phase " " nau_literal) lines in
+    str_contains errors "FAIL golden" && (failed "build" || failed "run");
+
+private def nau_matches (seed : Nat) (step : AnvilUserStep) (code : Nat) (output errors : String) : Bool :=
+    let exit_is := eq_nat code in
+    match step with
+    | NauBuild _ => exit_is 0
+    | NauRun failed => exit_is (if failed then 1 else 0) && prim_string_eq output (nau_expected seed failed)
+    | NauDirect failed =>
+        let fragment := if failed then "test: failed" else "test: ok" in
+        exit_is (if failed then 1 else 0) && str_contains (str_concat output errors) fragment
+    | NauDiscover => exit_is 1 && str_eq output "ok run ./success_test.ouro\n" &&
+        str_eq errors "FAIL run ./failure_test.ouro\ntest: failed\n"
+    | NauEmpty => exit_is 1 && str_null output && str_eq errors "test: no tests found\n"
+    | NauLiteral => exit_is 0 && str_null errors &&
+        str_eq output (str_cat3 "ok check " nau_literal "\ntest: ok\n")
+    | NauGolden => exit_is 1 && nau_golden errors
+    end;
+
+def nau_issue (seed : Nat) (step : AnvilUserStep) (result : NativeAnvilProcess) : String :=
+    match result with
+    | NativeAnvilStopped category _ _ => str_concat "capture " category
+    | NativeAnvilExit code output errors =>
+      if str_contains errors "TEST_PROCESS_ERROR " then "nested test process failure"
+      else if nau_matches seed step code output errors then ""
+      else if let NauRun _ := step then "test-known-counts" else nau_name step
+    end;
+
+def nau_laws : Bool :=
+    let phases : List String := ["programs","runner","discovery","golden"] in
+    let steps := flatten AnvilUserStep (map String (List AnvilUserStep) nau_steps phases) in
+    let valid (step : AnvilUserStep) (code : Nat) (out err : String) :=
+      str_null (nau_issue 1 step (NativeAnvilExit code out err)) in
+    let stopped (step : AnvilUserStep) :=
+      notb (str_null (nau_issue 1 step (NativeAnvilStopped "timeout" "1" "test: failed\n"))) in
+    let fails := "FAIL golden x\nFAIL build literal [case] 雪.ouro\n" in
+    list_eq Nat eq_nat (map AnvilUserStep Nat nau_seconds steps) [120,20,120,20,180,180,180,180,180,120] &&
+      all AnvilUserStep stopped steps && nullb AnvilUserStep (nau_steps "other") &&
+      valid (NauRun False) 0 "seed1\nok case0\nok case1\nok case2\n" "" &&
+      notb (valid (NauRun True) 1 (nau_expected 1 False) "") &&
+      valid NauEmpty 1 "" "test: no tests found\n" && notb (valid NauEmpty 1 " " "test: no tests found\n") &&
+      valid NauLiteral 0 "ok check literal [case] 雪.ouro\ntest: ok\n" "" &&
+      notb (valid (NauDirect True) 1 "" "TEST_PROCESS_ERROR run\ntest: failed\n") &&
+      valid NauGolden 1 "" fails && valid NauGolden 1 "" (str_replace fails "build" "run") &&
+      notb (valid NauGolden 1 "" (str_replace fails ".ouro" ".ouro!")) &&
+      notb (valid NauGolden 1 "" "FAIL golden x\n");

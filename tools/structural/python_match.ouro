@@ -1,0 +1,154 @@
+-- Only the immediate children of a match statement introduce patterns.
+-- Classify them before the reverse suite pass: case[index]: T outside a
+-- match is an ordinary annotated assignment, even after a nested match.
+import "python_ast.ouro", "python_expression.ouro", "python_primary.ouro", "python_scan.ouro", "python_split.ouro",
+  "python_targets.ouro", "python_try.ouro", "lex.ouro",
+  "../../std/collections.ouro", "../../std/json.ouro", "../../std/listx.ouro", "../../std/stringx.ouro";
+
+def st_python_match_rows (rows : List STPythonStatement) : List (Pair Bool STPythonStatement) :=
+    (fix scan (pending : List STPythonStatement) (levels : List Nat) (rev : List (Pair Bool STPythonStatement))
+        : List (Pair Bool STPythonStatement) :=
+      match pending with
+      | Nil => rev
+      | Cons row rest =>
+        let indent := STPythonStatement_indent row in
+        let kept := drop_while Nat (fun level => indent < level) levels in
+        let direct := if let Cons level _ := kept then eq_nat indent level else False in
+        let entry := MkPair Bool STPythonStatement direct row in
+        let child := STPythonStatement_indent (head STPythonStatement row rest) in
+        let opens := indent < child && str_eq (head String "" (STPythonStatement_words row)) "match" in
+        scan rest (if opens then Cons Nat child kept else kept) (Cons (Pair Bool STPythonStatement) entry rev)
+      end) rows [] [];
+
+private def stmatch_field : String -> STPythonValue -> Pair String STPythonValue := MkPair String STPythonValue;
+
+-- Consume one or more alternatives, or the elements of a sequence or
+-- class pattern. A final comma is allowed, but a final pipe is not.
+private def stmatch_parts (parse : List STTok -> Maybe STPythonValue) (separator : String)
+    (items : List STTok) : Maybe (List STPythonValue) :=
+    let fail := Nothing (List STPythonValue) in
+    let finish (rev : List STPythonValue) := Just (List STPythonValue) (reverse_lin STPythonValue rev) in
+    (fix split (fuel : Nat) (pending : List STTok) (rev : List STPythonValue) : Maybe (List STPythonValue) :=
+      if nullb STTok pending then (if str_eq separator "," then finish rev else fail) else
+      match fuel with
+      | Z => fail
+      | S next =>
+        let (MkPair piece more) := st_python_top_split [separator] pending in
+        if let Just node := parse piece then
+          let values := Cons STPythonValue node rev in
+          if let Cons _ rest := more then split next rest values else finish values
+        else fail
+      end) (length STTok items) items [];
+
+private def stmatch_inner (closing : String) (tokens : List STTok) : Maybe (List STTok) :=
+    let (MkPair body rest) := st_python_top_split [")","]","}"] tokens in
+    let fail := Nothing (List STTok) in
+    if let Cons delimiter tail_items := rest then
+      if str_eq (st_tok_value delimiter) closing && nullb STTok tail_items then Just (List STTok) body else fail
+    else fail;
+
+private def stmatch_class (parse : List STTok -> Maybe STPythonValue) (name : STTok)
+    (rest : List STTok) (stop : Nat) : Maybe STPythonValue :=
+    let fail := Nothing STPythonValue in
+    if str_eq (st_tok_value name) "_" then fail else
+    if let Cons open_token pending := rest then
+      if notb (str_eq (st_tok_value open_token) "(") then fail else
+      if let Just inner := stmatch_inner ")" pending then
+        if let Just parts := stmatch_parts parse "," inner then
+          if let Just cls := st_python_operand [name] then
+            Just STPythonValue (STPyLocated (st_tok_line name) stop "MatchClass"
+              [stmatch_field "cls" cls,stmatch_field "patterns" (STPyList parts),stmatch_field "kwd_attrs" (STPyList []),
+               stmatch_field "kwd_patterns" (STPyList [])])
+          else fail
+        else fail
+      else fail
+    else fail;
+
+private def stmatch_literal (items : List STTok) (start stop : Nat) : Maybe STPythonValue :=
+    let fail := Nothing STPythonValue in
+    let build (tag : String) (value : STPythonValue) :=
+      Just STPythonValue (STPyLocated start stop tag [stmatch_field "value" value]) in
+    if let Just node := st_python_operand items then
+      if stpa_is node "Constant" then
+        let value := stpa_field node "value" in
+        if let STPyEllipsis := value then fail else
+        if let STPyNone := value then build "MatchSingleton" value else
+        if let STPyBoolean _ := value then build "MatchSingleton" value else
+        build "MatchValue" node
+      else fail
+    else fail;
+
+private def stmatch_capture (name : String) : STPythonValue :=
+    if str_eq name "_" then STPyNone else STPyString name;
+
+private def stmatch_pattern (items : List STTok) (star : Bool) : Maybe STPythonValue :=
+    let fail := Nothing STPythonValue in
+    (fix read (fuel : Nat) (allow_star : Bool) (tokens : List STTok) : Maybe STPythonValue :=
+      match fuel with
+      | Z => fail
+      | S next =>
+        if let Cons first rest := tokens then
+          let start := st_tok_line first in
+          let stop := st_python_token_end_line (last STTok first rest) in
+          let word := st_tok_value first in
+          let child (subset : List STTok) := read next False subset in
+          let series (tag separator : String) (unpack : Bool) (parts : List STTok) :=
+            if let Just nodes := stmatch_parts (fun subset => read next unpack subset) separator parts then
+              Just STPythonValue (STPyLocated start stop tag [stmatch_field "patterns" (STPyList nodes)])
+            else fail in
+          let alternatives := snd (List STTok) (List STTok) (st_python_top_split ["|"] tokens) in
+          if notb (nullb STTok alternatives) then series "MatchOr" "|" False tokens else
+          if elem String str_eq word ["(","["] then
+            let group := str_eq word "(" in
+            if let Just inner := stmatch_inner (if group then ")" else "]") rest then
+              let commas := snd (List STTok) (List STTok) (st_python_top_split [","] inner) in
+              if group && notb (nullb STTok inner) && nullb STTok commas then child inner
+              else series "MatchSequence" "," True inner
+            else fail
+          else if str_eq word "*" && allow_star then
+            if let Cons name more := rest then
+              if st_python_name (st_tok_value name) && nullb STTok more then
+                Just STPythonValue (STPyLocated start stop "MatchStar" [stmatch_field "name" (stmatch_capture (st_tok_value name))])
+              else fail
+            else fail
+          else if st_python_name word then
+            if nullb STTok rest then Just STPythonValue (STPyLocated start stop "MatchAs"
+              [stmatch_field "pattern" STPyNone,stmatch_field "name" (stmatch_capture word)])
+            else stmatch_class child first rest stop
+          else stmatch_literal tokens start stop
+        else fail
+      end) json_max_depth star items;
+
+private def stmatch_patterns (items : List STTok) : Maybe STPythonValue :=
+    let remaining := snd (List STTok) (List STTok) (st_python_top_split [","] items) in
+    let fail := Nothing STPythonValue in
+    if nullb STTok remaining then stmatch_pattern items False else
+    if let Cons first rest := items then
+      if let Just parts := stmatch_parts (fun part => stmatch_pattern part True) "," items then
+        let stop := st_python_token_end_line (last STTok first rest) in
+        Just STPythonValue (STPyLocated (st_tok_line first) stop "MatchSequence"
+          [stmatch_field "patterns" (STPyList parts)])
+      else fail
+    else fail;
+
+-- match_case itself is unlocated. The enclosing Match ends on the last
+-- statement of its last case, including a possible nested compound.
+def st_python_match_node (key : String) (start : Nat) (arguments : List STTok)
+    (body : List STPythonValue) : Maybe STPythonValue :=
+    let fail := Nothing STPythonValue in
+    if nullb STPythonValue body then fail else
+    if str_eq key "case" then
+      let (MkPair tokens more) := st_python_top_split ["if"] arguments in
+      let guard := if let Cons _ tail_items := more then st_python_condition tail_items else Just STPythonValue STPyNone in
+      if let Just condition := guard then
+        if let Just pattern := stmatch_patterns tokens then Just STPythonValue
+          (STPyNode "match_case" [stmatch_field "pattern" pattern,stmatch_field "guard" condition,stmatch_field "body" (STPyList body)])
+        else fail
+      else fail
+    else if str_eq key "match" && all STPythonValue (fun item => stpa_is item "match_case") body then
+      if let Just subject := st_python_values arguments then
+        if stpa_is subject "Starred" then fail else
+        let stop := st_python_suite_stop (stpa_list (last STPythonValue STPyMissing body) "body") in
+        Just STPythonValue (STPyLocated start stop "Match" [stmatch_field "subject" subject,stmatch_field "cases" (STPyList body)])
+      else fail
+    else fail;

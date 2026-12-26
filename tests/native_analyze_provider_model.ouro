@@ -1,0 +1,125 @@
+-- The fifteen direct --input-bytes calls in analyze_precision_suite.sh.
+-- Construct the requests and the expected streams independently of the
+-- provider's decoder, verifier and response renderer.
+import "../tools/quality/json_report.ouro", "../tools/native_sibling_model.ouro",
+  "../tools/native_capture_streams.ouro", "../std/collections.ouro", "../std/stringx.ouro";
+
+record NprProbe : Type where
+    label : String;
+    bytes : Nat;
+    input : String;
+    expected : ProcResult;
+end;
+
+def npr_image : String := "ouro-analyze-report.exe";
+def npr_timeout_ms : Nat := 30000;
+def npr_limits : ProcessCaptureLimits := native_sibling_limits npr_timeout_ms;
+
+def npr_words (probe : NprProbe) : List String := ["--input-bytes", str_of_nat (NprProbe_bytes probe)];
+
+private def npr_total : Nat := 1002;
+
+private def npr_cycle (paths : List String) : List String :=
+    (fix fill (left : Nat) (items acc : List String) : List String := match left with
+      | Z => reverse_lin String acc
+      | S rest => match items with
+        | Nil => []
+        | Cons name tail => fill rest (if nullb String tail then paths else tail) (Cons String name acc)
+        end
+      end) npr_total paths [];
+
+private def npr_banner (files : Json) (findings : String) : Json :=
+    JObj [MkPair String Json "files" files, qr_jstr "findings" findings,
+      qr_jstr "rejected" "0", qr_jstr "families" "dataflow"];
+
+private def npr_body (expected : String) (banner : Json) (paths : List String) (code : String) : String :=
+    json_print (JObj
+      [ qr_jstr "kind" "ouro.analyze-bounded-report-request.v1", qr_jstr "mode" "verify"
+      , qr_jobj "expected" [qr_jstr "files" expected, qr_jstr "families" "dataflow", qr_jnull "path"]
+      , qr_jarr "banners" [banner], qr_jarr "finding_paths" (qr_str_items paths)
+      , qr_jarr "rejection_paths" [], qr_jbool "stdout_unreported" False, qr_jbool "stderr_unexpected" False
+      , qr_jstr "exit" code, qr_jnull "family_metadata" ]);
+
+private def npr_aggregate (paths : List String) : NprProbe :=
+    let count := str_of_nat (length String paths) in
+    let banner := npr_banner (JStr count) (str_of_nat npr_total) in
+    let input := npr_body count banner (npr_cycle paths) "1" in
+    let response := JObj [qr_jstr "kind" "ouro.analyze-bounded-report-response.v1",
+        MkPair String Json "banner" banner, qr_jnull "families", qr_jstr "error" ""] in
+    MkNprProbe "aggregate" (str_len input) input (MkProcResult 0 (str_concat (json_print response) "\n") "");
+
+def npr_cases (paths : List String) : List NprProbe :=
+    let clean (value : Json) := npr_body "1" (npr_banner value "0") [] "0" in
+    let body := clean (JStr "1") in
+    let bytes := str_len body in
+    let invalid (label input : String) := MkNprProbe label (str_len input) input
+      (MkProcResult 2 "" "ANALYZE_REPORT_FAIL: invalid provider request\n") in
+    let count (label text : String) := invalid label (clean (JStr text)) in
+    let framing := MkProcResult 2 "" "ANALYZE_REPORT_FAIL: incomplete or excess stdin bytes\n" in
+    [ invalid "empty-object" "{}"
+    , invalid "duplicate-exit" (str_concat (str_take body (sub bytes 1)) ",\"exit\":\"0\"}")
+    , invalid "string-bool" (str_replace body "\"stdout_unreported\":false" "\"stdout_unreported\":\"false\"")
+    , count "leading-zero" "01", count "negative" "-1", count "positive-sign" "+1", count "spaces" " 1 "
+    , count "decimal" "1.0", count "empty-count" "", count "unicode-count" "١"
+    , invalid "numeric-count" (clean (JNum "1"))
+    , MkNprProbe "short" (S bytes) body framing
+    , MkNprProbe "excess" bytes (str_concat body "x") framing
+    , MkNprProbe "excess-nul" bytes (str_concat body (str_of_codes [0])) framing
+    , npr_aggregate paths ];
+
+private def npr_ordered : List String -> String -> Bool :=
+  fix ordered (items : List String) (previous : String) : Bool :=
+    match items with
+    | Nil => True
+    | Cons item rest => if str_lt previous item && str_ends item ".ouro" &&
+        notb (str_contains item "\n" || str_contains item "\r") then ordered rest item else False
+    end;
+
+def npr_inventory (paths : List String) : Bool :=
+    notb (nullb String paths) && npr_ordered paths "";
+
+def npr_labels (cases : List NprProbe) : Bool :=
+    list_eq String str_eq (map NprProbe String NprProbe_label cases)
+      ["empty-object","duplicate-exit","string-bool","leading-zero","negative","positive-sign","spaces",
+       "decimal","empty-count","unicode-count","numeric-count","short","excess","excess-nul","aggregate"];
+
+def npr_mismatch (probe : NprProbe) (start stop : Nat) (child : ProcessCaptureResult) : String :=
+    let peak := process_capture_peak_bytes child in
+    let result := process_capture_proc_result child in
+    let expected := NprProbe_expected probe in
+    let (ProcessCaptureLimitsOf timeout memory _ _ _) := npr_limits in
+    if ltb_nat stop start || ltb_nat timeout (sub stop start) then "invalid elapsed time or timeout"
+    else if eq_nat peak 0 || ltb_nat (mul memory (pow_nat 2 20)) peak then "invalid peak job memory"
+    else if notb (eq_nat (proc_code result) (proc_code expected)) then str_concat "exit=" (str_of_nat (proc_code result))
+    else if notb (prim_string_eq (proc_stdout result) (proc_stdout expected)) then "stdout"
+    else if notb (prim_string_eq (proc_stderr result) (proc_stderr expected)) then "stderr"
+    else "";
+
+private def npr_probe_laws (probe : NprProbe) : Bool :=
+    let (MkProcResult code output errors) := NprProbe_expected probe in
+    let result := ProcessCaptureResultOf (NprProbe_expected probe) in
+    let rejected (status : Nat) (out err : String) := notb (str_null (npr_mismatch probe 1 2
+      (ProcessCaptureResultOf (MkProcResult status out err) 1))) in
+    let (ProcessCaptureLimitsOf timeout memory _ _ _) := npr_limits in
+    let peak := mul memory (pow_nat 2 20) in
+    all Bool (fun (ok : Bool) => ok)
+      [ str_null (npr_mismatch probe 0 timeout (result peak))
+      , notb (str_null (npr_mismatch probe 2 1 (result 1)))
+      , notb (str_null (npr_mismatch probe 0 (S timeout) (result 1)))
+      , notb (str_null (npr_mismatch probe 1 2 (result (S peak))))
+      , notb (str_null (npr_mismatch probe 1 2 (result 0)))
+      , rejected (if eq_nat code 0 then 2 else 0) output errors
+      , rejected code (str_concat output "x") errors, rejected code output (str_concat errors "x")
+      , rejected code "" "" ];
+
+def npr_laws : Bool :=
+    let paths : List String := ["a.ouro", "std/漢字.ouro"] in
+    let cases := npr_cases paths in
+    let cycle := npr_cycle paths in
+    let (ProcessCaptureLimitsOf timeout memory cpu output errors) := npr_limits in
+    npr_inventory paths && notb (npr_inventory []) && notb (npr_inventory ["a.ouro", "a.ouro"]) &&
+      notb (npr_inventory (reverse_lin String paths)) && npr_labels cases && notb (npr_labels (tail NprProbe cases)) &&
+      eq_nat (length String cycle) npr_total && list_eq String str_eq (take String 2 cycle) paths &&
+      list_eq String str_eq (drop String (sub npr_total 2) cycle) paths &&
+      eq_nat timeout (30 * (10 * 100)) && eq_nat memory (3 * (32 * 32)) && eq_nat cpu 1 &&
+      eq_nat output (16 * pow_nat 2 20) && eq_nat errors output && all NprProbe npr_probe_laws cases;

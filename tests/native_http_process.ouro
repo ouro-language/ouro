@@ -1,0 +1,185 @@
+-- Test-only Windows x64 supervisor. The sample must announce its address
+-- before it can finish, so a blocking process capture would deadlock.
+import "../runtime/platform/windows_process_bounded.ouro", "../runtime/platform/windows_process_inherit.ouro",
+  "../runtime/platform/windows_fs_bounded.ouro", "../runtime/platform/windows_ticks.ouro",
+  "../std/executable.ouro", "../std/io.ouro", "../std/parse.ouro", "../std/natx.ouro",
+  "../tools/native_sibling_model.ouro";
+
+private extern http_create_pipe : RawPtr USize -> RawPtr USize -> RawPtr U8 -> U32 -> Runtime U32 :=
+    "windows-x86_64" "win64" "kernel32.dll" "CreatePipe" "nogc";
+private extern http_peek_pipe : RawPtr U8 -> RawPtr U8 -> U32 -> RawPtr U32 -> RawPtr U32 ->
+    RawPtr U32 -> Runtime U32 :=
+    "windows-x86_64" "win64" "kernel32.dll" "PeekNamedPipe" "nogc";
+
+-- Exactly the bytes emitted by validate_http_bound, including its LF.
+def native_http_port (line : String) : Maybe Nat :=
+    let n := str_len line in
+    if orb (ltb_nat n 19) (ltb_nat 23 n) then Nothing Nat else
+      match parse_nat (str_slice line 17 (sub n 18)) with
+      | Nothing => Nothing Nat
+      | Just port =>
+        if andb (andb (ltb_nat 0 port) (leb_nat port 65535))
+          (str_eq line (str_cat3 "http://127.0.0.1:" (str_of_nat port) "\n"))
+        then Just Nat port else Nothing Nat
+      end;
+
+private def http_process_ok (status : U32) : Bool := u32_equal status (u32_literal 0);
+
+-- Preserve the managed launch layout through byte 135, including the job
+-- handle at 128. Our read ends occupy 136/144, stdin writer 152, sample
+-- buffer 160..183, counts 184/188 and temporary pipe handles 192/200.
+-- Publish only successful CreatePipe outputs. The ordinary launcher will
+-- duplicate only the three child streams into its inheritance list.
+private def http_pipe (owner : RawPtr U8) (reader writer : USize) : IO Bool :=
+    do let! in_cell := raw_add U8 owner (usize_literal 192);
+       let! out_cell := raw_add U8 owner (usize_literal 200);
+       let! input := raw_cast U8 USize in_cell;
+       let! output := raw_cast U8 USize out_cell;
+       let! opened := http_create_pipe input output (raw_null U8) (u32_literal 0);
+       if http_process_ok opened then io_pure Bool False else
+         do let! read_bits := raw_load_usize input;
+            let! write_bits := raw_load_usize output;
+            raw_process_store owner reader read_bits;
+            raw_process_store owner writer write_bits;
+            io_pure Bool True;
+
+private def http_redirect (owner : RawPtr U8) : IO Bool :=
+    do let! input := http_pipe owner (usize_literal 112) (usize_literal 152);
+       let! closed := raw_process_close_cell owner (usize_literal 152) (usize_literal 1);
+       if andb input (http_process_ok closed) then
+         do let! output := http_pipe owner (usize_literal 136) (usize_literal 24);
+            if output then http_pipe owner (usize_literal 144) (usize_literal 32)
+            else io_pure Bool False
+       else io_pure Bool False;
+
+-- The pipes are never drained. This bounds storage even on a noisy child,
+-- and the same check after exit includes every byte written since launch.
+-- The supervisor retains the original write handles until both checks.
+private def http_peek (owner : RawPtr U8) (stream : USize) (limit : U32) : IO (Maybe String) :=
+    do let! pipe := raw_process_load_pointer owner stream;
+       let! data := raw_add U8 owner (usize_literal 160);
+       let! read_at := raw_add U8 owner (usize_literal 184);
+       let! total_at := raw_add U8 owner (usize_literal 188);
+       let! copied := raw_cast U8 U32 read_at;
+       let! available := raw_cast U8 U32 total_at;
+       let! status := http_peek_pipe pipe data (u32_literal 24) copied available (raw_null U32);
+       if http_process_ok status then io_pure (Maybe String) (Nothing String) else
+         do let! bytes := raw_load_u32 copied;
+            let! total := raw_load_u32 available;
+            if andb (u32_equal bytes total) (u32_less bytes limit) then
+              do let! text := windows_bounded_read_bytes data (usize_literal 1)
+                   (bounded_file_u32_to_nat bytes) (usize_literal 0) [];
+                 io_pure (Maybe String) (Just String text)
+            else io_pure (Maybe String) (Nothing String);
+
+private def http_output (owner : RawPtr U8) : IO (Maybe String) :=
+    match! http_peek owner (usize_literal 144) (u32_literal 1) with
+    | Nothing => io_pure (Maybe String) (Nothing String)
+    | Just _ => http_peek owner (usize_literal 136) (u32_literal 24)
+    end;
+
+private def http_failed : IO (Maybe Nat) := io_pure (Maybe Nat) (Nothing Nat);
+
+private def http_finished (owner : RawPtr U8) (line : String) (port : Nat) : IO (Maybe Nat) :=
+    match u32_from_nat 5000 with
+    | Nothing => http_failed
+    | Just timeout =>
+      do let! status := raw_process_inherit_wait_for owner timeout (usize_literal 1);
+         if http_process_ok status then
+           do let! code := raw_load_word_at owner (raw_process_inherit_exit_offset (usize_literal 1));
+              match! http_output owner with
+              | Just actual => if andb (http_process_ok code) (str_eq line actual)
+                then io_pure (Maybe Nat) (Just Nat port) else http_failed
+              | Nothing => http_failed
+              end
+         else http_failed
+    end;
+
+-- Poll only for an incomplete line. Fail on early exit, an OS error, any
+-- stderr or a complete invalid announcement. Retries share one deadline.
+private def http_await (owner : RawPtr U8) (start : USize) (on_port : Nat -> IO Bool) : Nat -> IO (Maybe Nat) :=
+  fix poll (fuel : Nat) : IO (Maybe Nat) :=
+    match fuel with
+    | Z => http_failed
+    | S rest =>
+      do let! status := raw_process_inherit_wait_for owner (u32_literal 10) (usize_literal 1);
+         let! now := windows_capture_ticks;
+         let elapsed := bounded_file_usize_to_nat (usize_sub (u64_to_usize now) start) in
+         if andb (eq_nat (bounded_file_u32_to_nat status) 258) (ltb_nat elapsed 10000) then
+           match! http_output owner with
+           | Nothing => http_failed
+           | Just line => if str_contains line "\n" then
+               match native_http_port line with
+               | Nothing => http_failed
+               | Just port => do let! passed := on_port port;
+                                 if passed then http_finished owner line port else http_failed
+               end
+             else poll rest
+           end
+         else http_failed
+    end;
+
+-- Reuse the checked UTF-8 staging and UTF-16 command quoting. The scratch
+-- area is disjoint from the owner and at least three bytes per UTF-16 unit.
+private def http_push (owner : RawPtr U8) (budget : USize) (value : String) : IO Bool :=
+    let n := str_len value in
+    match usize_from_nat n with
+    | Nothing => io_pure Bool False
+    | Just bytes => if usize_less bytes budget then
+        do let! scratch := raw_add U8 owner (usize_literal 208);
+           match! windows_fs_bounded_copy value scratch (usize_literal 1) n 0 (usize_literal 0) with
+           | WindowsBoundedReadValue _ =>
+             do let! status := raw_windows_process_managed_push owner scratch bytes;
+                io_pure Bool (http_process_ok status)
+           | WindowsBoundedReadGuard => io_pure Bool False
+           end
+      else io_pure Bool False
+    end;
+
+private def http_launch (owner : RawPtr U8) (budget : USize) (image : String)
+    (on_port : Nat -> IO Bool) : IO (Maybe Nat) :=
+    do let! program := http_push owner budget image;
+       let! port := http_push owner budget "0";
+       let! count := http_push owner budget "7";
+       let! streams := http_redirect owner;
+       if andb (andb program port) (andb count streams) then
+         do let! job := raw_process_inherit_job owner (usize_literal 1);
+            if http_process_ok job then
+              do let! launched := raw_process_bounded_launch_at False owner;
+                 let! started := windows_capture_ticks;
+                 if http_process_ok launched then http_await owner (u64_to_usize started) on_port 2048
+                 else http_failed
+            else http_failed
+       else http_failed;
+
+private def http_supervise (image : String) (on_port : Nat -> IO Bool) : IO (Maybe Nat) :=
+    let one := usize_literal 1 in
+    let limit := raw_process_command_limit one in
+    let budget := usize_add limit (usize_add limit limit) in
+    do let! owner := raw_pages_allocate (usize_add (usize_literal 208) budget) (usize_literal 8);
+       let! address := raw_to_bits U8 owner;
+       if usize_equal address (usize_literal 0) then http_failed else
+         do let! result := http_launch owner budget image on_port;
+            let! job := raw_process_inherit_close_job owner;
+            let! reaped := raw_capture_reap owner;
+            let! input := raw_process_close_cell owner (usize_literal 152) one;
+            let! output := raw_process_close_cell owner (usize_literal 136) one;
+            let! error := raw_process_close_cell owner (usize_literal 144) one;
+            let! managed := raw_windows_process_managed_release owner;
+            raw_process_release owner one;
+            raw_process_require_cleanup job;
+            raw_process_require_cleanup reaped;
+            raw_process_require_cleanup input;
+            raw_process_require_cleanup output;
+            raw_process_require_cleanup error;
+            raw_process_require_cleanup managed;
+            io_pure (Maybe Nat) result;
+
+def native_http_observe (on_port : Nat -> IO Bool) : IO (Maybe Nat) :=
+    match! executable_path_checked with
+    | Left _ => http_failed
+    | Right loaded => match native_sibling_path loaded "validate_http.exe" with
+      | Nothing => http_failed
+      | Just image => http_supervise image on_port
+      end
+    end;

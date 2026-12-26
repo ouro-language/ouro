@@ -1,0 +1,149 @@
+-- Exercise the public native runner, its loaded test worker and the two
+-- newly built programs in the same order as the PR surface recipe.
+import "native_anvil_process.ouro", "native_anvil_user_model.ouro", "native_anvil_surface_model.ouro",
+  "../std/fs.ouro", "../std/processx.ouro";
+
+def naur_workers : List String := ["coil.exe","ouro-test.exe","ouro-native-build.exe"];
+
+def naur_limits (step : AnvilUserStep) : ProcessCaptureLimits :=
+    let (ProcessCaptureLimitsOf _ memory workers stdout stderr) := native_anvil_limits in
+    ProcessCaptureLimitsOf (mul (nau_seconds step) (mul 10 100)) memory workers stdout stderr;
+
+private def naur_environment (phase dir : String) (path : Maybe String) : Bool :=
+    let direct := str_eq phase "runner" || str_eq phase "golden" in
+    match path with
+    | Nothing => notb direct
+    | Just value => direct && str_eq (path_from_host value) (fs_child dir "runner-bin")
+    end;
+
+private def naur_settings (tag phase dir : String) : IO Unit :=
+    let refuse (key : String) := match! prim_env_get key with
+      | Nothing => io_unit
+      | Just _ => nman_fail tag (str_concat "refused override " key)
+      end in
+    do io_foreach String refuse ["OURO1_COMPILER","OURO_BUILD_TOOL_COMPILER",
+         "OURO_PREPARED_COLLECTOR","OURO_PREPARED_TEST_RUNNER"];
+       let! out := prim_env_get "OURO_TEST_OUT";
+       nman_require tag (naur_environment phase dir out) "unexpected OURO_TEST_OUT"
+
+private def naur_command (image dir : String) (step : AnvilUserStep) : Either NativeSiblingError CommandSpec :=
+    let args := nau_args dir step in
+    match step with
+    | NauRun failed => Right NativeSiblingError CommandSpec (command_spec (nau_image dir failed) args)
+    | NauDirect _ | NauGolden => native_sibling_command image "ouro-test.exe" args
+    | NauBuild _ | NauDiscover | NauEmpty | NauLiteral => native_sibling_command image "coil.exe" args
+    end;
+
+private def naur_absent (tag path : String) : IO Unit :=
+    match! fs_kind_checked path with
+    | Left cause => nman_fail tag (fs_error_message cause)
+    | Right kind => if let FsPathUnavailable := (kind : FsPathKind) then io_unit else
+        nman_fail tag (str_concat "unexpected user test file " path)
+    end;
+
+private def naur_programs (tag dir prefix : String) (seed : Nat) (changed : Bool) : IO Unit :=
+    let file (failed : Bool) := nman_expect tag (fs_child dir (nau_file failed)) (nau_source prefix seed failed) in
+    do file False;
+       file True;
+       naur_absent tag (fs_child dir "failure_test.golden");
+       nman_expect tag (fs_child dir "success_test.golden") (if changed then nau_wrong else nau_expected seed False)
+
+private def naur_prepare (tag dir prefix : String) (seed : Nat) (step : AnvilUserStep) : IO Unit :=
+    let write (file : String) (body : String) := nman_write tag (fs_child dir file) body in
+    let literal := fs_child dir nau_literal in
+    let golden := "literal [case] 雪.golden" in
+    match step with
+    | NauBuild failed =>
+        do naur_absent tag (nau_image dir failed);
+           write (nau_file failed) (nau_source prefix seed failed);
+           if failed then io_unit else write "success_test.golden" (nau_expected seed False)
+    | NauRun failed => selftest_fs_require (nman_prefix tag) (fs_check_file (nau_image dir failed))
+    | NauDirect failed => if failed then io_unit else naur_absent tag (fs_child dir "runner-bin")
+    | NauDiscover => naur_absent tag literal
+    | NauEmpty => nman_mkdir tag (fs_child dir "empty")
+    | NauLiteral =>
+        do naur_absent tag literal;
+           naur_absent tag (fs_child dir golden);
+           write nau_literal nau_literal_source
+    | NauGolden =>
+        do nman_expect tag literal nau_literal_source;
+           naur_absent tag (fs_child dir golden);
+           write "success_test.golden" nau_wrong;
+           write golden nau_required
+    end;
+
+private def naur_step (tag image root work dir prefix : String) (seed : Nat) (step : AnvilUserStep) : IO Unit :=
+    let name := nau_name step in
+    let logs := fs_child work name in
+    let cwd := if let NauBuild _ := step then root else dir in
+    let limits := naur_limits step in
+    match naur_command image dir step with
+    | Left cause => nman_fail tag (native_sibling_error_message cause)
+    | Right command =>
+        do nman_mkdir tag logs;
+           naur_prepare tag dir prefix seed step;
+           let! start := nasr_time tag;
+           let! observed := native_capture_bounded limits cwd command;
+           let! stop := nasr_time tag;
+           let issue := if ltb_nat stop start then "process clock reversed" else
+             nau_issue seed step (native_anvil_process observed) in
+           do nasr_save_with_limits limits tag cwd logs name command (sub stop start) observed issue;
+              nman_require tag (str_null issue) (str_cat3 name " " issue)
+    end;
+
+private def naur_previous (phase : String) : String :=
+    if str_eq phase "runner" then "programs" else if str_eq phase "discovery" then "runner" else "discovery";
+
+private def naur_phase (tag phase image root work dir : String) (seed : Nat) (steps : List AnvilUserStep) : IO Unit :=
+    let prefix := nuser_relative_imports (path_split dir) (path_split root) in
+    let initial := str_eq phase "programs" in
+    let changed := str_eq phase "golden" in
+    let manifest := fs_child work "inputs.json" in
+    let text := nau_inputs prefix seed in
+    let marker (part : String) := fs_child work (str_concat part ".ok") in
+    let setup := if initial then
+      do nman_mkdir tag work;
+         selftest_fs_require (nman_prefix tag) (fs_mkdir_p_checked (path_dirname dir));
+         nman_mkdir tag dir;
+         nman_write tag manifest text
+      else
+        do nman_expect tag (marker (naur_previous phase)) "ok\n";
+           nman_expect tag manifest text;
+           naur_programs tag dir prefix seed False in
+    do setup;
+       naur_absent tag (marker phase);
+       io_foreach AnvilUserStep (naur_step tag image root work dir prefix seed) steps;
+       nman_expect tag manifest text;
+       naur_programs tag dir prefix seed changed;
+       if str_eq phase "discovery" || changed then
+         nman_expect tag (fs_child dir nau_literal) nau_literal_source else io_unit;
+       if changed then nman_expect tag (fs_child dir "literal [case] 雪.golden") nau_required else io_unit;
+       nman_write tag (marker phase) "ok\n";
+       println (str_cat4 "ANVIL_USER: PASS phase=" phase " processes=" (str_of_nat (length AnvilUserStep steps)))
+
+def naur_batch (tag phase image root : String) : IO Unit :=
+    let seed := nth Nat 0 0 nas_seeds in
+    let work := fs_child root "_build/anvil_user_runner" in
+    let dir := fs_child work "run/surface/recipes/6/cases/surface-1-user_test_runner" in
+    let steps := nau_steps phase in
+    do let! config := selftest_fs_read (nman_prefix tag) "quality/smith/seeds.json";
+       nman_require tag (nas_pr_seed_plan (jsonx_parse_or_null config) seed &&
+         notb (nullb AnvilUserStep steps)) "Anvil user plan";
+       naur_settings tag phase dir;
+       naur_phase tag phase image root work dir seed steps
+
+private def naur_receipt_laws : Bool :=
+    let observed := MkNativeAnvilObservation "ok" "" (Just Nat 0) (Just Nat 1) "" "" in
+    let row (step : AnvilUserStep) := JObj (native_capture_fields_with_limits (naur_limits step) [] 1 observed) in
+    let timeout (step : AnvilUserStep) := json_print (qr_get_or (row step) "timeout_ms" JNull) in
+    let original := JObj (native_anvil_capture_fields [] 1 observed) in
+    str_eq (json_print original) (json_print (row (NauRun False))) &&
+      str_eq (timeout (NauBuild False)) "120000" && str_eq (timeout NauGolden) "120000" &&
+      str_eq (timeout (NauRun True)) "20000" && str_eq (timeout NauEmpty) "180000";
+
+def naur_laws : Bool :=
+    let dir := "C:/with space" in
+    let out := Just String "C:\\with space\\runner-bin" in
+    nau_laws && naur_receipt_laws && naur_environment "runner" dir out && naur_environment "golden" dir out &&
+      notb (naur_environment "discovery" dir out) && notb (naur_environment "programs" dir (Just String "")) &&
+      notb (naur_environment "runner" dir (Nothing String)) && notb (naur_environment "golden" dir (Just String "."));

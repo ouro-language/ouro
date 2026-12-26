@@ -1,0 +1,204 @@
+-- Public structural-worker probes from scripts/clippy_grade_suite.py.
+-- The caller holds the checkout, registry, manifest and sibling image stable.
+import "native_clippy_grade_scan.ouro", "../tools/native_sibling_model.ouro";
+
+def nprec_manifest : String := "tests/clippy_semantic/cases.json";
+def nprec_registry : String := "quality/clippy_grade_rules.json";
+
+record NprecCase : Type where
+    path : String;
+    codes : List String;
+    error : String;
+end;
+
+record NprecBatch : Type where
+    output : String;
+    root : String;
+    cases : List NprecCase;
+end;
+
+record NprecResult : Type where
+    codes : List String;
+    failure : String;
+end;
+
+def nprec_limits : ProcessCaptureLimits :=
+    ProcessCaptureLimitsOf (60 * 1000) (2 * 1024) 1 native_sibling_capture_bytes native_sibling_capture_bytes;
+
+private def nprec_known (rules : NativeGradeRules) (code : String) : Bool :=
+    if let Just _ := qr_lookup_clip rules code then True else False;
+
+private def nprec_fixture (rules : NativeGradeRules) (row : Json) : Either String NprecCase :=
+    let path := qr_str_or row "path" "" in
+    let error := qr_str_or row "error_contains" "" in
+    let dirs : List String := ["tests/clippy_semantic/fixtures", "tests/clippy_semantic/quality_expansion",
+      "tests/clippy_semantic/lsp_declarations"] in
+    let valid := path_ends_ouro path && native_release_path_valid path && native_release_segment_valid (path_stem path)
+      && elem String str_eq (path_dirname path) dirs &&
+      eq_nat (length String (jsonx_object_keys row)) (if str_null error then 2 else 3) in
+    let fail := Left String NprecCase (str_concat "invalid semantic precision case " path) in
+    if notb valid then fail else match jsonx_get_array row "codes" with
+    | Nothing => fail
+    | Just ids =>
+        let codes := map Json String (fun (item : Json) => qr_as_str item ?? "") ids in
+        let rejected := notb (str_null (str_trim error)) && nullb String codes in
+        if all String (nprec_known rules) codes && (str_null error || rejected) then
+          Right String NprecCase (MkNprecCase path codes error)
+        else fail
+    end;
+
+private def nprec_fixed (repo : String) (cases : List NprecCase) : List NprecBatch :=
+    let accept (path : String) := MkNprecCase path [] "" in
+    let reject (path why : String) := MkNprecCase path [] why in
+    let aliases := fs_child repo "tests/clippy_semantic/alias_scope" in
+    let runtime := fs_child repo "tests/clippy_semantic/runtime_imports" in
+    [ MkNprecBatch "semantic-precision" repo cases
+    , MkNprecBatch "alias-scope/semantic-precision" aliases
+        [ accept "qualified.ouro", accept "selected.ouro"
+        , reject "selected-hidden.ouro" "unresolved executable declaration: Numbers@hidden"
+        , reject "missing-member.ouro" "unresolved executable declaration: Numbers@missing"
+        , reject "transitive.ouro" "unresolved executable declaration: Middle@one"
+        , reject "unknown-alias.ouro" "import preprocessing failed" ]
+    , MkNprecBatch "runtime-imports/actual/semantic-precision" repo
+        [ accept "runtime/managed.ouro", accept "runtime/platform/windows_clock.ouro" ]
+    , MkNprecBatch "runtime-imports/fixtures/semantic-precision" runtime
+        [ accept "runtime/valid.ouro"
+        , reject "runtime/unresolved.ouro" "unresolved executable declaration: missing_runtime_value"
+        , reject "runtime/missing.ouro" "expected a regular quality source file" ] ];
+
+private def nprec_catalog (cases : List NprecCase) : Bool :=
+    let names := map NprecCase String (fun (item : NprecCase) => str_lower (path_stem (NprecCase_path item))) cases in
+    let failures := count_if NprecCase (fun (item : NprecCase) => notb (str_null (NprecCase_error item))) cases in
+    let count := foldl NprecCase Nat (fun (n : Nat) (item : NprecCase) =>
+      add n (length String (NprecCase_codes item))) 0 cases in
+    eq_nat (length NprecCase cases) 270 && eq_nat failures 9 && eq_nat count 145
+      && nullb String (cg_duplicate_names names);
+
+def nprec_plan (repo : String) (rules : NativeGradeRules) (text : String) : Either String (List NprecBatch) :=
+    let fail := Left String (List NprecBatch) "invalid semantic precision catalog" in
+    match shed_decode text with
+    | Nothing => fail
+    | Just doc =>
+        let rows := qr_arr doc "cases" in
+        if notb (str_eq (qr_str_or doc "kind" "") "ouro.clippy-semantic-precision.v1"
+          && eq_nat (length String (jsonx_object_keys doc)) 2 && eq_nat (length Json rows) 270) then fail
+        else (fix gather (pending : List Json) (rev : List NprecCase) : Either String (List NprecBatch) :=
+          match pending with
+          | Nil => if nprec_catalog rev then
+              Right String (List NprecBatch) (nprec_fixed repo (reverse_lin NprecCase rev)) else fail
+          | Cons row rest => match nprec_fixture rules row with
+            | Left issue => Left String (List NprecBatch) issue
+            | Right item => gather rest (Cons NprecCase item rev)
+            end
+          end) rows []
+    end;
+
+def nprec_arguments (batch : NprecBatch) (item : NprecCase) : List String :=
+    [NprecBatch_root batch, NprecCase_path item];
+
+inductive NprecMode : Type :=
+  | NprecFull : NprecMode
+  | NprecFixtures : NprecMode
+  | NprecImports : NprecMode;
+
+-- Compare resolved roots, never user-supplied path prefixes. Windows
+-- drive and UNC paths allow different separators and ASCII casing.
+def nprec_same_root (repo observed : String) : Bool :=
+    let target := path_from_host repo in
+    let current := path_from_host observed in
+    notb (str_null target) && (if path_has_drive target || str_starts target "//"
+      then str_eq (str_lower target) (str_lower current)
+      else str_eq repo observed);
+
+-- Only an unavailable directory needs to be created. Refuse a file, link,
+-- reparse point or unknown entry before considering any path beneath it.
+def nprec_create_parent (kind : FsPathKind) : Either String Bool :=
+    match kind with
+    | FsDirectory => Right String Bool False
+    | FsPathUnavailable => Right String Bool True
+    | FsRegularFile | FsUnsafeEntry => Left String Bool "unsafe precision parent _build/quality"
+    end;
+
+def nprec_options (args : List String) : Maybe (Pair NprecMode String) :=
+    let none := Nothing (Pair NprecMode String) in
+    let choose (mode : NprecMode) (raw : String) :=
+      let out := path_from_host raw in
+      if native_grade_output_valid out ||
+        (native_release_path_valid out && str_eq (path_dirname out) "_build/quality")
+      then Just (Pair NprecMode String) (MkPair NprecMode String mode out) else none in
+    let focused (flag out : String) :=
+      if str_eq flag "--precision-only" then choose NprecFixtures out
+      else if str_eq flag "--runtime-imports-only" then choose NprecImports out else none in
+    let word (n : Nat) := nth String "" n args in
+    if list_eq String str_eq args ["--out", word 1] then choose NprecFull (word 1)
+    else if list_eq String str_eq args [word 0, "--out", word 2] then focused (word 0) (word 2)
+    else if list_eq String str_eq args ["--out", word 1, word 2] then focused (word 2) (word 1)
+    else none;
+
+def nprec_select (mode : NprecMode) (repo : String) (rules : NativeGradeRules) (text : String)
+    : Either String (List NprecBatch) :=
+    match mode with
+    | NprecFull => nprec_plan repo rules text
+    | NprecFixtures => mapRight String (List NprecBatch) (List NprecBatch) (take NprecBatch 2)
+        (nprec_plan repo rules text)
+    | NprecImports => Right String (List NprecBatch) (drop NprecBatch 2 (nprec_fixed repo []))
+    end;
+
+private def nprec_fields (source text : String) (count : Nat) : Bool :=
+    let prefix := str_join "\n" [cg_s_protocol, "ok", str_of_nat (str_len source), source, str_of_nat count, ""] in
+    match str_strip_prefix text prefix with
+    | Nothing => False
+    | Just proof => if eq_nat count 0 then str_null proof else
+        match str_strip_suffix proof "\n" with
+        | Nothing => False
+        | Just fields => notb (str_contains fields "\r") && eq_nat (length String (str_lines fields)) (mul count 6)
+        end
+    end;
+
+-- The production decoder validates the canonical numbers, byte ranges,
+-- six-field records and proof budget. Also reject extra protocol lines,
+-- require the exact checkout snapshot, and compare multisets of active IDs.
+private def nprec_accept (rules : NativeGradeRules) (item : NprecCase) (source text : String) : NprecResult :=
+    match cg_s_parse_reply text with
+    | Left issue => MkNprecResult [] (quality_input_message issue)
+    | Right snapshot =>
+        let (MkPair actual proofs) := snapshot in
+        let code (proof : CgSProof) := let (MkCgSProof id _ _ _ _) := proof in id in
+        let found := map CgSProof String code proofs in
+        let order := quality_sort String prim_string_le in
+        let fail := MkNprecResult found in
+        if notb (str_eq source actual) then fail "source snapshot drift or truncation"
+        else if notb (nprec_fields source text (length CgSProof proofs)) then fail "incomplete proof inventory"
+        else if notb (all String (nprec_known rules) found) then fail "unregistered proof"
+        else if notb (list_eq String str_eq (order found) (order (NprecCase_codes item))) then
+          fail (str_cat4 "expected=" (str_join "," (NprecCase_codes item)) " found=" (str_join "," found))
+        else MkNprecResult found ""
+    end;
+
+private def nprec_reject (marker text : String) : NprecResult :=
+    let fail := MkNprecResult [] "missing expected semantic rejection" in
+    match str_strip_prefix text (str_concat cg_s_protocol "\nerror\n") with
+    | Nothing => fail
+    | Just payload => match str_strip_suffix payload "\n" with
+      | Nothing => fail
+      | Just line => if notb (str_null (str_trim line)) && notb (str_contains line "\n")
+          && str_contains (str_lower line) (str_lower marker) then MkNprecResult [] "" else fail
+      end
+    end;
+
+def nprec_check (rules : NativeGradeRules) (item : NprecCase) (source : String)
+    (child : ProcResult) : NprecResult :=
+    if notb (proc_ok child) then MkNprecResult [] (str_concat "worker exit=" (str_of_nat (proc_code child)))
+    else if notb (str_null (proc_stderr child)) then MkNprecResult [] "unexpected worker stderr"
+    else if str_null (NprecCase_error item) then nprec_accept rules item source (proc_stdout child)
+    else nprec_reject (NprecCase_error item) (proc_stdout child);
+
+def nprec_pass (result : NprecResult) : Bool := str_null (NprecResult_failure result);
+
+def nprec_row (item : NprecCase) (result : NprecResult) : Json :=
+    JObj [qr_jstr "path" (NprecCase_path item), qr_jbool "pass" (nprec_pass result),
+      qr_jarr "codes" (qr_str_items (NprecResult_codes result)), qr_jstr "failure" (NprecResult_failure result)];
+
+def nprec_report (rows : List Json) : Json :=
+    JObj [qr_jbool "pass" (notb (nullb Json rows) && all Json (fun (row : Json) => qr_bool_or row "pass" False) rows),
+      qr_jarr "cases" rows];

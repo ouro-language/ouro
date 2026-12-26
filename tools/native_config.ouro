@@ -1,0 +1,116 @@
+-- Read-only inspection of build and cache configuration. No worker lookup.
+import "native_config_model.ouro", "pkg/seal.ouro", "../std/fs_bounded.ouro",
+  "../std/io.ouro", "../std/text.ouro", "../std/listx.ouro";
+
+private def config_option (key : String) : String := str_concat "--" (str_replace key "_" "-");
+
+private def config_switch (word : String) : Maybe (Pair String String) :=
+    let flag (key value : String) : Maybe (Pair String String) :=
+        Just (Pair String String) (MkPair String String key value) in
+    if str_eq word "--cache" then flag "cache_enabled" "true"
+    else if str_eq word "--no-cache" then flag "cache_enabled" "false"
+    else if str_eq word "--reproducible" then flag "reproducible" "true"
+    else if str_eq word "--no-reproducible" then flag "reproducible" "false"
+    else Nothing (Pair String String);
+
+private def config_option_key (word : String) : Maybe String :=
+    if str_eq word "--config" then Just String "config"
+    else match find ConfigSetting (fun (item : ConfigSetting) =>
+        let (ConfigSettingOf key _ _ _ _) := item in
+        andb (notb (elem String str_eq key ["cache_enabled", "reproducible"])) (str_eq word (config_option key)))
+        config_settings with
+      | Nothing => Nothing String
+      | Just item => let (ConfigSettingOf key _ _ _ _) := item in Just String key
+      end;
+
+private def config_option_value (word value : String) : Maybe (Pair String String) :=
+    match config_option_key word with
+    | Nothing => Nothing (Pair String String)
+    | Just key =>
+      let choices : List String := config_choices key in
+      if andb (orb (nullb String choices) (elem String str_eq value choices))
+        (notb (andb (str_eq key "config") (str_null value))) then
+        Just (Pair String String) (MkPair String String key value)
+      else Nothing (Pair String String)
+    end;
+
+private def config_flags (words : List String) : Maybe (List (Pair String String)) :=
+    let bad : Maybe (List (Pair String String)) := Nothing (List (Pair String String)) in
+    (fix scan (args : List String) (seen : List (Pair String String)) : Maybe (List (Pair String String)) :=
+      match args with
+      | Nil => Just (List (Pair String String)) seen
+      | Cons word rest => match config_switch word with
+        | Just pair =>
+          let (MkPair key value) := pair in
+          if str_eq (lookup String String str_eq key seen ?? value) value then scan rest (Cons (Pair String String) pair seen)
+          else bad
+        | Nothing => match str_split_first word "=" with
+          | Just both => let (MkPair name value) := both in
+            match config_option_value name value with
+            | Nothing => bad
+            | Just pair => scan rest (Cons (Pair String String) pair seen)
+            end
+          | Nothing => match rest with
+            | Nil => bad
+            | Cons value tail => if str_starts value "--" then bad else match config_option_value word value with
+              | Nothing => bad
+              | Just pair => scan tail (Cons (Pair String String) pair seen)
+              end
+            end
+          end
+        end
+      end) words [];
+
+def config_parse_show (args : List String) : Maybe (List (Pair String String)) := match args with
+    | Cons command flags => if str_eq command "show" then config_flags flags else Nothing (List (Pair String String))
+    | Nil => Nothing (List (Pair String String))
+    end;
+
+private def config_environment (seen : List (Pair String String)) (setting : ConfigSetting)
+    : IO (List (Pair String String)) :=
+    let name : String := config_env_name setting in
+    do let! value := env_or name "";
+       io_pure (List (Pair String String)) (Cons (Pair String String) (MkPair String String name value) seen)
+
+private inductive ConfigReadError : Type :=
+  | ConfigReadFailure : FsBoundedReadError -> ConfigReadError
+  | ConfigDocumentFailure : NativeConfigError -> ConfigReadError;
+
+private def config_read_message (cause : ConfigReadError) : String := match cause with
+    | ConfigReadFailure error => fs_bounded_read_error_message error
+    | ConfigDocumentFailure error => native_config_error_message error
+    end;
+
+private def config_read (path : String) : IO (Either ConfigReadError SealDoc) :=
+    let result := io_pure (Either ConfigReadError SealDoc) in
+    match! fs_read_bounded_checked (pow_nat 2 20) path with
+    | Right text => match config_document text with
+      | Left cause => result (Left ConfigReadError SealDoc (ConfigDocumentFailure cause))
+      | Right doc => result (Right ConfigReadError SealDoc doc)
+      end
+    | Left cause =>
+      let missing : Bool := match cause with
+        | FsBoundedReadOsError phase code => andb (str_eq phase "open") (orb (eq_nat code 2) (eq_nat code 3))
+        | FsBoundedReadInvalidPath | FsBoundedReadPathTooLong | FsBoundedReadTooLarge _ _
+        | FsBoundedReadUnsafeEntry | FsBoundedReadChanged => False
+        end in
+      if missing then result (Right ConfigReadError SealDoc (MkSealDoc seal_format_version []))
+      else result (Left ConfigReadError SealDoc (ConfigReadFailure cause))
+    end
+
+def native_config_show (args : List String) : IO Unit :=
+    let fail (message : String) : IO Unit := do eprintln (str_concat "CONFIG: " message); exit 1 in
+    match config_parse_show args with
+    | Nothing => do eprintln "usage: coil config show [--config FILE] [BUILD_OR_CACHE_OPTIONS]"; exit 2
+    | Just flags =>
+      let path : String := lookup String String str_eq "config" flags ?? "Ouro.seal" in
+      match! config_read path with
+      | Left cause => fail (str_cat3 path ": " (config_read_message cause))
+      | Right doc =>
+        do let! env := io_fold ConfigSetting (List (Pair String String)) config_environment [] config_settings;
+           match config_report doc path env flags with
+           | Left cause => fail (native_config_error_message cause)
+           | Right text => print text
+           end
+      end
+    end

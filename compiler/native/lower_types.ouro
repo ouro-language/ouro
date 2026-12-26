@@ -33,30 +33,62 @@ def lower_is_role (entries : List Entry) (typ : CoreTerm) (kind : PrimitiveRole)
 def lower_is_unit (entries : List Entry) (typ : CoreTerm) : Bool :=
     lower_is_role entries typ PrimitiveUnitRole;
 
-def lower_scalar_type (fuel : Nat) (sig : CheckEnvironment) (normal : CoreTerm)
-    : Either NativeLowerError LowerType := match lower_is_unit(check_environment_entries sig, normal) with
+-- Scalar lowering asks about the same primitive and role bindings for
+-- every instruction in a body. Keep the two projections together with the original
+-- indexed declarations. The projectors retain source order and duplicates.
+-- Normalization and global lookup always see the complete environment.
+private inductive LowerRegistryData : Type :=
+  | LowerRegistryOf : CheckEnvironment -> List PrimitiveResolved ->
+      List PrimitiveRoleBinding -> List Entry -> LowerRegistryData;
+
+def LowerRegistry : Type := LowerRegistryData;
+
+def lower_registry (environment : CheckEnvironment) : LowerRegistry :=
+    let entries := check_environment_entries environment in
+    let roles := primitive_roles_environment entries in
+    LowerRegistryOf environment (primitive_environment entries) roles
+      (map PrimitiveRoleBinding Entry MkRoleEntry roles);
+
+def lower_environment (registry : LowerRegistry) : CheckEnvironment :=
+    let (LowerRegistryOf environment _ _ _) := registry in environment;
+
+def lower_bindings (registry : LowerRegistry) : List PrimitiveResolved :=
+    let (LowerRegistryOf _ bindings _ _) := registry in bindings;
+
+def lower_roles (registry : LowerRegistry) : List PrimitiveRoleBinding :=
+    let (LowerRegistryOf _ _ roles _) := registry in roles;
+
+def lower_role_entries (registry : LowerRegistry) : List Entry :=
+    let (LowerRegistryOf _ _ _ roles) := registry in roles;
+
+def lower_scalar_type (fuel : Nat) (sig : LowerRegistry) (normal : CoreTerm)
+    : Either NativeLowerError LowerType := match lower_is_unit(lower_role_entries sig, normal) with
     | True => Right NativeLowerError LowerType (LowerTypeOf normal (Nothing MirType) False)
-    | False => match lower_is_role (check_environment_entries sig) normal PrimitiveBoolRole with
+    | False => match lower_is_role (lower_role_entries sig) normal PrimitiveBoolRole with
       | True => Right NativeLowerError LowerType (LowerTypeOf normal (Just MirType MirU8) False)
       | False => lower_bind PrimitiveAbiValue LowerType (lower_from_primitive PrimitiveAbiValue normal
-          (primitive_abi_value (primitive_check_budget fuel) (primitive_normalizer_indexed sig)
-            (primitive_environment (check_environment_entries sig)) (primitive_roles_environment (check_environment_entries sig)) normal))
+          (primitive_abi_value (primitive_check_budget fuel) (primitive_normalizer_indexed (lower_environment sig))
+            (lower_bindings sig) (lower_roles sig) normal))
         (fun (abi : PrimitiveAbiValue) => match abi with
           | PrimitiveAbiWord word => Right NativeLowerError LowerType (LowerTypeOf normal (Just(MirType, lower_word word)) False)
           | PrimitiveAbiPointer _ | PrimitiveAbiFunction _ =>
               Right NativeLowerError LowerType (LowerTypeOf normal (Just MirType MirRawPtr) False) end) end end;
 
-def lower_classify_type (fuel : Nat) (sig : CheckEnvironment) (typ : CoreTerm)
+def lower_classify_type_with_registry (fuel : Nat) (sig : LowerRegistry) (typ : CoreTerm)
     : Either NativeLowerError LowerType :=
-    lower_bind CoreTerm LowerType (lower_normalize fuel sig typ) (fun (normal : CoreTerm) =>
+    lower_bind CoreTerm LowerType (lower_normalize fuel (lower_environment sig) typ) (fun (normal : CoreTerm) =>
       match primitive_shape normal with
       | PrimitiveShapePair tag head result => match andb (eqNat tag 5)
-          (primitive_head_is (primitive_environment (check_environment_entries sig)) head PrimitiveRuntimeType) with
+          (primitive_head_is (lower_bindings sig) head PrimitiveRuntimeType) with
         | True => lower_map LowerType LowerType
             (fun (scalar : LowerType) => LowerTypeOf normal (lower_type_mir scalar) True)
             (lower_scalar_type fuel sig result)
         | False => lower_scalar_type fuel sig normal end
       | PrimitiveShapeAtom _ _ | PrimitiveShapeOther => lower_scalar_type fuel sig normal end);
+
+def lower_classify_type (fuel : Nat) (sig : CheckEnvironment) (typ : CoreTerm)
+    : Either NativeLowerError LowerType :=
+    lower_classify_type_with_registry fuel (lower_registry sig) typ;
 
 def lower_type_same (fuel : Nat) (left : LowerType) (right : LowerType) : Either NativeLowerError Unit :=
     lower_bind Unit Unit
@@ -73,20 +105,20 @@ def lower_pure_type (typ : LowerType) : Either NativeLowerError LowerType :=
         | PrimitiveShapeAtom _ _ | PrimitiveShapeOther =>
             Left NativeLowerError LowerType (LowerUnsupportedType core) end end end;
 
-def lower_runtime_type (sig : CheckEnvironment) (typ : LowerType) : Either NativeLowerError LowerType :=
+def lower_runtime_type (sig : LowerRegistry) (typ : LowerType) : Either NativeLowerError LowerType :=
     lower_bind Unit LowerType (lower_require(notb (lower_type_action typ), LowerEffectMismatch))
       (fun (_ : Unit) => lower_map CoreTerm LowerType
         (fun (runtime : CoreTerm) => LowerTypeOf(CApp(runtime, lower_type_core typ), lower_type_mir typ, True))
         (lower_from_primitive CoreTerm (lower_type_core typ)
-          (primitive_type_ref(PrimitiveRuntimeType, primitive_environment (check_environment_entries sig)))));
+          (primitive_type_ref(PrimitiveRuntimeType, lower_bindings sig))));
 
-def lower_signature_result (fuel : Nat) (sig : CheckEnvironment) (normal : CoreTerm)
+def lower_signature_result (fuel : Nat) (sig : LowerRegistry) (normal : CoreTerm)
     : Either NativeLowerError (Pair (List LowerType) LowerType) :=
     lower_map LowerType (Pair(List LowerType, LowerType))
       (fun (result : LowerType) => MkPair(List LowerType, LowerType, [] : List LowerType, result))
-      (lower_classify_type fuel sig normal);
+      (lower_classify_type_with_registry fuel sig normal);
 
-def lower_signature_parts (sig : CheckEnvironment)
+def lower_signature_parts (sig : LowerRegistry)
     : Nat -> CoreTerm -> Either NativeLowerError (Pair (List LowerType) LowerType) :=
   fix parts (fuel : Nat) (normal : CoreTerm) : Either NativeLowerError (Pair (List LowerType) LowerType) :=
     match fuel with | Z => Left NativeLowerError (Pair(List LowerType, LowerType)) LowerResourceExhausted
@@ -94,7 +126,7 @@ def lower_signature_parts (sig : CheckEnvironment)
       | PrimitiveShapePair tag domain codomain => match eqNat tag 4 with
         | False => lower_signature_result next sig normal
         | True => lower_bind LowerType (Pair(List LowerType, LowerType))
-          (lower_classify_type next sig domain) (fun (argument : LowerType) =>
+          (lower_classify_type_with_registry next sig domain) (fun (argument : LowerType) =>
             lower_bind Unit (Pair(List LowerType, LowerType))
               (lower_require (andb (notb (lower_type_action argument))
                 (match lower_type_mir argument with | Nothing => False | Just _ => True end))
@@ -109,7 +141,7 @@ def lower_make_contract_indexed (fuel : Nat) (sig : CheckEnvironment) (id : Nat)
     lower_bind CoreTerm LowerContract (lower_normalize fuel sig typ) (fun (normal : CoreTerm) =>
       lower_map (Pair(List LowerType, LowerType)) LowerContract
         (fun (parts : Pair (List LowerType) LowerType) => match parts with | MkPair args result =>
-          LowerContractOf id normal args result binding end) (lower_signature_parts sig fuel normal));
+          LowerContractOf id normal args result binding end) (lower_signature_parts (lower_registry sig) fuel normal));
 
 def lower_collect_contracts_indexed (sig : CheckEnvironment)
     : Nat -> List Entry -> Either NativeLowerError (List LowerContract) :=

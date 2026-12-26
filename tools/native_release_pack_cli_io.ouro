@@ -1,0 +1,85 @@
+-- All output names are fixed by the toolchain version and host. Never
+-- interpret a pathname from a generated archive, even for verification.
+import "native_release_digest.ouro", "native_release_io.ouro", "native_release_pack_io.ouro",
+  "native_release_model.ouro", "../std/fs.ouro", "../std/pathx.ouro",
+  "../std/stringx.ouro", "../std/listx.ouro", "../std/collections.ouro";
+
+def native_pack_destination_valid (out : String) : Bool :=
+    andb (native_release_pack_output_valid out) (native_release_pack_output_valid (str_concat out ".staging"));
+
+def native_pack_require_absent (out : String) : IO (Either String Unit) :=
+    match! fs_kind_checked out with
+    | Left cause => release_fail Unit (fs_error_message cause)
+    | Right status => if let FsPathUnavailable := status then release_ok Unit MkUnit
+        else release_fail Unit (str_concat "package output already exists: " out)
+    end;
+
+-- Hash and compare each file against the original bytes with writes and
+-- deletion denied. The returned list is in the caller's immutable order.
+def native_pack_measure (files : List (Pair String String)) : IO (Either String (List String)) :=
+    (fix scan (pending : List (Pair String String)) (rev : List String) : IO (Either String (List String)) :=
+      match pending with
+      | Nil => release_ok (List String) (reverse_lin String rev)
+      | Cons item rest =>
+        let (MkPair path expected) := item in
+        match! native_release_text_digest path expected with
+        | Left cause => release_fail (List String) cause
+        | Right digest => if native_release_digest_valid digest then scan rest (Cons String digest rev)
+            else release_fail (List String) "missing package digest"
+        end
+      end) files (Nil String);
+
+def native_pack_check_inputs (files : List (Pair String String)) (before : List String) : IO (Either String Unit) :=
+    match! native_pack_measure files with
+    | Left reason => release_fail Unit reason
+    | Right after => if list_eq String str_eq before after then release_ok Unit MkUnit
+        else release_fail Unit "package inputs changed"
+    end;
+
+record NativePackedPair : Type where
+    tar_name : String;
+    tar_bytes : String;
+    zip_name : String;
+    zip_bytes : String;
+end;
+
+def native_pack_store (root : String) (images : NativePackedPair) : IO (Either String Unit) :=
+    match! native_release_pack_write root (NativePackedPair_tar_name images) (NativePackedPair_tar_bytes images) with
+    | Left reason => release_fail Unit reason
+    | Right _ => native_release_pack_write root (NativePackedPair_zip_name images) (NativePackedPair_zip_bytes images)
+    end;
+
+def native_pack_observe (root : String) (images : NativePackedPair) : IO (Either String (List String)) :=
+    let tar := NativePackedPair_tar_name images in
+    let zip := NativePackedPair_zip_name images in
+    let fail := release_fail (List String) in
+    match! fs_kind_checked root with
+    | Left reason => fail (fs_error_message reason)
+    | Right kind => if let FsDirectory := kind then match! fs_list_checked root with
+      | Left cause => fail (fs_error_message cause)
+      | Right names =>
+        if andb (eq_nat (length String names) 2) (andb (elem String str_eq tar names) (elem String str_eq zip names)) then
+          native_pack_measure
+            [ MkPair String String (fs_child root tar) (NativePackedPair_tar_bytes images)
+            , MkPair String String (fs_child root zip) (NativePackedPair_zip_bytes images) ]
+        else fail (str_concat "unexpected package directory contents: " root)
+      end
+      else fail (str_concat "missing or unsafe package directory: " root)
+    end;
+
+-- Move only a checked, complete directory on the same volume. Directory
+-- replacement is forbidden by the Windows rename operation. Parents must
+-- remain immutable. Retain the stage on failure for diagnostics.
+def native_pack_move (stage out : String) (images : NativePackedPair) (digests : List String)
+    : IO (Either String Unit) :=
+    match! native_pack_require_absent out with
+    | Left reason => release_fail Unit reason
+    | Right _ =>
+      do let! status := prim_fs_rename stage out;
+         if eq_nat status 0 then match! native_pack_observe out images with
+           | Left reason => release_fail Unit reason
+           | Right after => if list_eq String str_eq digests after then release_ok Unit MkUnit
+               else release_fail Unit "package outputs changed during rename"
+           end
+         else release_fail Unit (str_concat "package directory rename failed: " (str_of_nat status))
+    end;

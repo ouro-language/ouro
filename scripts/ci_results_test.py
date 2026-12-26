@@ -75,6 +75,13 @@ class HostedResultTests(unittest.TestCase):
                     if job["workflow_job"] == owner]
             needs["paths"]["outputs"][output] = json.dumps({"include": rows})
 
+    def publish_successful_jobs(self, plan, needs, outputs):
+        for job in plan["jobs"].values():
+            needs[job["workflow_job"]] = {"result": "success"}
+        needs["paths"]["outputs"] = {key: value if isinstance(value, str) else json.dumps(value)
+                                     for key, value in outputs.items()}
+        needs["host-compiler"]["outputs"] = {"key": self.key, "sha256": self.archive}
+
     def record(self, report, attempt=1, group=None):
         directory = self.directory / f"ci-result-{attempt}-{group or self.group}"
         directory.mkdir(exist_ok=True)
@@ -593,11 +600,7 @@ class HostedResultTests(unittest.TestCase):
                          [*lint, "--family", "style", "--", source])
 
         needs = {name: {"result": "skipped"} for name in PR_WORKFLOW_JOBS}
-        for job in plan["jobs"].values():
-            needs[job["workflow_job"]] = {"result": "success"}
-        needs["paths"]["outputs"] = {key: value if isinstance(value, str) else json.dumps(value)
-                                     for key, value in outputs.items()}
-        needs["host-compiler"]["outputs"] = {"key": self.key, "sha256": self.archive}
+        self.publish_successful_jobs(plan, needs, outputs)
         for family, consumers in plan["prepared_consumers"].items():
             if consumers:
                 needs[f"prepare-{family}"]["outputs"] = {"sha256": self.archive}
@@ -639,15 +642,13 @@ class HostedResultTests(unittest.TestCase):
         with patch.object(ci_gate, "compiler_input_key", return_value=self.key):
             plan, outputs = ci_gate.hosted_plan(selection, "d" * 40, self.sha, pr_head=None, dependency_review=False)
         needs = {name: {"result": "skipped"} for name in PR_WORKFLOW_JOBS}
+        self.publish_successful_jobs(plan, needs, outputs)
         for name, job in plan["jobs"].items():
-            needs[job["workflow_job"]] = {"result": "success"}
             if job["gate_ids"]:
                 identity = dict(self.report["build_identity"], compiler_sha256=self.archive if job["compiler_required"] else None)
                 rows = [{"name": gate, "blocking": True, "returncode": 0, "status": "pass"} for gate in job["gate_ids"]]
                 self.record(dict(self.report, job_id=name, workflow_job=job["workflow_job"], group=name, gates=rows,
                                  build_identity=identity, plan_digest=outputs["plan_digest"]), group=name)
-        needs["paths"]["outputs"] = {k: v if isinstance(v, str) else json.dumps(v) for k, v in outputs.items()}
-        needs["host-compiler"]["outputs"] = {"key": self.key, "sha256": self.archive}
         self.verify(plan=plan, needs=needs, digest=outputs["plan_digest"])
         for result in ("abandoned", "failure", "timed_out", "cancelled", "skipped"):
             needs["portable-kernel-smoke"] = {"result": result}
@@ -868,9 +869,7 @@ class HostedResultTests(unittest.TestCase):
         automatic = {**plan, "selection_flags": {**plan["selection_flags"], "full": False}}
         with self.assertRaisesRegex(ValueError, "Nightly Anvil requires an explicit full plan"):
             self.verify(plan=automatic, needs=needs, digest=hash_json(automatic))
-        needs.update({job["workflow_job"]: {"result": "success"} for job in plan["jobs"].values()})
-        needs["paths"]["outputs"] = {k: v if isinstance(v, str) else json.dumps(v) for k, v in published.items()}
-        needs["host-compiler"]["outputs"] = {"key": self.key, "sha256": self.archive}
+        self.publish_successful_jobs(plan, needs, published)
         smith, stage = "e" * 64, "f" * 64
         needs["prepare-smith"]["outputs"] = {"sha256": smith}
         needs["stage-fixpoint"]["outputs"] = {"artifact": "ci-fixpoint-234-1", "sha256": stage}

@@ -1,0 +1,83 @@
+-- Assignment contexts apply to the assigned objects only. An attribute's
+-- base and an index expression are still evaluated in Load context.
+import "python_ast.ouro", "python_split.ouro", "python_primary.ouro", "python_expression.ouro", "lex.ouro",
+  "../../std/collections.ouro", "../../std/stringx.ouro", "../../std/json.ouro";
+
+def st_python_operand (items : List STTok) : Maybe STPythonValue :=
+    if let Right value := st_python_expression items then Just STPythonValue value else Nothing STPythonValue;
+
+-- A starred value outside delimiters consumes a bitwise-or operand.
+-- A comparison or conditional must be inside an explicit group.
+private def sttarget_item (items : List STTok) : Maybe STPythonValue :=
+    let fail := Nothing STPythonValue in
+    if let Cons marker tokens := items then
+      if notb (str_eq (st_tok_value marker) "*") then st_python_operand items else
+      let weak : List String := ["lambda","if","else","or","and","not","==","!=","<","<=",">",">=","in","is"] in
+      let (MkPair piece more) := st_python_top_split weak tokens in
+      if notb (nullb STTok more) then fail else
+      if let Just node := st_python_operand piece then
+        let field := MkPair String STPythonValue in
+        let stop := st_python_token_end_line (last STTok marker piece) in
+        Just STPythonValue (STPyLocated (st_tok_line marker) stop "Starred"
+          [field "value" node,field "ctx" (STPyNode "Load" [])])
+      else fail
+    else fail;
+
+-- An unparenthesized tuple extends to a trailing comma when present.
+-- The caller supplies one complete sequence from st_python_lexemes.
+def st_python_values (items : List STTok) : Maybe STPythonValue :=
+    let fail := Nothing STPythonValue in
+    if let Cons first _ := items then
+      let start := st_tok_line first in
+      let stop := st_python_token_end_line (last STTok first items) in
+      let field := MkPair String STPythonValue in
+      let finish (rev : List STPythonValue) := Just STPythonValue (STPyLocated start stop "Tuple"
+        [field "elts" (STPyList (reverse_lin STPythonValue rev)),field "ctx" (STPyNode "Load" [])]) in
+      (fix parse (fuel : Nat) (tokens : List STTok) (rev : List STPythonValue) : Maybe STPythonValue :=
+        match fuel with
+        | Z => fail
+        | S rest =>
+          let (MkPair piece more) := st_python_top_split [","] tokens in
+          if let Just value := sttarget_item piece then
+            let values := Cons STPythonValue value rev in
+            match more with
+            | Nil => if nullb STPythonValue rev then Just STPythonValue value else finish values
+            | Cons _ pending =>
+                if nullb STTok pending then finish values else parse rest pending values
+            end
+          else fail
+        end) (length STTok items) items []
+    else fail;
+
+def st_python_single_target (node : STPythonValue) : Bool :=
+    elem String str_eq (stpa_tag node) ["Name","Attribute","Subscript"];
+
+private def sttarget_context (deleting : Bool) (node : STPythonValue) : Maybe STPythonValue :=
+    let field := MkPair String STPythonValue in
+    let context := field "ctx" (STPyNode (if deleting then "Del" else "Store") []) in
+    let fail := Nothing STPythonValue in
+    (fix convert (fuel : Nat) (allow_star : Bool) (value : STPythonValue) : Maybe STPythonValue :=
+       match fuel with
+       | Z => fail
+       | S rest =>
+         if let STPyLocated start stop tag fields := value then
+           let done (pairs : List (Pair String STPythonValue)) :=
+             Just STPythonValue (STPyLocated start stop tag pairs) in
+           if st_python_single_target value then
+             let replace (pair : Pair String STPythonValue) :=
+               if str_eq (fst String STPythonValue pair) "ctx" then context else pair in
+             done (map (Pair String STPythonValue) (Pair String STPythonValue) replace fields)
+           else if elem String str_eq tag ["List","Tuple"] then
+             if let Just items := list_traverse_maybe STPythonValue STPythonValue (fun (child : STPythonValue) => convert rest True child)
+                 (stpa_list value "elts") then done [field "elts" (STPyList items),context] else fail
+           else if notb deleting && allow_star && str_eq tag "Starred" then
+             if let Just item := convert rest False (stpa_field value "value") then
+               done [field "value" item,context] else fail
+           else fail
+         else fail
+       end) json_max_depth True node;
+
+def st_python_store_target (node : STPythonValue) : Maybe STPythonValue := sttarget_context False node;
+
+def st_python_delete_target (items : List STTok) : Maybe STPythonValue :=
+    if let Just node := st_python_operand items then sttarget_context True node else Nothing STPythonValue;

@@ -1,0 +1,180 @@
+-- Parse complete primary expressions from the real scanner and lexer.
+import "native_structural_python_fixtures.ouro",
+  "../tools/structural/python_primary.ouro", "../tools/structural/python_tokens.ouro",
+  "../tools/structural/python_ast.ouro", "../tools/structural/python_normalization.ouro",
+  "../tools/structural/python_scan.ouro", "../tools/structural/lex.ouro",
+  "../std/collections.ouro", "../std/json.ouro", "../std/stringx.ouro";
+
+private def sptp_parse (source : String) : STPythonValue :=
+    if let Right found := st_python_token_inventory source then
+      if let Cons row more := STPythonTokenInventory_rows found then
+        if notb (nullb (List STTok) more) then STPyMissing else
+        if let Right tokens := st_python_lexemes row then
+          if let Right node := st_python_primary_expression tokens then node else STPyMissing
+        else STPyMissing
+      else STPyMissing
+    else STPyMissing;
+
+private def sptp_name (word : String) : Bool :=
+    let node := sptp_parse word in
+    st_fixture_shape node 1 1 "Name" ["id","ctx"] && str_eq (stpa_string node "id") word &&
+      stpa_is (stpa_field node "ctx") "Load";
+
+private def sptp_constants : Bool :=
+    let value (text : String) := stpa_field (sptp_parse text) "value" in
+    let number (text expected : String) :=
+      if let STPyNumber actual := value text then str_eq actual expected else False in
+    (if let STPyBoolean b := value "True" then b else False) &&
+      (if let STPyBoolean b := value "False" then notb b else False) &&
+      (if let STPyNone := value "None" then True else False) &&
+      (if let STPyEllipsis := value "..." then True else False) &&
+      number "1" "1" && number "1." "1.0" && number ".5" "0.5" && number "1.2e-05" "1.2e-05";
+
+private def sptp_literal : Bool :=
+    let node := sptp_parse "(u'one' # comment\r\n '''two\r\nthree''')" in
+    let no_kind (source : String) :=
+      if let STPyNone := stpa_field (sptp_parse source) "kind" then True else False in
+    st_fixture_shape node 1 3 "Constant" ["value","kind"] &&
+      str_eq (stpa_string node "value") "onetwo\nthree" && str_eq (stpa_string node "kind") "u" &&
+      no_kind "U'first'" && no_kind "'a' u'b'" &&
+      (if let STPyBytes text := stpa_field (sptp_parse "b'x' b'y'") "value" then str_eq text "b'xy'" else False);
+
+private def sptp_trailers : Bool :=
+    let node := sptp_parse "(\n f\n)().attr" in
+    let call := stpa_field node "value" in
+    st_fixture_shape node 1 3 "Attribute" ["value","attr","ctx"] && str_eq (stpa_string node "attr") "attr" &&
+      stpa_is (stpa_field node "ctx") "Load" && st_fixture_shape call 1 3 "Call" ["func","args","keywords"] &&
+      st_fixture_shape (stpa_field call "func") 2 2 "Name" ["id","ctx"] &&
+      nullb STPythonValue (stpa_list call "args") && nullb STPythonValue (stpa_list call "keywords") &&
+      stpa_is (sptp_parse "1 .real") "Attribute";
+
+private def sptp_calls (source : String) (expected : List String) : Bool :=
+    let root := sptp_parse source in
+    if let Just nodes := stpa_walk [root] then
+      stpa_is root "Call" && list_eq String str_eq (st_python_ast_calls nodes) expected
+    else False;
+
+private def sptp_reject (cases : List String) : Bool :=
+    all String (fun text => if let STPyMissing := sptp_parse text then True else False) cases;
+
+private def sptp_error_at (offset : Nat) (tokens : List STTok) : Bool :=
+    match st_python_primary_expression tokens with
+    | Left cause => eq_nat (STPythonScanError_offset cause) offset && notb (str_null (STPythonScanError_reason cause))
+    | Right _ => False
+    end;
+
+private def sptp_errors : Bool :=
+    let first := MkSTTok "x" 2 3 2 in
+    sptp_error_at 0 (Nil STTok) && sptp_error_at 0 ([MkSTTok "x" 0 1 0] : List STTok) &&
+      sptp_error_at 1 ([MkSTTok "x" 1 3 1] : List STTok) &&
+      sptp_error_at 2 ([first,MkSTTok "(" 2 3 2] : List STTok) &&
+      sptp_error_at 4 ([first,MkSTTok "." 4 5 1] : List STTok) &&
+      sptp_error_at 4 ([first,MkSTTok "(" 3 4 2] : List STTok) &&
+      sptp_error_at 6 ([first,MkSTTok "y" 6 7 2] : List STTok);
+
+private def sptp_depth : Bool :=
+    let group (n : Nat) := str_cat3 (str_repeat "(" n) "x" (str_repeat ")" n) in
+    let chain (n : Nat) := str_concat "x" (str_repeat ".a" n) in
+    stpa_is (sptp_parse (group json_max_depth)) "Name" &&
+      stpa_is (sptp_parse (chain (sub json_max_depth 2))) "Attribute" &&
+      sptp_reject [group (S json_max_depth), chain (sub json_max_depth 1)];
+
+private def sptp_keywords : Bool :=
+    let call := sptp_parse "f(pos(), k=kv(), *args(), **opts(), q=tail())" in
+    let args := stpa_list call "args" in
+    let named := stpa_list call "keywords" in
+    let kw (n : Nat) := nth STPythonValue STPyMissing n named in
+    eq_nat (length STPythonValue args) 2 && eq_nat (length STPythonValue named) 3 &&
+      st_fixture_shape (nth STPythonValue STPyMissing 1 args) 1 1 "Starred" ["value","ctx"] &&
+      st_fixture_shape (kw 0) 1 1 "keyword" ["arg","value"] && str_eq (stpa_string (kw 0) "arg") "k" &&
+      (if let STPyNone := stpa_field (kw 1) "arg" then True else False) &&
+      str_eq (stpa_string (kw 2) "arg") "q" &&
+      sptp_calls "f(pos(), k=kv(), *args(), **opts(), q=tail())" ["f","pos","args","kv","opts","tail"];
+
+private def sptp_containers : Bool :=
+    let items := stpa_list (sptp_parse "[(), (x), (x,), (*xs,), *tail,]") "elts" in
+    let at (n : Nat) := nth STPythonValue STPyMissing n items in
+    eq_nat (length STPythonValue items) 5 && st_fixture_shape (at 0) 1 1 "Tuple" ["elts","ctx"] &&
+      nullb STPythonValue (stpa_list (at 0) "elts") && stpa_is (at 1) "Name" &&
+      (if let Cons name rest := stpa_list (at 2) "elts" then
+         str_eq (stpa_name name) "x" && nullb STPythonValue rest else False) &&
+      stpa_is (head STPythonValue STPyMissing (stpa_list (at 3) "elts")) "Starred" &&
+      stpa_is (at 4) "Starred" && st_fixture_shape (sptp_parse "[]") 1 1 "List" ["elts","ctx"];
+
+private def sptp_slice : Bool :=
+    let node := sptp_parse "a[\n x:\n y:z,\n :, *indices,\n]" in
+    let index := stpa_field node "slice" in
+    let at (n : Nat) := nth STPythonValue STPyMissing n (stpa_list index "elts") in
+    let field (name : String) := stpa_name (stpa_field (at 0) name) in
+    let absent (name : String) := if let STPyNone := stpa_field (at 1) name then True else False in
+    st_fixture_shape node 1 5 "Subscript" ["value","slice","ctx"] && st_fixture_shape index 2 4 "Tuple" ["elts","ctx"] &&
+      st_fixture_shape (at 0) 2 3 "Slice" ["lower","upper","step"] &&
+      str_eq (field "lower") "x" && str_eq (field "upper") "y" && str_eq (field "step") "z" &&
+      all String absent ["lower","upper","step"] && stpa_is (at 2) "Starred";
+
+private def sptp_group_lines : Bool :=
+    let call := sptp_parse "f(k=(\n x\n), * (\n y\n))" in
+    let first (key : String) := head STPythonValue STPyMissing (stpa_list call key) in
+    let index := stpa_field (sptp_parse "a[(\nx\n): (\ny\n)]") "slice" in
+    st_fixture_shape (first "keywords") 1 3 "keyword" ["arg","value"] &&
+      st_fixture_shape (first "args") 3 5 "Starred" ["value","ctx"] &&
+      st_fixture_shape index 1 5 "Slice" ["lower","upper","step"];
+
+private def sptp_dictionary : Bool :=
+    let tree := sptp_parse "{None:a, **d,\n key:b, key:c, **e,}" in
+    let keys := stpa_list tree "keys" in
+    let key (i : Nat) := nth STPythonValue STPyMissing i keys in
+    let unpack (i : Nat) := if let STPyNone := key i then True else False in
+    let values := map STPythonValue String stpa_name (stpa_list tree "values") in
+    st_fixture_shape tree 1 2 "Dict" ["keys","values"] && eq_nat (length STPythonValue keys) 5 &&
+      stpa_is (key 0) "Constant" && (if let STPyNone := stpa_field (key 0) "value" then True else False) &&
+      unpack 1 && unpack 4 && str_eq (stpa_name (key 2)) "key" && str_eq (stpa_name (key 3)) "key" &&
+      list_eq String str_eq values ["a","d","b","c","e"];
+
+private def sptp_set : Bool :=
+    let tree := sptp_parse "{x, * (\n ys\n), x,}" in
+    let items := stpa_list tree "elts" in
+    let unpack := nth STPythonValue STPyMissing 1 items in
+    st_fixture_shape tree 1 3 "Set" ["elts"] &&
+      list_eq String str_eq (map STPythonValue String stpa_tag items) ["Name","Starred","Name"] &&
+      st_fixture_shape unpack 1 3 "Starred" ["value","ctx"] && stpa_is (stpa_field unpack "ctx") "Load" &&
+      st_fixture_shape (stpa_field unpack "value") 2 2 "Name" ["id","ctx"];
+
+private def st_python_primary_extension_laws : List (Pair String Bool) :=
+    let law (label : String) := MkPair String Bool (str_concat "structural/python-primary-" label) in
+    let index (text kind : String) := stpa_is (stpa_field (sptp_parse text) "slice") kind in
+    [ law "keywords" sptp_keywords
+    , law "call-fields" (sptp_calls "f(a=1)" ["f"] && sptp_calls "f(*a)" ["f"] &&
+        sptp_calls "f(**a)" ["f"] && sptp_calls "f(a=1,a=2)" ["f"])
+    , law "containers" (sptp_containers && stpa_is (sptp_parse "()") "Tuple" && stpa_is (sptp_parse "(x,)") "Tuple")
+    , law "index" (index "x[1]" "Constant" && index "x[1,]" "Tuple" && index "x[*a]" "Tuple" &&
+        index "x[::]" "Slice" && index "x[:a:b]" "Slice" && sptp_calls "x[0]()" [""])
+    , law "slice" sptp_slice
+    , law "group-lines" sptp_group_lines
+    , law "bad-arguments" (sptp_reject ["f(k=)","f(*)","f(**)","f(True=1)","f((x)=y)","f(a=1,b)",
+        "f(**a,*b)","f(**a,b)","f(a=1,*b,c)","f(x.y=1)","f(*a,,b)","f(k=*z)"])
+    , law "dictionary" (sptp_dictionary && st_fixture_shape (sptp_parse "{}") 1 1 "Dict" ["keys","values"] &&
+        stpa_is (sptp_parse "{k:v}") "Dict" && sptp_calls "f({a():b(),**c(),d():e()})" ["f","a","d","b","c","e"])
+    , law "set" (sptp_set && stpa_is (sptp_parse "{x}") "Set" && stpa_is (sptp_parse "{*xs}") "Set")
+    , law "mixed-display" (sptp_reject ["{a,b:c}","{k:v,y}","{**d,a}","{x,**d}","{*a,b:c}",
+        "{k:v,*s}","{*a,**d}","{**d,*s}","{*x:y}","{a:*b}","{a:**b}"])
+    , law "bad-display" (sptp_reject ["a{}","{,}","{a,,b}","{**}","{*}","{:v}","{k:}","{k:v:x}",
+        "{**x:y}","{x for x in xs}","{k:v for k in ks}"])
+    , law "bad-index" (sptp_reject ["x[]","x[,,,]","x[1,,2]","x[:::]","x[1:2:3:4]","x[*a:]",
+        "x[**m]","x[:*a]","[*]","(*x)","[**a]","[x,y,,]","(x,,)"])
+    ];
+
+def st_python_primary_laws : List (Pair String Bool) :=
+    let law (label : String) := MkPair String Bool (str_concat "structural/python-primary-" label) in
+    append (Pair String Bool) [ law "names" (all String sptp_name ["a","_x2","match","case","type"])
+    , law "constants" sptp_constants
+    , law "literals" sptp_literal
+    , law "trailers" sptp_trailers
+    , law "calls" (sptp_calls "f(g(h()),k(),)" ["f","g","k","h"] &&
+        sptp_calls "obj().walk(f())" [".walk","f","obj"] && sptp_calls "f()()" ["","f"])
+    , law "fallback" (sptp_calls "os.getenv('X',\n os.environ.get('Y'))" ["os.getenv","os.environ.get"])
+    , law "invalid" (sptp_reject ["x.","x.class","x.None","await","x y","1.x","1 . 2","f(,)","f(x,,y)","f(x) z"])
+    , law "unsupported" (sptp_reject ["λ","x + y","f'{x}'","b'a' 'b'","{x for x in xs}","{k:v for k,v in pairs}","[x for x in xs]","f(x for x in xs)"])
+    , law "offsets" sptp_errors
+    , law "depth" sptp_depth
+    ] st_python_primary_extension_laws;

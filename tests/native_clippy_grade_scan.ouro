@@ -1,0 +1,253 @@
+-- Public Shed scans for the clippy-grade fixtures. The caller owns the
+-- immutable checkout, exclusive output tree and bounded child processes.
+import "native_clippy_grade_model.ouro", "../tools/native_shed_reports.ouro",
+  "../tools/clippy/scan.ouro", "../std/process.ouro", "../std/fs.ouro";
+
+def NativeGradeRules : Type := List (Pair String QrClippy);
+
+def native_grade_rules (text : String) : Either String NativeGradeRules :=
+    match shed_decode text with
+    | Nothing => Left String NativeGradeRules "invalid Clippy registry JSON"
+    | Just doc =>
+        let rules := cg_load_rules doc in
+        match cg_validate_registry doc rules with
+        | Nil => Right String NativeGradeRules rules
+        | Cons issue _ => Left String NativeGradeRules issue
+        end
+    end;
+
+private def ngs_identity : String := "OURO-CLIPPY-REDUNDANT-001";
+
+-- The four suppression-policy sources use the repository as source root.
+-- The two profiles share the files and have separate reports and streams.
+def native_grade_policy_files (out : String) : List NativeGradeItem :=
+    let folder := fs_child out "suppression-policy" in
+    let header := "inductive Nat : Type := | Z : Nat | S : Nat -> Nat;\n" in
+    let identity := "def retain_value (value : Nat) : Nat := let local := value in local;\n" in
+    let file (name directive tail : String) :=
+      NativeGradeItemOf (fs_child folder (str_concat name ".ouro"))
+        (str_replace (str_cat3 header directive tail) "\n" (str_of_codes [13, 10])) [] in
+    [ file "reasonless" "-- ouro-clippy:disable=OURO-CLIPPY-SUPPRESS-002 reason=reviewed\n"
+        "-- ouro-clippy:disable=OURO-CLIPPY-REDUNDANT-001\n"
+    , file "unknown" "-- ouro-clippy:disable=OURO-CLIPPY-SUPPRESS-003 reason=reviewed\n"
+        "-- ouro-clippy:disable=OURO-CLIPPY-NOT-A-RULE reason=reviewed\n"
+    , file "ordinary" "-- ouro-clippy:disable=OURO-CLIPPY-REDUNDANT-001 reason=explicit local naming example\n"
+        identity
+    , file "empty-reason" "-- ordinary comment\n-- ouro-clippy:disable=OURO-CLIPPY-REDUNDANT-001 reason=\n"
+        identity ];
+
+inductive NativeGradeMode : Type :=
+  | NativeGradeBad : NativeGradeMode
+  | NativeGradeGood : NativeGradeMode
+  | NativeGradeAdvisory : NativeGradeMode
+  | NativeGradePolicy : String -> NativeGradeMode;
+
+record NativeGradeScan : Type where
+    mode : NativeGradeMode;
+    base : String;
+    source : String;
+    items : List NativeGradeItem;
+    plan : ShedPlan;
+end;
+
+def native_grade_scan_words (scan : NativeGradeScan) : List String :=
+    let plan := NativeGradeScan_plan scan in
+    let base := NativeGradeScan_base scan in
+    let args : List String :=
+      ["--profile", ShedPlan_profile plan, "--include-fixtures", "--source-root", NativeGradeScan_source scan,
+       "--scope", head String "" (ShedPlan_scopes plan), "--report", str_concat base ".json",
+       "--sarif", str_concat base ".sarif"] in
+    if ShedPlan_warn plan then snoc String args "--warn-only" else args;
+
+-- Pass the canonical absolute repository path. The path fields in NativeGradeItem
+-- below are checkout-relative, including the materialization directory.
+def native_grade_scans (repo out : String) (items : List NativeGradeItem) (rules : NativeGradeRules)
+    : Either String (List NativeGradeScan) :=
+    let root := fs_child out "fixtures" in
+    let source := fs_child (qr_norm_path repo) root in
+    let count := length (Pair String QrClippy) rules in
+    let families := length String (cg_families rules) in
+    let group (prefix : String) := filter_map NativeGradeItem NativeGradeItem
+      (fun (item : NativeGradeItem) => let (NativeGradeItemOf name body codes) := item in
+        if str_starts name prefix then Just NativeGradeItem (NativeGradeItemOf (fs_child root name) body codes)
+        else Nothing NativeGradeItem) items in
+    let bad := group "bad/" in
+    let good := group "good/" in
+    let request (mode : NativeGradeMode) (base profile scope folder : String) (warn : Bool)
+        (selected : List NativeGradeItem) :=
+      let files := quality_sort String prim_string_le (map NativeGradeItem String native_grade_path selected) in
+      let plan := MkShedPlan files [scope] (qr_rel repo folder) profile warn count families in
+      MkNativeGradeScan mode base folder selected plan in
+    let policy (item : NativeGradeItem) :=
+      let path := native_grade_path item in
+      let base := str_take path (str_len path - 5) in
+      let name := path_basename base in
+      map String NativeGradeScan (fun (profile : String) =>
+        request (NativeGradePolicy name) (str_cat3 base "-" profile) profile path repo False [item])
+        ["strict", "release"] in
+    let cases := concat_map NativeGradeItem NativeGradeScan policy (native_grade_policy_files out) in
+    let fail := Left String (List NativeGradeScan) in
+    if notb (native_grade_output_valid out && eq_nat (length NativeGradeItem bad) 114
+      && eq_nat (length NativeGradeItem good) 153) then fail "incomplete grade scan roots"
+    else match bad with
+      | Nil => fail "missing advisory source"
+      | Cons first _ => Right String (List NativeGradeScan) (append NativeGradeScan cases
+          [ request NativeGradeBad (fs_child out "bad") "strict" (fs_child root "bad") source False bad
+          , request NativeGradeGood (fs_child out "good") "strict" (fs_child root "good") source False good
+          , request NativeGradeAdvisory (fs_child out "warn_only_smoke") "project"
+              (native_grade_path first) source True [first] ])
+      end;
+
+private def ngs_same_finding (a b : QrFinding) : Bool :=
+    str_eq (qr_find_code a) (qr_find_code b) && str_eq (qr_find_path a) (qr_find_path b)
+      && eq_nat (qr_find_line a) (qr_find_line b) && eq_nat (qr_find_col a) (qr_find_col b)
+      && str_eq (qr_find_level a) (qr_find_level b) && str_eq (qr_find_owner a) (qr_find_owner b)
+      && str_eq (qr_find_rule a) (qr_find_rule b) && str_eq (qr_find_message a) (qr_find_message b)
+      && str_eq (qr_find_fix a) (qr_find_fix b) && str_eq (qr_find_witness a) (qr_find_witness b)
+      && (match qr_find_mark a, qr_find_mark b with
+          | Nothing, Nothing => True
+          | Just x, Just y => str_eq x y
+          | Just _, Nothing => False
+          | Nothing, Just _ => False
+          end);
+
+private def ngs_frontend : String := "OURO-CLIPPY-FRONTEND-001";
+
+private def ngs_registry_match (rules : NativeGradeRules) (profile : String) (f : QrFinding) : Bool :=
+    let code := qr_find_code f in
+    match qr_lookup_clip rules code with
+    | Nothing => False
+    | Just rule =>
+        let message := qr_clip_message rule in
+        if str_eq code ngs_frontend then
+          let prefix := "Native Shed analysis is incomplete: " in
+          let error := str_drop (qr_find_message f) (str_len prefix) in
+          notb (str_null error) && ngs_same_finding f (cg_s_incomplete rules profile (qr_find_path f) error)
+        else str_eq (qr_find_level f) (qr_clip_level rules code profile)
+          && str_eq (qr_find_owner f) (qr_clip_family rule)
+          && str_eq (qr_find_rule f) (qr_clip_title rule)
+          && str_eq (qr_find_fix f) (qr_clip_fix rule)
+          && (str_eq (qr_find_message f) message || str_starts (qr_find_message f) (str_concat message " "))
+    end;
+
+private def ngs_location (lines : List String) (finding : QrFinding) : Bool :=
+    let line := qr_find_line finding in
+    let column := qr_find_col finding in
+    ltb_nat 0 line && leb_nat line (length String lines) && ltb_nat 0 column
+      && leb_nat column (S (str_len (nth String "" (line - 1) lines)));
+
+-- Never turn findings into a set when comparing two observed scans. Equal
+-- path, rule and position alone need not mean equal expression witnesses.
+def native_grade_same_diagnostics (a b : ShedRows) : Bool :=
+    list_eq QrFinding ngs_same_finding (ShedRows_findings a) (ShedRows_findings b)
+      && list_eq String str_eq (ShedRows_issues a) (ShedRows_issues b);
+
+private def ngs_directives (rules : NativeGradeRules) (profile path body : String)
+    (lines : List String) (findings : List QrFinding) : Bool :=
+    let policy (f : QrFinding) := str_starts (qr_find_code f) "OURO-CLIPPY-SUPPRESS-" in
+    if notb (str_contains body cg_disable_prefix) then
+      all QrFinding qr_finding_unmarked findings && notb (any QrFinding policy findings)
+    else
+      let (MkPair issues grants) := cg_scan_suppress rules profile path lines (qt_source_code_lines body) [] in
+      let raw := map QrFinding QrFinding (fun (f : QrFinding) => qr_with_mark f (Nothing String)) findings in
+      list_eq QrFinding ngs_same_finding (filter QrFinding policy findings) (qr_sort_findings issues)
+        && list_eq QrFinding ngs_same_finding findings (cg_apply_sup raw grants);
+
+-- The upstream manifest gives required visible IDs per source, not a closed
+-- list of every positive diagnostic. Additional registered hits must also
+-- have valid source coordinates, policy, output and SARIF evidence.
+private def ngs_source (rules : NativeGradeRules) (profile : String) (all_rows : List QrFinding)
+    (item : NativeGradeItem) : Either String Unit :=
+    let (NativeGradeItemOf path body codes) := item in
+    let findings := filter QrFinding (fun (f : QrFinding) => str_eq (qr_find_path f) path) all_rows in
+    let lines := qt_split_lines body in
+    let fail (message : String) := Left String Unit (str_cat3 path ": " message) in
+    let missing (id : String) := notb (any QrFinding (fun (f : QrFinding) =>
+      qr_finding_unmarked f && str_eq id (qr_find_code f)) findings) in
+    -- Three bad sources intentionally fail in the frontend. A failure on
+    -- any other file must not masquerade as an expected rule hit.
+    let frontend (f : QrFinding) := str_eq (qr_find_code f) ngs_frontend in
+    let expected := elem String str_eq ngs_frontend codes in
+    if notb (all QrFinding (ngs_location lines) findings) then fail "finding outside source"
+    else if expected && notb (eq_nat (length QrFinding findings) 1) then fail "expected a single frontend error"
+    else if notb expected && any QrFinding frontend findings then fail "unexpected frontend failure"
+    else if notb (ngs_directives rules profile path body lines findings) then fail "incorrect suppression"
+    else match filter String missing codes with
+      | Nil => Right String Unit MkUnit
+      | Cons code _ => fail (str_concat "missing visible diagnostic " code)
+      end;
+
+private def ngs_policy (name : String) (findings : List QrFinding) : Bool :=
+    let ordinary := str_eq name "ordinary" in
+    let code := if ordinary then ngs_identity
+      else if str_eq name "unknown" then "OURO-CLIPPY-SUPPRESS-003" else "OURO-CLIPPY-SUPPRESS-002" in
+    let target (f : QrFinding) := str_eq (qr_find_code f) code in
+    let empty := str_eq name "empty-reason" in
+    let visible (f : QrFinding) := qr_finding_unmarked f && str_eq (qr_find_code f) ngs_identity in
+    match filter QrFinding target findings with
+    | Nil => False
+    | Cons row rest => nullb QrFinding rest && eq_nat (qr_find_line row) 3
+        && (if ordinary then str_eq (qr_find_level row) "deny"
+          && str_eq (qr_find_mark row ?? "") "line:3"
+        else str_eq (qr_find_level row) "fatal" && qr_finding_unmarked row)
+        && (notb empty || any QrFinding visible findings)
+    end;
+
+private def ngs_verdict (mode : NativeGradeMode) (code : Nat) (rows : ShedRows) : Bool :=
+    let findings := ShedRows_findings rows in
+    let blocked := ltb_nat 0 (shed_blocking rows) in
+    match mode with
+    | NativeGradeBad => eq_nat code 1 && blocked
+    | NativeGradeGood => eq_nat code 0 && notb (any QrFinding qr_finding_unmarked findings)
+    | NativeGradeAdvisory => eq_nat code 0 && blocked
+    | NativeGradePolicy name => eq_nat code (if str_eq name "ordinary" then 0 else 1)
+        && ngs_policy name findings
+    end;
+
+def native_grade_scan_stdout (scan : NativeGradeScan) (rows : ShedRows) : String :=
+    let plan := NativeGradeScan_plan scan in
+    let summary := str_join "" ["CLIPPY_GRADE_FIREWALL: ", if shed_passed rows then "PASS" else "FAIL",
+      " profile=", ShedPlan_profile plan, " files=", str_of_nat (length String (ShedPlan_files plan)),
+      " blocking=", str_of_nat (shed_blocking rows), " rules=", str_of_nat (ShedPlan_rules plan),
+      " report=", NativeGradeScan_base scan, ".json\n"] in
+    let lines := concat_map QrFinding String (fun (f : QrFinding) => qr_print_finding_lines f "fix")
+      (qr_visible (ShedRows_findings rows)) in
+    str_concat (str_join "" (map String String (fun (line : String) => str_concat line "\n") lines)) summary;
+
+def native_grade_scan_rows (rules : NativeGradeRules) (scan : NativeGradeScan) (child : ProcResult)
+    (report sarif : Json) : Either String ShedRows :=
+    let plan := NativeGradeScan_plan scan in
+    let profile := ShedPlan_profile plan in
+    let (MkProcResult code output errors) := child in
+    let fail := Left String ShedRows in
+    if notb (str_null errors) then fail "unexpected stderr from Shed"
+    else match shed_part plan code report sarif with
+      | Left cause => fail (shed_report_error_message cause)
+      | Right rows =>
+          let findings := ShedRows_findings rows in
+          if notb (nullb String (ShedRows_issues rows)) then fail "Shed registry validation issues"
+          else if notb (all QrFinding (ngs_registry_match rules profile) findings) then
+            fail "unknown, incomplete or incorrect registered finding"
+          else if notb (list_eq QrFinding ngs_same_finding findings (qr_sort_findings findings)) then
+            fail "diagnostics out of order"
+          else if notb (ngs_verdict (NativeGradeScan_mode scan) code rows) then fail "unexpected grade verdict"
+          else if notb (str_eq output (native_grade_scan_stdout scan rows)) then fail "Shed stdout differs"
+          else (fix verify (pending : List NativeGradeItem) : Either String ShedRows :=
+            match pending with
+            | Nil => Right String ShedRows rows
+            | Cons item rest => match ngs_source rules profile findings item with
+              | Left cause => fail cause
+              | Right _ => verify rest
+              end
+            end) (NativeGradeScan_items scan)
+      end;
+
+def native_grade_scan_check (rules : NativeGradeRules) (scan : NativeGradeScan) (child : ProcResult)
+    (report sarif : String) : Either String ShedRows :=
+    match shed_decode report with
+    | Nothing => Left String ShedRows "invalid grade report"
+    | Just doc => match shed_decode sarif with
+      | Nothing => Left String ShedRows "invalid grade SARIF"
+      | Just details => native_grade_scan_rows rules scan child doc details
+      end
+    end;

@@ -1,0 +1,129 @@
+-- Run the public Shed sharding cases with OURO_CLIPPY_JOBS=1, 2 and 4.
+-- The first call creates the tree. The caller keeps it private between runs.
+-- The source paths stay fixed so both published reports can be compared raw.
+import "native_lint_suite_support.ouro", "../tools/native_shed_plan.ouro",
+  "../tools/native_windows_paths.ouro", "../tools/selftest_fs.ouro";
+
+private def shed_cli_prefix : String := "NATIVE_SHED_CLI_FAIL ";
+
+private def shed_cli_kind (path : String) (wanted : FsPathKind -> Bool) : IO Unit :=
+    match! fs_kind_checked path with
+    | Left cause => nlint_fail (fs_error_message cause)
+    | Right kind => nlint_expect (str_concat "unexpected entry: " path) (wanted kind)
+    end;
+
+private def shed_cli_directory (path : String) : IO Unit :=
+    shed_cli_kind path (fun (kind : FsPathKind) => if let FsDirectory := kind then True else False);
+
+private def shed_cli_absent (path : String) : IO Unit :=
+    shed_cli_kind path (fun (kind : FsPathKind) => if let FsPathUnavailable := kind then True else False);
+
+private def shed_cli_read (path : String) : IO String :=
+    do shed_cli_kind path (fun (kind : FsPathKind) => if let FsRegularFile := kind then True else False);
+       selftest_fs_read shed_cli_prefix path
+
+private def shed_cli_fixture (create : Bool) (path : String) : IO Unit :=
+    let clean := "inductive Value : Type := | MakeValue : Value;\n" in
+    let content := if str_ends path "/a.ouro" then
+      str_concat clean "def retain (value : Value) : Value := let alias := value in alias;\n" else clean in
+    do let! _created := if create then selftest_fs_require shed_cli_prefix (fs_write_checked path content)
+         else io_unit;
+       let! observed := shed_cli_read path;
+       nlint_expect (str_concat "source changed: " path) (str_eq content observed)
+
+private def shed_cli_run (dir name : String) (args : List String) (code : Nat) : IO ProcResult :=
+    nlint_run dir name "coil.exe" (Cons String "shed" args) code;
+
+private def shed_cli_lint (dir src : String) : IO Unit :=
+    let file := fs_child src "a.ouro" in
+    do let! direct := shed_cli_run dir "companion"
+         ["--lint-companion", "--profile", "release", "--scope", fs_child src "b.ouro",
+          "--scope", fs_child src "c.ouro"] 0;
+       nlint_clean "Shed companion" direct;
+       let! lint := shed_cli_run dir "lint" ["--profile", "release", "--scope", file] 1;
+       nlint_expect "Shed semantic lint" (str_null (proc_stderr lint) &&
+         nlint_rows lint (str_concat file ":") ": deny[OURO-CLIPPY-REDUNDANT-001]" &&
+         notb (str_contains (proc_stdout lint) "CLIPPY_GRADE_FIREWALL:"))
+
+private def shed_cli_documents (src : String) (files : List String) (report sarif : Json) : IO Unit :=
+    let rules := jsonx_get_nat report "rule_count" ?? 0 in
+    let families := jsonx_get_nat report "family_count" ?? 0 in
+    let plan := MkShedPlan files [src] src "project" False rules families in
+    let required := fun (row : QrFinding) =>
+      qr_finding_unmarked row && str_eq (qr_find_path row) (fs_child src "a.ouro")
+        && str_eq (qr_find_code row) "OURO-CLIPPY-REDUNDANT-001" && str_eq (qr_find_level row) "warn" in
+    match shed_part plan 0 report sarif with
+    | Left cause => nlint_fail (shed_report_error_message cause)
+    | Right rows => nlint_expect "Shed project verdict and diagnostic"
+        (ltb_nat 0 families && leb_nat families rules && shed_passed rows &&
+         any QrFinding required (ShedRows_findings rows))
+    end;
+
+private def shed_cli_report (dir first name : String) : IO Json :=
+    let path := fs_child dir name in
+    do let! raw := shed_cli_read path;
+       let! baseline := shed_cli_read (fs_child first name);
+       nlint_expect (str_concat "partition-dependent bytes: " name) (str_eq raw baseline);
+       match shed_decode raw with
+       | Nothing => do nlint_fail (str_concat "invalid JSON: " path); io_pure Json JNull
+       | Just doc => io_pure Json doc
+       end
+
+private def shed_cli_scan (dir src outside first : String) (files : List String) : IO Unit :=
+    let selection : List String := ["--source-root", src, "--include-fixtures", "--scope", src] in
+    let report := fs_child dir "report.json" in
+    let sarif := fs_child dir "report.sarif" in
+    let outputs : List String := ["--report", report, "--sarif", sarif] in
+    let invalid := append String ["--profile", "release"] (append String selection ["--scope", outside]) in
+    let project := append String ["--profile", "project"] selection in
+    do let! rejected := shed_cli_run dir "outside" (append String invalid outputs) 1;
+       nlint_expect "Shed accepted an out-of-root source" (str_null (proc_stdout rejected) &&
+         str_contains (proc_stderr rejected) (str_concat outside " is outside the declared source root"));
+       shed_cli_absent report;
+       shed_cli_absent sarif;
+       let! listing := shed_cli_run dir "inventory" (append String project ["--print-files"]) 0;
+       nlint_expect "Shed inventory" (str_null (proc_stderr listing) &&
+         str_eq (proc_stdout listing) (str_concat (str_join "\n" files) "\n"));
+       let! result := shed_cli_run dir "project" (append String project outputs) 0;
+       nlint_expect "Shed report output" (str_null (proc_stderr result) &&
+         nlint_rows result (fs_child src "a.ouro:") ": warn[OURO-CLIPPY-REDUNDANT-001]" &&
+         str_contains (proc_stdout result) "CLIPPY_GRADE_FIREWALL: PASS profile=project files=4 blocking=0 " &&
+         str_ends (proc_stdout result) (str_cat3 " report=" report "\n"));
+       let! doc := shed_cli_report dir first "report.json";
+       let! exchange := shed_cli_report dir first "report.sarif";
+       shed_cli_documents src files doc exchange
+
+private def shed_cli_tree (initial : Bool) (out src first : String) : IO Unit :=
+    if initial then do nlint_create out; nlint_create src
+    else do shed_cli_directory out; shed_cli_directory src; shed_cli_directory first
+
+private def shed_cli_execute (out jobs : String) : IO Unit :=
+    let initial := str_eq jobs "1" in
+    let first := fs_child out "1" in
+    let dir := fs_child out jobs in
+    let src := fs_child out "src" in
+    let files := map String String (fs_child src) ["a.ouro", "b.ouro", "c.ouro", "d.ouro"] in
+    let outside := fs_child out "outside.ouro" in
+    let fixtures := Cons String outside files in
+    do let! search := env_or "PATH" "";
+       nlint_expect "Shed needs an empty PATH" (str_null search);
+       let! policy := shed_policy;
+       nlint_expect "Shed job count was capped" (str_eq jobs (str_of_nat (ShedPolicy_jobs policy)));
+       shed_cli_directory "_build";
+       shed_cli_tree initial out src first;
+       nlint_create dir;
+       io_foreach String (shed_cli_fixture initial) fixtures;
+       shed_cli_scan dir src outside first files;
+       shed_cli_lint dir src;
+       io_foreach String (shed_cli_fixture False) fixtures;
+       println (str_concat "PASS native-shed-cli jobs=" jobs)
+
+-- @entry main
+def main : IO Unit :=
+    do let! words := argv;
+       let! jobs := env_or "OURO_CLIPPY_JOBS" "";
+       let out := path_from_host (nth String "" 2 words) in
+       if eq_nat (length String words) 3 && str_eq (nth String "" 1 words) "--out" &&
+          str_starts out "_build/" && native_release_segment_valid (str_drop out 7) &&
+          elem String str_eq jobs ["1", "2", "4"] then shed_cli_execute out jobs
+       else do eprintln "usage: native-shed-cli --out _build/NEW_DIR"; exit 2

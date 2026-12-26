@@ -1,0 +1,139 @@
+-- @entry main
+-- Synthetic preflight for the disposable native-release-bundle fixture.
+-- --verify-check reads an actual preflight separately. Neither mode publishes anything.
+import "native_release_preflight.ouro", "analyze/precision/assertions.ouro", "../tools/native_release_assemble_model.ouro",
+  "../tools/native_release_digest.ouro", "../tools/native_release_assemble_manifest.ouro",
+  "../tools/native_release_sources.ouro", "../tools/native_release_check_model.ouro",
+  "../tools/native_release_cli.ouro", "../tools/native_release_io.ouro", "../tools/native_release_pack_io.ouro",
+  "../std/fs.ouro", "../std/listx.ouro", "../std/stringx.ouro", "../std/collections.ouro";
+
+private def assemble_test_sha : String := str_repeat "a" 40;
+
+private def assemble_test_digest : String := str_repeat "b" 64;
+
+private def assemble_test_args (observation metadata packages out : String) : List String :=
+    [ "assemble", "--source-sha", assemble_test_sha, "--observation", observation, "--sha256", assemble_test_digest
+    , "--metadata", metadata, "--metadata-sha256", assemble_test_digest, "--packages", packages, "--out", out ];
+
+private def assemble_test_paths : List (Pair String Bool) :=
+    let observed := "_build/observation.json" in
+    let meta := "_build/meta" in
+    let packs := "_build/packages" in
+    let target := "_build/out" in
+    let plain := assemble_test_args observed meta packs target in
+    let valid (args : List String) := if let Just _ := native_release_assemble_parse args then True else False in
+    let bad (args : List String) := notb (valid args) in
+    let foreign (path : String) := bad (assemble_test_args observed meta packs path) in
+    let row (name : String) := MkPair String Bool (str_concat "assemble/" name) in
+    [ row "argv" (valid plain)
+    , row "arity" (all (List String) bad [take String 14 plain, append String plain ["--out", target], tail String plain])
+    , row "paths" (all String foreign ["", "_build", "dist", "_build/../out", "_build/NUL", "_build/f:path"])
+    , row "overlap" (all String foreign [observed, meta, packs, "_build/PACKAGES", "_build/meta/deeper"])
+    , row "staging" (bad (assemble_test_args observed (assemble_stage target) packs target))
+    , row "aliases" (andb (bad (assemble_test_args observed meta meta target))
+        (bad (assemble_test_args "_build/meta/obs" meta packs target)))
+    , row "binding" (bad (append String (take String 10 plain) (Cons String "bad" (drop String 11 plain))))
+    ];
+
+private def assemble_test_files : List String :=
+    str_sort (Cons String "tests/synthetic-assembly-only.ouro" native_release_pr_required);
+
+private def assemble_test_documents (root : String) : Either NativeReleaseCheckError (Pair String String) :=
+    let hashes := str_concat (native_release_sum_row "compiler/stage0/backend_u.c" (str_repeat "1" 64))
+        (native_release_sum_row "compiler/stage0/driver_u.c" (str_repeat "2" 64)) in
+    let files := assemble_test_files in
+    match native_release_check_manifest assemble_test_sha False files hashes with
+    | Left reason => Left NativeReleaseCheckError (Pair String String) reason
+    | Right body => match native_release_check_report root False (length String files) with
+      | Left cause => Left NativeReleaseCheckError (Pair String String) cause
+      | Right report => Right NativeReleaseCheckError (Pair String String) (MkPair String String body report)
+      end
+    end;
+
+private def assemble_test_match (root body report : String) : Bool :=
+    match assemble_object body with
+    | Left _ => False
+    | Right source => match assemble_object report with
+      | Left _ => False
+      | Right receipt => assemble_metadata_valid assemble_test_sha root source receipt
+      end
+    end;
+
+private def assemble_test_preflight : List (Pair String Bool) :=
+    let root := "_build/meta" in
+    let valid := assemble_test_match root in
+    let row (name : String) := MkPair String Bool (str_concat "assemble/" name) in
+    match assemble_test_documents root with
+    | Left _ => [row "preflight" False]
+    | Right pair =>
+      let (MkPair body report) := pair in
+      let bad_body (key value : String) :=
+        let changed := str_replace body key value in
+        andb (notb (str_eq body changed)) (notb (valid changed report)) in
+      let invalid (key value : String) := notb (valid body (str_replace report key value)) in
+      let file := "tests/synthetic-assembly-only.ouro" in
+      [ row "preflight" (valid body report)
+      , row "sha" (bad_body assemble_test_sha (str_repeat "c" 40))
+      , row "dirty" (bad_body "\"dirty\":false" "\"dirty\":true")
+      , row "files" (all String (bad_body file) ["tests/../missing", "README.md", "docs/API", "security.md"])
+      , row "seeds" (bad_body (str_repeat "1" 64) "incorrect")
+      , row "receipt" (andb (invalid "true" "false") (invalid root "_build/elsewhere"))
+      , row "closed" (bad_body "\"package\":" "\"validation\":{},\"package\":")
+      , row "inventory" (list_eq String str_eq (concat_map String String assemble_archives
+          ["darwin", "darwin_aarch64", "linux", "linux_aarch64", "windows"]) native_release_published)
+      ]
+    end;
+
+private def assemble_fixture_write (root name text : String) : IO (Either String String) :=
+    match! native_release_pack_write root name text with
+    | Left reason => release_fail String reason
+    | Right _ => match! native_release_text_digest (fs_child root name) text with
+      | Left reason => release_fail String reason
+      | Right digest => release_ok String (native_release_sum_row name digest)
+      end
+    end;
+
+private def assemble_fixture_fail (cause : String) : IO Unit := do eprintln (str_concat "assembly fixture: " cause); exit 1
+
+private def assemble_fixture (root : String) : IO Unit :=
+    match! native_release_pack_prepare root with
+    | Left reason => assemble_fixture_fail reason
+    | Right _ => match assemble_test_documents root with
+      | Left reason => assemble_fixture_fail (native_release_check_error_message reason)
+      | Right pair =>
+        let (MkPair manifest report) := pair in
+        match! assemble_fixture_write root native_release_check_manifest_name manifest with
+        | Left reason => assemble_fixture_fail reason
+        | Right first => match! assemble_fixture_write root native_release_check_report_name report with
+          | Left reason => assemble_fixture_fail reason
+          | Right second => match! native_release_pack_write root "SHA256SUMS" (str_concat first second) with
+            | Left reason => assemble_fixture_fail reason
+            | Right _ => println "NATIVE_RELEASE_ASSEMBLY_METADATA_OK"
+            end
+          end
+        end
+      end
+    end;
+
+private def assemble_check_laws : IO Unit :=
+    let out := "_build/check" in
+    match assemble_test_documents out with
+    | Left cause => assemble_fixture_fail (native_release_check_error_message cause)
+    | Right pair =>
+        let (MkPair body report) := pair in
+        let source := str_replace body "tests/synthetic-assembly-only.ouro" "tools/native_build.ouro" in
+        precision_run "native-release-preflight" (release_preflight_laws assemble_test_sha out source report)
+    end;
+
+def main : IO Unit :=
+    do let! raw := argv;
+       let args := tail String raw in
+       let root := nth String "" 1 args in
+       if nullb String args then precision_run "native-release-assemble"
+         (append (Pair String Bool) assemble_test_paths assemble_test_preflight)
+       else if precision_strings args ["--verify-check-laws"] then assemble_check_laws
+       else if str_eq (head String "" args) "--verify-check" then release_preflight_verify args
+       else if andb (eq_nat (length String args) 2)
+           (andb (str_eq (head String "" args) "--fixture") (native_release_pack_output_valid root))
+         then assemble_fixture root
+       else do eprintln "usage: native-release-assemble-tests [--fixture _build/NEW_DIR]"; exit 2

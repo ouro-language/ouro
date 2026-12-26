@@ -1,14 +1,13 @@
 
-from contextlib import ExitStack
 from dataclasses import replace
 import json
 import os
 from pathlib import Path
-from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 import conversion_trace_e2e as e2e
+from conversion_trace_selftest import SourceFixture
 from ourosmith.limits import RunBytesResult
 from repo_support import hash_json, sha256_bytes
 
@@ -27,22 +26,9 @@ def save_stats(path, row):
     path.write_bytes(json.dumps(row).encode("ascii") + b"\n")
 
 
-class E2eTests(unittest.TestCase):
+class E2eTests(SourceFixture):
     def setUp(self):
-        resources = ExitStack()
-        self.addCleanup(resources.close)
-        self.work = Path(resources.enter_context(TemporaryDirectory(prefix="ouro-conversion-e2e-test-"))).resolve()
-        self.repo = self.work / "repo"
-        self.root = "src/main.ouro"
-        self.sources = {
-            "lib/types.ouro": b"-- Dependency with CRLF\r\n",
-            self.root: b'import r#"../lib\\types.ouro"#;\r\n-- Root with CRLF\r\n',
-        }
-        for name, data in self.sources.items():
-            path = self.repo / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
-        (self.repo / "unused.ouro").write_bytes(b"-- Outside the import closure\n")
+        resources = self.setup_sources("ouro-conversion-e2e-test-")
         self.output = self.work / "out"
         self.baseline = self.work / "baseline"
         self.instrumented = self.work / "instrumented"
@@ -71,9 +57,7 @@ class E2eTests(unittest.TestCase):
         }))
 
     def checker(self, argv, *, cwd, env, timeout_s, memory_mb):
-        self.assertTrue(cwd.is_relative_to(self.output))
-        self.assertEqual({path.relative_to(cwd).as_posix(): path.read_bytes()
-                          for path in cwd.rglob("*") if path.is_file()}, self.sources)
+        self.assert_snapshot(cwd, self.output)
         self.assertEqual((timeout_s, memory_mb), (3.5, 96))
         self.assertNotIn("OURO_CONVERSION_TRACE", env)
         self.assertNotIn("OURO_CONVERSION_TRACE_ROOT", env)

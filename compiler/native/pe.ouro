@@ -5,6 +5,9 @@
 
 import "pe_fixups.ouro", "pe_unwind.ouro", "image_types.ouro",
   "pe_model.ouro", "pe_imports.ouro", "x64.ouro";
+import "../../std/string_prims.ouro" exposing (String, prim_string_length, prim_string_slice,
+  prim_string_concat, prim_string_of_char_codes, prim_string_to_char_codes);
+import "../../std/string.ouro" exposing (str_join);
 
 private inductive PeImageProfile : Type :=
   | PeConsoleImage : PeImageProfile
@@ -116,17 +119,17 @@ private def pe_prepend_section_payload (measured : Pair PePlacedSection Nat) (ta
     let (PeSectionAt _ _ _ raw_size bytes) := section in
     append Nat bytes (append Nat (pe_zeros (sub raw_size size)) tail);
 
-private def pe_serialize_for (profile : PeImageProfile)
-    (run_check : (Unit -> Either PeError (List Nat)) -> Either PeError (List Nat))
-    (layout : PeLayout) (entry : Nat) (imports : PeImportTable)
-    (addresses : List PeFunctionAddress) : Either PeError PeImage :=
+private def pe_serialize_sections (A : Type) (profile : PeImageProfile)
+    (measure : PePlacedSection -> Pair PePlacedSection Nat)
+    (finish : List Nat -> List (Pair PePlacedSection Nat) -> Either PeError A)
+    (layout : PeLayout) (entry : Nat) (imports : PeImportTable) : Either PeError A :=
     let sections : List PePlacedSection := pe_layout_sections layout in
-    match pe_find_section PeText sections with | Nothing => Left PeError PeImage PeEmptyText
+    match pe_find_section PeText sections with | Nothing => Left PeError A PeEmptyText
     | Just text => match eq_nat (length PePlacedSection sections) 8 with
-      | False => Left PeError PeImage PeImageTooLarge
+      | False => Left PeError A PeImageTooLarge
       | True => match text with | PeSectionAt _ text_rva _ text_size _ =>
           let measured : List (Pair PePlacedSection Nat) :=
-            map PePlacedSection (Pair PePlacedSection Nat) pe_section_measure sections in
+            map PePlacedSection (Pair PePlacedSection Nat) measure sections in
           let directories : List Nat := pe_directories_with sections
             (fun (kind : PeSection) => pe_measured_section_directory (pe_cached_section_lookup measured kind)) imports in
           let optional : List Nat := pe_optional_header_with_directories profile layout entry text_rva text_size directories in
@@ -134,15 +137,22 @@ private def pe_serialize_for (profile : PeImageProfile)
             (pe_join ([pe_dos_header, pe_file_header_for profile, optional,
               pe_join (map (Pair PePlacedSection Nat) (List Nat) pe_measured_section_header measured)] : List (List Nat))) in
           match eq_nat (length Nat headers) pe_header_size with
-          | False => Left PeError PeImage PeImageTooLarge
-          | True =>
-            let payload : List Nat := foldr (Pair PePlacedSection Nat) (List Nat) pe_prepend_section_payload
-              ([] : List Nat) measured in
-            mapRight PeError (List Nat) PeImage (fun (bytes : List Nat) => PeImageFile (pe_finish_bytes profile bytes) addresses)
-              (pe_check_bytes_with(run_check, append Nat headers payload))
-          end
+          | False => Left PeError A PeImageTooLarge
+          | True => finish headers measured end
       end end
     end;
+
+private def pe_serialize_for (profile : PeImageProfile)
+    (run_check : (Unit -> Either PeError (List Nat)) -> Either PeError (List Nat))
+    (layout : PeLayout) (entry : Nat) (imports : PeImportTable)
+    (addresses : List PeFunctionAddress) : Either PeError PeImage :=
+    pe_serialize_sections PeImage profile pe_section_measure
+      (fun (headers : List Nat) (measured : List (Pair PePlacedSection Nat)) =>
+        let payload : List Nat := foldr (Pair PePlacedSection Nat) (List Nat) pe_prepend_section_payload
+          ([] : List Nat) measured in
+        mapRight PeError (List Nat) PeImage (fun (bytes : List Nat) => PeImageFile (pe_finish_bytes profile bytes) addresses)
+          (pe_check_bytes_with(run_check, append Nat headers payload)))
+      layout entry imports;
 
 def pe_serialize_image_with (run_check : (Unit -> Either PeError (List Nat)) -> Either PeError (List Nat))
     (layout : PeLayout) (entry : Nat) (imports : PeImportTable)
@@ -183,12 +193,13 @@ def pe_place_metadata (layout : PeLayout) (pdata : List Nat) (xdata : List Nat)
         | Right map_layout => pe_place_section map_layout PeRelocations relocations end
     end end;
 
-private def pe_complete_for (profile : PeImageProfile)
+private def pe_complete_with (A : Type) (profile : PeImageProfile)
+    (serialize : PeLayout -> Nat -> PeImportTable -> List PeFunctionAddress -> Either PeError A)
     (layout : PeLayout) (entry : Nat) (imports : PeImportTable)
-    (functions : List PeFunctionInfo) (relocations : List Nat) : Either PeError PeImage :=
+    (functions : List PeFunctionInfo) (relocations : List Nat) : Either PeError A :=
     let function_count : Nat := length PeFunctionInfo functions in
     match pe_advance(pe_section_alignment, pe_layout_rva layout, mul 12 function_count) with
-    | Left err => Left PeError PeImage err
+    | Left err => Left PeError A err
     | Right xdata_rva => match pe_encode_function_tables functions xdata_rva with
       | PeFunctionTablesData pdata xdata map_entries addresses =>
         let names : List Nat := append Nat (pe_function_map_header function_count) map_entries in
@@ -197,8 +208,8 @@ private def pe_complete_for (profile : PeImageProfile)
           | PeKernelImage => match relocations with | Nil => pe_relocation_block pe_section_alignment [0]
             | Cons _ _ => relocations end end in
         match pe_place_metadata layout pdata xdata names relocs with
-        | Left err => Left PeError PeImage err
-        | Right complete_layout => pe_serialize_for profile pe_run_byte_check complete_layout entry imports addresses
+        | Left err => Left PeError A err
+        | Right complete_layout => serialize complete_layout entry imports addresses
         end
     end end;
 
@@ -214,7 +225,7 @@ private def pe_link_for (profile : PeImageProfile) (layout : PeLayout) (symbols 
         | Left err => Left PeError PeImage err
         | Right entry_rva => match pe_build_relocations(pe_layout_sections patched_layout, patches) with
           | Left err => Left PeError PeImage err
-          | Right relocations => pe_complete_for profile patched_layout entry_rva
+          | Right relocations => pe_complete_with PeImage profile (pe_serialize_for profile pe_run_byte_check) patched_layout entry_rva
               imports checked_functions relocations
         end end
     end end;
@@ -242,3 +253,174 @@ def pe_write_kernel_image (program : PeProgram) : Either PeError PeImage :=
     match libraries with | Cons _ _ => Left PeError PeImage PeKernelImportsUnsupported
     | Nil => match pe_input_layout text read_only writable with | Left err => Left PeError PeImage err
       | Right layout => pe_prepare_for PeKernelImage layout symbols [] fixups functions entry end end;
+
+def pe_checked_buffer (bytes : List Nat) : Either PeError String :=
+    match pe_measure_bytes_with pe_run_byte_check bytes with
+    | Left error => Left PeError String error
+    | Right size => let packed : String := prim_string_of_char_codes bytes in
+        if eq_nat (prim_string_length packed) size then Right PeError String packed
+        else Left PeError String PeImageTooLarge
+    end;
+
+private def pe_buffer_measure (text : String) : PePlacedSection -> Pair PePlacedSection Nat :=
+    let size : Nat := prim_string_length text in
+    fun (section : PePlacedSection) => let (PeSectionAt kind _ _ _ _) := section in
+      if pe_section_equal kind PeText then MkPair PePlacedSection Nat section size
+      else pe_section_measure section;
+
+private def pe_buffer_sections (text : String) (layout : PeLayout) : PeSection -> Maybe (Pair PePlacedSection Nat) :=
+    pe_cached_section_lookup (map PePlacedSection (Pair PePlacedSection Nat)
+      (pe_buffer_measure text) (pe_layout_sections layout));
+
+-- Inspect each slot in the original text. Check the real cursor only after
+-- slot and target validation, including for backwards offsets.
+private def pe_buffer_step (text : String) (lookup : PeSection -> Maybe (Pair PePlacedSection Nat))
+    (index : PeSymbolIndex) (imports : List (Pair Nat Nat)) (fixup : PeFixup)
+    (last_section last_end : Nat) (_ : Unit) : Either PeError PeFixupStep :=
+    let kind : PeSection := pe_fixup_section fixup in
+    if pe_section_equal kind PeText then
+      let offset : Nat := pe_fixup_offset fixup in
+      let slot : List Nat := prim_string_to_char_codes
+        (prim_string_slice text (minNat offset (prim_string_length text)) (pe_fixup_width fixup)) in
+      match pe_plan_fixup_step lookup index imports fixup (pe_section_code kind) offset True slot MkUnit with
+      | Left error => Left PeError PeFixupStep error
+      | Right step => if andb (eq_nat last_section (pe_section_code kind)) (leb_nat last_end offset) then
+          let (PeFixupStepOf patch _ _ _) := step in
+          let (PePatchAt _ _ bytes _) := patch in
+          match pe_check_byte_step (pe_fixup_width fixup) bytes MkUnit with
+          | Left error => Left PeError PeFixupStep error
+          | Right suffix => if andb (nullb Nat suffix) (eq_nat (length Nat bytes) (pe_fixup_width fixup))
+              then Right PeError PeFixupStep step else Left PeError PeFixupStep (PeInvalidFixup offset)
+          end
+        else Left(PeError, PeFixupStep, PeUnorderedFixup offset)
+      end
+    else pe_plan_fixup_step lookup index imports fixup last_section last_end False [] MkUnit;
+
+-- Bound call depth and the number of unjoined fragments. A full batch
+-- carries both the last section cursor and the independent text offset.
+private inductive PeBufferBatch : Type :=
+  | PeBufferBatchAt : List PeFixup -> Nat -> Nat -> Nat -> List String -> List PePatch -> PeBufferBatch;
+
+private def pe_buffer_batch_size : Nat := 1024;
+
+private def pe_buffer_patches (text : String) (layout : PeLayout) (symbols : List PeSymbol)
+    (imports : List (Pair Nat Nat)) (fixups : List PeFixup) : Either PeError (Pair String (List PePatch)) :=
+    let step := pe_buffer_step text (pe_buffer_sections text layout) (pe_symbol_index_from_symbols symbols) imports in
+    let size : Nat := prim_string_length text in
+    let invalid := Left PeError (Pair String (List PePatch)) PeImageTooLarge in
+    let block := fix plan (count : Nat) (rest : List PeFixup) (section position offset : Nat)
+        (pieces : List String) (done : List PePatch) : Either PeError PeBufferBatch :=
+      let finish (_ : Unit) := Right PeError PeBufferBatch (PeBufferBatchAt rest section position offset pieces done) in
+      match count with
+      | Z => finish MkUnit
+      | S available => match rest with
+        | Nil => finish MkUnit
+        | Cons fixup more => match pe_run_fixup_step (step fixup section position) with
+          | Left error => Left PeError PeBufferBatch error
+          | Right result => let (PeFixupStepOf patch tag next _) := result in
+            let (PePatchAt kind start bytes absolute) := patch in
+            if pe_section_equal kind PeText then
+              let replacement := prim_string_of_char_codes bytes in
+              if eq_nat (prim_string_length replacement) (sub next start) then
+                let prefix := prim_string_slice text offset (sub start offset) in
+                plan available more tag next next (Cons String (prim_string_concat prefix replacement) pieces)
+                  (if absolute then Cons PePatch patch done else done)
+              else Left PeError PeBufferBatch PeImageTooLarge
+            else plan available more tag next offset pieces (Cons PePatch patch done)
+          end
+        end
+      end in
+    -- Every successful nonempty batch consumes disjoint bytes below the layout end.
+    (fix batches (fuel : Nat) (rest : List PeFixup) (section position offset : Nat)
+        (chunks : List String) (done : List PePatch) : Either PeError (Pair String (List PePatch)) :=
+      match rest with
+      | Nil => let tail := prim_string_slice text offset (sub size offset) in
+          let code := str_join "" (reverse_lin String (Cons String tail chunks)) in
+          if eq_nat (prim_string_length code) size then
+            Right PeError (Pair String (List PePatch)) (MkPair String (List PePatch) code (reverse_lin PePatch done))
+          else invalid
+      | Cons _ _ => match fuel with
+        | Z => invalid
+        | S next => match block pe_buffer_batch_size rest section position offset [] done with
+          | Left error => Left PeError (Pair String (List PePatch)) error
+          | Right batch => let (PeBufferBatchAt more tag last start pieces patches) := batch in
+            let chunk := str_join "" (reverse_lin String pieces) in
+            batches next more tag last start (Cons String chunk chunks) patches
+          end
+        end
+      end) (pe_layout_rva layout) fixups 0 0 0 [] [];
+
+private def pe_buffer_payload (text : String)
+    : List (Pair PePlacedSection Nat) -> Either PeError (List String) :=
+    fix payload (sections : List (Pair PePlacedSection Nat)) : Either PeError (List String) :=
+      match sections with
+      | Nil => Right PeError (List String) []
+      | Cons extent rest =>
+          let (MkPair section size) := extent in
+          let (PeSectionAt kind _ _ raw bytes) := section in
+          let contents : Either PeError String := if pe_section_equal kind PeText then Right PeError String text
+            else pe_checked_buffer bytes in
+          match contents with
+          | Left error => Left PeError (List String) error
+          | Right data => match pe_checked_buffer (pe_zeros (sub raw size)) with
+            | Left error => Left PeError (List String) error
+            | Right pad => mapRight PeError (List String) (List String)
+                (fun tail => Cons String data (Cons String pad tail)) (payload rest)
+            end
+          end
+      end;
+
+private def pe_serialize_buffer (text : String) (layout : PeLayout) (entry : Nat) (imports : PeImportTable)
+    (_addresses : List PeFunctionAddress) : Either PeError String :=
+    pe_serialize_sections String PeConsoleImage (pe_buffer_measure text)
+      (fun headers sections =>
+        let? (Left, Right) : Either PeError String do
+          let header : String := (pe_checked_buffer headers)?;
+          let chunks : List String := (pe_buffer_payload text sections)?;
+          let expected : Nat := match layout with | PeLayoutAt _ size _ => size end;
+          let image : String := str_join "" (Cons String header chunks);
+          (if eq_nat (prim_string_length image) expected then Right PeError String image else Left PeError String PeImageTooLarge)?
+        end)
+      layout entry imports;
+
+private def pe_buffer_link (text : String) (layout : PeLayout) (symbols : List PeSymbol)
+    (imports : PeImportTable) (fixups : List PeFixup) (functions : List PeFunction) (entry : Nat)
+    : Either PeError String :=
+    let (PeImportTableData _ targets _ _ _) := imports in
+    let? (Left, Right) : Either PeError String do
+      let result : Pair String (List PePatch) := (pe_buffer_patches text layout symbols targets fixups)?;
+      let code : String := fst String (List PePatch) result;
+      let patches : List PePatch := snd String (List PePatch) result;
+      let other : List PePatch := filter PePatch (fun patch =>
+        let (PePatchAt kind _ _ _) := patch in notb (pe_section_equal kind PeText)) patches;
+      let updated : PeLayout := pe_apply_patches layout other;
+      let checked : List PeFunctionInfo := (pe_collect_functions_with
+        (pe_function_scan_with (pe_buffer_sections code updated PeText)
+          (fun offset _start width _bytes _cursor => prim_string_to_char_codes (prim_string_slice code offset width)))
+        symbols functions)?;
+      let address : Nat := (pe_entry_rva entry checked)?;
+      let relocations : List Nat := (pe_build_relocations (pe_layout_sections updated) patches)?;
+      (pe_complete_with String PeConsoleImage (pe_serialize_buffer code) updated address imports checked relocations)?
+    end;
+
+-- The layout reserves the entire text span. Its bytes live in a single
+-- checked buffer through symbol, patch and unwind validation.
+def pe_write_segments (program : PeProgram) (segments : List String) : Either PeError String :=
+    let (PeProgramParts first readonly_data writable symbols libraries fixups functions entry) := program in
+    let? (Left, Right) : Either PeError String do
+      let _valid : Unit := (pe_validate_input first readonly_data writable)?;
+      let prefix : String := (pe_checked_buffer first)?;
+      let size : Nat := foldl String Nat
+        (fun total segment => add total (prim_string_length segment)) (prim_string_length prefix) segments;
+      let initial : PeLayout := (pe_reserve_text size)?;
+      let text : String := str_join "" (Cons String prefix segments);
+      let _size : Unit := (if eq_nat (prim_string_length text) size
+        then Right PeError Unit MkUnit else Left PeError Unit PeImageTooLarge)?;
+      let ro : PeLayout := (pe_place_section initial PeReadOnly readonly_data)?;
+      let data : PeLayout := (pe_place_section ro PeWritable writable)?;
+      let _symbols : Unit := (pe_validate_symbols_with (pe_buffer_sections text data) symbols)?;
+      let imports : PeImportTable := (pe_build_imports (pe_layout_rva data) libraries)?;
+      let bytes : List Nat := match imports with | PeImportTableData encoded _ _ _ _ => encoded end;
+      let layout : PeLayout := (pe_place_section data PeImports bytes)?;
+      (pe_buffer_link text layout symbols imports fixups functions entry)?
+    end;

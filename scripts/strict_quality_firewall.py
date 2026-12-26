@@ -71,10 +71,7 @@ def load_registry() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
 
 
 def native_env() -> dict[str, str]:
-    env = dict(os.environ)
-    env["OURO_ROOT"] = ROOT.as_posix()
-    env["OURO_REPRODUCIBLE"] = "1"
-    return env
+    return {**os.environ, "OURO_ROOT": ROOT.as_posix(), "OURO_REPRODUCIBLE": "1"}
 
 
 def _strict_binary() -> Path:

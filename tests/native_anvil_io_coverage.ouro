@@ -1,0 +1,109 @@
+-- Replay the PR runtime_io inputs and both observations without running
+-- either command. Original paths are only compared against recorded argv.
+import "native_anvil_io_runner.ouro", "native_anvil_io_protocol.ouro", "native_anvil_io_plan.ouro",
+  "native_anvil_seed_cases.ouro", "native_anvil_surface_policy.ouro", "native_check_manifest_support.ouro",
+  "../tools/ci_gate/native_anvil_client.ouro", "../tools/quality/json_report.ouro",
+  "../std/collections.ouro", "../std/listx.ouro", "../std/jsonx.ouro";
+
+def naic_features : List String := nass_io_features;
+
+def naic_properties (count : Nat) : List String :=
+    append String ["accepts-typed-source","io-run","io-clock","io-reference","io-filesystem-state"]
+      (replicate String "io-protocol" count);
+
+inductive AnvilIOWindow : Type :=
+    | MkAnvilIOWindow : Nat -> Nat -> Bool -> AnvilIOWindow;
+
+private def naic_window (raw : String) : Maybe AnvilIOWindow :=
+    let row := jsonx_parse_or_null raw in
+    let start := fromMaybe Nat 0 (jsonx_get_nat row "start_ms") in
+    let stop := fromMaybe Nat 0 (jsonx_get_nat row "stop_ms") in
+    let regular := qr_bool_or row "link_first" False in
+    if notb (eq_nat start 0) && leb_nat start stop && str_eq raw (naio_window start stop regular)
+    then Just AnvilIOWindow (MkAnvilIOWindow start stop regular) else Nothing AnvilIOWindow;
+
+def naic_laws : Bool :=
+    let ok (text : String) := if let Just _ := naic_window text then True else False in
+    let window := naio_window 5 10 True in
+    ok window && ok (naio_window 10 10 False) && notb (ok (naio_window 0 1 True)) &&
+      notb (ok (naio_window 10 5 False)) && notb (ok (str_replace window "true" "1")) &&
+      notb (ok (str_replace window "true" "false,\"link_first\":true")) &&
+      notb (ok (str_replace window "\n" "")) && notb (ok "{}\n") &&
+      eq_nat (length String naic_features) 14 && eq_nat (length String (str_sort_uniq naic_features)) 14;
+
+-- The observer removes the junction after execution. When regular.txt
+-- precedes the junction, deletion leaves an empty directory that the
+-- artifact transport can drop. Require the observer's explicit receipt.
+private def naic_workspace (tag bin results : String) (regular : Bool) : IO Unit :=
+    let outside := fs_child bin "workspace-outside" in
+    let unsafe := fs_child bin "workspace-unsafe" in
+    let names : List String := ["main.exe","helper.exe","process helper.exe",
+      "stdin-expected.bin","workspace-outside","data"] in
+    let complete := nasc_dir bin (Cons String "workspace-unsafe" names) in
+    do nasc_dir outside ["sentinel.txt"];
+       nasc_expect (fs_child outside "sentinel.txt") (naio_sentinel 1);
+       if regular then
+         do complete;
+            nasc_dir unsafe ["regular.txt"];
+            nasc_expect (fs_child unsafe "regular.txt") "ordinary file"
+       else
+         do nasc_expect (fs_child results "workspace-empty.txt") "workspace-unsafe empty\n";
+            match! fs_kind_checked unsafe with
+            | Left cause => nman_fail tag (fs_error_message cause)
+            | Right kind => if let FsPathUnavailable := kind then nasc_dir bin names
+                            else do complete; nasc_dir unsafe []
+            end
+
+private def naic_files (tag bin results : String) (regular : Bool) : IO Unit :=
+    let input := naio_expected_input 1 in
+    let data := fs_child bin "data" in
+    do nasc_directory bin;
+       naic_workspace tag bin results regular;
+       nasc_file (fs_child bin "main.exe");
+       let! helper := nasc_read (fs_child bin "helper.exe");
+       nasc_expect (fs_child bin "process helper.exe") helper;
+       nasc_expect (fs_child bin "stdin-expected.bin") input;
+       nasc_expect (fs_child results "stdin.bin") (naio_stdin 1 input);
+       nasc_dir data ["a.txt","b.txt","empty.txt","copied"];
+       nasc_dir (fs_child data "copied") ["nested"];
+       nasc_dir (fs_child data "copied/nested") ["leaf.txt"];
+       naio_data tag bin
+
+private def naic_check (work root : String) : IO Unit :=
+    let src := fs_child root (fs_child work "src") in
+    let words : List String := [nasc_tool root "coil.exe","check",fs_child src "main.ouro","999999"] in
+    nasc_process_with_limits naio_check_limits (Nothing Nat) (fs_child work "check") src "io-check" words []
+      (fun (seen : NativeAnvilObservation) => naio_check_issue (native_anvil_process seen));
+
+private def naic_run (tag work root : String) (expected : List (Pair String String)) : IO Unit :=
+    let bin := fs_child work "bin" in
+    let results := fs_child work "results" in
+    let cwd := fs_child root bin in
+    let words := Cons String (fs_child cwd "main.exe") naio_args in
+    do nasc_directory results;
+       let! raw := nasc_read (fs_child results "window.json");
+       match naic_window raw with
+       | Nothing => nman_fail tag "invalid runtime_io clock window"
+       | Just window =>
+           let (MkAnvilIOWindow start stop regular) := window in
+           let extra := if regular then ["stdin.bin","window.json"] else
+             ["stdin.bin","window.json","workspace-empty.txt"] in
+           do nasc_process_with_limits native_anvil_limits (Just Nat (sub stop start))
+                results cwd "runtime_io" words extra (naio_issue expected start stop);
+              naic_files tag bin results regular
+       end
+
+def naic_verify (tag root : String) (registry : Json) : IO Nat :=
+    let layer := qr_obj (qr_obj registry "layers") "surface" in
+    let declared := filter_map Json String qr_as_str (qr_arr layer "generator_features") in
+    let features := filter String (fun (name : String) => str_starts name "io:") declared in
+    let plan := naio_plan 1 in
+    let expected := naio_expected plan in
+    let work := "_build/anvil_io" in
+    do nman_require tag (naio_laws && naio_check_laws && naic_laws) "runtime_io laws";
+       nman_require tag (list_eq String str_eq features naic_features) "runtime_io features";
+       nasc_dir work ["bin","src","inputs.json","check","results"];
+       naio_inputs tag work plan False;
+       naic_check work root;
+       naic_run tag work root expected;
+       io_pure Nat (length (Pair String String) expected)

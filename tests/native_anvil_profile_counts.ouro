@@ -1,0 +1,135 @@
+-- Recorded counts from ourosmith.evidence.profile_problems. This projection
+-- cannot attest execution, freshness, stage parity, hashes or provenance.
+-- Call nav_parse before inspecting a report so duplicate keys are rejected.
+import "native_anvil_bundle.ouro", "native_anvil_kernel_registry.ouro",
+  "../tools/ci_gate/native_anvil_retained.ouro", "../std/collections.ouro", "../std/stringx.ouro";
+
+private def napc_bad (key : String) : Either AnvilReportIssue Unit :=
+    Left AnvilReportIssue Unit (AnvilReportInvalid key);
+
+-- Compare decimal tokens without allocating based on an untrusted count.
+private def napc_exact (item : Json) (name : String) (count : Nat) : Bool :=
+    if let JNum digits := qr_get_or item name JNull then str_eq digits (prim_string_of_nat count) else False;
+
+private def napc_positive (item : Json) (name : String) : Bool :=
+    if let JNum digits := qr_get_or item name JNull then str_is_digits digits && notb (str_eq digits "0") else False;
+
+private def napc_keys (item : Json) (names : List String) : Bool :=
+    let ordered := quality_sort String str_le in
+    qr_is_obj item && eq_nat (length String names) (length (Pair String Json) (qr_pairs item)) &&
+      list_eq String str_eq (ordered names) (ordered (jsonx_object_keys item));
+
+private def napc_complete (checks : Json) (layer : String) : Bool :=
+    let row := qr_obj checks layer in
+    qr_bool_or row "checked_exercised" False &&
+      (if let Just problems := jsonx_get_array row "problems" then nullb Json problems else False);
+
+private def napc_bounds (sections : Json) (first : NativeAnvilCase) : Bool :=
+    let config := qr_get_or sections "configuration" (JObj []) in
+    let matches (name : String) (want : Nat) :=
+      if let JNull := qr_get_or config name JNull then True else napc_exact config name want in
+    qr_is_obj config && matches "depth" (NativeAnvilCase_depth first) && matches "max_defs" (NativeAnvilCase_maximum first);
+
+-- Reuse the checked kernel plan. A missing protocol never contributes zero.
+private def napc_definitions (rows : List NativeAnvilCase) : Maybe Nat :=
+    let step (total : Nat) (item : NativeAnvilCase) := match native_anvil_kernel_steps item with
+      | Nothing => Nothing Nat
+      | Just pair => let (MkPair count _) := pair in Just Nat (add total count)
+      end in
+    list_try_fold_maybe NativeAnvilCase Nat step 0 rows;
+
+private def napc_group (coverage : Json) (name : String) (keys : List String) (count : String -> Nat) : Bool :=
+    let group := qr_get_or coverage name JNull in
+    napc_keys group keys && all String (fun (key : String) => napc_exact group key (count key)) keys;
+
+private def napc_kernel (layer : Json) (seeds definitions : Nat) : Either AnvilReportIssue Unit :=
+    let coverage := qr_obj layer "coverage" in
+    let group := napc_group coverage in
+    let features (prefix : String) := filter_map String String (fun (name : String) =>
+      str_strip_prefix name prefix) naki_features in
+    let per_seed (_name : String) := seeds in
+    let property_total (name : String) :=
+      if elem String str_eq name native_anvil_kernel_properties then seeds else definitions in
+    let forms := qr_get_or coverage "forms" JNull in
+    let totals := napc_exact layer "cases" seeds &&
+      napc_exact layer "positive_checks" (add (mul 48 seeds) definitions) &&
+      napc_exact layer "negative_checks" (mul 32 seeds) &&
+      napc_exact layer "property_checks" (add (mul 92 seeds) (mul 3 definitions)) in
+    if notb totals then napc_bad "kernel counts"
+    else if notb (group "domains" (features "domain:") per_seed) then napc_bad "kernel domains"
+    else if notb (group "negative_kinds" naki_negatives per_seed) then napc_bad "kernel negative kinds"
+    else if notb (group "properties" naki_properties property_total) then napc_bad "kernel properties"
+    else if notb (napc_keys forms (features "form:") && all String (napc_positive forms) (jsonx_object_keys forms))
+      then napc_bad "kernel forms"
+    else if notb (napc_exact coverage "definitions" definitions && napc_positive coverage "nonfirst_rel" &&
+      napc_positive coverage "earlier_references") then napc_bad "kernel definitions or references"
+    else Right AnvilReportIssue Unit MkUnit;
+
+-- This revision supports the typed retained laws only. A recorded recipe
+-- needs a separate generator-bound replay before its count can be checked.
+private def napc_retained (layer : Json) : Bool :=
+    let expected := native_anvil_corpus_summary [] in
+    let coverage := qr_obj layer "coverage" in
+    let counts (name : String) := if let Just count := jsonx_get_nat expected name then napc_exact layer name count else False in
+    all String counts ["cases","positive_checks","negative_checks","property_checks"] &&
+      napc_group coverage "case_ids" native_retained_inventory (fun (_name : String) => 1) &&
+      napc_keys (qr_get_or coverage "recipes" (JObj [])) [];
+
+private def napc_layers (profile : String) (report layers : Json) : Either AnvilReportIssue Unit :=
+    let only_kernel := str_eq profile "kernel" in
+    let required : List String := if only_kernel then ["kernel"] else ["kernel","surface"] in
+    let checks := qr_obj (qr_obj report "sections") "completeness" in
+    let names := Cons String "kernel-corpus" required in
+    let ran (name : String) := napc_positive (qr_obj layers name) "cases" in
+    if notb (napc_keys layers names && all String ran names) then napc_bad "profile layers"
+    else if notb (all String (napc_complete checks) required) then napc_bad "profile completeness"
+    else if notb (napc_retained (qr_obj layers "kernel-corpus")) then napc_bad "kernel corpus"
+    else if only_kernel then Right AnvilReportIssue Unit MkUnit
+    else if let Just _ := nabr_material profile report then Right AnvilReportIssue Unit MkUnit
+    else napc_bad "surface seed cases";
+
+private def napc_plan (profile : String) (report : Json) (rows : List NativeAnvilCase) : Either AnvilReportIssue Unit :=
+    let layers := qr_obj (qr_obj report "summary") "layers" in
+    let seed (item : NativeAnvilCase) := str_of_nat (NativeAnvilCase_seed item) in
+    match rows with
+    | Nil => napc_bad "profile"
+    | Cons first _ =>
+      if notb (str_eq profile (qr_str_or report "profile" "") &&
+        list_eq String str_eq (map NativeAnvilCase String seed rows) (map Json String json_print (qr_arr report "seeds")))
+      then napc_bad "profile or seeds"
+      else if notb (napc_bounds (qr_obj report "sections") first) then napc_bad "profile bounds"
+      else match napc_layers profile report layers with
+        | Left issue => Left AnvilReportIssue Unit issue
+        | Right _ => match napc_definitions rows with
+          | Nothing => napc_bad "kernel plan"
+          | Just total => napc_kernel (qr_obj layers "kernel") (length NativeAnvilCase rows) total
+          end
+        end
+    end;
+
+def napc_counts (profile : String) (report : Json) : Either AnvilReportIssue Unit :=
+    match nav_verdict report with
+    | Left issue => Left AnvilReportIssue Unit issue
+    | Right verdict =>
+      if notb (AnvilVerdict_passed verdict && nullb Json (qr_arr report "gaps")) then napc_bad "profile verdict"
+      else match native_anvil_kernel_plan profile with
+        | Left _ => napc_bad "profile"
+        | Right rows => napc_plan profile report rows
+        end
+    end;
+
+def napc_laws : Bool :=
+    let check (row : List (Pair String Json)) := napc_complete (JObj [qr_jobj "kernel" row]) "kernel" in
+    let claimed := qr_jbool "checked_exercised" True in
+    let group (items : List (Pair String Json)) :=
+      napc_group (JObj [qr_jobj "counts" items]) "counts" ["b","a"] (fun (_name : String) => 1) in
+    let one := qr_jnum "a" 1 in
+    let first := MkNativeAnvilCase "pr" 1 4 4 in
+    check [claimed,qr_jarr "problems" []] && notb (check [claimed]) &&
+      notb (check [claimed,qr_jarr "problems" [JStr "stale"]]) &&
+      notb (check [qr_jnum "checked_exercised" 1,qr_jarr "problems" []]) &&
+      group [one,qr_jnum "b" 1] && notb (group [one,qr_jbool "b" True]) &&
+      notb (group [one,qr_jnum "b" 0]) && notb (group [one,qr_jnum "c" 1]) &&
+      napc_bounds (JObj []) first && notb (napc_bounds (JObj [qr_jobj "configuration" [qr_jnum "depth" 5]]) first) &&
+      eq_nat (fromMaybe Nat 0 (napc_definitions [first])) 4 &&
+      napc_retained (native_anvil_corpus_summary []) && notb (napc_retained (JObj []));

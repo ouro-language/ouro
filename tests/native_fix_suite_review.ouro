@@ -1,0 +1,171 @@
+-- Public check/write policy, including review-only findings and locations.
+import "native_fix_suite_support.ouro";
+
+def nfix_review : String := "review-required suggestions (not applied)";
+
+def nfix_binding (out : String) (name : String) (text : String) : IO Unit :=
+    let base : String := str_concat "binding-" name in
+    let path : String := fs_child out (str_concat base ".ouro") in
+    let original : String := str_concat text "\n" in
+    let diagnostic : String := "fix refused: literal rewrite requires unbound built-in constructor names" in
+    do nfix_write path original;
+       nfix_diagnostic out (str_concat base "-check") ["--check", path] diagnostic;
+       nfix_expect path original;
+       nfix_diagnostic out (str_concat base "-write") ["--write", path] diagnostic;
+       nfix_expect path original
+
+def nfix_bindings (out : String) : IO Unit :=
+    let path : String := fs_child out "literal-good.ouro" in
+    let text : String := "import \"literal-nat.ouro\";\ndef literal_good (step : Nat -> Nat) : Nat := step (S (S (S Z)));\n" in
+    do nfix_binding out "successor" "def keep (S : Nat -> Nat) : Nat := S (S (S Z));";
+       nfix_binding out "zero" "def keep (Z : Nat) : Nat := S (S (S Z));";
+       nfix_binding out "cons" "def keep (Cons : (A : Type) -> A -> List A -> List A) : List Nat := Cons Nat 1 (Nil Nat);";
+       nfix_binding out "nil" "def keep (Nil : (A : Type) -> List A) : List Nat := Cons Nat 1 (Nil Nat);";
+       nfix_binding out "lambda" "def keep : Nat -> Nat -> Nat -> Nat := fun x S y => S (S (S Z));";
+       nfix_write (fs_child out "literal-nat.ouro") nfix_nat;
+       nfix_write path text;
+       let! result := nfix_run out "literal-good" ["--write", path] 0;
+       nfix_assert (str_contains (proc_stderr result) nfix_review) "unbound literal review";
+       nfix_expect path text;
+       nfix_diagnostic out "literal-good-check" ["--check", path] nfix_review;
+       nfix_expect path text;
+       println "NATIVE_FIX_OK ambiguous-bindings=5 reviewed-literal=1"
+
+def nfix_let (out : String) (name : String) (source : String) (review : Bool) : IO Unit :=
+    let base : String := str_concat "let-" name in
+    let path : String := fs_child out (str_concat base ".ouro") in
+    let original : String := str_cat3 nfix_nat source "\n" in
+    let verify (label : String) (mode : String) (code : Nat) : IO Unit :=
+        do let! result := nfix_run out (str_cat3 base "-" label) [mode, path] code;
+           let valid : Bool := if review then str_contains (proc_stderr result) nfix_review
+               else str_null (proc_stderr result) in
+           do nfix_assert (andb (str_null (proc_stdout result)) valid) (str_cat3 base ": " label);
+              nfix_expect path original in
+    do nfix_write path original;
+       verify "write" "--write" 0;
+       verify "check" "--check" (if review then 1 else 0);
+       verify "repeat" "--write" 0
+
+def nfix_lets (out : String) : IO Unit :=
+    let binding : String := "def keep (value : Nat) : Nat := " in
+    let step : String := "def keep (step : Nat -> Nat) (value : Nat) : Nat := " in
+    let path : String := fs_child out "let-comment.ouro" in
+    do nfix_let out "literal" (str_concat binding "let unused := 7 in value;") True;
+       nfix_let out "opaque-call" (str_concat step "let unused := step value in value;") True;
+       nfix_let out "identity" (str_concat binding "let result := value in result;") True;
+       nfix_let out "identity-call" (str_concat step "let result := step value in result;") True;
+       nfix_let out "shadowed-identity" (str_concat step "let value := step value in value;") True;
+       nfix_let out "typed-identity" (str_concat binding "let result : Nat := value in result;") False;
+       nfix_let out "dependent-use" (str_concat binding "let ResultType := Nat in let result : ResultType := value in result;") False;
+       nfix_let out "application-tail" (str_concat step "let result := step in result value;") False;
+       nfix_write path (str_cat3 nfix_nat binding "let unused := -- protocol rationale\n    7 in value;\n");
+       let! write := nfix_run out "let-comment" ["--write", path] 0;
+       let! fixed := nfix_read path;
+       nfix_assert (andb (str_contains (proc_stderr write) nfix_review)
+         (andb (str_contains fixed "-- protocol rationale") (str_contains fixed "let unused :="))) "comment not retained";
+       let! repeated := nfix_run out "let-comment-repeat" ["--write", path] 0;
+       nfix_assert (andb (str_null (proc_stdout repeated)) (str_contains (proc_stderr repeated) nfix_review))
+         "comment review disappeared";
+       nfix_expect path fixed;
+       println "NATIVE_FIX_OK semantic-lets=8 retained-comment=1"
+
+def nfix_locations (out : String) : IO Unit :=
+    let root : String := fs_child out "review-location" in
+    let path : String := fs_child root "source.ouro" in
+    let header : String := "import \"nat.ouro\";\n" in
+    let expected : String := str_concat header "def keep (value : Nat) : Nat := let unused := 7 in value;\n" in
+    let original : String := str_concat header expected in
+    let changed : String := "source.ouro:2: dup-import:" in
+    let candidate : String := "source.ouro (candidate):2: dead-let:" in
+    let source : String := "source.ouro:2: dead-let:" in
+    let located (result : ProcResult) (after : Bool) : IO Unit :=
+        let message : String := proc_stderr result in
+        let here : String := if after then source else candidate in
+        let there : String := if after then candidate else source in
+        nfix_assert (andb (str_contains message here) (notb (str_contains message there))) "review location" in
+    do nfix_mkdir root;
+       nfix_write (fs_child root "nat.ouro") nfix_nat;
+       nfix_write path original;
+       let! preview := nfix_run root "preview" [path] 0;
+       nfix_assert (str_eq (proc_stdout preview) expected) "wrong preview";
+       located preview False;
+       nfix_expect path original;
+       let! check := nfix_run root "check" ["--check", path] 1;
+       nfix_assert (andb (str_null (proc_stdout check)) (str_contains (proc_stderr check) changed)) "duplicate check";
+       located check False;
+       nfix_expect path original;
+       let! write := nfix_run root "write" ["--write", path] 0;
+       nfix_assert (str_contains (proc_stdout write) changed) "duplicate write";
+       located write False;
+       nfix_expect path expected;
+       let! recheck := nfix_run root "recheck" ["--check", path] 1;
+       nfix_assert (str_null (proc_stdout recheck)) "recheck output";
+       located recheck True;
+       nfix_expect path expected;
+       println "NATIVE_FIX_OK source-and-candidate-locations"
+
+def nfix_tree (out : String) : IO Unit :=
+    let tree : String := fs_child out "dir-case" in
+    let dirty : String := fs_child tree "dirty.ouro" in
+    let clean : String := fs_child tree "clean.ouro" in
+    let nested : String := fs_child tree "sub/nested.ouro" in
+    let ignored : String := fs_child tree "_build/ignored.ouro" in
+    let note : String := fs_child tree "note.txt" in
+    let empty : String := fs_child out "empty-dir" in
+    let notes : String := fs_child out "notes-only" in
+    let missing : String := fs_child out "missing-dir.ouro" in
+    let data (name : String) (suffix : String) : String := str_cat4 nfix_nat "def " name
+        (str_concat "_value : Nat :=" suffix) in
+    let single : String := "0;\n" in
+    let double : String := "0;;\n" in
+    let canonical : String := " 0;\n" in
+    let clean_text : String := data "clean" canonical in
+    let ignored_text : String := data "ignored" double in
+    let note_text : String := data "note" double in
+    let dirty_text : String := data "dirty" single in
+    let nested_text : String := data "nested" double in
+    let unchanged : IO Unit :=
+      do nfix_expect clean clean_text;
+         nfix_expect ignored ignored_text;
+         nfix_expect note note_text in
+    let corrected : IO Unit :=
+      do unchanged;
+         nfix_expect dirty (data "dirty" canonical);
+         nfix_expect nested (data "nested" canonical) in
+    let visible (text : String) : Bool :=
+        notb (any String (str_contains text) ["clean.ouro", "ignored.ouro", "note.txt"]) in
+    do nfix_mkdir tree;
+       nfix_mkdir (fs_child tree "sub");
+       nfix_mkdir (fs_child tree "_build");
+       nfix_mkdir empty;
+       nfix_mkdir notes;
+       nfix_write dirty dirty_text;
+       nfix_write clean clean_text;
+       nfix_write nested nested_text;
+       nfix_write ignored ignored_text;
+       nfix_write note note_text;
+       nfix_write (fs_child notes "readme.txt") (str_concat nfix_nat "def notes_only : Nat :=0;;\n");
+       let! check := nfix_run out "dir-check" ["--check", tree] 1;
+       let errors : String := proc_stderr check in
+       do nfix_assert (andb (andb (str_null (proc_stdout check)) (visible errors))
+            (andb (str_contains errors "dirty.ouro: needs formatting") (str_contains errors "nested.ouro: needs")))
+            "directory selection";
+          unchanged;
+          nfix_expect dirty dirty_text;
+          nfix_expect nested nested_text;
+          let! write := nfix_run out "dir-write" ["--write", tree] 0;
+          let log_output : String := proc_stdout write in
+          do nfix_assert (andb (andb (str_null (proc_stderr write)) (visible log_output))
+               (andb (str_contains log_output (str_concat "fixed " dirty))
+                 (str_contains log_output (str_concat "fixed " nested)))) "directory publication";
+             corrected;
+             nfix_exact out "dir-clean" ["--check", tree] 0 "" "";
+             nfix_exact out "dir-repeat" ["--write", tree] 0 "" "";
+             nfix_diagnostic out "dir-explicit" ["--check", ignored] "ignored.ouro: needs";
+             nfix_diagnostic out "dir-empty" ["--write", empty] "empty-dir: no .ouro files";
+             nfix_diagnostic out "dir-notes" ["--check", notes] "notes-only: no .ouro files";
+             let! mixed := nfix_run out "dir-missing" ["--check", missing, clean] 1;
+             nfix_assert (andb (str_contains (proc_stderr mixed) "missing-dir.ouro: no such file")
+               (notb (str_contains (proc_stderr mixed) "clean.ouro: needs"))) "mixed missing file";
+             corrected;
+             println "NATIVE_FIX_OK directory-selection"

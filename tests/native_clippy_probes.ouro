@@ -1,0 +1,207 @@
+-- @entry main
+-- Use the individual programs and process boundaries of clippy_grade_suite.
+-- The caller verifies the three sibling images and holds the checkout stable.
+import "native_clippy_timing.ouro";
+import "native_clippy_probe_model.ouro", "../tools/native_capture_streams.ouro",
+  "../tools/native_windows_paths.ouro", "../tools/selftest_fs.ouro", "../tools/quality/json_report.ouro",
+  "../std/args.ouro", "../std/executable.ouro", "../std/fs_create.ouro", "../std/json.ouro",
+  "../std/report.ouro", "../std/processx.ouro", "../std/collections.ouro", "../std/pathx.ouro";
+
+private def ncp_prefix : String := "NATIVE_CLIPPY_PROBES: FAIL ";
+
+private def ncp_fail (message : String) : IO Unit := do eprintln (str_concat ncp_prefix message); exit 1
+
+private def ncp_expect (ok : Bool) (message : String) : IO Unit := if ok then io_unit else ncp_fail message;
+
+private def ncp_read : String -> IO String := selftest_fs_read ncp_prefix;
+
+private def ncp_create (path : String) : IO Unit :=
+    match! fs_create_dir_exclusive_checked path with
+    | Left cause => ncp_fail (str_cat3 path " " (fs_create_dir_error_message cause))
+    | Right _ => io_unit
+    end;
+
+private def ncp_compare (path expected : String) : IO Unit :=
+    do let! actual := ncp_read path;
+       ncp_expect (str_eq actual expected) (str_concat "changed file: " path)
+
+private def ncp_write (path content : String) : IO Unit :=
+    do selftest_fs_require ncp_prefix (fs_write_checked path content);
+       ncp_compare path content
+
+private def ncp_fixture (work : String) (write : Bool) (file : Pair String String) : IO Unit :=
+    let (MkPair name content) := file in
+    let path := fs_child work name in
+    if write then ncp_write path content else ncp_compare path content;
+
+private def ncp_verify (work raw : String) (files : List (Pair String String)) : IO Unit :=
+    let expected := map (Pair String String) String (fst String String) files in
+    match! fs_list_checked work with
+    | Left error => ncp_fail (fs_error_message error)
+    | Right names =>
+        do ncp_expect (eq_nat (length String names) (length String expected)
+             && all String (fun (name : String) => elem String str_eq name names) expected)
+             "structural fixture inventory changed";
+           ncp_compare native_clippy_manifest raw;
+           io_foreach (Pair String String) (ncp_fixture work False) files
+    end;
+
+private def ncp_environment : IO Unit :=
+    do let! search := env_or "PATH" "";
+       ncp_expect (str_null search) "expected an empty PATH";
+       let! root := prim_fs_realpath ".";
+       let! configured := env_or "OURO_ROOT" root;
+       let! resolved := prim_fs_realpath configured;
+       ncp_expect (notb (str_null root) && str_eq resolved root) "OURO_ROOT differs from working directory";
+       match! fs_kind_checked "_build" with
+       | Left error => ncp_fail (fs_error_message error)
+       | Right kind => if let FsDirectory := kind then io_unit else ncp_fail "unsafe _build directory"
+       end
+
+private def ncp_clock : IO Nat := match! time_now_nat with
+    | Nothing => do ncp_fail "unavailable process clock"; io_pure Nat 0
+    | Just stamp => io_pure Nat stamp
+    end;
+
+private record NcpObservation : Type where
+    status : String;
+    reason : String;
+    code : Maybe Nat;
+    peak : Maybe Nat;
+    output : String;
+    errors : String;
+end;
+
+private def ncp_failure (cause : ProcessCaptureError) : NcpObservation :=
+    let streams := native_capture_streams cause ?? MkPair String String "" "" in
+    let (MkPair output errors) := streams in
+    let peak := if let ProcessCaptureResourceLimit _ bytes _ _ := cause then Just Nat bytes else Nothing Nat in
+    MkNcpObservation (process_capture_error_code cause) (process_capture_error_message cause)
+      (Nothing Nat) peak output errors;
+
+private def ncp_result (probe : NativeClippyProbe) (start stop : Nat) (captured : ProcessCaptureResult)
+    : NcpObservation :=
+    let peak := process_capture_peak_bytes captured in
+    let child := process_capture_proc_result captured in
+    let reason := if notb (native_clippy_within probe start stop peak) then "invalid clock or exceeded budget"
+      else match native_clippy_check probe child with | Left cause => cause | Right _ => "" end in
+    MkNcpObservation "ok" reason (Just Nat (proc_code child)) (Just Nat peak) (proc_stdout child) (proc_stderr child);
+
+private def ncp_capture_tests : Bool :=
+    let output := "CLIPPY_GRADE_INVARIANTS: OK\n" in
+    let errors := "detail\n" in
+    let partial (cause : ProcessCaptureError) (status : String) :=
+      let result := ncp_failure cause in
+      str_eq (NcpObservation_status result) status && notb (str_null (NcpObservation_reason result))
+        && str_eq (NcpObservation_output result) output && str_eq (NcpObservation_errors result) errors
+        && (if let Nothing := NcpObservation_code result then True else False) in
+    let limited := ProcessCaptureResourceLimit 1 43 output errors in
+    partial (ProcessCaptureTimedOut 180 output errors) "process_capture_timeout"
+      && partial limited "process_capture_resource"
+      && (if let Just bytes := NcpObservation_peak (ncp_failure limited) then eq_nat bytes 43 else False)
+      && notb (str_null (NcpObservation_reason (ncp_failure (ProcessCaptureProtocolError 1))));
+
+private def ncp_measurement (key : String) (value : Maybe Nat) : Pair String Json :=
+    match value with | Nothing => qr_jnull key | Just size => qr_jnum key size end;
+
+-- The memory observation is the Windows Job peak in bytes. Keep its unit
+-- explicit so a consumer cannot confuse it with host peak RSS in MiB.
+private def ncp_record (out : String) (probe : NativeClippyProbe) (program : String)
+    (elapsed : Nat) (result : NcpObservation) : IO (Pair Bool Json) :=
+    let label := NativeClippyProbe_label probe in
+    let base := fs_child out label in
+    let structural := native_clippy_structural probe in
+    let output := str_concat base (if structural then ".stdout" else ".out") in
+    let errors := str_concat base (if structural then ".stderr" else ".err") in
+    let reason := NcpObservation_reason result in
+    let ok := str_null reason in
+    let row := JObj [qr_jstr "label" label, qr_jstr "entry" (NativeClippyProbe_entry probe),
+      qr_jstr "group" (NativeClippyProbe_group probe), qr_jbool "pass" ok,
+      ncp_measurement "exit_code" (NcpObservation_code result), qr_jstr "status" (NcpObservation_status result),
+      qr_jnum "elapsed_ms" elapsed, ncp_measurement "peak_bytes" (NcpObservation_peak result),
+      qr_jarr "argv" (qr_str_items (Cons String program (NativeClippyProbe_words probe))),
+      qr_jnum "timeout_s" (native_clippy_seconds probe), qr_jnum "memory_mb" (native_clippy_memory probe),
+      qr_jstr "stdout_path" output, qr_jstr "stderr_path" errors] in
+    do ncp_write output (NcpObservation_output result);
+       ncp_write errors (NcpObservation_errors result);
+       let! _observed := if ok then println (str_concat "NATIVE_CLIPPY_OK " label)
+         else (do clippy_clock_note "quality" (str_cat3 label ": " reason);
+                  eprintln (str_join "" [ncp_prefix, label, ": ", reason, " (", output, ", ", errors, ")"]));
+       io_pure (Pair Bool Json) (MkPair Bool Json ok row)
+
+private def ncp_run (out : String) (located : Either ExecutablePathError String) (probe : NativeClippyProbe)
+    : IO (Pair Bool Json) :=
+    match native_sibling_command_checked located (NativeClippyProbe_image probe) (NativeClippyProbe_words probe) with
+    | Left cause =>
+        do ncp_fail (native_sibling_error_message cause); io_pure (Pair Bool Json) (MkPair Bool Json False JNull)
+    | Right command =>
+        do let! start := ncp_clock;
+           let! response := process_run_spec_captured_bounded_with_input (native_clippy_limits probe) command "";
+           let! stop := ncp_clock;
+           let result := match response with
+             | Left cause => ncp_failure cause
+             | Right child => ncp_result probe start stop child
+             end in
+           ncp_record out probe (command_program command) (stop - start) result
+    end;
+
+-- A malformed group listing invalidates all proof groups. Continue with the
+-- independent suites to retain diagnostics, keeping the final failure sticky.
+private inductive NcpBatch : Type :=
+  | NcpBatchOf : Bool -> Bool -> List Json -> NcpBatch;
+
+private def ncp_step (out : String) (located : Either ExecutablePathError String)
+    (batch : NcpBatch) (probe : NativeClippyProbe) : IO NcpBatch :=
+    let (NcpBatchOf passed listed rows) := batch in
+    if notb listed && notb (str_null (NativeClippyProbe_group probe)) then io_pure NcpBatch batch
+    else do let! response := ncp_run out located probe;
+            let (MkPair ok row) := response in
+            let listing := native_clippy_listing probe in
+            let keep := notb (native_clippy_structural probe || (listing && ok)) in
+            io_pure NcpBatch (NcpBatchOf (passed && ok) (if listing then ok else listed)
+              (if keep then Cons Json row rows else rows))
+
+private def ncp_execute (out raw : String) (files : List (Pair String String)) : IO Unit :=
+    let work := fs_child out "structural-facts-cases" in
+    let probes := native_clippy_probes work in
+    do ncp_expect (native_clippy_catalog_ok probes) "inconsistent probe inventory";
+       ncp_environment;
+       ncp_create out;
+       clippy_clock_mark "quality" "start" "structural-facts";
+       ncp_create work;
+       io_foreach (Pair String String) (ncp_fixture work True) files;
+       ncp_verify work raw files;
+       let! located := executable_path_checked;
+       let run := io_fold NativeClippyProbe NcpBatch (ncp_step out located) in
+       do let! structural := run (NcpBatchOf True False []) (take NativeClippyProbe 2 probes);
+          clippy_clock_mark "quality" "completed" "structural-facts";
+          let! listed_batch := clippy_timed NcpBatch "quality" "list-proof-groups"
+            (run structural (take NativeClippyProbe 1 (drop NativeClippyProbe 2 probes)));
+          let! batch := clippy_timed NcpBatch "quality" "semantic-laws"
+            (run listed_batch (drop NativeClippyProbe 3 probes));
+          let (NcpBatchOf passed listed rows) := batch in
+          let ok := passed && listed && eq_nat (length Json rows) 17 in
+          let report := JObj [qr_jbool "pass" ok, qr_jarr "cases" (reverse_lin Json rows)] in
+          do ncp_verify work raw files;
+             ncp_write (fs_child out "semantic-laws.json") (qr_dumps report);
+             if ok then println "NATIVE_CLIPPY_PROBES: PASS checks=20 fixtures=44"
+             else ncp_fail "incomplete or failed probes"
+
+def main : IO Unit :=
+    do let! words := argv;
+       let args := tail String words in
+       let out := path_from_host (nth String "" 1 args) in
+       if list_eq String str_eq args ["--self-test"] then
+         do let! text := ncp_read native_clippy_manifest;
+            if native_clippy_self_test text && ncp_capture_tests then
+              println "NATIVE_CLIPPY_PROBES_SELFTEST: PASS checks=20 fixtures=44"
+            else ncp_fail "protocol self-test"
+       else if eq_nat (length String args) 2 && str_eq (head String "" args) "--out"
+         && str_starts out "_build/" && native_release_segment_valid (str_drop out 7)
+         && native_release_path_valid out then
+         do let! raw := ncp_read native_clippy_manifest;
+            match native_clippy_files raw with
+            | Left cause => ncp_fail cause
+            | Right files => ncp_execute out raw files
+            end
+       else do eprintln "usage: native-clippy-probes --self-test | --out _build/NEW_DIR"; exit 2

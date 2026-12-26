@@ -1,0 +1,258 @@
+-- Analyze supplied sources without external syntax or ownership facts.
+-- Only a complete repository inventory enables manifest-owned boundaries.
+import "analyze.ouro", "project_boundaries.ouro", "boundaries.ouro", "boundary_inputs.ouro",
+  "../native_release_cli.ouro", "../native_release_digest.ouro", "python_ast_bindings.ouro", "python_bindings.ouro",
+  "python_branches.ouro", "python_control.ouro", "python_convergence.ouro", "python_fallback.ouro",
+  "python_module.ouro", "python_references.ouro", "python_scan.ouro", "python_source.ouro",
+  "python_work_analysis.ouro", "metrics.ouro", "metrics_index.ouro", "metrics_rows.ouro",
+  "references.ouro", "report.ouro", "surface.ouro", "symbols.ouro",
+  "../quality/json_report.ouro", "../../std/crypto.ouro", "../../std/io.ouro", "../../std/assoc.ouro", "../../std/stringx.ouro",
+  "../../std/collections.ouro", "../../std/json.ouro", "../../std/pathx.ouro", "encoding.ouro";
+
+inductive STProjectProblem : Type :=
+  | STProjectPath : String -> STProjectProblem
+  | STProjectDigest : String -> String -> STProjectProblem
+  | STProjectFailure : STError -> STProjectProblem
+  | STProjectParse : String -> STPythonSourceError -> STProjectProblem
+  | STProjectOwnership : String -> STPythonModuleError -> STProjectProblem
+  | STProjectControl : String -> STPythonScanError -> STProjectProblem
+  | STProjectWork : String -> STProjectProblem
+  | STProjectBranches : STBranchProblem -> STProjectProblem
+  | STProjectFallback : STFallbackProblem -> STProjectProblem;
+
+record STProjectPython : Type where
+    scope : Pair String STPythonOwnership;
+    declarations : List STPythonDeclaration;
+    surface : List STPythonSurface;
+    branches : List STPythonBranches;
+    fallback : List STPythonFallback;
+    work : List Json;
+    issues : List String;
+end;
+
+record STProjectFile : Type where
+    unit : STProjectUnit;
+    python : Maybe STProjectPython;
+end;
+
+private def stpp_facts (path source : String) (file : STPythonSourceFile) (scope : STPythonOwnership)
+    (control : STPythonControl) (work : List Json) : STProjectFile :=
+    let analysis := STPythonSourceFile_analysis file in
+    let refs := STPythonSourceAnalysis_refs analysis in
+    let has_tree (s : STSymbol) := notb (elem String str_eq (STSymbol_kind s) ["config","mode"]) in
+    let owners := filter STSymbol has_tree (STSourceReferences_declarations refs) in
+    let facts := MkSTProjectPython (MkPair String STPythonOwnership path scope)
+      (STPythonSourceAnalysis_declarations analysis) (STPythonSourceFile_surface file)
+      (map STSymbol STPythonBranches (st_python_source_branches control) owners)
+      (map STSymbol STPythonFallback (st_python_source_fallback control) owners)
+      work (STPythonSourceAnalysis_issues analysis) in
+    MkSTProjectFile (MkSTProjectUnit path source [] refs (Nothing (Pair Nat Json))) (Just STProjectPython facts);
+
+private def stpp_file (present : String -> Bool) (boundary : String -> Maybe STBoundary)
+    (input : Pair String String)
+    : Either STProjectProblem STProjectFile :=
+    let (MkPair path source) := input in
+    let fail := Left STProjectProblem STProjectFile in
+    let ok := Right STProjectProblem STProjectFile in
+    if path_is_abs path || elem String str_eq ".." (str_split path 47) then fail (STProjectPath path) else
+    if let Just selected := boundary path then
+      match st_reference_boundary selected source with
+      | Left cause => fail (STProjectFailure cause)
+      | Right item =>
+        let (MkSTProjectBoundary count metadata names) := item in
+        let record_row := Just (Pair Nat Json) (MkPair Nat Json count metadata) in
+        let refs := MkSTSourceReferences [] names [] in
+        ok (MkSTProjectFile (MkSTProjectUnit path source [] refs record_row) (Nothing STProjectPython))
+      end
+    else if notb (str_eq (path_ext path) ".py") then
+      match st_reference_unit input with
+      | Left cause => fail (STProjectFailure cause)
+      | Right item => ok (MkSTProjectFile item (Nothing STProjectPython))
+      end
+    else if notb (st_source_utf8_valid source) then
+      fail (STProjectFailure (STInputFailure path STInvalidEncoding))
+    else match st_python_source_snapshot path source with
+    | Left cause => fail (STProjectParse path cause)
+    | Right snapshot =>
+        let (MkPair file tokens) := snapshot in
+        let analysis := STPythonSourceFile_analysis file in
+        let tree := STPythonSourceFile_tree file in
+        match st_python_ast_ownership path tree (STPythonSourceAnalysis_declarations analysis) present with
+        | Left cause => fail (STProjectOwnership path cause)
+        | Right scope => match st_python_scanned_control (STPythonTokenInventory_inventory tokens) with
+          | Left cause => fail (STProjectControl path cause)
+          | Right control =>
+            let comments := STPythonSourceAnalysis_comments analysis in
+            if let Just work := st_python_scanned_work path source tokens tree comments then
+              ok (stpp_facts path source file scope control work)
+            else fail (STProjectWork path)
+          end
+        end
+    end;
+
+private def stpp_finish (units : List STProjectUnit) (symbols : List STSymbol) (files : List STProjectPython)
+    (rows : List STMetric) : Either STProjectProblem STProjectResult :=
+    let fail := Left STProjectProblem STProjectResult in
+    let refs := st_project_refs units in
+    let fallback := concat_map STProjectPython STPythonFallback STProjectPython_fallback files in
+    let branches := concat_map STProjectPython STPythonBranches STProjectPython_branches files in
+    let calls := concat_map STProjectPython STPythonSurface STProjectPython_surface files in
+    match st_fallback_with_python symbols fallback with
+    | Left cause => fail (STProjectFallback cause)
+    | Right handlers => match st_unreachable_with_python symbols branches with
+      | Left cause => fail (STProjectBranches cause)
+      | Right unreachable => match st_surface_with_python symbols refs calls with
+        | Left cause => fail (STProjectFailure cause)
+        | Right surface =>
+          let work := concat_map STProjectPython Json STProjectPython_work files in
+          let issues := concat_map STProjectPython String STProjectPython_issues files in
+          match st_project_report units symbols refs (st_metric_findings rows) work handlers unreachable surface issues with
+          | Left cause => fail (STProjectFailure cause)
+          | Right result => Right STProjectProblem STProjectResult result
+          end
+        end
+      end
+    end;
+
+private def stpp_analyze (items : List STProjectFile) : Either STProjectProblem STProjectResult :=
+    let units := map STProjectFile STProjectUnit STProjectFile_unit items in
+    let files := filter_map STProjectFile STProjectPython STProjectFile_python items in
+    let scopes := map STProjectPython (Pair String STPythonOwnership) STProjectPython_scope files in
+    let entries := concat_map STProjectPython STPythonDeclaration STProjectPython_declarations files in
+    let fail (cause : STError) := Left STProjectProblem STProjectResult (STProjectFailure cause) in
+    match st_python_resolve_metrics scopes entries with
+    | Left cause => fail cause
+    | Right resolved =>
+      let symbols := st_project_symbols units in
+      match st_metric_rows symbols (st_project_targets units) (STPythonResolution_facts resolved) with
+      | Left cause => fail cause
+      | Right rows => stpp_finish units symbols files rows
+      end
+    end;
+
+-- Count the result after classification and merging related instances.
+-- The independent report checker still validates the resulting document.
+private def stpp_document (paths : List String) (result : STProjectResult) : Json :=
+    let (MkSTProjectResult files symbols clones findings issues) := result in
+    let complete := nullb String issues in
+    let pending (row : Json) := if let JNull := qr_get_or row "classification" JNull then True else False in
+    let raw := filter Json pending findings in
+    let unclassified := length Json raw in
+    let blocking (row : Json) := str_eq (qr_str_or row "severity" "") "error" in
+    let errors := length Json (filter Json blocking raw) in
+    JObj [qr_jstr "kind" "ouro.structural-quality.v1", qr_jbool "complete" complete,
+      qr_jbool "pass" (complete && eq_nat errors 0), qr_jnum "files_scanned" (length Json files),
+      qr_jnum "symbols_scanned" symbols, qr_jnum "clone_groups" clones, qr_jnum "actionable_findings" errors,
+      qr_jnum "intentional_cases" (length Json findings - unclassified),
+      qr_jnum "informational_candidates" (unclassified - errors),
+      qr_jstr "inventory_digest" (sha256 (structural_inventory_bytes paths)),
+      qr_jarr "files" files, qr_jarr "findings" findings, qr_jarr "issues" (map String Json JStr issues)];
+
+-- Avoid materializing the whole file as a byte list. The one-shot
+-- digest remains defined outside the stream's supported byte range.
+private def stpp_generated_digest (bytes : String) : Either Sha256StreamError String :=
+    if sha256_stream_byte_limit <= str_len bytes then Right Sha256StreamError String (sha256 bytes) else
+    match sha256_stream_update sha256_stream_init bytes with
+    | Left cause => Left Sha256StreamError String cause
+    | Right state => sha256_stream_final state
+    end;
+
+-- Only derive exclusions from the exact input bytes. A well-formed
+-- checksum manifest alone does not establish a generated file's digest.
+private def stpp_boundaries (paths : List String) (ordered : List (Pair String String)) (verified : Maybe String)
+    : Either STError (List STBoundary) :=
+    let lookup := stm_lookup (Pair String String) (fst String String) ordered in
+    let read (name : String) : Either STError String :=
+      if let Just pair := lookup name then Right STError String (snd String String pair)
+      else Left STError String (STMissingSource name) in
+    let generated (path : String) : Either STError String :=
+      match read path with
+      | Left cause => Left STError String cause
+      | Right bytes => match stpp_generated_digest bytes with
+        | Left cause => Left STError String (STInputFailure path (STGeneratedDigestFailure cause))
+        | Right digest => Right STError String (native_release_sum_row path digest)
+        end
+      end in
+    let fail := Left STError (List STBoundary) in
+    match list_traverse_result STError String String read (Cons String st_generated_manifest st_fixture_manifests) with
+    | Left cause => fail cause
+    | Right files => match st_structural_boundaries paths files with
+      | Left cause => fail cause
+      | Right bounds =>
+          let check (sums : String) := if prim_string_eq sums (nth String "" 0 files)
+            then Right STError (List STBoundary) bounds else fail STDigestMismatch in
+          if let Just sums := verified then check sums else
+          match list_traverse_result STError String String generated native_release_generated_paths with
+          | Left cause => fail cause
+          | Right rows => check (str_join "" rows)
+          end
+      end
+    end;
+
+private def stpp_ordered (paths : List String) (ordered : List (Pair String String))
+    (bounds : List STBoundary) : Either STProjectProblem Json :=
+    let fail := Left STProjectProblem Json in
+    let index := stm_lookup String (fun name => name) (filter String structural_source_path paths) in
+    let present (path : String) := if let Just _ := index path then True else False in
+    let boundary := stm_lookup STBoundary st_boundary_path bounds in
+    let visit := stpp_file present boundary in
+    match list_traverse_result STProjectProblem (Pair String String) STProjectFile visit ordered with
+    | Left cause => fail cause
+    | Right items => match stpp_analyze items with
+      | Left cause => fail cause
+      | Right result => Right STProjectProblem Json (stpp_document paths result)
+      end
+    end;
+
+-- Git can also contain binary archives, golden files and lock files.
+-- Such paths participate in the inventory digest but supply no names.
+private def stpp_inventory_text (input : Pair String String) : Pair String String :=
+    let path := fst String String input in
+    if structural_source_path path || elem String str_eq (path_ext path) [".json",".md",".yml",".yaml",".seal",".tsv"]
+    then input else MkPair String String path "";
+
+private def stpp_inputs (inventory : Maybe (List String)) (verified : Maybe String) (files : List (Pair String String))
+    : Either STProjectProblem Json :=
+    let fail (cause : STError) := Left STProjectProblem Json (STProjectFailure cause) in
+    match st_project_order files with
+    | Left cause => fail cause
+    | Right ordered =>
+      let paths := map (Pair String String) String (fst String String) ordered in
+      match inventory with
+      | Nothing => stpp_ordered paths ordered []
+      | Just expected =>
+        if notb (list_eq String prim_string_eq paths expected) then fail STCoverageMismatch else
+        match stpp_boundaries paths ordered verified with
+        | Left cause => fail cause
+        | Right bounds =>
+            let sources := map (Pair String String) (Pair String String) stpp_inventory_text ordered in
+            stpp_ordered paths sources bounds
+        end
+      end
+    end;
+
+def st_supplied_project : List (Pair String String) -> Either STProjectProblem Json :=
+    stpp_inputs (Nothing (List String)) (Nothing String);
+
+def st_inventory_project (paths : List String) : List (Pair String String) -> Either STProjectProblem Json :=
+    stpp_inputs (Just (List String) paths) (Nothing String);
+
+-- The caller keeps the checkout and all its ancestors immutable. Only the
+-- two fixed generated paths can use the native release verifier. It compares
+-- their full contents to this snapshot while holding the hashing handle.
+-- No caller can supply a precomputed sum in place of the files.
+def st_checkout_analyze (prefix : String) (paths : List String) (files : List (Pair String String))
+    : IO (Either STProjectProblem Json) :=
+    let result := io_pure (Either STProjectProblem Json) in
+    let fail := Left STProjectProblem Json in
+    (fix collect (remaining : List String) (rows : String) : IO (Either STProjectProblem Json) :=
+      match remaining with
+      | Nil => result (stpp_inputs (Just (List String) paths) (Just String rows) files)
+      | Cons path more =>
+          if let Just bytes := str_assoc_get path files then
+            match! native_release_text_digest (str_concat prefix path) bytes with
+            | Left reason => result (fail (STProjectDigest path reason))
+            | Right digest => collect more (str_concat rows (native_release_sum_row path digest))
+            end
+          else result (fail (STProjectFailure (STMissingSource path)))
+      end) native_release_generated_paths "";

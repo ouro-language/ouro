@@ -1,6 +1,6 @@
 -- Internal exact-base index built only after complete heap validation.
 -- Its zeroed table follows the eight-word header and N-word worklist.
--- Word 3 bounds probing; words 6/7 are reused only between the two heap checks.
+-- Words 6/7 are reused only between the two heap checks.
 import "managed_layout.ouro";
 
 -- Zero means the power-of-two capacity cannot be represented. The loop takes
@@ -36,41 +36,44 @@ def managed_gc_index_bytes (count : USize) (capacity : USize) : USize :=
 def managed_gc_index_table (scratch : RawPtr U8) (count : USize) : Runtime (RawPtr U8) :=
     raw_add U8 scratch (managed_word_offset (usize_add(count, managed_word_offset (managed_one count))));
 
--- Fold the entire USize, including the high address bits of page-aligned
--- reservations. Keys and comparisons always retain the complete pointer bits.
+-- HeapAlloc bases on Win64 have four zero low bits. The 32/16/8 folds
+-- would make hash bits 0..3 repeat bits 8..11. Shift to 16-byte units
+-- and use a 9-bit final fold to break the same pattern for page strides.
+-- Unaligned queries retain their old slots. Keys keep every address bit.
 def managed_gc_index_hash (wanted : USize) : USize :=
-    let one : USize := managed_one wanted in
-    let two : USize := usize_add one one in
-    let four : USize := usize_add two two in
-    let upper : USize := usize_xor(wanted, managed_shift_right(wanted, raw_size_to_u32 (managed_word_offset four))) in
-    let middle : USize := usize_xor(upper, managed_shift_right(upper, raw_size_to_u32 (managed_word_offset two))) in
-    usize_xor(middle, managed_shift_right(middle, raw_size_to_u32 (managed_word_offset one)));
+    let upper : USize := usize_xor wanted (managed_shift_right wanted (u32_literal 32)) in
+    let middle : USize := usize_xor upper (managed_shift_right upper (u32_literal 16)) in
+    match usize_equal (usize_and wanted (usize_literal 15)) (usize_literal 0) with
+    | True => let units : USize := managed_shift_right middle (u32_literal 4) in
+        usize_xor units (managed_shift_right units (u32_literal 9))
+    | False => usize_xor middle (managed_shift_right middle (u32_literal 8)) end;
 
 -- Return the exact key's slot or the first empty slot. A full malformed table
 -- is rejected before reading beyond capacity probes. wanted is never dereferenced.
 def managed_gc_index_slot (table : RawPtr U8) (capacity : USize) (wanted : USize)
-    (scratch : RawPtr U8) : Runtime USize :=
+    (scratch => _scratch : RawPtr U8) : Runtime USize :=
     let zero := usize_literal 0 in
-    let one : USize := managed_one wanted in
-    let three : USize := usize_add(usize_add one one, one) in
+    let one := usize_literal 1 in
     let mask : USize := usize_sub capacity one in
-    runtime_bind Unit USize (managed_require (raw_bool_and (raw_bool_not (usize_equal capacity zero))
-      (usize_equal(usize_and capacity mask, zero))) wanted) (fun (_shape : Unit) =>
-      runtime_bind Unit USize (managed_write_word scratch three capacity) (fun (_bounded : Unit) =>
-        runtime_loop USize (usize_and(managed_gc_index_hash wanted, mask))
-            (fun (index : USize) => runtime_bind USize U8 (managed_read_word scratch three) (fun (remaining : USize) =>
-              runtime_bind Unit U8 (managed_require(raw_bool_not (usize_equal remaining zero), wanted))
-                (fun (_budget : Unit) => runtime_bind USize U8 (managed_read_word table index) (fun (key : USize) =>
-                  runtime_pure U8 (match raw_bool_and (raw_bool_not (usize_equal key zero))
-                    (raw_bool_not (usize_equal key wanted)) with | True => u8_literal 1 | False => u8_literal 0 end)))))
-            (fun (index : USize) => runtime_bind USize USize (managed_read_word scratch three) (fun (remaining : USize) =>
-              runtime_bind Unit USize (managed_write_word scratch three (usize_sub remaining one))
-                (fun (_spent : Unit) => runtime_pure(USize, usize_and(usize_add index one, mask)))))));
+    let valid : Bool := match usize_equal capacity zero with | True => False
+      | False => usize_equal (usize_and capacity mask) zero end in
+    runtime_bind Unit USize (managed_require valid wanted) (fun (_shape : Unit) =>
+      let first : USize := usize_and (managed_gc_index_hash wanted) mask in
+      -- A power-of-two table visits each slot once before returning to
+      -- first. The predecessor is the last legal probe, even at capacity 1.
+      let last : USize := usize_and (usize_sub first one) mask in
+      runtime_loop USize first
+        (fun (index : USize) => runtime_bind USize U8 (managed_read_word table index) (fun (key : USize) =>
+          match usize_equal key zero with | True => runtime_pure U8 (u8_literal 0)
+          | False => match usize_equal key wanted with | True => runtime_pure U8 (u8_literal 0)
+            | False => runtime_bind Unit U8 (managed_require (raw_bool_not (usize_equal index last)) wanted)
+                (fun (_bounded : Unit) => runtime_pure U8 (u8_literal 1)) end end))
+        (fun (index : USize) => runtime_pure USize (usize_and (usize_add index one) mask)));
 
 def managed_gc_index_insert (table : RawPtr U8) (capacity : USize) (wanted : USize)
     (scratch : RawPtr U8) : Runtime Unit :=
     let zero := usize_literal 0 in
-    runtime_bind Unit Unit (managed_require(raw_bool_not (usize_equal wanted zero), wanted)) (fun (_nonnull : Unit) =>
+    runtime_bind Unit Unit (managed_require (usize_less zero wanted) wanted) (fun (_nonnull : Unit) =>
       runtime_bind USize Unit (managed_gc_index_slot table capacity wanted scratch) (fun (index : USize) =>
         runtime_bind USize Unit (managed_read_word table index) (fun (previous : USize) =>
           runtime_bind Unit Unit (managed_require(usize_equal previous zero, wanted))
@@ -117,7 +120,7 @@ def managed_gc_index_build (context : RawPtr U8) (scratch : RawPtr U8) (capacity
                           | True => u8_literal 0 | False => u8_literal 1 end)))
                       (fun (base : RawPtr U8) => runtime_bind USize (RawPtr U8) (managed_read_word scratch seven)
                         (fun (remaining : USize) => runtime_bind Unit (RawPtr U8)
-                          (managed_require(raw_bool_not (usize_equal remaining zero), capacity)) (fun (_budget : Unit) =>
+                          (managed_require (usize_less zero remaining) capacity) (fun (_budget : Unit) =>
                             runtime_bind USize (RawPtr U8) (raw_to_bits U8 base) (fun (bits : USize) =>
                               runtime_bind Unit (RawPtr U8) (managed_gc_index_insert table capacity bits scratch)
                                 (fun (_inserted : Unit) => runtime_bind Unit (RawPtr U8)

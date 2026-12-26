@@ -1,0 +1,203 @@
+-- Project one canonical Python tuple into the two other inputs to the
+-- structural metrics. Canonicalization and operations still belong to the
+-- AST extractor. The original owner set is needed to refresh a row when
+-- its representatives change, including rows with repeated symbol keys.
+import "metrics_finding.ouro", "metrics_rows.ouro", "python_bindings.ouro", "symbols.ouro",
+  "python_canonical.ouro", "../quality/json_report.ouro",
+  "../../std/collections.ouro", "../../std/json.ouro", "../../std/stringx.ouro";
+
+record STPythonProjection : Type where
+    metric : STPythonMetric;
+    dependencies : List String;
+end;
+
+-- Fragments are accumulated backwards so nested arrays do not repeatedly
+-- copy their contents. Shape uses the unresolved names throughout.
+private record STProjectionParts : Type where
+    original : List String;
+    resolved : List String;
+    shape : List String;
+    owners : List String;
+end;
+
+private def stpp_emit (chunk : String) (parts : STProjectionParts) : STProjectionParts :=
+    let (MkSTProjectionParts raw owned shape deps) := parts in
+    -- Until a name resolves, the owned sequence is the original sequence.
+    let next := Cons String chunk raw in
+    let resolved := if nullb String deps then next else Cons String chunk owned in
+    MkSTProjectionParts next resolved (Cons String chunk shape) deps;
+
+private def stpp_tag (items : List Json) : String :=
+    if let JStr tag := head Json JNull items then tag else "";
+
+private def stpp_id (items : List Json) : Maybe String :=
+    let none := Nothing String in
+    if notb (str_eq (stpp_tag items) "id") then none else
+    if notb (eq_nat (length Json items) 2) then none else
+    if let JStr name := nth Json JNull 1 items then Just String name else none;
+
+private def stpp_name (name : String) (replacement : Pair String (Maybe String))
+    (parts : STProjectionParts) : Maybe STProjectionParts :=
+    let (MkPair value dependency) := replacement in
+    let (MkSTProjectionParts raw owned shape deps) := parts in
+    let field (word : String) := str_cat3 "[\"id\"," (st_python_tuple_escape word) "]" in
+    let original := field name in
+    match dependency with
+    | Nothing => Just STProjectionParts (stpp_emit original parts)
+    | Just owner => if str_null owner || str_eq value "@" then Nothing STProjectionParts else
+      Just STProjectionParts (MkSTProjectionParts (Cons String original raw) (Cons String (field value) owned)
+        (Cons String original shape) (Cons String owner deps))
+    end;
+
+private def stpp_close (loose : Bool) (items : List Json) (before after : STProjectionParts)
+    : STProjectionParts :=
+    let closed := stpp_emit "]" after in
+    if notb loose then closed else
+    if notb (str_eq (stpp_tag items) "Constant") then closed else
+    let (MkSTProjectionParts raw owned _ deps) := closed in
+    MkSTProjectionParts raw owned (Cons String "[\"Constant\"]" (STProjectionParts_shape before)) deps;
+
+-- Python permits isolated surrogate code points in a literal. The canonical
+-- tuple spells them as ASCII escapes. For that case only, carry each \udxxx
+-- through the checked JSON reader as ~1 followed by the scalar \uexxx.
+-- Quote literal tildes first and protect escaped backslashes so "\\udcff"
+-- stays distinct from "\udcff". The reader still checks all four hex digits.
+private def stpp_protect (text : String) : String :=
+    let quoted := str_replace (str_replace text "~" "~0") "\\\\" "\\u005c" in
+    str_replace quoted "\\ud" "~1\\ue";
+
+private def stpp_restore (text : String) : String :=
+    str_replace (str_replace text "~1\\ue" "\\ud") "~0" "~";
+
+-- Identifiers must still decode to a Unicode string. Restore them before
+-- resolving ownership, leaving replacement names outside the encoding.
+private def stpp_identifier (protected : Bool) (name : String) : Maybe String :=
+    if notb protected then Just String name else
+    let original := stpp_restore (st_python_tuple_escape name) in
+    let (MkPair value next) := json_string_parse original 0 in
+    if eq_nat next (str_len original) then value else Nothing String;
+
+private def stpp_visit (resolve : String -> Pair String (Maybe String)) (loose protected : Bool)
+    : Nat -> Json -> STProjectionParts -> Maybe STProjectionParts :=
+  fix visit (depth : Nat) (node : Json) (parts : STProjectionParts) : Maybe STProjectionParts :=
+    let none := Nothing STProjectionParts in
+    match depth with
+    | Z => none
+    | S remaining =>
+      if let JObj _ := node then none else
+      if let JArr items := node then
+        if let Just encoded := stpp_id items then
+          if let Just name := stpp_identifier protected encoded then stpp_name name (resolve name) parts else none
+        else
+        (fix children (pending : List Json) (first : Bool) (acc : STProjectionParts) : Maybe STProjectionParts :=
+          match pending with
+          | Nil => Just STProjectionParts (stpp_close loose items parts acc)
+          | Cons item rest =>
+            if let Just next := visit remaining item (if first then acc else stpp_emit "," acc)
+            then children rest False next else none
+          end) items True (stpp_emit "[" parts)
+      else let text := if let JStr value := node then st_python_tuple_escape value else qr_pretty_scalar node in
+        Just STProjectionParts (stpp_emit (if protected then stpp_restore text else text) parts)
+    end;
+
+private def stpp_frame (items : List Json) : Bool :=
+    let at (index : Nat) := nth Json JNull index items in
+    let array (value : Json) := if let JArr _ := value then True else False in
+    let args := if let JArr pair := at 1 then
+      str_eq (stpp_tag pair) "arguments" && eq_nat (length Json pair) 2 && array (nth Json JNull 1 pair)
+      else False in
+    let result := if let JNull := at 2 then True else array (at 2) in
+    elem String str_eq (stpp_tag items) ["FunctionDef", "AsyncFunctionDef"] &&
+      eq_nat (length Json items) 5 && args && result && array (at 3) && array (at 4);
+
+-- The canonical writer emits compact arrays. Recognize their common
+-- unescaped ASCII subset without scanning the entire tuple for UTF-8
+-- before parsing it. A quote, control, escape or non-ASCII byte must
+-- never become part of a verbatim slice.
+private def stpp_string (input : String) (offset size : Nat) : ParseR :=
+    let start := S offset in
+    let stop := st_python_tuple_end input start size in
+    let byte := prim_string_byte_at input stop in
+    if eq_nat byte 34 then POk (JStr (str_slice input start (sub stop start))) (S stop) else
+    if eq_nat byte 92 then parse_string_lit size input offset else PErr stop;
+
+-- Each node consumes at least one byte, no object keys are admitted,
+-- and the depth bound counts scalars as well as arrays, like the general
+-- reader. Reuse its scalar grammar, including escapes. A miss goes back
+-- through the checked decoder and the surrogate handling below. Even on
+-- success the entire ASCII re-encoding must equal the original bytes.
+private def stpp_compact (input : String) (size : Nat) : Nat -> Nat -> ParseR :=
+  fix parse (depth offset : Nat) : ParseR := match depth with
+    | Z => PErr offset
+    | S remaining =>
+      let byte := prim_string_byte_at input offset in
+      let start := add offset 1 in
+      if eq_nat byte 34 then stpp_string input offset size else
+      if eq_nat byte 91 then
+        if eq_nat (prim_string_byte_at input start) 93 then POk (JArr []) (add start 1) else
+        (fix array (left pos : Nat) (rev : List Json) : ParseR := match left with
+          | Z => PErr pos
+          | S rest => match parse remaining pos with
+            | PErr index => PErr index
+            | POk value stop =>
+              let acc := Cons Json value rev in
+              let delimiter := prim_string_byte_at input stop in
+              if eq_nat delimiter 93 then POk (JArr (reverse_lin Json acc)) (add stop 1)
+              else if eq_nat delimiter 44 then array rest (add stop 1) acc else PErr stop
+            end
+          end) (sub size start) start []
+      else if eq_nat byte 45 || is_digit byte then parse_num input offset
+      else if eq_nat byte 110 || eq_nat byte 116 || eq_nat byte 102 then
+        if let PHReady result := parse_head size input offset then result else PErr offset
+      else PErr offset
+    end;
+
+private def stpp_function (resolve : String -> Pair String (Maybe String)) (symbol : STSymbol)
+    (normalized : String) (operations : List String) : Maybe STPythonProjection :=
+    let read (text : String) :=
+      let size := str_len text in
+      parse_json_checked (MkJsonCodecLimits size json_max_depth size size size 0 size) text in
+    let none := Nothing STPythonProjection in
+    let project (protected : Bool) (tree : Json) :=
+      if let JArr items := tree then
+        if notb (stpp_frame items) then none else
+        let loose := st_metric_loose_shape symbol (length String (STSymbol_tokens symbol)) in
+        let body := JArr (tail Json items) in
+        if let Just parts := stpp_visit resolve loose protected json_max_depth body (MkSTProjectionParts [] [] [] []) then
+          let (MkSTProjectionParts raw owned shape deps) := parts in
+          let render (rev : List String) := str_join "" (reverse_lin String rev) in
+          let prefix := str_cat3 "[" (st_python_tuple_escape (stpp_tag items)) "," in
+          let full (text : String) := str_concat prefix (str_tail text) in
+          let original := render raw in
+          if notb (str_eq (full original) normalized) then none else
+          -- Only a resolved owner or a loose Constant can change the
+          -- other two projections. Always recheck the complete original.
+          let resolved := if nullb String deps then normalized else full (render owned) in
+          let projected := if loose then render shape else original in
+          let metric := MkSTPythonMetric (st_symbol_key symbol) normalized resolved projected operations in
+          Just STPythonProjection (MkSTPythonProjection metric (st_sorted_unique deps))
+        else none
+      else none in
+    let checked (_unit : Unit) :=
+      if let Right tree := read normalized then project False tree else
+      if notb (str_contains normalized "\\ud") then none else
+      if let Right tree := read (stpp_protect normalized) then project True tree else none in
+    let size := str_len normalized in
+    match stpp_compact normalized size json_max_depth 0 with
+    | POk tree stop => if eq_nat stop size then project False tree else checked MkUnit
+    | PErr _ => checked MkUnit
+    end;
+
+-- Build the scope lookup once per file. A missing representative must map
+-- to the original owner. Reject invalid frames and lossy JSON conversions.
+def st_python_metric_projector (scope : STPythonOwnership) (representative : String -> String)
+    : STSymbol -> String -> List String -> Maybe STPythonProjection :=
+    let resolve := st_python_owned_id scope representative in
+    fun symbol normalized operations =>
+      let kind := STSymbol_kind symbol in
+      let none := Nothing STPythonProjection in
+      if notb (str_eq (STSymbol_language symbol) "py") then none else
+      if str_eq kind "def" || str_eq kind "test" then stpp_function resolve symbol normalized operations else
+      if notb (elem String str_eq kind ["module", "mode", "config"] && str_eq normalized "[]") then none else
+      let metric := MkSTPythonMetric (st_symbol_key symbol) normalized normalized normalized operations in
+      Just STPythonProjection (MkSTPythonProjection metric []);

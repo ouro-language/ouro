@@ -1,0 +1,77 @@
+-- Match local classifications to a rule and an exact set of declaration
+-- keys. A mark cannot hide findings with merely overlapping membership.
+import "../../std/json_types.ouro",
+  "symbols.ouro", "symbols_comments.ouro", "report.ouro", "lex.ouro",
+  "../quality/json_report.ouro", "../quality/order.ouro",
+  "../../std/collections.ouro", "../../std/jsonx.ouro", "../../std/text.ouro";
+
+-- Count Unicode scalars between the first and last non-space characters.
+-- Interior whitespace counts, including a run split across UTF-8 bytes.
+def st_reason_valid (text : String) : Bool :=
+    let size := str_len text in
+    (fix scan (fuel pos started_count last : Nat) : Bool := match fuel with
+      | Z => leb_nat 24 last
+      | S next => if leb_nat 24 last then True else
+        if notb (ltb_nat pos size) then False else
+        let space := st_comment_space text pos in
+        let count := if space && eq_nat started_count 0 then 0 else started_count + 1 in
+        scan next (pos + st_seq_width text size pos) count (if space then last else count)
+      end) size 0 0 0;
+
+private def st_mark_valid (doc : Json) : Bool :=
+    eq_nat (length String (jsonx_object_keys doc)) 4 &&
+      elem String str_eq (qr_str_or doc "rule" "") structural_report_rules &&
+      elem String str_eq (qr_str_or doc "category" "") structural_categories &&
+      st_reason_valid (qr_str_or doc "reason" "") &&
+      (if let Just _ := jsonx_get_array doc "related" then True else False);
+
+private def st_member_valid (member : Json) : Bool :=
+    if let JStr name := member then str_contains name "#" && notb (str_contains name "*") else False;
+
+private def st_member_set (members : List Json) : List String :=
+    let names := map Json String (fun (item : Json) => fromMaybe String "" (qr_as_str item)) members in
+    dedup_adjacent String prim_string_eq (quality_sort String prim_string_le names);
+
+private def st_classified_finding (finding mark : Json) (owner : String) : Json :=
+    let replace (item : Pair String Json) :=
+      if str_eq (fst String Json item) "classification" then
+        qr_jobj "classification" [qr_jstr "category" (qr_str_or mark "category" ""),
+          qr_jstr "reason" (qr_str_or mark "reason" ""), qr_jstr "at" owner]
+      else item in
+    JObj (map (Pair String Json) (Pair String Json) replace (qr_pairs finding));
+
+-- Accumulate diagnostics in reverse order. A duplicate still updates the
+-- evidence, as in the repository analyzer, but the report cannot pass.
+private def st_apply_mark (owner : String) (state : Pair (List Json) (List String))
+    (mark : Json) : Pair (List Json) (List String) :=
+    let (MkPair rows issues) := state in
+    let note (text : String) (rest : List String) := Cons String (str_cat3 owner ": " text) rest in
+    let fail (text : String) := MkPair (List Json) (List String) rows (note text issues) in
+    if notb (st_mark_valid mark) then fail "invalid local structural classification" else
+    let related := qr_arr mark "related" in
+    if notb (all Json st_member_valid related) then fail "related members must be exact path#symbol names" else
+    let members := st_member_set (Cons Json (JStr owner) related) in
+    let rule := qr_str_or mark "rule" "" in
+    let matches (row : Json) := str_eq (qr_str_or row "rule_id" "") rule &&
+      list_eq String prim_string_eq members (st_member_set (qr_arr row "members")) in
+    (fix visit (pending rev : List Json) (errors : List String) (used : Bool) : Pair (List Json) (List String) :=
+      match pending with
+      | Nil => if used then MkPair (List Json) (List String) (reverse_lin Json rev) errors
+          else fail (str_concat "stale classification for " rule)
+      | Cons row rest => if matches row then
+          let more := if let JNull := qr_get_or row "classification" JNull then errors
+            else note (str_concat "duplicate classification for " (qr_str_or row "id" "")) errors in
+          visit rest (Cons Json (st_classified_finding row mark owner) rev) more True
+        else visit rest (Cons Json row rev) errors used
+      end) rows [] issues False;
+
+def st_classify (findings : List Json) (symbols : List STSymbol) : Pair (List Json) (List String) :=
+    let apply (state : Pair (List Json) (List String)) (symbol : STSymbol) :=
+      match STSymbol_classifications symbol with
+      | Nil => state
+      | Cons mark more => foldl Json (Pair (List Json) (List String))
+          (st_apply_mark (st_symbol_key symbol)) state (Cons Json mark more)
+      end in
+    let initial := MkPair (List Json) (List String) findings [] in
+    let (MkPair rows issues) := foldl STSymbol (Pair (List Json) (List String)) apply initial symbols in
+    MkPair (List Json) (List String) rows (reverse_lin String issues);

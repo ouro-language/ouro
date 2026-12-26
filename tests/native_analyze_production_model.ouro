@@ -1,0 +1,220 @@
+-- The worker owns selection, parsing and family semantics. Only interpret
+-- counters and labels after the complete drive protocol has been checked.
+import "native_analyze_names.ouro", "native_report_seconds.ouro",
+  "../tools/analyze/native_base_report.ouro",
+  "../tools/analyze/bounded_report.ouro", "../tools/native_windows_paths.ouro",
+  "../tools/quality/json_report.ouro", "../tools/quality/order.ouro",
+  "../std/assoc.ouro", "../std/json.ouro", "../std/text.ouro", "../std/collections.ouro";
+
+def npa_policy_path : String := "quality/analyze_production.json";
+
+record NpaPolicy : Type where
+    scopes : List String;
+    allowances : List (Pair String String);
+end;
+
+def npa_scopes (policy : NpaPolicy) : List String := NpaPolicy_scopes policy;
+
+private def npa_allowance (item : Json) : Maybe (Pair String String) :=
+    let? (Nothing, Just) : Maybe (Pair String String) do
+      let path : String := (jsonx_get_string item "path")?;
+      let reason : String := (jsonx_get_string item "reason")?;
+      (bounded_report_guard (native_release_path_valid path && notb (str_null reason) &&
+        bounded_native_report_chars is_graph reason))?;
+      MkPair String String path reason
+    end;
+
+private def npa_order (pairs : List (Pair String String)) : List (Pair String String) :=
+    quality_sort (Pair String String) (fun (a b : Pair String String) =>
+      str_le (fst String String a) (fst String String b)) pairs;
+
+private def npa_policy_fields (doc : Json) : Maybe NpaPolicy :=
+    let? (Nothing, Just) : Maybe NpaPolicy do
+      (bounded_report_guard (str_eq (qr_str_or doc "kind" "") "ouro.analyze-production-policy.v1"))?;
+      let roots : List Json := (jsonx_get_array doc "scopes")?;
+      let scopes : List String := (bounded_report_decode_list String jsonx_as_string roots)?;
+      (bounded_report_guard (notb (nullb String scopes) && all String native_release_path_valid scopes &&
+        native_analyze_distinct_names scopes))?;
+      let entries : List Json := (jsonx_get_array doc "frontend_rejects")?;
+      let allowed : List (Pair String String) :=
+        (bounded_report_decode_list (Pair String String) npa_allowance entries)?;
+      (bounded_report_guard (native_analyze_distinct_names (assoc_keys String String allowed)))?;
+      MkNpaPolicy scopes (npa_order allowed)
+    end;
+
+def npa_policy (raw : String) : Either String NpaPolicy :=
+    let cap := mul 512 256 in
+    match parse_json_checked (MkJsonCodecLimits cap 12 4096 8192 32 256 (mul cap 64)) raw with
+    | Left _ => Left String NpaPolicy "invalid production policy JSON"
+    | Right doc => match npa_policy_fields doc with
+      | Nothing => Left String NpaPolicy "invalid production policy kind, scopes or frontend_rejects"
+      | Just policy => Right String NpaPolicy policy
+      end
+    end;
+
+record NpaSweep : Type where
+    name : String;
+    lines : List String;
+    problems : List String;
+    summary : Json;
+    rejected : String;
+end;
+
+def npa_sweep_lines (sweep : NpaSweep) : List String := NpaSweep_lines sweep;
+
+def npa_problems (sweep : NpaSweep) : List String := NpaSweep_problems sweep;
+
+private record NpaFinding : Type where
+    header : String;
+    code : String;
+    family : String;
+end;
+
+-- Advice is arbitrary text. Visit only record heads, even when a hint
+-- contains a complete diagnostic or the path contains a bracket.
+private def npa_finding (line : String) : Maybe NpaFinding :=
+    let? (Nothing, Just) : Maybe NpaFinding do
+      let path : String := (bounded_native_report_finding line)?;
+      (let fields : String := str_after (str_drop line (str_len path)) "[" in
+      let label : String := str_before (str_after fields "] ") "/" in
+      let family : String := if elem String str_eq label ["complexity", "bounds", "minimal"]
+        then "metrics" else label in
+      MkNpaFinding line (str_before fields "] ") family)
+    end;
+
+private def npa_findings (lines : List String) : List NpaFinding :=
+    (fix scan (remaining : List String) (skip : Nat) (items : List NpaFinding) : List NpaFinding :=
+      match remaining with
+      | Nil => reverse_lin NpaFinding items
+      | Cons line rest => match skip with
+        | S n => scan rest n items
+        | Z => match npa_finding line with
+          | Nothing => reverse_lin NpaFinding items
+          | Just item => scan rest 2 (Cons NpaFinding item items)
+          end
+        end
+      end) lines Z (Nil NpaFinding);
+
+private def npa_rejection (line : String) : Maybe (Pair String String) :=
+    let? (Nothing, Just) : Maybe (Pair String String) do
+      let parts : Pair String String := (str_split_first line ": structured analyzer could not build the unit: ")?;
+      MkPair String String (str_replace (fst String String parts) "\\" "/") (snd String String parts)
+    end;
+
+private def npa_issue (expected : List (Pair String String)) (entry : Pair String String) : Maybe String :=
+    let (MkPair path reason) := entry in
+    match str_assoc_get path expected with
+    | Nothing => Just String (str_join "" ["unexpected rejection ", path, " (", reason,
+        "); fix the source or list it in the policy with a reason"])
+    | Just known => if str_eq known reason then Nothing String else
+        Just String (str_join "" ["rejection reason drift ", path, ": policy=", known, " observed=", reason])
+    end;
+
+private def npa_stale (observed : List (Pair String String)) (path : String) : Maybe String :=
+    match str_assoc_get path observed with
+    | Just _ => Nothing String
+    | Nothing => Just String (str_cat3 "stale allowance " path
+        ": the frontend builds the unit again; remove it from the policy")
+    end;
+
+private def npa_rejection_line (name : String) (expected : List (Pair String String))
+    (entry : Pair String String) : String :=
+    let (MkPair path reason) := entry in
+    let status := match npa_issue expected entry with | Nothing => "known" | Just _ => "unexpected" end in
+    str_join "" ["ANALYZE_PRODUCTION_REJECT sweep=", name, " path=", path, " reason=", reason, " status=", status];
+
+private def npa_counts (keys : List String) : List (Pair String Nat) :=
+    map String (Pair String Nat) (fun (key : String) =>
+      MkPair String Nat key (count_if String (str_eq key) keys)) (quality_sort String str_le (nub String str_eq keys));
+
+private def npa_count_fields (counts : List (Pair String Nat)) : List (Pair String Json) :=
+    map (Pair String Nat) (Pair String Json) (fun (entry : Pair String Nat) =>
+      qr_jnum (fst String Nat entry) (snd String Nat entry)) counts;
+
+private def npa_unknown (families : List String) (entry : Pair String Nat) : Maybe String :=
+    let (MkPair family count) := entry in
+    if elem String str_eq family families then Nothing String else
+      Just String (str_join "" [str_of_nat count, " finding(s) labelled ", family,
+        "/ belong to no enabled family; extend the analysis family mapping"]);
+
+private def npa_family_line (name gate : String) (counts : List (Pair String Nat)) (family : String) : String :=
+    let count := fromMaybe Nat 0 (lookup String Nat str_eq family counts) in
+    str_join "" ["ANALYZE_PRODUCTION_FAMILY sweep=", name, " family=", family,
+      " findings=", str_of_nat count, " gate=", gate];
+
+private def npa_summary (files code ms : Nat) (families : List String) (findings : List NpaFinding)
+    (counts : List (Pair String Nat)) (rejected : List (Pair String String)) (reuse : Bool) : Json :=
+    let codes := npa_counts (map NpaFinding String NpaFinding_code findings) in
+    let reasons := map (Pair String String) (Pair String Json) (fun (item : Pair String String) =>
+      qr_jstr (fst String String item) (snd String String item)) rejected in
+    let fields : List (Pair String Json) :=
+      [qr_jnum "files" files, qr_jnum "findings" (length NpaFinding findings),
+       qr_jnum "rejected" (length (Pair String String) rejected), qr_jarr "families" (qr_str_items families),
+       qr_jobj "by_family" (npa_count_fields counts), qr_jobj "by_code" (npa_count_fields codes),
+       qr_jobj "rejections" reasons, qr_jnum "returncode" code, native_report_seconds "elapsed_s" ms] in
+    JObj (if reuse then snoc (Pair String Json) fields (qr_jstr "reused_from" "strict") else fields);
+
+private def npa_outcome (policy : NpaPolicy) (strict reused : Bool) (files elapsed_ms code : Nat)
+    (banner : BoundedDriveBanner) (findings : List NpaFinding) (rejects : List (Pair String String)) : NpaSweep :=
+    let (MkBoundedDriveBanner total found rejected names) := banner in
+    let name := if strict then "strict" else "all" in
+    let gate := if strict then "strict" else "report" in
+    let families := str_split names 44 in
+    let counts := npa_counts (map NpaFinding String NpaFinding_family findings) in
+    let expected := NpaPolicy_allowances policy in
+    let blocking := strict && notb (str_eq found "0") in
+    let issues := flatten String
+      [ filter_map (Pair String Nat) String (npa_unknown families) counts
+      , filter_map (Pair String String) String (npa_issue expected) rejects
+      , filter_map String String (npa_stale rejects) (assoc_keys String String expected)
+      , if blocking then [str_concat found " finding(s) from the strict family set"] else [] ] in
+    let lines := flatten String
+      [ [str_join "" ["ANALYZE_PRODUCTION_SWEEP sweep=", name, " files=", total, " findings=", found,
+          " rejected=", rejected, " elapsed_s=", native_report_duration elapsed_ms]]
+      , map String String (npa_family_line name gate counts) families
+      , map (Pair String String) String (npa_rejection_line name expected) rejects
+      , if blocking then map NpaFinding String NpaFinding_header findings else [] ] in
+    MkNpaSweep name lines (map String String (str_concat (str_cat3 "sweep " name ": ")) issues)
+      (npa_summary files code elapsed_ms families findings counts rejects reused) rejected;
+
+private def npa_lines (text : String) : List String :=
+    map String String (fun (line : String) => str_drop_suffix_or line "\r") (str_lines text);
+
+def npa_sweep (policy : NpaPolicy) (strict reused : Bool) (files elapsed_ms : Nat)
+    (families : String) (result : ProcResult) : Either String NpaSweep :=
+    let expected := MkBoundedDriveExpected (Just String (str_of_nat files)) (Just String families) (Nothing String) in
+    let reject := Left String NpaSweep in
+    if reused && (strict || notb (eq_nat elapsed_ms 0)) then reject "invalid strict result reuse"
+    else match bounded_native_report_verify expected result with
+    | Left error => reject (native_analyze_wire_message error)
+    | Right banner =>
+        let (MkProcResult code output errors) := result in
+        let (MkBoundedDriveBanner _ found rejected _) := banner in
+        let findings := npa_findings (npa_lines output) in
+        let rejects := filter_map String (Pair String String) npa_rejection (npa_lines errors) in
+        if notb (str_eq found (str_of_nat (length NpaFinding findings)) &&
+          str_eq rejected (str_of_nat (length (Pair String String) rejects)) &&
+          native_analyze_distinct_names (assoc_keys String String rejects)) then reject "diagnostic count or normalized path mismatch"
+        else Right String NpaSweep
+          (npa_outcome policy strict reused files elapsed_ms code banner findings (npa_order rejects))
+    end;
+
+def npa_report (policy : NpaPolicy) (elapsed_ms : Nat) (sweeps : List NpaSweep) : String :=
+    let names := map NpaSweep String NpaSweep_name sweeps in
+    let problems := if list_eq String str_eq names ["strict"] || list_eq String str_eq names ["strict", "all"]
+      then concat_map NpaSweep String npa_problems sweeps else ["incomplete or unordered sweeps"] in
+    let results := map NpaSweep (Pair String Json) (fun (item : NpaSweep) =>
+      MkPair String Json (NpaSweep_name item) (NpaSweep_summary item)) sweeps in
+    qr_dumps (JObj
+      [ qr_jstr "kind" "ouro.analyze-production-report.v1", qr_jstr "policy" npa_policy_path
+      , qr_jstr "binary" "_build/bin/ouro-analyze-drive.exe", qr_jarr "scopes" (qr_str_items (npa_scopes policy))
+      , qr_jobj "sweeps" results, qr_jarr "problems" (qr_str_items problems)
+      , qr_jbool "pass" (nullb String problems), native_report_seconds "elapsed_s" elapsed_ms ]);
+
+def npa_success (files : Nat) (sweeps : List NpaSweep) (report_path : String) : String :=
+    match sweeps with
+    | Nil => ""
+    | Cons first _ => str_join ""
+        [ "ANALYZE_PRODUCTION_OK files=", str_of_nat files, " strict_findings=0 rejected=", NpaSweep_rejected first
+        , " sweeps=", str_join "," (map NpaSweep String NpaSweep_name sweeps), " report=", report_path ]
+    end;

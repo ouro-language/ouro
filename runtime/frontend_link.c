@@ -6678,7 +6678,7 @@ static int cgb_may_select(ouro_v **instructions, int count, ouro_v *term)
 	if (last != 0 && last->tag == 2 && last->n == 4
 	    && term != 0 && term->tag == 1 && term->n == 3)
 		return 1;
-	if (count == 2 && term != 0 && term->tag == 0 && term->n == 1
+	if (count == 2 && last != 0 && term != 0 && term->tag == 0 && term->n == 1
 	    && instructions[0] != 0 && instructions[0]->tag == 1
 	    && cgb_register_candidate(instructions[0]) && cgb_register_candidate(last)
 	    && (last->tag == 0 || last->tag == 1))

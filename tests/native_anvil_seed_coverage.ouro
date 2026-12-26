@@ -1,0 +1,95 @@
+-- SurfaceRunner.run_seed only. A complete run also includes forms, tools
+-- and saved inputs. PE execution does not imply the hosted emit-c or
+-- native-compile checks. Keep this projection separate from a smith report.
+import "native_anvil_positive_model.ouro", "native_anvil_surface_inputs.ouro",
+  "../tools/quality/order.ouro", "../tools/quality/json_report.ouro",
+  "../std/collections.ouro", "../std/listx.ouro", "../std/jsonx.ouro";
+
+record AnvilSeedCoverage : Type where
+    seeds : List Nat;
+    keys : List String;
+    features : List String;
+    negatives : List String;
+    properties : List String;
+end;
+
+def nscov_start : AnvilSeedCoverage := MkAnvilSeedCoverage [] [] [] [] [];
+
+-- A checked step is credited only once all dumps have been validated.
+-- The first check has no comparison oracle. Each of the other three
+-- contributes one comparison as well as a fresh checked program.
+def nscov_step (name : String) (expect : AnvilExpectation) : List String :=
+    if let NapChecked _ _ := expect then
+      let checked : List String := ["core-emitted","core-protocol","accepts-typed-source"] in
+      if str_eq name "check" then checked else Cons String name checked
+    else [name];
+
+def nscov_positive (acc : AnvilSeedCoverage) (key : String) (item : AnvilPositive)
+    (steps : List String) : AnvilSeedCoverage :=
+    let (MkAnvilSeedCoverage seeds keys features kinds props) := acc in
+    let tags := nap_features (AnvilPositive_tree item) in
+    MkAnvilSeedCoverage (Cons Nat (AnvilPositive_seed item) seeds) (Cons String key keys)
+      (Cons String "prelude" (append String tags features)) kinds
+      (Cons String "runtime-reference" (append String steps props));
+
+def nscov_negative (acc : AnvilSeedCoverage) (key : String) (row : AnvilNegative) : AnvilSeedCoverage :=
+    let (MkAnvilSeedCoverage seeds keys features kinds props) := acc in
+    let name := AnvilNegative_name row in
+    let checks := if str_eq (AnvilNegative_tool row) "check"
+      then Cons String "negative-no-artifact" props else props in
+    MkAnvilSeedCoverage seeds (Cons String key keys) features (Cons String name kinds) (Cons String name checks);
+
+-- Collapse equal keys in a sorted run. Keep counts derived from events
+-- rather than from the size or contents of the input inventory.
+def nscov_histogram (values : List String) : Json :=
+    let bump (bins : List (Pair String Nat)) (key : String) :=
+      let insert := Cons (Pair String Nat) (MkPair String Nat key 1) bins in
+      match bins with
+      | Nil => insert
+      | Cons pair rest =>
+          let (MkPair prev count) := pair in
+          if str_eq prev key then Cons (Pair String Nat) (MkPair String Nat key (S count)) rest else insert
+      end in
+    let encode (pair : Pair String Nat) := let (MkPair key count) := pair in qr_jnum key count in
+    let order (a b : String) := str_le b a in
+    let bins := foldl String (List (Pair String Nat)) bump [] (quality_sort String order values) in
+    JObj (map (Pair String Nat) (Pair String Json) encode bins);
+
+def nscov_render (evidence : AnvilSeedCoverage) (counts : Json) : Json :=
+    let (MkAnvilSeedCoverage seeds _ features kinds props) := evidence in
+    let ordered := reverse_lin Nat seeds in
+    let cases := length Nat seeds in
+    let coverage := JObj [MkPair String Json "seed_cases" counts,
+      MkPair String Json "features" (nscov_histogram features),
+      MkPair String Json "negative_kinds" (nscov_histogram kinds),
+      MkPair String Json "properties" (nscov_histogram props)] in
+    JObj [qr_jstr "kind" "ouro.anvil-pr-seed-coverage.v1", qr_jstr "profile" "pr",
+      qr_jarr "seeds" (map Nat Json jsonx_num_nat ordered),
+      qr_jnum "cases" cases, qr_jnum "positive_checks" cases,
+      qr_jnum "negative_checks" (length String kinds), qr_jnum "property_checks" (length String props),
+      MkPair String Json "coverage" coverage, qr_jarr "excluded_properties" [JStr "emit-c",JStr "native-compile"]];
+
+def nscov_laws : Bool :=
+    let first := nscov_step "check" (NapChecked "main" (Nothing String)) in
+    let other := nscov_step "same" (NapChecked "other" (Just String "core")) in
+    let item := nap_positive 1 (ApAdd (ApNumber 1) (ApNumber 2)) in
+    let positive := nscov_positive nscov_start "positive" item (append String first other) in
+    let row (tool : String) := MkAnvilNegative "reject" "" [] tool 1 [] in
+    let checked := nscov_negative positive "reject-checked" (row "check") in
+    let with_lint := nscov_negative checked "reject-lint" (row "lint") in
+    let report := nscov_render with_lint (JObj []) in
+    let coverage := qr_obj report "coverage" in
+    let props := qr_obj coverage "properties" in
+    let tags := qr_obj coverage "features" in
+    let count (group : Json) (name : String) := fromMaybe Nat 0 (jsonx_get_nat group name) in
+    let n := count props in
+    eq_nat (count report "cases") 1 && eq_nat (count report "positive_checks") 1 &&
+      eq_nat (count report "negative_checks") 2 && eq_nat (count report "property_checks") 11 &&
+      eq_nat (count tags "literal") 1 &&
+      eq_nat (count tags "prelude") 1 &&
+      eq_nat (count (qr_obj coverage "negative_kinds") "reject") 2 &&
+      eq_nat (n "accepts-typed-source") 2 && eq_nat (n "same") 1 && eq_nat (n "check") 0 &&
+      eq_nat (n "runtime-reference") 1 && eq_nat (n "negative-no-artifact") 1 && eq_nat (n "reject") 2 &&
+      eq_nat (n "emit-c") 0 && eq_nat (n "native-compile") 0 &&
+      list_eq String str_eq (AnvilSeedCoverage_keys with_lint) ["reject-lint","reject-checked","positive"] &&
+      str_eq (json_print (nscov_histogram ["c","d","a","b","a","c","a"])) "{\"a\":3,\"b\":1,\"c\":2,\"d\":1}";

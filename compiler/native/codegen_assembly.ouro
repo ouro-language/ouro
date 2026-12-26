@@ -1,6 +1,6 @@
 -- Two deterministic passes over typed instructions. Local branches use label
 -- offsets; cross-function/data/import references become checked PE fixups.
-import "codegen_model.ouro", "image_types.ouro", "x64.ouro", "pe_model.ouro", "mir_model.ouro";
+import "codegen_model.ouro", "image_types.ouro", "x64.ouro", "pe_model.ouro", "mir_model.ouro", "nat_index.ouro";
 
 def codegen_atom_instruction (atom : CodegenAtom) : Maybe X64Instruction := match atom with
     | CodegenInstruction instruction => Just X64Instruction instruction
@@ -28,21 +28,26 @@ inductive CodegenMeasured : Type :=
 inductive CodegenLayout : Type :=
   | CodegenLayoutOf : List CodegenLabelAt -> List CodegenMeasured -> CodegenLayout;
 
-def codegen_measure : List CodegenAtom -> Nat -> Either NativeCodegenError CodegenLayout :=
-  fix measure (atoms : List CodegenAtom) (offset : Nat) : Either NativeCodegenError CodegenLayout :=
+-- Maintain both lists in reverse while validating in source order. A large
+-- generated function must not keep one suspended callback per instruction.
+private def codegen_measure_from : List CodegenAtom -> Nat -> List CodegenLabelAt -> List CodegenMeasured ->
+    Either NativeCodegenError CodegenLayout :=
+  fix measure (atoms : List CodegenAtom) (offset : Nat) (labels : List CodegenLabelAt)
+      (measured : List CodegenMeasured) : Either NativeCodegenError CodegenLayout :=
     match atoms with | Nil => Right NativeCodegenError CodegenLayout
-        (CodegenLayoutOf([] : List CodegenLabelAt, [] : List CodegenMeasured))
+        (CodegenLayoutOf (reverse_lin CodegenLabelAt labels) (reverse_lin CodegenMeasured measured))
     | Cons atom rest => match codegen_encode_maybe (codegen_atom_instruction atom) with
       | Left err => Left NativeCodegenError CodegenLayout err
       | Right bytes => let size : Nat := length Nat bytes in
         match size <= pe_max_rva - offset with
         | False => Left NativeCodegenError CodegenLayout NativeCodeTooLarge
-        | True => mapRight NativeCodegenError CodegenLayout CodegenLayout
-            (fun (layout : CodegenLayout) => match layout with | CodegenLayoutOf labels measured =>
-              CodegenLayoutOf (if let CodegenMark label := (atom : CodegenAtom) then
-                   Cons CodegenLabelAt (CodegenLabelOffset label offset) labels else labels)
-                (Cons CodegenMeasured (CodegenMeasuredAtom atom bytes) measured) end)
-            (measure(rest, offset + size)) end end end;
+        | True => let next : List CodegenLabelAt := if let CodegenMark label := atom then
+              Cons CodegenLabelAt (CodegenLabelOffset label offset) labels else labels in
+            measure rest (offset + size) next (Cons CodegenMeasured (CodegenMeasuredAtom atom bytes) measured)
+        end end end;
+
+def codegen_measure (atoms : List CodegenAtom) (offset : Nat) : Either NativeCodegenError CodegenLayout :=
+    codegen_measure_from atoms offset [] [];
 
 def codegen_labels (atoms : List CodegenAtom) (offset : Nat)
     : Either NativeCodegenError (List CodegenLabelAt) :=
@@ -58,17 +63,44 @@ def codegen_find_label (label : CodegenLabel) : List CodegenLabelAt -> Either Na
       match codegen_label_equal label other with | True => Right NativeCodegenError Nat offset
         | False => codegen_find_label rest end end end;
 
-def codegen_encode_atom (labels : List CodegenLabelAt) (offset : Nat) (atom : CodegenAtom)
+private def codegen_label_block (label : CodegenLabel) : Nat :=
+    match label with | CodegenBlockLabel id => id | CodegenSiteLabel id _ _ => id end;
+
+private def codegen_label_lookup (labels : List CodegenLabelAt)
+    : CodegenLabel -> Either NativeCodegenError Nat :=
+    if nullb CodegenLabelAt (drop CodegenLabelAt 96 labels) then
+      fun (label : CodegenLabel) => codegen_find_label label labels
+    else
+      let bucket (tree : NatIndex (List CodegenLabelAt)) (key : Nat) : List CodegenLabelAt :=
+        match nat_index_lookup (List CodegenLabelAt) tree key with
+        | Nothing => []
+        | Just group => group end in
+      let add_label (item : CodegenLabelAt) (tree : NatIndex (List CodegenLabelAt)) : NatIndex (List CodegenLabelAt) :=
+        let (CodegenLabelOffset label _) := item in
+        let key := codegen_label_block label in
+        nat_index_set (List CodegenLabelAt) key (Cons CodegenLabelAt item (bucket tree key)) tree in
+      -- Group by block, then compare the complete label. The right fold keeps
+      -- source order so the first duplicate still determines the displacement.
+      let index := foldr CodegenLabelAt (NatIndex (List CodegenLabelAt))
+        add_label (NatIndexEmpty (List CodegenLabelAt)) labels in
+      fun (label : CodegenLabel) => codegen_find_label label (bucket index (codegen_label_block label));
+
+private def codegen_encode_atom_with (lookup : CodegenLabel -> Either NativeCodegenError Nat)
+    (offset : Nat) (atom : CodegenAtom)
     : Either NativeCodegenError (List Nat) := match atom with
-    | CodegenJump label => match codegen_find_label label labels with
+    | CodegenJump label => match lookup label with
       | Left err => Left NativeCodegenError (List Nat) err | Right target =>
         codegen_encode_maybe (Just(X64Instruction, X64JumpRelative (codegen_relative(target, offset + 5)))) end
-    | CodegenJumpIf condition label => match codegen_find_label label labels with
+    | CodegenJumpIf condition label => match lookup label with
       | Left err => Left NativeCodegenError (List Nat) err | Right target =>
         codegen_encode_maybe (Just(X64Instruction, X64JumpIf(condition, codegen_relative(target, offset + 6)))) end
     | CodegenInstruction _ | CodegenDirectCall _ | CodegenImportCall _ | CodegenSymbolAddress _ _ =>
         codegen_encode_maybe (codegen_atom_instruction atom)
     | CodegenMark _ | CodegenBoundary _ _ => Right(NativeCodegenError, List Nat, [] : List Nat) end;
+
+def codegen_encode_atom (labels : List CodegenLabelAt) (offset : Nat) (atom : CodegenAtom)
+    : Either NativeCodegenError (List Nat) :=
+    codegen_encode_atom_with (fun label => codegen_find_label label labels) offset atom;
 
 def codegen_atom_fixups (offset : Nat) (atom : CodegenAtom) : List PeFixup := match atom with
     | CodegenDirectCall id => ([PeRel32(PeText, offset + 1, offset + 5, PeSymbolTarget id)] : List PeFixup)
@@ -98,23 +130,45 @@ def codegen_emit_atoms (labels : List CodegenLabelAt) (base : Nat)
         | Left err => Left NativeCodegenError CodegenEncoded err | Right encoded =>
           Right NativeCodegenError CodegenEncoded (codegen_prepend base offset atom bytes encoded) end end end;
 
--- These measured bytes are produced afresh by codegen_measure inside
--- codegen_assemble; a caller-supplied layout is not an acceptance certificate.
-def codegen_emit_measured (labels : List CodegenLabelAt) (base : Nat)
-    : List CodegenMeasured -> Nat -> Either NativeCodegenError CodegenEncoded :=
-  fix emit (measured : List CodegenMeasured) (offset : Nat) : Either NativeCodegenError CodegenEncoded :=
-    match measured with | Nil => Right NativeCodegenError CodegenEncoded
-        (CodegenEncodedParts([] : List Nat, [] : List PeFixup, [] : List NativeCallSite))
+-- Resolve branches in source order. Only after every branch has passed may
+-- the recorded atoms be prepended in reverse, at their original offsets.
+private inductive CodegenResolved : Type :=
+  | CodegenResolvedEnd : CodegenResolved
+  | CodegenResolvedAt : Nat -> CodegenAtom -> List Nat -> CodegenResolved -> CodegenResolved;
+
+private def codegen_collect_resolved : CodegenResolved -> Nat -> CodegenEncoded -> CodegenEncoded :=
+  fix collect (items : CodegenResolved) (base : Nat) (encoded : CodegenEncoded) : CodegenEncoded :=
+    match items with
+    | CodegenResolvedEnd => encoded
+    | CodegenResolvedAt offset atom bytes rest =>
+        collect rest base (codegen_prepend base offset atom bytes encoded)
+    end;
+
+private def codegen_resolve_measured : List CodegenMeasured -> Nat -> CodegenResolved ->
+    (CodegenLabel -> Either NativeCodegenError Nat) -> Either NativeCodegenError CodegenResolved :=
+  fix emit (measured : List CodegenMeasured) (offset : Nat) (resolved : CodegenResolved)
+      (lookup : CodegenLabel -> Either NativeCodegenError Nat) : Either NativeCodegenError CodegenResolved :=
+    match measured with
+    | Nil => Right NativeCodegenError CodegenResolved resolved
     | Cons item rest => match item with | CodegenMeasuredAtom atom saved =>
       let encoded : Either NativeCodegenError (List Nat) := match atom with
-        | CodegenJump _ | CodegenJumpIf _ _ => codegen_encode_atom labels offset atom
+        | CodegenJump _ | CodegenJumpIf _ _ => codegen_encode_atom_with lookup offset atom
         | CodegenInstruction _ | CodegenDirectCall _ | CodegenImportCall _
         | CodegenSymbolAddress _ _ | CodegenMark _ | CodegenBoundary _ _ =>
             Right NativeCodegenError (List Nat) saved end in
-      match encoded with | Left err => Left NativeCodegenError CodegenEncoded err
-      | Right bytes => mapRight NativeCodegenError CodegenEncoded CodegenEncoded
-          (codegen_prepend base offset atom bytes)
-          (emit(rest, offset + length Nat bytes)) end end end;
+      match encoded with | Left err => Left NativeCodegenError CodegenResolved err
+      | Right bytes => emit rest (offset + length Nat bytes)
+          (CodegenResolvedAt offset atom bytes resolved) lookup end end end;
+
+-- These measured bytes are produced afresh by codegen_measure inside
+-- codegen_assemble; a caller-supplied layout is not an acceptance certificate.
+def codegen_emit_measured (labels : List CodegenLabelAt) (base : Nat)
+    (measured : List CodegenMeasured) (offset : Nat) : Either NativeCodegenError CodegenEncoded :=
+    match codegen_resolve_measured measured offset CodegenResolvedEnd (codegen_label_lookup labels) with
+    | Left err => Left NativeCodegenError CodegenEncoded err
+    | Right resolved => Right NativeCodegenError CodegenEncoded
+        (codegen_collect_resolved resolved base (CodegenEncodedParts [] [] []))
+    end;
 
 def codegen_assemble (atoms : List CodegenAtom) (base : Nat) (initial : Nat) : Either NativeCodegenError CodegenEncoded :=
     match codegen_measure atoms initial with | Left err => Left NativeCodegenError CodegenEncoded err

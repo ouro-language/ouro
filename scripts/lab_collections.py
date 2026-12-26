@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from lab_syntax import DECLARATIONS, NAT_LITERAL, definition_end, definition_heads
-from structural_quality import IDENT, lex
+from lab_syntax import DECLARATIONS, NAT_LITERAL, definition_end, definition_heads, read_source
+from structural_quality import IDENT
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -60,15 +60,12 @@ def _query_equality(definition: list[str], collection: str, declared: set[str]) 
             return None
     if not IDENT.fullmatch(key) or key == collection or operation not in {"mem", "elem"} or operation in declared:
         return None
-    if args[:1] == ["("] and args[-1:] == [")"]:
-        args = args[1:-1]
-        if args[-1:] == [","]:
-            args = args[:-1]
-        if args[1::2] != [",", ",", ","]:
-            return None
-        args = args[::2]
-    if len(args) == 4 and args[0] == "Nat" and args[2:] == [key, collection] and IDENT.fullmatch(args[1]):
-        return args[1]
+    match args:
+        case (["Nat", equality, value, target]
+              | ["(", "Nat", ",", equality, ",", value, ",", target, ")"]
+              | ["(", "Nat", ",", equality, ",", value, ",", target, ",", ")"]):
+            if value == key and target == collection and IDENT.fullmatch(equality):
+                return equality
     return None
 
 
@@ -104,11 +101,7 @@ def _table_proof(prefix: str, query: str, key: str, width: int) -> str:
 def generate(path: Path, name: str) -> str:
     if not IDENT.fullmatch(name):
         raise ValueError(f"{path}: invalid collection name {name!r}")
-    try:
-        tokens, _ = lex(path.read_bytes().decode("utf-8"), "ouro", collect_comments=False)
-    except (OSError, ValueError) as error:
-        raise ValueError(f"{path}: cannot read Ouro source: {error}") from error
-    words = [token.value for token in tokens]
+    _, words = read_source(path, "Ouro source")
     definitions = list(_definitions(words))
     matches = [(hidden, definition) for label, hidden, definition in definitions if label == name]
     if len(matches) != 1 or matches[0][0]:

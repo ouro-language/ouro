@@ -1,0 +1,130 @@
+-- Each selftest must read the supplied input and stop at its missing
+-- golden. Keep the arguments relative because doc encodes the input path
+-- into the generated page name.
+import "native_anvil_process.ouro", "native_anvil_surface_model.ouro",
+  "../std/fs.ouro", "../std/stringx.ouro";
+
+inductive NamgTool : Type :=
+  | NamgFmt : NamgTool
+  | NamgFix : NamgTool
+  | NamgDoc : NamgTool;
+
+def namg_tools : List NamgTool := [NamgFmt,NamgFix,NamgDoc];
+
+def namg_name (tool : NamgTool) : String :=
+    match tool with | NamgFmt => "fmt" | NamgFix => "fix" | NamgDoc => "doc" end;
+
+def namg_worker (tool : NamgTool) : String := str_cat3 "ouro-" (namg_name tool) ".exe";
+
+def namg_workers : List String := map NamgTool String namg_worker namg_tools;
+
+private def namg_stem (tool : NamgTool) : String :=
+    match tool with | NamgFmt => "clean" | NamgFix => "read_failure" | NamgDoc => "sample" end;
+
+def namg_fixture (tool : NamgTool) : String :=
+    str_concat (namg_stem tool) (if let NamgDoc := tool then ".ouro" else ".in");
+
+private def namg_source : String := "def value : Type := Type;\n";
+
+def namg_args (tool : NamgTool) : List String :=
+    let option := if let NamgFmt := tool then "--selftest-worker=clean" else "--selftest" in
+    [option, "--out=result", "--fixtures=fixtures"];
+
+def namg_issue (tool : NamgTool) (result : NativeAnvilProcess) : String :=
+    match result with
+    | NativeAnvilStopped category _ _ => str_concat "capture " category
+    | NativeAnvilExit code output errors =>
+        let suite := match tool with | NamgFmt => "FMT" | NamgFix => "FIX" | NamgDoc => "DOC" end in
+        let text := str_concat output errors in
+        if eq_nat code 1 && str_contains text (str_concat (namg_stem tool) ".golden") &&
+           str_contains text "path not found:" && str_contains text (str_concat suite "_SUITE: FAIL") &&
+           notb (str_contains text "SUITE: PASS") then "" else str_concat "selftest-read-failure-" (namg_name tool)
+    end;
+
+private def namg_kind (path : String) (directory : Bool) : IO Bool :=
+    match! fs_kind_checked path with
+    | Left _ => io_pure Bool False
+    | Right kind => io_pure Bool (match kind with
+      | FsDirectory => directory
+      | FsRegularFile => notb directory
+      | FsUnsafeEntry | FsPathUnavailable => False
+      end)
+    end;
+
+def namg_intact (fixtures name : String) : IO Bool :=
+    let path := fs_child fixtures name in
+    do let! folder := namg_kind fixtures True;
+       if folder then
+         match! fs_list_checked fixtures with
+         | Right names =>
+             do let! plain := namg_kind path False;
+                if plain && list_eq String str_eq names [name] then
+                  match! fs_read_checked path with
+                  | Right body => io_pure Bool (prim_string_eq body namg_source)
+                  | Left _ => io_pure Bool False
+                  end
+                else io_pure Bool False
+         | Left _ => io_pure Bool False
+         end
+       else io_pure Bool False
+
+private def namg_case (tag image base : String) (tool : NamgTool) : IO Unit :=
+    let name := namg_name tool in
+    let label := str_concat "selftest-missing-golden-" name in
+    let dir := fs_child base name in
+    let fixtures := fs_child dir "fixtures" in
+    let input := namg_fixture tool in
+    match native_sibling_command image (namg_worker tool) (namg_args tool) with
+    | Left cause => nman_fail tag (native_sibling_error_message cause)
+    | Right command =>
+      do nman_mkdir tag dir;
+         nman_mkdir tag fixtures;
+         nman_write tag (fs_child fixtures input) namg_source;
+         let! ready := namg_intact fixtures input;
+         nman_require tag ready (str_concat "invalid fixtures " name);
+         let! start := nasr_time tag;
+         let! observed := nasr_capture dir command;
+         let! stop := nasr_time tag;
+         let! intact := namg_intact fixtures input;
+         let issue := if ltb_nat stop start then "process clock reversed" else
+           if intact then namg_issue tool (native_anvil_process observed) else "changed fixtures" in
+         nasr_observation tag dir dir label command (sub stop start) observed issue
+    end;
+
+def namg_inputs (seed : Nat) : String :=
+    str_concat (json_print (JObj [qr_jstr "recipe" "selftest_missing_golden", qr_jnum "seed" seed])) "\n";
+
+def namg_batch (tag image root : String) : IO Unit :=
+    let seed := nth Nat 0 0 nas_seeds in
+    let recipe := "selftest_missing_golden" in
+    let work := fs_child root "_build/anvil_missing_golden" in
+    let base := fs_child work (str_cat4 "surface-" (str_of_nat seed) "-" recipe) in
+    let registry := "quality/smith/seeds.json" in
+    let inputs := fs_child work "inputs.json" in
+    let data := namg_inputs seed in
+    do let! raw := selftest_fs_read (nman_prefix tag) registry;
+       nman_require tag (nas_pr_seed_plan (jsonx_parse_or_null raw) seed) "Anvil selftest plan";
+       nman_mkdir tag work;
+       nman_mkdir tag base;
+       nman_write tag inputs data;
+       io_foreach NamgTool (namg_case tag image base) namg_tools;
+       nman_expect tag inputs data;
+       nman_expect tag registry raw;
+       println "ANVIL_MISSING_GOLDEN: PASS cases=1 processes=3"
+
+def namg_laws : Bool :=
+    let accepted (tool : NamgTool) (code : Nat) (out err : String) :=
+      str_null (namg_issue tool (NativeAnvilExit code out err)) in
+    let fmt := "FMT_SUITE: FAIL path not found: fixtures/clean.golden\n" in
+    let doc := "DOC_SUITE: FAIL path not found: fixtures/sample.golden.md\n" in
+    let fix_diag := "FIX_SUITE: FAIL path not found: fixtures/read_failure.golden\n" in
+    list_eq String str_eq namg_workers ["ouro-fmt.exe","ouro-fix.exe","ouro-doc.exe"] &&
+      list_eq String str_eq (map NamgTool String namg_fixture namg_tools) ["clean.in","read_failure.in","sample.ouro"] &&
+      accepted NamgFmt 1 "" fmt && accepted NamgDoc 1 "" doc && accepted NamgFix 1 "" fix_diag &&
+      accepted NamgFmt 1 "FMT_SUITE: FAIL " "path not found: fixtures/clean.golden\n" &&
+      notb (accepted NamgFmt 0 "" fmt) && notb (accepted NamgFix 2 "" fix_diag) &&
+      notb (accepted NamgDoc 1 "DOC_SUITE: PASS\n" doc) &&
+      notb (accepted NamgFmt 1 "" (str_replace fmt "clean.golden" "clean.in")) &&
+      notb (accepted NamgFix 1 "" (str_replace fix_diag "FIX_SUITE" "FMT_SUITE")) &&
+      notb (accepted NamgDoc 1 "" (str_replace doc "path not found:" "access denied:")) &&
+      notb (str_null (namg_issue NamgDoc (NativeAnvilStopped "timeout" "" doc)));

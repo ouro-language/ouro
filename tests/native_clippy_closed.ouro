@@ -1,0 +1,115 @@
+-- Direct black-box firewall cases. The invoker supplies a fresh absolute
+-- fail-closed directory, a stable checkout and an isolated OURO_ROOT.
+import "native_clippy_closed_registry.ouro", "../tools/native_shed_reports.ouro",
+  "../tools/quality/registry_model.ouro", "../tools/quality/json_report.ouro",
+  "../std/collections.ouro", "../std/listx.ouro", "../std/io.ouro";
+
+inductive NativeClosedExpectation : Type :=
+  | NativeClosedArguments : NativeClosedExpectation
+  | NativeClosedControl : NativeClosedExpectation
+  | NativeClosedOutput : String -> NativeClosedExpectation
+  | NativeClosedRegistry : NativeClosedExpectation
+  | NativeClosedEmission : String -> NativeClosedExpectation;
+
+record NativeClosedCase : Type where
+    label : String;
+    words : List String;
+    expectation : NativeClosedExpectation;
+end;
+
+record NativeClosedBatch : Type where
+    name : String;
+    registry : String;
+    cases : List NativeClosedCase;
+end;
+
+def native_closed_probe : String :=
+    str_concat "inductive Value : Type := | MakeValue : Value;\r\n"
+      "def retain (value : Value) : Value := let alias := value in alias;\r\n";
+
+def native_closed_arguments : List NativeClosedCase :=
+    let invalid : List (List String) :=
+      [ ["--profile", "unknown"], ["--profile", ""], ["--source-root", ""]
+      , ["--list-rules", "--validate-rules"]
+      , ["--profile", "strict", "--warn-only"], ["--warn-only", "--profile", "strict"]
+      , ["--profile", "release", "--warn-only"], ["--warn-only", "--profile", "release"] ] in
+    map_indexed (List String) NativeClosedCase (fun (i : Nat) (words : List String) =>
+      MkNativeClosedCase (str_concat "arguments-" (str_of_nat i)) words NativeClosedArguments) invalid;
+
+private def ncc_output_words (report sarif : String) : List String :=
+    ["--profile", "project", "--warn-only", "--include-fixtures", "--scope", "probe.ouro",
+     "--report", report, "--sarif", sarif];
+
+private def ncc_output (work suffix : String) : NativeClosedCase :=
+    let dir := qr_child work (str_concat "invalid-" suffix) in
+    let report := if str_eq suffix "report" then dir else qr_child dir "report.json" in
+    let sarif := if str_eq suffix "sarif" then dir else qr_child dir "report.sarif" in
+    MkNativeClosedCase (str_concat "output-" suffix) (ncc_output_words report sarif) (NativeClosedOutput dir);
+
+private def ncc_modes (name : String) : List NativeClosedCase :=
+    let words : List (List String) :=
+      [ ["--validate-rules"], ["--list-rules"]
+      , ["--profile", "project", "--warn-only", "--scope", "probe.ouro", "--include-fixtures"] ] in
+    map_indexed (List String) NativeClosedCase (fun (i : Nat) (args : List String) =>
+      MkNativeClosedCase (str_cat4 "registry-" name "-" (str_of_nat i)) args NativeClosedRegistry) words;
+
+private def ncc_batch (work : String) (variant : Pair String String) : NativeClosedBatch :=
+    let (MkPair name text) := variant in
+    let cases : List NativeClosedCase :=
+      if str_eq name "control" then
+        [ MkNativeClosedCase "registry-control-validate-rules" ["--validate-rules"] NativeClosedControl
+        , MkNativeClosedCase "registry-control-list-rules" ["--list-rules"] NativeClosedControl
+        , ncc_output work "report", ncc_output work "sarif" ]
+      else if str_eq name "missing-rule" then
+        let base := qr_child work "registry-root/missing-rule" in
+        let report := str_concat base ".json" in
+        [MkNativeClosedCase "unregistered-emission" (ncc_output_words report (str_concat base ".sarif"))
+          (NativeClosedEmission report)]
+      else ncc_modes name in
+    MkNativeClosedBatch name text cases;
+
+def native_closed_batches (work raw : String) : Either String (List NativeClosedBatch) :=
+    mapRight String (List (Pair String String)) (List NativeClosedBatch)
+      (map (Pair String String) NativeClosedBatch (ncc_batch work)) (native_closed_variants raw);
+
+private def ncc_fatal : List Json -> Bool :=
+    fix search (findings : List Json) : Bool :=
+      match findings with | Nil => False
+      | Cons row rest => match jsonx_get_string row "rule_id" with
+        | Nothing => False
+        | Just code => if str_eq code native_closed_rule then
+            match jsonx_get_string row "severity" with
+            | Nothing => False
+            | Just level => if str_eq level "fatal" then True else search rest
+            end
+          else search rest
+        end
+      end;
+
+-- For NativeClosedEmission the caller first checks the report was absent,
+-- then supplies the exact bytes read from the new regular file.
+def native_closed_check (item : NativeClosedCase) (result : ProcResult) (report : String) : Bool :=
+    let out := proc_stdout result in
+    let err := proc_stderr result in
+    let status := proc_code result in
+    let blocked := notb (str_contains out "CLIPPY_GRADE_FIREWALL: PASS") in
+    match NativeClosedCase_expectation item with
+    | NativeClosedArguments =>
+        eq_nat status 1 && str_null out && str_contains err "CLIPPY_GRADE_FIREWALL: FAIL"
+    | NativeClosedControl => eq_nat status 0 && str_null err
+    | NativeClosedOutput path =>
+        eq_nat status 73 && str_contains err path && blocked && str_contains out native_closed_rule
+    | NativeClosedRegistry => eq_nat status 1 && str_contains err "rule inventory" && blocked
+    | NativeClosedEmission _ => match shed_decode report with
+      | Nothing => False
+      | Just doc => eq_nat status 1 && ncc_fatal (qr_arr doc "findings")
+      end
+    end;
+
+-- The last Python invocation used str(Path), unlike the earlier as_posix
+-- output paths. Preserve the observed Windows spelling for these two words.
+def native_closed_words (item : NativeClosedCase) : List String :=
+    let words := NativeClosedCase_words item in
+    if let NativeClosedEmission _ := NativeClosedCase_expectation item then
+      map String String (fun (word : String) => str_replace word "/" "\\") words
+    else words;

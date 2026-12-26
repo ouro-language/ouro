@@ -23,7 +23,7 @@ VERSION = "0.1.0"
 
 class SnapshotEvidenceTests(unittest.TestCase):
     def setUp(self):
-        repository = "eluvane/ouro"
+        repository = "ouro-language/ouro"
         self.enterContext(patch.dict(os.environ, GITHUB_EVENT_NAME="schedule", GITHUB_SHA=SHA,
                                      GITHUB_REF="refs/heads/main", GITHUB_REPOSITORY=repository))
         self.run_row = {"id": 9, "run_attempt": 2, "head_sha": SHA, "event": "push", "head_branch": "main",
@@ -43,10 +43,21 @@ class SnapshotEvidenceTests(unittest.TestCase):
         self.assertEqual(self.evidence(), {"profile": "ci", "tested_sha": SHA, "workflow": self.run_row["path"],
                                           "run_id": 9, "run_attempt": 2, "kernel_job_id": 12})
         listing, jobs = self.api.call_args_list
-        self.assertEqual(listing.args, ("repos/eluvane/ouro/actions/workflows/ouro-pr.yml/runs", "event=push",
+        self.assertEqual(listing.args, ("repos/ouro-language/ouro/actions/workflows/ouro-pr.yml/runs", "event=push",
                                         "branch=main", "per_page=1", "head_sha=" + SHA))
-        self.assertEqual(jobs.args[0], "repos/eluvane/ouro/actions/runs/9/attempts/2/jobs")
+        self.assertEqual(jobs.args[0], "repos/ouro-language/ouro/actions/runs/9/attempts/2/jobs")
         self.assertTrue(jobs.kwargs["pages"])
+
+    def test_snapshot_binds_each_repository_name_without_following_redirects(self):
+        for repository in ("eluvane/ouro", "fork/ouro", "ouro-language/other"):
+            with self.subTest(repository=repository), patch.dict(os.environ, GITHUB_REPOSITORY=repository):
+                with self.assertRaisesRegex(ValueError, "triggering main commit in ouro-language/ouro"):
+                    self.evidence()
+                self.api.assert_not_called()
+        for field in ("repository", "head_repository"):
+            for name in ("eluvane/ouro", "fork/ouro", "ouro-language/other"):
+                with self.subTest(field=field, repository=name), self.assertRaises(ValueError):
+                    self.evidence(run={field: {"full_name": name}})
 
     def test_refuses_unrelated_or_incomplete_ci(self):
         for change in ({"head_sha": "c" * 40}, {"head_branch": "topic"}, {"event": "pull_request"},

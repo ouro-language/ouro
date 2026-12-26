@@ -1,0 +1,152 @@
+-- Select the complete, straight-line word accessor after MIR validation
+-- and scalar inlining. The Win64 argument registers already contain all
+-- three operands. Base + 8 * index wraps at 64 bits, just like the original
+-- shift and pointer addition. Exactly one memory access remains.
+import "nat_index.ouro", "../../std/listx.ouro";
+import "codegen_model.ouro", "mir_model.ouro", "mir_managed.ouro", "x64.ouro", "pe_model.ouro";
+
+private def access_scale (value : MirValue) : Bool :=
+    if let MirBits kind bits := value then
+      match x64_word64_bytes bits with
+      | Left _ => False
+      | Right bytes => mir_type_equal kind MirU32 && pe_bytes_equal bytes [3,0,0,0,0,0,0,0]
+      end
+    else False;
+
+private def access_address (shift pointer : MirInstruction) (base index : Nat)
+    (parameters : List MirLocal) : Maybe Nat :=
+    let miss := Nothing Nat in
+    if let MirBinaryOp scaled op input count := shift then
+      if let MirShl := (op : MirBinary) then
+        if let MirPointerAdd address start offset := pointer then
+          -- Locals are mutable. A shift overwriting the store argument would
+          -- change the word to write, even in a well-typed single block.
+          if let Just _ := mir_find_local scaled parameters then miss else
+          if codegen_uses_local index input && access_scale count && codegen_uses_local base start && codegen_uses_local scaled offset
+            then Just Nat address else miss
+        else miss
+      else miss
+    else miss;
+
+private def access_word (ty : MirType) : Bool :=
+    mir_type_equal ty MirUSize || mir_type_equal ty MirRawPtr;
+
+private def access_memory (parameters : List MirLocal) (output : Maybe MirType)
+    (shift pointer operation : MirInstruction) (returned : Maybe MirValue) : Maybe X64Instruction :=
+    let miss := Nothing X64Instruction in
+    let address := X64Indexed X64Rcx X64Rdx X64Scale8 (codegen_disp 0) in
+    if let Cons base tail := parameters then
+      if let Cons index rest := (tail : List MirLocal) then
+        if mir_type_equal (mir_local_type base) MirRawPtr && mir_type_equal (mir_local_type index) MirUSize then
+          if let Just dest := access_address shift pointer (mir_local_id base) (mir_local_id index) parameters then
+            match rest, returned with
+            | Nil, Just value =>
+              if let Just ty := output then
+                if let MirLoad id source disp := operation then
+                  if access_word ty && codegen_uses_local id value && codegen_uses_local dest source &&
+                      x64_displacement_zero disp
+                    then Just X64Instruction (X64Load X64Bits64 X64Rax address) else miss
+                else miss
+              else miss
+            | Cons word more, Nothing =>
+              if let Nothing := output then
+                if let MirStore source disp value := operation then
+                  -- The pointer addition may alias a mutable pointer parameter.
+                  -- In that case R8 would no longer be the value to store.
+                  if nullb MirLocal more && access_word (mir_local_type word) &&
+                      notb (eq_nat dest (mir_local_id word)) &&
+                      codegen_uses_local (mir_local_id word) value && codegen_uses_local dest source && x64_displacement_zero disp
+                    then Just X64Instruction (X64Store X64Bits64 address X64R8) else miss
+                else miss
+              else miss
+            | Nil, Nothing => miss | Cons _ _, Just _ => miss end
+          else miss
+        else miss
+      else miss
+    else miss;
+
+-- Called on the backend's checked functions. No slot in these leaves is a
+-- GC root. The normal PE frame allocation, epilogue and unwind row remain.
+def codegen_word_access (function : MirFunction) : Maybe X64Instruction :=
+    let (MirFunctionDef _ _ parameters _ output entry blocks) := function in
+    let miss := Nothing X64Instruction in
+    if let Cons block more := blocks then
+      if nullb MirBlock more then
+        let (MirBlockDef label instructions term) := block in
+        if let MirReturn returned := term then
+          if let Cons shift a := instructions then
+            if let Cons pointer b := (a : List MirInstruction) then
+              if let Cons operation tail := (b : List MirInstruction) then
+                if nullb MirInstruction tail && eq_nat label entry && notb (mir_function_has_roots function) then
+                  access_memory parameters output shift pointer operation returned
+                else miss
+              else miss
+            else miss
+          else miss
+        else miss
+      else miss
+    else miss;
+
+-- Both the ordinary selector and the hosted body adapter emit the ABI
+-- arguments, a direct call, then its boundary. Classify the original sites
+-- separately because a checked caller may conservatively declare MayGc.
+def codegen_word_targets (program : MirProgram) : NatIndex X64Instruction :=
+    let (MirProgramDef functions _ _ startup) := program in
+    let collect (tree : NatIndex X64Instruction) (function : MirFunction) : NatIndex X64Instruction :=
+      let id := mir_function_id function in
+      if eq_nat id startup then tree else
+      match codegen_word_access function with
+      | Nothing => tree
+      | Just operation => nat_index_set X64Instruction id operation tree end in
+    foldl MirFunction (NatIndex X64Instruction) collect (NatIndexEmpty X64Instruction) functions;
+
+private def access_calls (targets : NatIndex X64Instruction)
+    (blocks : List MirBlock) : NatIndex (NatIndex Nat) :=
+    let insert_call (sites : NatIndex Nat) (site : Nat) (instruction : MirInstruction) : NatIndex Nat :=
+      if let MirCall gc _ target _ := instruction then
+        if let MirNoGc := gc then
+          if let MirDirect id := target then
+            if let Just _ := nat_index_lookup X64Instruction targets id then nat_index_set Nat site id sites
+            else sites
+          else sites
+        else sites
+      else sites in
+    let collect (tree : NatIndex (NatIndex Nat)) (block : MirBlock) : NatIndex (NatIndex Nat) :=
+      let (MirBlockDef label instructions _) := block in
+      let sites := (fix scan (items : List MirInstruction) (site : Nat) (seen : NatIndex Nat) : NatIndex Nat :=
+        match items with | Nil => seen
+        | Cons instruction rest => scan rest (S site) (insert_call seen site instruction) end)
+          instructions 0 (NatIndexEmpty Nat) in
+      if let NatIndexEmpty := sites then tree else nat_index_set (NatIndex Nat) label sites tree in
+    foldl MirBlock (NatIndex (NatIndex Nat)) collect (NatIndexEmpty (NatIndex Nat)) blocks;
+
+private def access_replace (targets : NatIndex X64Instruction) (calls : NatIndex (NatIndex Nat))
+    (atom : CodegenAtom) (tail : List CodegenAtom) : CodegenAtom :=
+    if let CodegenDirectCall id := atom then
+      if let Cons next _ := tail then
+        if let CodegenBoundary label site := (next : CodegenAtom) then
+          if let Just sites := nat_index_lookup (NatIndex Nat) calls label then
+            if let Just expected := nat_index_lookup Nat sites site then
+              if eq_nat id expected then
+                if let Just operation := nat_index_lookup X64Instruction targets id then CodegenInstruction operation
+                else atom
+              else atom
+            else atom
+          else atom
+        else atom
+      else atom
+    else atom;
+
+-- Preserve the argument moves, boundary, result spill and caller frame.
+-- A tail jump has no direct call atom. A managed allocation's internal
+-- direct calls have no corresponding MirCall at that block and site.
+def codegen_word_calls (targets : NatIndex X64Instruction) (function : MirFunction)
+    (atoms : List CodegenAtom) : List CodegenAtom :=
+    if let NatIndexEmpty := targets then atoms else
+    let (MirFunctionDef _ _ _ _ _ _ blocks) := function in
+    let calls := access_calls targets blocks in
+    if let NatIndexEmpty := calls then atoms else
+    (fix emit (items reversed : List CodegenAtom) : List CodegenAtom :=
+      match items with | Nil => reverse_lin CodegenAtom reversed
+      | Cons atom rest => emit rest (Cons CodegenAtom (access_replace targets calls atom rest) reversed)
+      end) atoms [];
