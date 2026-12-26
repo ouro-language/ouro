@@ -45,8 +45,11 @@ def cg_o_companion (o : CgOpts) : Bool := match o with | MkCgOpts _ _ _ _ _ _ _ 
 def cg_set_profile (o : CgOpts) (v : String) : CgOpts :=
     let (MkCgOpts _ s r f a b w l d c) := o in MkCgOpts v s r f a b w l d c;
 
+private def cg_set_scopes (o : CgOpts) (scopes : List String) : CgOpts :=
+    let (MkCgOpts p _ r f a b w l d c) := o in MkCgOpts p scopes r f a b w l d c;
+
 def cg_add_scope (o : CgOpts) (v : String) : CgOpts :=
-    let (MkCgOpts p s r f a b w l d c) := o in MkCgOpts p (snoc String s v) r f a b w l d c;
+    cg_set_scopes o (snoc String (cg_o_scopes o) v);
 
 def cg_set_sroot (o : CgOpts) (v : String) : CgOpts :=
     let (MkCgOpts p s _ f a b w l d c) := o in MkCgOpts p s v f a b w l d c;
@@ -148,9 +151,10 @@ def cg_validate_opts (opts : CgOpts) : Either QualityInputError CgOpts :=
     else Left QualityInputError CgOpts
         (QualityInvalidInput (prim_string_concat("unknown profile: ", cg_o_profile opts)));
 
-def cg_parse : List String -> CgOpts -> Either QualityInputError CgOpts :=
-  fix go (ws : List String) (acc : CgOpts) : Either QualityInputError CgOpts := match ws with
-    | Nil => cg_validate_opts acc
+def cg_parse (args : List String) (initial : CgOpts) : Either QualityInputError CgOpts :=
+  let reverse_scopes (o : CgOpts) := cg_set_scopes o (reverse_lin String (cg_o_scopes o)) in
+  (fix go (ws : List String) (acc : CgOpts) : Either QualityInputError CgOpts := match ws with
+    | Nil => cg_validate_opts (reverse_scopes acc)
     | Cons w rest =>
         if prim_string_eq w "--include-fixtures" then go(rest, cg_set_fix acc)
         else if prim_string_eq w "--warn-only" then go(rest, cg_set_warn acc)
@@ -165,7 +169,8 @@ def cg_parse : List String -> CgOpts -> Either QualityInputError CgOpts :=
                   (QualityInvalidInput (prim_string_concat "empty value for " w))
               | S _ =>
                   if prim_string_eq w "--profile" then go(more, cg_set_profile acc v)
-                  else if prim_string_eq w "--scope" then go(more, cg_add_scope acc v)
+                  else if prim_string_eq w "--scope" then
+                    go more (cg_set_scopes acc (Cons String v (cg_o_scopes acc)))
                   else if prim_string_eq w "--source-root" then go(more, cg_set_sroot acc v)
                   else if prim_string_eq w "--report" then go(more, cg_set_report acc v)
                   else if prim_string_eq w "--sarif" then go(more, cg_set_sarif acc v)
@@ -173,7 +178,7 @@ def cg_parse : List String -> CgOpts -> Either QualityInputError CgOpts :=
                     (QualityInvalidInput (prim_string_concat "unknown option " w))
               end
           end
-    end;
+    end) args (reverse_scopes initial);
 
 def cg_fail (msg : String) : IO Unit :=
     do eprintln (prim_string_concat "CLIPPY_GRADE_FIREWALL: FAIL " msg);
@@ -278,17 +283,17 @@ def cg_scan_chunk_request (request : Pair String (Pair String (List String)))
       end
     end;
 
-def cg_scan_many (worker : String) (mp : List (Pair String QrClippy)) (profile : String) (root : String)
-    (source_root : String) (paths : List String) (acc : List QrFinding) : IO (List QrFinding) :=
+private def cg_collect_many (worker : String) (mp : List (Pair String QrClippy))
+    (profile root source_root : String) (paths : List String) (acc : List QrFinding) : IO (List QrFinding) :=
     let config : CgWireConfig := MkCgWireConfig mp profile root source_root in
-    (fix go (fuel : Nat) (pending : List String) (found : List QrFinding) : IO (List QrFinding) :=
+    (fix go (fuel limit : Nat) (pending : List String) (found : List QrFinding) : IO (List QrFinding) :=
       match pending with
-      | Nil => io_pure(List QrFinding, qr_sort_findings found)
+      | Nil => io_pure(List QrFinding, found)
       | Cons _ _ => match fuel with
         | Z =>
             do let! _e := cg_fail "semantic session supervisor made no progress";
                io_pure(List QrFinding, Nil QrFinding)
-        | S remaining => let chunk : List String := cg_take_paths cg_worker_recycle pending in
+        | S remaining => let chunk : List String := cg_take_paths limit pending in
             do let! _v := cg_verify_paths root chunk;
                match! cg_scan_chunk_request (MkPair String (Pair(String, List String)) worker
                    (MkPair String (List String) source_root chunk))
@@ -299,13 +304,18 @@ def cg_scan_many (worker : String) (mp : List (Pair String QrClippy)) (profile :
                       io_pure(List QrFinding, Nil QrFinding)
                | Right result => let (MkPair next count) := result in
                  if andb (ltb_nat 0 count) (leb_nat(count, length String chunk)) then
-                   go remaining (cg_drop_paths count pending) next
+                   go remaining (cg_session_next_limit count) (cg_drop_paths count pending) next
                  else
                    do let! _e := cg_fail "semantic session returned an invalid completion count";
                       io_pure(List QrFinding, Nil QrFinding)
                end
         end
-      end) (length String paths) paths acc;
+      end) (length String paths) cg_worker_recycle paths acc;
+
+def cg_scan_many (worker : String) (mp : List (Pair String QrClippy)) (profile : String) (root : String)
+    (source_root : String) (paths : List String) (acc : List QrFinding) : IO (List QrFinding) :=
+    do let! found := cg_collect_many worker mp profile root source_root paths acc;
+       io_pure(List QrFinding, qr_sort_findings found)
 
 def cg_status_line (root : String) (opts : CgOpts) (files : Nat) (mp : List (Pair String QrClippy))
     (blocking : List QrFinding) (passed : Bool) (report_path : String) : String :=
@@ -400,6 +410,7 @@ def cg_companion_prefix (root : String) (source_root : String) : List String -> 
 
 -- Different external directories have different dependency namespaces.
 -- Group only contiguous requests sharing an already canonical source root.
+-- Groups prepend findings. One stable sort preserves this order for equal keys.
 def cg_scan_companion (worker : String) (mp : List (Pair String QrClippy))
     (profile : String) (root : String) (paths : List String) (acc : List QrFinding) : IO (List QrFinding) :=
     (fix go (fuel : Nat) (pending : List String) (found : List QrFinding) : IO (List QrFinding) :=
@@ -411,7 +422,7 @@ def cg_scan_companion (worker : String) (mp : List (Pair String QrClippy))
                io_pure(List QrFinding, Nil QrFinding)
         | S remaining => let source_root : String := cg_companion_root root first in
             let group : List String := cg_companion_prefix root source_root pending in
-            do let! next := cg_scan_many worker mp profile root source_root group found;
+            do let! next := cg_collect_many worker mp profile root source_root group found;
                go remaining (cg_drop_paths(length String group, pending)) next
         end
       end) (length String paths) paths acc;

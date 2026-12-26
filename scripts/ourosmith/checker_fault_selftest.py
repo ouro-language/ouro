@@ -158,6 +158,11 @@ class CheckerFaultTests(unittest.TestCase):
                             row['retained_control'] == 'CTL.opaque-neutral' for row in OBSOLETE_CHECKER_CONTRACTS))
         self.assertEqual({fault.target for fault in checker}, {'checker'})
 
+    def test_live_faults_apply_once_to_current_sources(self):
+        from ourosmith.faults import check_catalogue
+
+        self.assertEqual(check_catalogue(), [])
+
     def test_surface_ids_cases_and_expected_properties_are_preserved(self):
         expected = {
             'fe-lambda-annotation-off': (('lambda-domain',), 'mutation:lambda-domain'),

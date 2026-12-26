@@ -53,6 +53,19 @@ When the two direct calls can be located, the diagnostic underlines
 pair, it can show the enclosing declaration instead. The compiler leaves
 the source unchanged.
 
+For simple inductive types, a failed check can point to an argument of a
+nested call, an annotated expression, a local binding or a branch. An
+incomplete `match` lists the missing constructors in declaration order when
+the subject and supplied arms can be identified. With no imports, a unique
+visible name one insertion, deletion, substitution or adjacent transposition
+away can produce a `Did you mean` suggestion. Ambiguous cases retain the
+enclosing declaration or the original error.
+
+Excerpt columns count terminal cells. Common combining marks share a cell
+with their base. Wide East Asian characters and common emoji sequences take
+two cells. This approximation can differ from a terminal's font or Unicode
+version. The source ranges still use byte offsets.
+
 `eval` resolves relative paths from the checkout root. Choose one of
 `--print NAME` and `--eval EXPR`. The wrapper checks the term in the module's
 scope, emits C, and runs the resulting program with the C runtime. The two
@@ -1764,17 +1777,21 @@ scope limits.
 [Analyzer flags and family sets](../tools/analyze/README.md#flags-and-family-sets) ·
 [Bounded execution](../tools/analyze/README.md#bounded-execution)
 
-`lint` runs language, style, and semantic checks over Ouro source. Language
-and style checks use per-file processes. The semantic worker handles batches
-in bounded sessions. Directory discovery has no file-size cutoff, and a
-failed child process or memory exhaustion fails the command.
+`lint` runs language, style, and semantic checks over Ouro source. Each
+language worker handles up to eight files in order. The bundled style
+worker handles up to 16. Long paths can reduce either batch to one file.
+After a semantic worker recycles early, the supervisor limits the next
+request to twice the number of files just completed, up to 128. It resumes
+at the first unfinished file. Directory discovery has no file-size cutoff.
+A failed child process or memory exhaustion fails the command.
 [Shed session lifetime](clippy_grade_firewall.md#session-lifetime-boundary)
 
-Within one language check, different import spellings can reuse a file's
-scanned imports and public names. The worker reads each new path and verifies
-the canonical path and exact source bytes before reuse. It resolves relative
-imports and selectors from the original spelling, so aliases stay local to
-each import. A failed read or malformed import still fails the check.
+Within a language batch, files can share scanned imports and public names.
+The cache holds up to 128 entries and 8 MiB of source. Each root still runs
+its own checks. The worker rereads dependencies and verifies the canonical
+path, size, exact bytes and fingerprint before cross-file reuse. It resolves
+relative imports and selectors from the original spelling, so aliases stay
+local to each import. A failed read or malformed import still fails the check.
 
 An explicit `--family` selection in the hosted launcher prepares only the
 workers that the selected families need. Semantic lint also prepares its
@@ -1826,6 +1843,11 @@ A golden file supplies the expected stdout. The runner
 strips carriage returns from both texts before comparing them. Other files
 receive a type check. See [the example](../samples/examples/test_demo.ouro)
 and [test helpers](../std/test.ouro).
+
+For [property tests](practical_stdlib.md#property-tests), import
+[`std/property.ouro`](../std/property.ouro). Pass the result of `property_test`
+to `test_run` alongside ordinary assertions. A counterexample, an empty
+domain or a case limit that leaves inputs unchecked fails the test.
 
 `std/test.ouro` imports [`std/output.ouro`](../std/output.ouro) for reporting
 and exit. Import [`std/string.ouro`](../std/string.ouro) for string utilities
@@ -1986,7 +2008,8 @@ Switch to an environment without hosted overrides before running native
 ### Requests and document updates
 
 The server provides diagnostics, hover, definition lookup, completion,
-document and workspace symbols, and document formatting. It uses full-text
+signature help, references, rename, quick fixes, document and workspace
+symbols, and document formatting. It uses full-text
 document synchronization and refreshes open buffers on watched-file changes.
 
 Positions use UTF-16 code units, including after Unicode string contents.
@@ -1994,8 +2017,26 @@ The server converts compiler byte columns before publishing diagnostics. Definit
 and symbol URIs percent-encode path bytes so spaces, `%`, `#`, `?`, and Unicode
 retain their file identity. Malformed JSON-RPC request envelopes receive
 `Invalid Request` (`-32600`). Valid notifications receive no response.
-Direct requests to `textDocument/prepareRename` and `textDocument/rename`
-receive `Method not found` (`-32601`).
+
+`textDocument/references` and `textDocument/rename` operate on open documents.
+Open the declaring file and its callers before a cross-file search or edit.
+References respect `context.includeDeclaration`. The server distinguishes
+local binders, match fields and imported declarations. It ignores literal
+text and comments. `textDocument/prepareRename` returns the identifier range.
+Rename returns a workspace edit for the client to apply. An invalid name,
+ambiguous target or possible capture can return `null`. Generated source
+and incomplete parses can prevent resolution.
+
+`textDocument/signatureHelp` triggers on `(` and `,`. It uses the indexed
+declaration, tracks nested calls and named arguments, and skips implicit
+type parameters. Request it explicitly for a space-separated call.
+
+`textDocument/codeAction` checks up to 64 supplied diagnostics against the
+current text and requested range. A native spelling hint can replace the
+underlined name when it occurs once on the reported line. Other quick fixes
+can parenthesize a decimal `#eval` argument (`OURO-META-005`), remove an extra
+list comma (`OURO-LIST-002`) or remove a dangling pipe (`OURO-PIPE-001`).
+Availability depends on which positioned diagnostics the checker emits.
 
 ### Select a checked expression
 
@@ -2084,9 +2125,10 @@ inside comments and literals has no definition.
 
 Completion keeps name-prefix suggestions. In a direct top-level definition
 with a simple explicit result type, such as `def value : Choice := Re`, it also
-suggests matching nullary constructors from a local, non-parameterized
-`inductive Choice` declaration. This editor hint does not infer types in nested
-expressions or resolve constructors from imports. Complex constructor
+suggests matching nullary constructors from a local or directly imported
+non-parameterized `inductive Choice` declaration. A selective import needs
+to expose both the type and the constructors. Suggestions use their local
+names. This editor hint does not infer types in nested expressions. Complex constructor
 signatures and families with more than 256 arms keep ordinary prefix completion.
 
 The native server sends the original paths and text of open documents to the

@@ -17,19 +17,8 @@ inductive ImportScanStep : Type :=
 
 def import_scan_place (source : String) (offset : Nat) : Pair Nat Nat := qt_line_col(source, offset);
 
-private def import_scan_find_from (source : String) (start : Nat)
-    (matches : Nat -> Nat -> Bool) : Maybe Nat :=
-  let size : Nat := prim_string_length source in
-  (fix find (bytes_left : Nat) (pos : Nat) : Maybe Nat :=
-    match bytes_left with
-    | Z => Nothing Nat
-    | S remaining => let byte : Nat := prim_string_byte_at source pos in
-        if matches pos byte then Just(Nat, pos)
-        else find remaining (pos + 1)
-    end) (size - start) start;
-
 def import_scan_comment_past (source : String) (start : Nat) : Nat :=
-  match import_scan_find_from source start (fun (_ : Nat) => is_lf) with
+  match qt_find_from source "\n" start with
   | Nothing => prim_string_length source | Just at => add at 1 end;
 
 def import_scan_trivia (source : String) (start : Nat) : Nat :=
@@ -64,10 +53,7 @@ def import_scan_quote_past (source : String) (start : Nat) : Maybe Nat :=
 def import_scan_raw_start (source : String) (start : Nat) : Bool := qt_starts_at source start "r#\"";
 
 def import_scan_literal_past (source : String) (start : Nat) : Maybe Nat :=
-  if import_scan_raw_start source start then
-    match import_scan_find_from source (start + 3) (fun (pos : Nat) (byte : Nat) =>
-        byte == ch_quote && qt_starts_at source pos "\"#") with
-    | Nothing => Nothing Nat | Just at => Just(Nat, add at 2) end
+  if import_scan_raw_start source start then qt_raw_past source start
   else import_scan_quote_past source start;
 
 -- Ordinary escapes retain the compiler lexer's byte behavior; braced Unicode
@@ -159,11 +145,35 @@ def import_scan_group (source : String) (declaration : Nat) (first : Nat)
         end
     end) (add(prim_string_length source, 1)) first True collected;
 
-private def import_scan_marker (source : String) (pos : Nat) (byte : Nat) : Bool :=
-  if byte == ch_minus then qt_starts_at source pos "--"
-  else if byte == 114 then import_scan_raw_start source pos
-  else if byte == 105 then qt_starts_at source pos "import"
-  else orb(byte == ch_quote, byte == ch_squote);
+private inductive ImportScanMarker : Type :=
+  | ImportScanEnd : ImportScanMarker
+  | ImportScanComment : Nat -> ImportScanMarker
+  | ImportScanRegion : Nat -> Maybe Nat -> ImportScanMarker
+  | ImportScanWord : Nat -> ImportScanMarker;
+
+private inductive ImportScanOffsets : Type :=
+  | ImportOffsets : Nat -> Nat -> Nat -> Nat -> Nat -> ImportScanOffsets;
+
+-- A saved offset stays valid until the cursor passes it. The source size
+-- marks an absent delimiter. Each search advances independently.
+private def import_scan_offsets (source : String) (start : Nat) (previous : ImportScanOffsets)
+    : ImportScanOffsets :=
+    let (ImportOffsets comment raw word quote prime) := previous in
+    let size := prim_string_length source in
+    let locate (old : Nat) (marker : String) : Nat :=
+      if old < start || start == Z then fromMaybe Nat size (qt_find_from source marker start) else old in
+    ImportOffsets (locate comment "--") (locate raw "r#\"") (locate word "import")
+      (locate quote "\"") (locate prime "'");
+
+private def import_scan_marker (source : String) (offsets : ImportScanOffsets) : ImportScanMarker :=
+    let (ImportOffsets comment raw word quote prime) := offsets in
+    let pos := minNat (min3 comment raw word) (minNat quote prime) in
+    if pos == prim_string_length source then ImportScanEnd
+    else if pos == comment then ImportScanComment pos
+    else if pos == raw then ImportScanRegion pos (qt_raw_past source pos)
+    else if pos == word then ImportScanWord pos
+    else if pos == quote || qt_starts_quote source pos then ImportScanRegion pos (import_scan_quote_past source pos)
+    else ImportScanRegion pos (Just Nat (S pos));
 
 -- The gap has no quotes or comments: the forward walk consumed those first.
 -- Carry the previous code byte across comments so their punctuation cannot
@@ -182,29 +192,31 @@ def import_scan_after_projection (source : String) (cursor : Nat) (start : Nat) 
 def scan_source_imports (input : String) : Either ImportScanError (List ScannedImport) :=
   -- Byte indexing is constant time on a flat host string.
   let source : String := prim_string_slice input 0 (prim_string_length input) in
-  (fix walk (fuel : Nat) (cursor : Nat) (prior_dot : Bool)
+  (fix walk (fuel : Nat) (cursor : Nat) (prior_dot : Bool) (previous : ImportScanOffsets)
       (acc : List ScannedImport) : Either ImportScanError (List ScannedImport) :=
     match fuel with
     | Z => Left ImportScanError (List ScannedImport) (ImportScanFailure cursor)
-    | S remaining => match import_scan_find_from source cursor (import_scan_marker source) with
-        | Nothing => Right ImportScanError (List ScannedImport) (reverse_lin ScannedImport acc)
-        | Just pos =>
-            let projected : Bool := import_scan_after_projection source cursor pos prior_dot in
-            if qt_starts_at source pos "--" then
-              walk remaining (import_scan_comment_past source pos) projected acc
-            else if orb(qt_starts_quote source pos, import_scan_raw_start source pos) then
-              match import_scan_literal_past source pos with
-              | Nothing => Left ImportScanError (List ScannedImport) (ImportScanFailure pos)
-              | Just past => walk remaining past False acc
-              end
-            else if andb(qt_at_word source pos "import", notb projected) then
-              let quote : Nat := import_scan_trivia(source, add pos 6) in
+    | S remaining => let offsets := import_scan_offsets source cursor previous in
+      match import_scan_marker source offsets with
+        | ImportScanEnd => Right ImportScanError (List ScannedImport) (reverse_lin ScannedImport acc)
+        | ImportScanComment pos =>
+            walk remaining (import_scan_comment_past source pos)
+              (import_scan_after_projection source cursor pos prior_dot) offsets acc
+        | ImportScanRegion pos stop => match stop with
+            | Nothing => Left ImportScanError (List ScannedImport) (ImportScanFailure pos)
+            | Just past => walk remaining past False offsets acc
+            end
+        | ImportScanWord pos =>
+            let after := pos + 6 in
+            if qt_word_bound source pos && qt_word_end source after &&
+                notb (import_scan_after_projection source cursor pos prior_dot) then
+              let quote : Nat := import_scan_trivia source after in
               if orb(import_scan_at_byte source quote ch_quote, import_scan_raw_start source quote) then
                 match import_scan_group source pos quote acc with
                 | ImportScanBad at => Left ImportScanError (List ScannedImport) (ImportScanFailure at)
-                | ImportScanOk past gathered => walk remaining past False gathered
+                | ImportScanOk past gathered => walk remaining past False offsets gathered
                 end
               else Left ImportScanError (List ScannedImport) (ImportScanFailure quote)
-            else walk remaining (add pos 1) False acc
+            else walk remaining (add pos 1) False offsets acc
         end
-    end) (add(prim_string_length source, 1)) 0 False (Nil ScannedImport);
+    end) (add(prim_string_length source, 1)) 0 False (ImportOffsets Z Z Z Z Z) (Nil ScannedImport);
