@@ -275,8 +275,8 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
             out = root / "transfer"
             with (patch.object(stages, "ROOT", root), patch.object(stages, "source_inventory", return_value=digests),
                   patch("sys.stdout", new_callable=io.StringIO) as stdout):
-                for key in pins:
-                    replacement = "2" if key == "P7_RUN_ID" else "0" * len(pins[key])
+                for key, value in pins.items():
+                    replacement = "2" if key == "P7_RUN_ID" else "0" * len(value)
                     with self.assertRaisesRegex(ValueError, "native seed pin drift"):
                         stages.transfer_native_sources(out, {**pins, key: replacement})
                     self.assertFalse(out.exists())
