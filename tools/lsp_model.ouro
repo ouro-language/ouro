@@ -5,6 +5,8 @@ import "doc/model.ouro", "lsp_text_encoding.ouro", "lsp_metadata.ouro", "lsp_dir
   "../std/json_types.ouro", "../std/jsonrpc.ouro",
   "../std/pathx.ouro", "fix/lex.ouro", "../compiler/source_text.ouro";
 import "quality/order.ouro" as Order exposing (quality_merge_sorted);
+import "../std/collections.ouro" as LspLists exposing (filter_map);
+import "../compiler/path.ouro" as DiagnosticPath exposing (canon_path);
 
 inductive Sym : Type :=
   | MkSym : String -> DocDecl -> Sym;
@@ -487,11 +489,9 @@ def completion_ctor_matches (family : String) (line : Nat)
       end) tokens;
 
 def completion_local_ctors (tokens : List FxTok) (line : Nat) (family : String) : List String :=
-    match completion_ctor_matches family line tokens with
-    | Nil => Nil String
-    | Cons candidate rest =>
-      match rest with | Cons _ _ => Nil String | Nil => (candidate ?? Nil String) end
-    end;
+    if let Cons candidate rest := completion_ctor_matches family line tokens then
+      if nullb (Maybe (List String)) rest then candidate ?? Nil String else []
+    else [];
 
 def completion_ctor_item (family name : String) : Json :=
     let fields : List (Pair String Json) :=
@@ -545,30 +545,64 @@ private def lsp_name_completions (text prefix : String) (lines : List String) (l
       else available in
     map Sym Json completion_item visible;
 
-def completion_result (text : String) (line col : Nat) (syms : List Sym) : Json :=
+inductive LspCompletion : Type :=
+  | CompletionReady : Json -> LspCompletion
+  | CompletionImport : String -> String -> List Json -> LspCompletion;
+
+def completion_finish (family prefix : String) (ordinary : List Json) (names : List String) : Json :=
+    let matches := filter String (fun (name : String) => str_starts name prefix) names in
+    JArr (append Json (map String Json (completion_ctor_item family) matches) ordinary);
+
+def completion_imported_ctors (source family : String)
+    (selected : Maybe (List (Pair String String))) : List String :=
+    let tokens := fx_lex source in
+    if lsp_private_name family tokens then [] else
+    let names := completion_local_ctors tokens (S (str_len source)) family in
+    match selected with
+    | Nothing => names
+    | Just aliases => LspLists.filter_map String String
+        (fun (name : String) => lookup String String str_eq name aliases) names
+    end;
+
+def completion_unshadowed (origin text : String) (syms : List Sym) (names : List String) : List String :=
+    let hidden := if str_contains text "private" then lsp_private_names "" (fx_lex text) else Nil String in
+    let locals := filter Sym (fun (symbol : Sym) => str_eq origin (sym_path symbol)) syms in
+    filter String (fun (name : String) =>
+      if str_set_mem name hidden then False else
+      match sym_find name locals with | Nothing => True | Just _ => False end) names;
+
+def completion_plan (text : String) (line col : Nat) (syms : List Sym) : LspCompletion :=
     let lines : List String := lsp_position_lines text line in
     let source_line : String := lsp_line_at lines line in
     match lsp_byte_column source_line col with
-    | Nothing => JArr (Nil Json)
+    | Nothing => CompletionReady (JArr [])
     | Just column => let prefix : String := prefix_in_line source_line column in
         let start : Nat := sub column (str_len prefix) in
         if ltb_nat 0 start && eq_nat (prim_string_byte_at source_line (pred start)) 35 then
-          lsp_hash_completions text prefix (S line) (pred start) syms
+          CompletionReady (lsp_hash_completions text prefix (S line) (pred start) syms)
         else let ordinary := lsp_name_completions text prefix lines line column syms in
         -- Constructor suggestions come from declarations above the cursor line.
-        let constructor_context : Bool :=
-          match line with | Z => False | S _ => completion_definition_line source_line end in
-        let constructors : List Json := if constructor_context then
+        let fallback := CompletionReady (JArr ordinary) in
+        if 0 < line && completion_definition_line source_line then
             let token_line : Nat := S line in
             let tokens : List FxTok := fx_lex (completion_lex_source text lines line) in
             match completion_expected_family source_line token_line column prefix tokens with
-            | Nothing => Nil Json
-            | Just family => map String Json (completion_ctor_item family)
-                  (filter String (fun (name : String) => str_starts(name, prefix))
-                    (completion_local_ctors tokens token_line family))
+            | Nothing => fallback
+            | Just family => match completion_ctor_matches family token_line tokens with
+              | Nil => if str_contains text "import" && notb (lsp_private_name family tokens)
+                  then CompletionImport family prefix ordinary else fallback
+              | Cons candidate rest => if nullb (Maybe (List String)) rest then
+                  CompletionReady (completion_finish family prefix ordinary (candidate ?? Nil String))
+                else fallback
+              end
             end
-          else Nil Json in
-        JArr (append Json constructors ordinary)
+          else fallback
+    end;
+
+def completion_result (text : String) (line col : Nat) (syms : List Sym) : Json :=
+    match completion_plan text line col syms with
+    | CompletionReady items => items
+    | CompletionImport _ _ ordinary => JArr ordinary
     end;
 
 def location_at_uri (uri : String) (d : DocDecl) : Json :=
@@ -644,6 +678,11 @@ def lsp_capabilities : Json :=
       , MkPair String Json "positionEncoding" (JStr "utf-16")
       , MkPair String Json "hoverProvider" (JBool True)
       , MkPair String Json "definitionProvider" (JBool True)
+      , MkPair String Json "renameProvider" (JObj [MkPair String Json "prepareProvider" (JBool True)])
+      , MkPair String Json "referencesProvider" (JBool True)
+      , MkPair String Json "signatureHelpProvider" (JObj
+          [MkPair String Json "triggerCharacters" (JArr [JStr "(", JStr ","])])
+      , MkPair String Json "codeActionProvider" (JBool True)
       , MkPair String Json "completionProvider" (JObj
           [MkPair String Json "triggerCharacters" (JArr [JStr "#"])])
       , MkPair String Json "documentFormattingProvider" (JBool True)
@@ -688,18 +727,17 @@ def lsp_message_valid (msg : Json) : Bool :=
         (andb method_ok (andb params_ok (lsp_message_id_valid (rpc_id msg))))
     else False;
 
--- The server reads two forms of checker diagnostics.
---   OURO-LIST-001 error path/file.ouro:2:18 message
---   CHECK_FAIL: front end rejected the input
--- It ignores other output such as hints and internal traces.
-def diag_of (code : String) (sev : Json) (line col : Nat) (msg : String) : Json :=
+private def lsp_diagnostic_range (code : String) (sev range : Json) (msg : String) : Json :=
     let fields : List (Pair String Json) :=
-      [ MkPair String Json "range" (lsp_range line col line (S col))
+      [ MkPair String Json "range" range
       , MkPair String Json "severity" sev
       , MkPair String Json "code" (JStr code)
       , MkPair String Json "source" (JStr "ouro1")
       , MkPair String Json "message" (JStr msg) ] in
     JObj fields;
+
+def diag_of (code : String) (sev : Json) (line col : Nat) (msg : String) : Json :=
+    lsp_diagnostic_range code sev (lsp_range line col line (S col)) msg;
 
 def diag_sev_of (word : String) : Json := if str_eq word "warning" then JNum "2" else JNum "1";
 
@@ -710,17 +748,13 @@ inductive Loc : Type :=
 
 private def loc_parse_parts (parts : List String) : Maybe Loc :=
     let n : Nat := length String parts in
-    if ltb_nat n 3 then Nothing Loc
-    else let col : Maybe Nat := parse_nat (nth String "" (sub n 1) parts) in
-      let line : Maybe Nat := parse_nat (nth String "" (sub n 2) parts) in
-      let path : String := str_join(":", take String (sub n 2) parts) in
-      match line with
-      | Nothing => Nothing Loc
-      | Just l => match col with
-          | Nothing => Nothing Loc
-          | Just c => Just(Loc, MkLoc(path, sub(l, S Z), sub(c, S Z)))
-          end
-      end;
+    if n < 3 then Nothing Loc else
+    let path_size := n - 2 in
+    let? (Nothing, Just) : Maybe Loc do
+      let line : Nat := (parse_nat (nth String "" path_size parts))?;
+      let col : Nat := (parse_nat (nth String "" (pred n) parts))?;
+      MkLoc (str_join ":" (take String path_size parts)) (pred line) (pred col)
+    end;
 
 def diag_of_ouro_line (line : String) : Maybe (Pair Loc Json) :=
     let ws : List String := str_words line in
@@ -779,6 +813,40 @@ private def lsp_diagnostic_line (path line : String) : List Json :=
 
 def diags_of_output (path out : String) : List Json :=
     concat_map String Json (lsp_diagnostic_line path) (str_lines out);
+
+-- Excerpts report terminal cells. Use only a unique source token on the reported line.
+private def lsp_suggestion_token (text : String) (row : Nat) (message : String) : Maybe Json :=
+    let name := str_before (str_after message "unknown name ") ". Did you mean '" in
+    let matches (token : FxTok) := fx_tok_line token == row && fx_is_ident token && fx_is_word token name in
+    if str_null name || row == 0 then Nothing Json else
+    if let Cons token rest := filter FxTok matches (fx_lex text) then
+      if nullb FxTok rest then
+        let line := pred row in
+        let start := fx_tok_col token in
+        let range := lsp_range line start line (start + str_len name) in
+        Just Json (lsp_diagnostic_range "CHECK_FAIL" (json_num 1) range message)
+      else Nothing Json
+    else Nothing Json;
+
+def lsp_suggestion_excerpt (path text output : String) : Maybe Json :=
+    if notb (str_contains output ". Did you mean '") then Nothing Json else
+    let lines := str_lines (str_trim output) in
+    let first := head String "" lines in
+    let header := path_from_host (str_trim (nth String "" 1 lines)) in
+    let caption := str_trim (nth String "" 3 lines) in
+    let message := str_after caption "^ " in
+    if length String lines == 4 && str_starts (str_strip_prefix first "coil: " ?? first) "source:2:" &&
+       str_starts caption "|" && str_starts message "unknown name " && str_ends message "'?" then
+      let normalized := path_from_host path in
+      let suffix (file : String) := str_strip_prefix header (str_cat3 "--> " file ":") in
+      let point := suffix normalized ??
+        suffix (str_of_codes (DiagnosticPath.canon_path [] (str_codes normalized))) ?? "" in
+      if let Just parts := str_split_first point ":" then
+        let (MkPair row column) := parts in
+        if 0 < (parse_nat column ?? 0) then lsp_suggestion_token text (parse_nat row ?? 0) message
+        else Nothing Json
+      else Nothing Json
+    else Nothing Json;
 
 private def lsp_invalid_diagnostic_position (diagnostic : Json) : Json :=
     diag_of "CHECK_PROTOCOL" (JNum "1") Z Z
@@ -871,10 +939,7 @@ def lsp_import_spelling (token : FxTok) : Maybe String :=
       end;
 
 def imports_of (text : String) : List String :=
-    concat_map FxTok String (fun (token : FxTok) => match lsp_import_spelling token with
-        | Nothing => Nil String
-        | Just path => [path]
-        end) (lsp_import_tokens text);
+    LspLists.filter_map FxTok String lsp_import_spelling (lsp_import_tokens text);
 
 def lsp_module_symbols (entry : LspModuleIndex) : List Sym :=
     let (MkLspModuleIndex _ _ symbols _) := entry in symbols;

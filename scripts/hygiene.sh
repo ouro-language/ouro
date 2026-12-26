@@ -49,6 +49,8 @@ fi
 for f in \
 	compiler/extract.ouro \
 	compiler/pipeline.ouro \
+	compiler/pipeline_source.ouro \
+	compiler/checked_program_c.ouro \
 	compiler/desugar_record.ouro \
 	compiler/preprocess_record.ouro \
 	compiler/preprocess_import.ouro \
@@ -80,7 +82,13 @@ else
 	bad "type-app strip, IR proof-walk, or dead ouro1_main.c still present"
 fi
 
-if grep -q "compile_checked_from_decls" compiler/pipeline.ouro \
+if grep -Fxq 'import "pipeline_source.ouro", "checked_program_c.ouro";' compiler/pipeline.ouro \
+	&& grep -q "compile_checked_from_decls" compiler/pipeline_source.ouro \
+	&& grep -q "def checked_program_emission_cores_indexed" compiler/checked_program_c.ouro \
+	&& grep -q "def checked_program_c_emission_plan_indexed" compiler/checked_program_c.ouro \
+	&& grep -q "def checked_program_c_shims" compiler/checked_program_c.ouro \
+	&& grep -q "def checked_program_dump" compiler/checked_program_output.ouro \
+	&& ! grep -Eq 'def (checked_program_emission_cores_indexed|checked_program_c_emission_plan_indexed|checked_program_c_shims)' compiler/checked_program_output.ouro \
 	&& grep -q "pipeline_compile_checked_source" compiler/driver.ouro \
 	&& grep -q "pipeline_compile_checked_units" compiler/driver.ouro \
 	&& grep -q "check_module fuel selected resolved" compiler/pipeline_support.ouro \
@@ -163,10 +171,10 @@ fi
 if grep -q '("pi", "_pi", "compiler/preprocess_import.ouro", "pi.c")' scripts/frontend_regen.py \
 	&& grep -q 'FIND(pi, "preprocess_imports_reg")' runtime/frontend_link.c \
 	&& grep -q "preprocess_imports_reg" compiler/preprocess_import.ouro \
-	&& grep -q "preprocess_file_list" compiler/pipeline.ouro \
+	&& grep -q "preprocess_file_list" compiler/pipeline_source.ouro \
 	&& ! grep -q "src_has_record_keyword" runtime/frontend_link.c \
 	&& ! grep -q "preprocess_files" runtime/frontend_link.c \
-	&& grep -q "classify_ergo" compiler/pipeline.ouro \
+	&& grep -q "classify_ergo" compiler/pipeline_source.ouro \
 	&& ! grep -q "print_ergo_diags" runtime/frontend_link.c \
 	&& grep -q "closed_parse_file_visibility" compiler/parser_file.ouro \
 	&& grep -q 'FIND(pf, "closed_parse_file_visibility")' runtime/frontend_link.c \

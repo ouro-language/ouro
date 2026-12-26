@@ -4,6 +4,7 @@ import "../tools/repo_gate/checks.ouro",
   "../tools/repo_gate/paths.ouro",
   "../tools/repo_gate/parity_closure.ouro",
   "../tools/repo_gate/workflow_checks.ouro",
+  "../tools/repo_gate/workflow_async.ouro",
   "../tools/repo_gate/workflow_attestation.ouro",
   "../tools/repo_gate/workflow_fixtures.ouro",
   "../tools/repo_gate/workflow_parse.ouro",
@@ -100,6 +101,29 @@ def repo_async_step_policy : Test :=
     assert_eq "nested jobs retain action, execution, and synchronization policy"
       (if guarded then repo_recursion_reasons issues else "Pages accepted asynchronous publication") "";
 
+private def repo_async_job_tests : List Test :=
+    let source := str_unlines
+      [ "jobs:", "  first:", "    runs-on: ubuntu-latest", "    steps:"
+      , "      - id: shared", "        background: true", "        run: echo first"
+      , "      - id: remote", "        background: true", "        run: echo remote"
+      , "      - wait-all:"
+      , "  second:", "    runs-on: ubuntu-latest", "    steps:"
+      , "      - id: shared", "        background: true", "        run: |"
+      , "          echo second", "          echo ready"
+      , "      - id: fetch", "        background: true", "        run: echo fetch"
+      , "      - wait:", "          - shared", "          - fetch"
+      , "      - id: later", "        background: true", "        run: echo later"
+      , "      - cancel: later" ] in
+    let reasons (text : String) := repo_recursion_reasons (workflow_dangerous_issues_for_text "fixture.yml" text []) in
+    let wait_for (target : String) := reasons (str_replace source "          - fetch" (str_concat "          - " target)) in
+    let rejected := "wait or cancel must unconditionally join the named earlier background steps" in
+    [ assert_eq "jobs can reuse an id and wait for a list including a multiline run" (reasons source) ""
+    , assert_eq "wait rejects a target from a different job" (wait_for "remote") rejected
+    , assert_eq "wait rejects a later background step in the same job" (wait_for "later") rejected
+    , assert_eq "cancel rejects a target from a different job"
+        (reasons (str_replace source "cancel: later" "cancel: remote")) rejected
+    ];
+
 def repo_workflow_read_error : IO Test :=
     let path : String := "tests/missing-workflow-policy.yml" in
     let danger : GateIssue := gate_issue "prior dangerous pattern" "first.yml" in
@@ -125,6 +149,34 @@ private def repo_markdown_snapshot_issues : IO Test :=
              (str_unlines (map GateIssue String issue_line actual))
              (str_unlines (map GateIssue String issue_line expected)))
        end;
+
+private def repo_markdown_candidate_lines : IO Test :=
+    let doc := "docs/ci.md" in
+    let prior : List GateIssue := [gate_issue "earlier" "first.md"] in
+    let lines : List String :=
+      [ "Plain prose with ] ( and ] : and docs/missing-plain.md"
+      , "[example]`gap`(ftp://host)", "[ref]`gap`: ftp://host"
+      , "[web](ftp://host) [local](missing-one.md)", "", "no links"
+      , "[topic]: missing-two.md", "`[sample](missing-code.md)`", "[open](" ] in
+    let render (issues : List GateIssue) := str_unlines (map GateIssue String issue_line issues) in
+    do let! grouped := markdown_lines_link_issues "." doc lines prior;
+       let! separate := io_fold String (List GateIssue)
+         (fun (acc : List GateIssue) (line : String) => markdown_line_link_issues "." doc line acc) prior lines;
+       io_pure Test (assert_eq "Markdown markers on the original line preserve ordered path and syntax issues"
+         (if str_eq (render grouped) (render separate)
+          then repo_recursion_reasons grouped else "per-line diagnostics differ")
+         (str_join "\n" ["earlier", "broken Markdown link: missing-one.md",
+           "unrecognized Markdown link scheme: ftp://host", "broken Markdown link: missing-two.md",
+           "broken Markdown link: missing-code.md", "unclosed inline Markdown link"]))
+
+private def repo_documented_path_tokens : IO Test :=
+    do let! issues := documented_lines_issues "." "docs/ci.md"
+         [ "A sentence. docs/ has no extension", "docs/*.md tests/file?.ouro"
+         , "Read `docs/ci.md` before `tests/missing-path-1.ouro`, then <docs/missing-path-2.md>."
+         , "Next: `docs/missing-path-3.md`" ] [gate_issue "earlier" "docs/ci.md"];
+       io_pure Test (assert_eq "documented paths preserve punctuation rules and issue order"
+         (repo_recursion_reasons issues)
+         "earlier\ndocumented path does not exist: tests/missing-path-1.ouro\ndocumented path does not exist: docs/missing-path-3.md")
 
 private def repo_markdown_uris : IO Test :=
     do let! issues := markdown_lines_link_issues "." "docs/ci.md"
@@ -282,6 +334,8 @@ def repo_recursion_pure_tests : List Test :=
       "name: first\n# second\nbroken: '" in
     let block : WorkflowDoc := workflow_parse "sample.yml"
       "run: |\n  echo '# keep'\nnext: value" in
+    let duplicates := workflow_parse "sample.yml"
+      "jobs:\n  one:\n    name: a\n    steps:\n      - run: first\n      - run: second\n    name: b\n  two:\n    name: c\n  one:\n    name: d" in
     let plain : String := str_of_codes ([195, 169, 0, 92, 32] : List Nat) in
     let action : String := ".github/actions/prepare-tools" in
     let action_yml : String := str_concat action "/action.yml" in
@@ -289,6 +343,9 @@ def repo_recursion_pure_tests : List Test :=
     let absent : String := "local action must resolve to one checked manifest: .github/actions/prepare-tools" in
     let inventory := fun (base : String) (count : Maybe Nat) =>
       parity_markdown_inventory_result ["README.md"] (MkPair String (Maybe Nat) base count) in
+    let coverage (ok : Bool) (tracked rows : List String) := str_unlines (map GateIssue String issue_line
+      (control_inventory_coverage_issues ok tracked rows [gate_issue "earlier" "prior"])) in
+    append Test repo_async_job_tests
     [ repo_release_step_policy, repo_attestation_step_policy, repo_async_step_policy
     , assert_true "Markdown inventory accepts an export without a base"
         (check_pass (inventory "" (Nothing Nat)))
@@ -337,6 +394,32 @@ def repo_recursion_pure_tests : List Test :=
         (str_join("|", map WorkflowEntry String workflow_entry_path (workflow_doc_entries parsed)))
         "name|jobs|jobs/build|jobs/build/name"
     , assert_true("supported workflow remains clean", nullb(GateIssue, workflow_doc_issues parsed))
+    , assert_eq "nonadjacent duplicate fields keep their original diagnostics and scopes"
+        (repo_recursion_reasons (workflow_doc_issues duplicates))
+        "duplicate YAML mapping key at line 11\nduplicate YAML mapping key at line 10\nduplicate YAML mapping key at line 7"
+    , assert_true "workflow indentation counts only leading ASCII spaces"
+        (workflow_line_indent "" == 0 && workflow_line_indent "    " == 4 &&
+          workflow_line_indent "  \t value" == 2 && workflow_line_indent (str_concat " " plain) == 1)
+    , assert_eq "workflow step lookup distinguishes siblings and nested keys"
+        (str_join "," (workflow_step_paths (workflow_doc_entries duplicates) "jobs/one/steps"))
+        "jobs/one/steps/[5],jobs/one/steps/[6]"
+    , assert_eq "step filtering keeps path normalization and checks the exact parent"
+        (str_join "," (workflow_step_paths
+          [ WorkflowField "jobs/one/steps-more/[1]/run" "run" "skip"
+          , WorkflowField "jobs//one/steps/[2]/run" "run" "two"
+          , WorkflowField "jobs\\one\\steps\\[3]\\uses" "uses" "three"
+          , WorkflowField "jobs/one/steps/[4]/env/key" "key" "nested" ] "jobs/one/steps"))
+        "jobs/one/steps/[2],jobs/one/steps/[3]"
+    , assert_eq "step keys retain normalized parents even on malformed paths"
+        (str_join "," (workflow_step_keys [WorkflowField "/:/a" "a" "value", WorkflowBody "/:/b" "body"] ":"))
+        "a"
+    , assert_eq "workflow checks compare unquoted values without regard to case"
+        (repo_recursion_reasons (workflow_dangerous_issues_for_text "sample.yml"
+          "continue-on-error: 'FaLsE'\nrule: \"WrItE-AlL\"\nother: write-all-extra" []))
+        "write-all permissions"
+    , assert_true "documented path filters cover every prefix and extension"
+        (all String (fun (prefix : String) => str_contains prefix "/") token_repo_prefixes &&
+          all String (fun (ext : String) => str_contains ext ".") token_file_exts)
     , assert_eq "workflow traversal retains one-based failure line"
         (repo_recursion_reasons (workflow_doc_issues invalid)) "unterminated YAML quote at line 3"
     , assert_eq "shared workflow scan retains separate rule diagnostics in order"
@@ -347,6 +430,27 @@ def repo_recursion_pure_tests : List Test :=
     , assert_eq "block scalar traversal preserves body and resumes fields"
         (str_join("\n", map WorkflowEntry String workflow_entry_value (workflow_doc_entries block)))
         "|\necho '# keep'\nvalue"
+    , assert_eq "matching script inventories retain prior issues"
+        (coverage True ["a.py", "b.sh"] ["a.py", "b.sh"]) "REPO_GATE_ISSUE earlier prior"
+    , assert_eq "matching script inventories still report enumeration failure and duplicate rows"
+        (coverage False ["a.py", "a.py"] ["a.py", "a.py"])
+        (str_unlines ["REPO_GATE_ISSUE earlier prior",
+          "REPO_GATE_ISSUE unable to enumerate repository-visible scripts with git ls-files tools/ci_gate/host_inventory.ouro",
+          "REPO_GATE_ISSUE duplicate Python/shell inventory row a.py"])
+    , assert_eq "different inventories preserve missing, stale and duplicate issue order"
+        (coverage True ["b.sh", "a.py"] ["c.sh", "c.sh"])
+        (str_unlines ["REPO_GATE_ISSUE earlier prior",
+          "REPO_GATE_ISSUE tracked Python/shell path is missing from inventory b.sh",
+          "REPO_GATE_ISSUE tracked Python/shell path is missing from inventory a.py",
+          "REPO_GATE_ISSUE inventory row is not a tracked Python/shell path c.sh",
+          "REPO_GATE_ISSUE inventory row is not a tracked Python/shell path c.sh",
+          "REPO_GATE_ISSUE duplicate Python/shell inventory row c.sh"])
+    , assert_true "script inventory matches the final extension of the host basename"
+        (all String (fun (path : String) =>
+          let ext := path_ext path in
+          if str_eq ext ".py" || str_eq ext ".sh" then control_script_path path else notb (control_script_path path))
+          ["", "/", ".py", "a/.sh", "a\\.py", "a.sh/", "a.py\\", "a.py.txt", "a.PY",
+           ".hidden.py", "a//b.sh", "a.py/child", "dir/雪.sh", "a\\b.py", "a.py/.sh//"])
     , assert_eq "empty duplicate scan" (str_join(",", control_duplicate_paths [])) ""
     , assert_eq "duplicate scan retains every repeated occurrence"
         (str_join(",", control_duplicate_paths ["b", "a", "a", "c", "b", "b"])) "a,b,b"
@@ -365,8 +469,12 @@ def main : IO Unit :=
          "[one](missing-recursion-1.md) [two](missing-recursion-2.md)"
          [gate_issue "existing issue" "docs/ci.md"];
        let! escape := markdown_line_link_issues "." "docs/ci.md" "[escape](../../outside)" [];
+       let! kept := control_keep_existing_path "." ["prior"] "scripts/ci_gate.py";
+       let! retained := control_keep_existing_path "." kept "tests/missing-repo-gate-script.py";
        let! unreadable := repo_workflow_read_error;
        let! snapshot := repo_markdown_snapshot_issues;
+       let! candidates := repo_markdown_candidate_lines;
+       let! tokens := repo_documented_path_tokens;
        let! references := repo_markdown_reference_links;
        let! encoded := repo_markdown_encoded_links;
        let! inline_links := repo_markdown_inline_destinations;
@@ -374,7 +482,11 @@ def main : IO Unit :=
        let! uris := repo_markdown_uris;
        test_run (append Test (append Test repo_git_path_tests repo_recursion_pure_tests)
          [ unreadable
+         , assert_eq "the public script path helper appends only existing paths"
+             (str_join "," retained) "prior,scripts/ci_gate.py"
          , snapshot
+         , candidates
+         , tokens
          , references
          , repo_markdown_decoding
          , encoded

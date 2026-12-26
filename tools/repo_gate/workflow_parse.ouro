@@ -1,4 +1,4 @@
-import "report.ouro", "../../std/listx.ouro", "../../std/collections.ouro", "../../std/pathx.ouro",
+import "report.ouro", "../../std/listx.ouro", "../../std/collections.ouro", "../../std/set.ouro", "../../std/pathx.ouro",
   "../../std/stringx.ouro", "../../std/text.ouro", "../../std/format.ouro", "../../std/natx.ouro";
 
 
@@ -24,7 +24,7 @@ inductive WorkflowBlock : Type :=
   | WorkflowInBlock : Nat -> String -> WorkflowBlock;
 
 inductive WorkflowParseState : Type :=
-  | MkWorkflowParseState : List WorkflowFrame -> List String
+  | MkWorkflowParseState : List WorkflowFrame -> Set String
       -> List WorkflowEntry -> List GateIssue -> WorkflowBlock -> WorkflowParseState;
 
 inductive WorkflowDoc : Type :=
@@ -101,7 +101,11 @@ def workflow_key_char (c : Nat) : Bool := orb(is_alnum c, orb(c == ch_minus, c =
 def workflow_key_valid (key : String) : Bool := andb(notb (str_null key), str_char_all workflow_key_char key);
 
 
-def workflow_line_indent (line : String) : Nat := length(Nat, take_while Nat is_space (str_codes line));
+def workflow_line_indent (line : String) : Nat :=
+    (fix scan (left pos : Nat) : Nat := match left with
+      | Z => pos
+      | S rest => if is_space (prim_string_byte_at line pos) then scan rest (S pos) else pos
+      end) (str_len line) Z;
 
 
 def workflow_line_has_tab (line : String) : Bool := str_contains line "\t";
@@ -143,7 +147,7 @@ def workflow_strip_comment_codes (initial_single : Bool) (initial_double : Bool)
 
 
 def workflow_strip_comment (line : String) : Maybe String :=
-    if orb (str_contains line "#") (orb(str_contains line "'", str_contains line "\"")) then
+    if str_contains line "#" || str_contains line "'" || str_contains line "\"" then
       match workflow_strip_comment_codes False False False True (str_codes line) with
       | Nothing => Nothing String
       | Just codes => Just(String, str_of_codes codes)
@@ -180,6 +184,10 @@ def workflow_state_add_issue (path : String) (reason : String)
     MkWorkflowParseState frames seen entries (workflow_issue_add reason path issues) block;
 
 
+private def workflow_path_order (left right : String) : Ordering :=
+    if str_eq left right then EQ else if str_le left right then LT else GT;
+
+
 def workflow_parse_mapping (path : String) (line_no : Nat) (indent : Nat)
     (sequence : Bool) (content : String) (state : WorkflowParseState) : WorkflowParseState :=
     let (MkWorkflowParseState frames seen entries issues _) := state in
@@ -205,7 +213,8 @@ def workflow_parse_mapping (path : String) (line_no : Nat) (indent : Nat)
               (workflow_line_reason "YAML aliases, merges, tags, and flow mappings are not allowed" line_no)
               path issues1
           else issues1 in
-        let issues3 : List GateIssue := if elem String str_eq field_path seen then
+        let next_seen := ordered_set_insert String workflow_path_order field_path seen in
+        let issues3 : List GateIssue := if ordered_set_size String next_seen == ordered_set_size String seen then
             workflow_issue_add (workflow_line_reason "duplicate YAML mapping key" line_no) path issues2
           else issues2 in
         let next_frames : List WorkflowFrame := if sequence then
@@ -221,7 +230,7 @@ def workflow_parse_mapping (path : String) (line_no : Nat) (indent : Nat)
         let next_block : WorkflowBlock := if workflow_block_scalar value then
             WorkflowInBlock (if sequence then indent + 2 else indent) field_path
           else WorkflowNoBlock in
-        MkWorkflowParseState next_frames (Cons String field_path seen)
+        MkWorkflowParseState next_frames next_seen
           (Cons WorkflowEntry (WorkflowField field_path key value) entries) issues3 next_block
     end;
 
@@ -266,14 +275,14 @@ def workflow_parse_step (path : String) (line_no : Nat) (raw : String)
         workflow_state_add_issue path
           (workflow_line_reason "tabs are not allowed in workflow YAML" line_no) state
       else state in
-    if str_null (str_trim raw) then state0
+    let body := str_trim raw in
+    if str_null body then state0
     else
       let (MkWorkflowParseState frames seen entries issues block) := state0 in
       match block with
       | WorkflowNoBlock => workflow_parse_active_line path line_no raw state0
       | WorkflowInBlock header_indent block_path => let indent : Nat := workflow_line_indent raw in
         if gtb_nat indent header_indent then
-          let body : String := str_trim raw in
           if str_starts body "#" then state0
           else MkWorkflowParseState frames seen
             (Cons WorkflowEntry (WorkflowBody block_path body) entries) issues block
@@ -283,7 +292,7 @@ def workflow_parse_step (path : String) (line_no : Nat) (raw : String)
 
 
 def workflow_parse (path : String) (text : String) : WorkflowDoc :=
-    let initial : WorkflowParseState := MkWorkflowParseState (Nil WorkflowFrame) (Nil String)
+    let initial : WorkflowParseState := MkWorkflowParseState (Nil WorkflowFrame) (ordered_set_empty String)
         (Nil WorkflowEntry) (Nil GateIssue) WorkflowNoBlock in
     let final : WorkflowParseState :=
       (fix go (lines : List String) (line_no : Nat) (state : WorkflowParseState) : WorkflowParseState :=
@@ -297,7 +306,7 @@ def workflow_parse (path : String) (text : String) : WorkflowDoc :=
 
 def workflow_field_value_at (entries : List WorkflowEntry) (wanted : String) : Maybe String :=
     match find WorkflowEntry (fun (entry : WorkflowEntry) =>
-      andb (workflow_entry_is_field entry) (str_eq(workflow_entry_path entry, wanted))) entries with
+      workflow_entry_is_field entry && str_eq (workflow_entry_path entry) wanted) entries with
     | Nothing => Nothing String
     | Just entry => Just(String, workflow_entry_value entry)
     end;
@@ -310,12 +319,18 @@ def workflow_field_equals (entries : List WorkflowEntry) (path : String) (expect
     end;
 
 
+-- Keep the full dirname check for paths whose spelling can change on normalization.
+def workflow_path_candidate (parent path : String) : Bool :=
+    str_starts path parent || str_starts path "/" || str_contains path "\\" || str_contains path "//" ||
+      str_eq parent "." || str_ends parent "/";
+
+
 def workflow_step_field (steps : String) (key : String) (entry : WorkflowEntry) : Bool :=
     match entry with
     | WorkflowBody _ _ | WorkflowSequenceItem _ _ => False
-    | WorkflowField path field _ => if str_eq field key then
+    | WorkflowField path field _ => if str_eq field key && workflow_path_candidate steps path then
         let step : String := path_dirname path in
-        andb (str_starts (path_basename step) "[") (str_eq (path_dirname step) steps)
+        str_starts (path_basename step) "[" && str_eq (path_dirname step) steps
       else False
     end;
 

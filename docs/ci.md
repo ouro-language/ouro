@@ -673,12 +673,44 @@ See the [P7 measurements](build.md#verify-native-self-hosting-on-windows-x64).
 
 If the artifacts expire or the compiler changes, update `P7_RUN_ID`,
 `P7_REVISION`, `P7_REPORT_SHA256` and `P7_COMPILER_SHA256` together from
-a new accepted P7 run. This does not promote a seed.
+a new accepted P7 run. Match the [seed description](native_seed.json) and
+[compiled pins](../tools/native_source_policy.ouro) to the same evidence,
+then [regenerate the native inventory](build.md#regenerate-the-native-inventory).
+Keep the field order, two-space indentation and final LF. The PR workflow
+checks the description against all four pins. The transfer and native
+release check both require the exact document bytes. Updating the
+description does not promote a seed.
 
-On Windows, N3 builds `coil.exe` and `ouro-tools.exe` using its internal
-source collector. Seven [tool groups](../.github/scripts/native-groups.ps1)
-run `coil toolchain tools`. Twenty client groups run `ouro-tools --only`.
-Each [group](../.github/scripts/native-snapshots.ps1) launches four drivers
+The Linux transfer job first exercises the receiver with temporary
+[fixtures](../scripts/test_native_selfhost.py). It then independently
+resolves the compiler, every installed tool and every module under `std/`.
+It includes the lint registries, the API baseline and its fingerprint
+fragments. Windows runs lint and strict analysis inside the export and
+checks that analysis used the baseline. It also compares the API reports
+from the checkout and the exported tree byte for byte.
+The transfer job compares the path catalog and digest list and transfers the declared
+inputs in a fresh directory. Two Windows jobs run the
+[rebuild observer](../.github/scripts/native-rebuild.ps1)
+without checking out the repository. N1 is the verified P7 N3 image. The
+first job uses N1 to emit N2. The second uses that N2 to emit N3. The jobs
+check every input and the ordered compiler arguments, clear the compiler
+environment except for SystemRoot and an empty PATH, and require byte-for-byte
+agreement with the pinned image. Both jobs check the files beside the
+compiler as well as the entire source tree before and after the build.
+The second job checks the digest of the first job's receipt before using N2.
+The observer and its receipts remain
+outside the source root. The Windows runner may still have installed build
+tools. Isolated-host release acceptance remains a separate requirement.
+
+On Windows, N3 builds `coil.exe` and `ouro-tools.exe` from the sealed
+source tree using its internal source collector. Eight
+[tool groups](../.github/scripts/native-groups.ps1) run
+`coil toolchain tools` against the same tree. These jobs run without a
+checkout and verify the source manifest, compiler and every input before
+and after compilation. The snapshot observers and two formatter fixtures
+arrive in a separate archive with a digest from the seed job.
+Twenty client groups use a checkout to build tests with `ouro-tools --only`.
+Each [group](../.github/scripts/native-snapshots.ps1) launches up to four drivers
 with an empty PATH, distinct processor masks and fresh destinations. Each
 driver passes its mask to its bounded compiler child. The formatter smoke
 run builds only the formatter after the two drivers.
@@ -692,7 +724,7 @@ The workflow retains the inputs and child streams, checks
 refusal of unknown tools and occupied output directories and exercises
 accepted and rejected formatting. [Assembly](../.github/scripts/native-transfers.ps1)
 checks the assignments, image hashes, revisions and compiler identities
-of all 28 tools and 80 clients. It assembles the compiler and thirty tools
+of all 29 workers and 80 clients. It assembles the compiler and 31 tools
 in a clean directory, compares the native manifest with independently
 computed SHA-256 digests and rejects a mutated manifest before placing
 the clients beside the verified tools.
@@ -707,8 +739,8 @@ The assembled test directory keeps the precision, Clippy, loopback and compiler 
 manifest. Both producers run the same 27 programs. The seven tool policy
 tests run as separate N3 jobs or from the development test directory.
 
-The final job requires the native probes, tools, clients and all seven
-additional groups on the N3 route. The development route requires its
+The final job requires the native probes, tools, clients, all seven
+additional groups and both source rebuilds on the N3 route. The development route requires its
 platform probes, runtime images and Anvil seed cases. Both require the
 acceptance matrix and the Clippy summary.
 The native clients exercise
@@ -717,12 +749,22 @@ repository checks and one compiler test shard. Repository inventory checks
 receive the absolute path of Git through `OURO_REPO_GIT`. The Windows
 job clears PATH before running these checks.
 
+The [source suite](../.github/scripts/native-sources.ps1) compares the native
+generator outputs with the checkout and runs the exported tree through the
+17 `source-native` checks. It builds and runs a program using CSV and
+byte views, verifies synthesis from an unsaved editor buffer, rejects both C
+backend names and checks for extra stage0 files, changed source bytes, a
+seed junction and a changed compiler. It also checks native Git receipt
+creation and replay. Development builds test rejection of an unverified
+seed. The [direct worker probes](../.github/scripts/native-direct.ps1) check
+host overrides and missing sibling executables.
+
 The [release preflight verifier](../tests/native_release_preflight.ouro)
 checks the source manifest and report against the checkout revision and
 extension version. It reads the three output files and both captured
 streams, recomputes the digests and rejects extra files or stale results.
 The [source replay](../.github/scripts/native-release-replay.ps1) runs
-`coil toolchain release-check --verify-source` with the workflow revision.
+`coil toolchain release-check --hosted --verify-source` with the workflow revision.
 It requires the complete inventory from Git. It also checks refusal of a
 wrong revision and a replacement file name with the original file count
 and fresh checksums.
@@ -818,7 +860,9 @@ member lists. The public check leaves all source inputs intact.
 The Windows repository job checks the 13 build settings through
 `coil config show`. It applies environment and command-line overrides, gives
 the compiler a nonexistent name, and requires rejection of zero jobs and
-the retired Dune option.
+the retired Dune option. It also checks the nine-key
+`coil config show --native` view with invalid host environment settings
+and requires rejection of the four host-only command options.
 
 The [import suite](../tests/native_imports_suite.ouro) checks all 37 Anvil
 cases and preserves the hosted expectations separately. The six cases with
@@ -1805,8 +1849,9 @@ affinity to investigate timeouts. Samples may miss short processes.
 The last observed counters give lower bounds. These logs have no effect
 on the verdict or the Windows Job limits.
 
-The native [hygiene checks](../tools/native_hygiene.ouro) cover 22 source
-and routing checks. The release checker also verifies the generated files.
+The [hygiene checks](../tools/native_hygiene.ouro) cover 24 source and
+routing checks in the full repository. The hosted release check also
+verifies the generated files.
 The host gate continues to execute the real packer self-test.
 The [Git inventory](../tools/native_release_sources.ouro) runs the supplied
 Git program directly and rejects unsafe paths, missing documents, unmerged
@@ -2787,7 +2832,7 @@ not establish native bootstrap or isolated-host acceptance.
 
 The same Windows process owner also emits the native toolchain model, reader,
 IO fixture and source-owned protocol child from their complete current closures.
-All 69 model, 18 paired-reader and 19 IO law lines are required in source order,
+All 74 model, 18 paired-reader and 19 IO law lines are required in source order,
 with exact raw output and empty stderr. The reader runs from the repository root;
 the IO fixture uses a fresh owned directory, unrelated cwd, literal Unicode
 environment and the checked bounded-process API. Source, producer, native

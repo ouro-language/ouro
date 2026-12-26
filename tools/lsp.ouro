@@ -1,15 +1,22 @@
 -- LSP IO shell: protocol decisions stay in model; this file owns stdio, subprocesses, and import reads.
--- Native checks send the open workspace snapshot. Hosted checks use scratch.
+-- Native checks send the open workspace snapshot to the sibling build driver.
 
 -- @entry main
 
 import "lsp_process_model.ouro", "lsp_goal_process.ouro", "lsp_synthesis_request.ouro", "native_sibling.ouro",
+  "lsp_references.ouro", "lsp_assist.ouro",
   "../std/io.ouro", "../std/natx.ouro", "../std/process.ouro",
   "quality/json_surface.ouro", "quality/path_queue.ouro", "../std/fs.ouro", "../std/pathx.ouro";
 import "collect_core.ouro" as LspCollect;
 import "../compiler/preprocess_import.ouro" as LspImportSyntax;
 import "../compiler/pipeline_abi.ouro" as LspImportAbi;
 import "lsp_directives.ouro" as Directives exposing (lsp_directive_hover);
+
+record LspProcesses : Type where
+    snapshot : String -> (List Json -> IO Unit) -> String -> String -> Map (Maybe String) -> IO Unit;
+    goal : List String -> String -> IO (Either NativeSiblingError ProcResult);
+    format : List String -> IO (Either NativeSiblingError ProcResult);
+end;
 
 -- Read headers one byte at a time. A larger read can block past the
 -- header terminator while it waits for body bytes.
@@ -75,9 +82,8 @@ private def lsp_reply_keep (st : Lsp) (msg : Json) (result : Json) : IO (Pair Ls
 
 def lsp_stop (st : Lsp) : IO (Pair Lsp Bool) := io_pure(Pair Lsp Bool, MkPair Lsp Bool st False);
 
--- OURO_ROOT is set by scripts/ouro1.sh and by the editor launcher after its
--- explicit trust check.  It is the authorization boundary; document URIs do
--- not get to enlarge it.
+-- The launcher supplies OURO_ROOT after checking workspace trust.
+-- Document URIs cannot enlarge this authorization boundary.
 def lsp_workspace_root : IO String := match! prim_env_get "OURO_ROOT" with
     | Nothing => io_pure String ""
     | Just path =>
@@ -142,12 +148,9 @@ private def lsp_publish_diagnostic_rows (uri : String) (version : Maybe LspVersi
     lsp_send (rpc_notify "textDocument/publishDiagnostics"
       (publish_params uri rows (mapMaybe LspVersion Json lsp_version_json version)));
 
-private def lsp_run_checker (path : String) : IO (Either NativeSiblingError ProcResult) :=
-    native_sibling_run lsp_check_process_limits "coil.exe" (native_sibling_check_args path);
-
 private def lsp_publish_checked (publish : List Json -> IO Unit) (path : String) (text : String)
     (result : Either NativeSiblingError ProcResult) : IO Unit :=
-    publish (lsp_diagnostics_utf16 text (lsp_process_diagnostics path result));
+    publish (lsp_diagnostics_utf16 text (lsp_source_diagnostics path text result));
 
 def lsp_clear (uri : String) : IO Unit := lsp_publish_diagnostic_rows uri (Nothing LspVersion) (Nil Json);
 
@@ -186,10 +189,10 @@ private def lsp_snapshot_packet (documents : Map (Maybe String)) : String :=
       [MkPair String Json "kind" (JStr "ouro.lsp-workspace.v1"),
        MkPair String Json "documents" (JArr entries)]);
 
-private def lsp_checker_error (publish : List Json -> IO Unit) (message : String) : IO Unit :=
+def lsp_checker_error (publish : List Json -> IO Unit) (message : String) : IO Unit :=
     publish (lsp_process_diagnostic "TOOL_ERROR" message);
 
-private def lsp_publish_native_snapshot (publish : List Json -> IO Unit) (path : String) (text : String)
+def lsp_publish_native_snapshot (_root : String) (publish : List Json -> IO Unit) (path : String) (text : String)
     (documents : Map (Maybe String)) : IO Unit :=
     let packet : String := lsp_snapshot_packet documents in
     let size : Nat := str_len packet in
@@ -198,26 +201,6 @@ private def lsp_publish_native_snapshot (publish : List Json -> IO Unit) (path :
            ["--workspace-snapshot-v1", path, prim_string_of_nat size] packet;
          lsp_publish_checked publish path text result
     else lsp_checker_error publish "checker snapshot exceeds the wire byte limit";
-
-private def lsp_snapshot_dirty_peers (root : String) (origin : String)
-    : List (Pair String (Maybe String)) -> List String -> IO (List String) :=
-    fix dirty (pending : List (Pair String (Maybe String))) (changed : List String) : IO (List String) :=
-      match pending with
-      | Nil => io_pure (List String) changed
-      | Cons entry rest => let (MkPair path text) := entry in
-          if str_eq path origin then dirty rest changed
-          else match text with
-            | Nothing => dirty rest (Cons String path changed)
-            | Just open_text => match! lsp_existing_file root path with
-              | Nothing => dirty rest (Cons String path changed)
-              | Just resolved => match! fs_read_checked resolved with
-                  | Left _ => dirty rest (Cons String path changed)
-                  | Right disk => if str_eq disk open_text then dirty rest changed
-                    else dirty rest (Cons String path changed)
-                  end
-                end
-            end
-      end;
 
 private def lsp_closure_source (root : String) (documents : Map (Maybe String)) (excluded : List String)
     (input : String) : IO (Either LspCollect.CollectReadError String) :=
@@ -244,105 +227,16 @@ private def lsp_closure_source (root : String) (documents : Map (Maybe String)) 
         end
       end;
 
-private def lsp_collect_without (root : String) (origin : String)
+def lsp_collect_without (root : String) (origin : String)
     (documents : Map (Maybe String)) (excluded : List String) : IO LspCollect.Col :=
     LspCollect.collect_walk_with_reader
       (lsp_closure_source root documents excluded) LspCollect.collect_fuel [] [] origin;
-
-private def lsp_excluded_import (root : String) (excluded : List String) (message : String) : IO Bool :=
-    match str_strip_prefix message "collect_units: missing " with
-    | Nothing => io_pure Bool False
-    | Just path => if str_set_mem (path_from_host path) excluded then io_pure Bool True
-      else match! lsp_existing_file root path with
-        | Nothing => io_pure Bool False
-        | Just resolved => io_pure Bool (str_set_mem (path_from_host resolved) excluded)
-        end
-    end;
-
-private def lsp_hosted_snapshot_errors (root : String) (origin : String)
-    (documents : Map (Maybe String)) : IO (List Json) :=
-    do let! dirty := lsp_snapshot_dirty_peers root origin (map_pairs (Maybe String) documents) [];
-       match dirty with
-       | Nil => io_pure (List Json) []
-       | Cons _ _ =>
-           match! lsp_collect_without root origin documents dirty with
-           | LspCollect.ColOk _ => io_pure (List Json) []
-           | LspCollect.ColErr message =>
-               do let! excluded := lsp_excluded_import root dirty message;
-                  io_pure (List Json)
-                    (if excluded then lsp_process_diagnostic "TOOL_ERROR" "hosted checker cannot read unsaved workspace imports"
-                     else lsp_process_diagnostic "CHECK_FAIL" message)
-           end
-       end
-
-def lsp_rewrite_import_path (root : String) (origin : String) (token : FxTok) : IO String :=
-    match lsp_import_spelling token with
-    | Nothing => io_pure(String, fx_tok_text token)
-    | Just spelling => match! lsp_import_path root origin spelling with
-      | Nothing => io_pure String "\"__ouro_lsp_rejected_import__.ouro\""
-      | Just path => io_pure String (gate_json_print (JStr (str_concat("../", path_relative root path))))
-      end
-    end
-
-private def lsp_rewrite_import_tokens (root : String) (origin : String) (text : String)
-    (tokens : List FxTok) : IO (Pair String (List LspImportRewrite)) :=
-  (fix rewrite (pending : List FxTok) (start : Nat) (scratch : Nat) (pieces : List String)
-      (edits : List LspImportRewrite) : IO (Pair String (List LspImportRewrite)) := match pending with
-    | Nil => let suffix : String := str_slice text start (sub(str_len text, start)) in
-        let rewritten : String := match pieces with
-          | Nil => suffix
-          | Cons _ _ => str_concat (lsp_concat_runs (reverse_lin String pieces)) suffix
-          end in
-        io_pure (Pair String (List LspImportRewrite))
-          (MkPair String (List LspImportRewrite) rewritten (reverse_lin LspImportRewrite edits))
-    | Cons token rest =>
-        do let! rewritten := lsp_rewrite_import_path root origin token;
-           let width : Nat := sub(fx_tok_start token, start) in
-           let rewritten_start : Nat := scratch + width in
-           let rewritten_end : Nat := rewritten_start + str_len rewritten in
-           let next_edits : List LspImportRewrite := if str_eq rewritten (fx_tok_text token) then edits
-             else Cons LspImportRewrite
-               (LspImportRewriteOf (fx_tok_start token) (fx_tok_end token) rewritten_start rewritten_end)
-               edits in
-           let gap : String := str_slice text start width in
-           rewrite rest (fx_tok_end token) rewritten_end
-             (Cons String rewritten (Cons String gap pieces)) next_edits
-    end) tokens Z Z [] [];
 
 def lsp_write (path : String) (text : String) : IO Bool := match! fs_write_checked path text with
     | Left e =>
         do eprintln (str_cat3 path ": " (fs_error_message e)); io_pure Bool False
     | Right _ => io_pure Bool True
     end
-
-private def lsp_publish_buf_run (publish : List Json -> IO Unit) (text : String) (scratch : String)
-    (rewritten : String) (edits : List LspImportRewrite) (current : IO (List Json)) : IO Unit :=
-    do let! wrote := lsp_write scratch rewritten;
-       (if wrote then
-         do let! result := lsp_run_checker scratch;
-            fs_remove scratch;
-            match! current with
-            | Nil => publish
-                (lsp_rewritten_diagnostics text rewritten edits (lsp_process_diagnostics scratch result))
-            | Cons first rest => publish (Cons Json first rest)
-            end
-       else
-         do fs_remove scratch; lsp_checker_error publish "could not write checker scratch file")
-
-private def lsp_publish_hosted_snapshot (root : String) (publish : List Json -> IO Unit)
-    (origin : String) (text : String) (documents : Map (Maybe String)) : IO Unit :=
-    -- Check peer bytes again after the hosted checker has read the imports.
-    let current : IO (List Json) := lsp_hosted_snapshot_errors root origin documents in
-    match! current with
-    | Nil =>
-        do let! scratch := lsp_scratch root;
-           if str_null scratch then lsp_checker_error publish "could not create checker scratch file"
-           else
-             do let! rewrite := lsp_rewrite_import_tokens root origin text (lsp_import_tokens text);
-                let (MkPair rewritten edits) := rewrite in
-                lsp_publish_buf_run publish text scratch rewritten edits current
-    | Cons first rest => publish (Cons Json first rest)
-    end;
 
 private def lsp_clear_importer (st : Lsp) (path : String) (documents : Map (Maybe String))
     (uri : String) : IO Unit :=
@@ -373,7 +267,7 @@ private def lsp_clear_other_documents (st : Lsp) (uri : String) : IO Unit :=
       else lsp_publish_diagnostic_rows other (lsp_document_version st other) [])
       (map_keys (Maybe String) (lsp_docs st));
 
-private def lsp_publish_buf (st : Lsp) (uri : String) (origin : String) (invalidate : Bool) : IO Unit :=
+private def lsp_publish_buf (workers : LspProcesses) (st : Lsp) (uri : String) (origin : String) (invalidate : Bool) : IO Unit :=
     let path : String := path_from_host origin in
     let publish : List Json -> IO Unit := lsp_publish_diagnostic_rows uri (lsp_document_version st uri) in
     match! lsp_open_snapshot st with
@@ -386,18 +280,15 @@ private def lsp_publish_buf (st : Lsp) (uri : String) (origin : String) (invalid
            | Nothing => lsp_checker_error publish "checker snapshot does not contain the open document"
            | Just source => match source with
              | Nothing => lsp_checker_error publish "open document source is unavailable"
-             | Just text => match! native_hosted_compiler_wrapper with
-               | Nothing => lsp_publish_native_snapshot publish path text documents
-               | Just _ => lsp_publish_hosted_snapshot (lsp_root st) publish path text documents
-               end
+             | Just text => LspProcesses_snapshot workers (lsp_root st) publish path text documents
              end
            end
     end;
 
-private def lsp_republish_open (st : Lsp) (uri : String) : IO Unit :=
+private def lsp_republish_open (workers : LspProcesses) (st : Lsp) (uri : String) : IO Unit :=
     match! lsp_document_path(lsp_root st, uri) with
     | Nothing => lsp_clear uri
-    | Just origin => lsp_publish_buf st uri origin False
+    | Just origin => lsp_publish_buf workers st uri origin False
     end;
 
 private def lsp_invalidate_closed_import (st : Lsp) (uri : String) : IO Unit :=
@@ -497,7 +388,7 @@ def lsp_index (st : Lsp) (uri : String) : IO (List Sym) :=
     do let! result := lsp_index_with LspIndexUncached st uri;
        let (MkPair symbols _) := result in io_pure (List Sym) symbols
 
-def lsp_store_document (st : Lsp) (uri : String) (text : String) (version : Maybe LspVersion)
+def lsp_store_document (workers : LspProcesses) (st : Lsp) (uri : String) (text : String) (version : Maybe LspVersion)
     : IO (Pair Lsp Bool) := match! lsp_document_path(lsp_root st, uri) with
     | Nothing => if map_has (Maybe String) uri (lsp_docs st) then
         let rejected : Lsp := lsp_reject_document st uri version in
@@ -508,26 +399,26 @@ def lsp_store_document (st : Lsp) (uri : String) (text : String) (version : Mayb
         do lsp_clear uri; lsp_keep st
     | Just origin => match lsp_put_checked st uri text version with
         | Nothing => let rejected : Lsp := lsp_reject_document st uri version in
-            do lsp_publish_buf rejected uri origin True; lsp_keep rejected
+            do lsp_publish_buf workers rejected uri origin True; lsp_keep rejected
         | Just st2 =>
             let changed : Bool := match lsp_document_source st uri with
               | Nothing => True
               | Just previous => notb (str_eq previous text) end in
-            do lsp_publish_buf st2 uri origin changed; lsp_keep st2
+            do lsp_publish_buf workers st2 uri origin changed; lsp_keep st2
         end
     end
 
-def on_did_open (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
+def on_did_open (workers : LspProcesses) (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
     let params : Json := rpc_params msg in
     let uri : String := lsp_doc_uri params in
     let document : Json := json_field params "textDocument" in
     match gate_jsonx_as_string (json_field document "text") with
-    | Just text => lsp_store_document st uri text (lsp_version_from_json (json_field document "version"))
+    | Just text => lsp_store_document workers st uri text (lsp_version_from_json (json_field document "version"))
     | Nothing => lsp_keep st
     end;
 
 -- Full sync: the first change carries the whole document.
-def on_did_change (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
+def on_did_change (workers : LspProcesses) (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
     let params : Json := rpc_params msg in
     let uri : String := lsp_doc_uri params in
     let version : Maybe LspVersion := lsp_version_from_json
@@ -540,14 +431,14 @@ def on_did_change (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
     let changes : List Json := json_items (json_field params "contentChanges") in
     if andb newer (map_has (Maybe String) uri (lsp_docs st)) then
       match gate_jsonx_as_string (json_field (head Json JNull changes) "text") with
-      | Just text => lsp_store_document st uri text version
+      | Just text => lsp_store_document workers st uri text version
       | Nothing => lsp_keep st
       end
     else lsp_keep st
 
-def on_did_save (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
+def on_did_save (workers : LspProcesses) (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
     let uri : String := lsp_doc_uri (rpc_params msg) in
-    do (if map_has (Maybe String) uri (lsp_docs st) then lsp_republish_open st uri else io_unit);
+    do (if map_has (Maybe String) uri (lsp_docs st) then lsp_republish_open workers st uri else io_unit);
        lsp_keep st
 
 def on_did_close (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
@@ -557,41 +448,40 @@ def on_did_close (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
        (if map_has (Maybe String) uri (lsp_docs st) then lsp_invalidate_closed_import closed uri else io_unit);
        lsp_keep closed
 
+private def lsp_with_imports (A : Type) (text : String) (invalid : A)
+    (resolve : List (Pair (List Nat) (List Nat)) -> List LspImportAbi.ImpRule -> A) : A :=
+    let (MkPair registry result) := LspImportSyntax.preprocess_imports_reg
+      LspImportSyntax.empty_imp_reg (str_codes text) in
+    match result with
+    | LspImportAbi.ImpErr _ _ => invalid
+    | LspImportAbi.ImpOk _ => match registry with
+      | LspImportAbi.MkImpReg entries rules => let (MkPair _ bindings) := entries in resolve bindings rules end
+    end;
+
 private def lsp_import_selections (text : String) (alias : Maybe String) (name : String) : List (Pair String String) :=
-    if str_null name then []
-    else
-      let (MkPair registry result) := LspImportSyntax.preprocess_imports_reg
-        LspImportSyntax.empty_imp_reg (str_codes text) in
-      match result with
-      | LspImportAbi.ImpErr _ _ => []
-      | LspImportAbi.ImpOk _ => match registry with
-          | LspImportAbi.MkImpReg entries rules =>
-              let (MkPair _ bindings) := entries in
-              let matches_owner : List Nat -> Bool := match alias with
-                | Nothing => fun (_ : List Nat) => True
-                | Just owner => match lookup (List Nat) (List Nat) source_bytes_equal (str_codes owner) bindings with
-                  | Just target => source_bytes_equal target
-                  | Nothing => fun (_ : List Nat) => False
-                  end
-                end in
-              concat_map LspImportAbi.ImpRule (Pair String String)
-                (fun (rule : LspImportAbi.ImpRule) => match rule with
-                  | LspImportAbi.ImpSelected path selectors =>
-                      if matches_owner path then filter_map LspImportAbi.ImportSelector (Pair String String)
-                        (fun (selector : LspImportAbi.ImportSelector) => match selector with
-                          | LspImportAbi.MkImportSelector original local =>
-                              let spelling := match alias with | Just _ => original | Nothing => local end in
-                              if str_eq (str_of_codes spelling) name then Just (Pair String String)
-                                  (MkPair String String (str_of_codes path) (str_of_codes original))
-                              else Nothing (Pair String String)
-                          end) selectors else []
-                  | LspImportAbi.ImpPlain path => match alias with | Nothing => []
-                    | Just _ => if matches_owner path then [MkPair String String (str_of_codes path) name] else [] end
-                  | LspImportAbi.ImpRecordGrant _ _ _ => []
-                  | LspImportAbi.ImpFieldTypeGrant _ _ _ => []
-                  end) rules
-          end
-      end;
+    if str_null name then [] else
+    lsp_with_imports (List (Pair String String)) text [] (fun bindings rules =>
+      let qualified := if let Just _ := alias then True else False in
+      let matches_owner : List Nat -> Bool := match alias with
+        | Nothing => fun (_ : List Nat) => True
+        | Just owner => match lookup (List Nat) (List Nat) source_bytes_equal (str_codes owner) bindings with
+          | Just target => source_bytes_equal target
+          | Nothing => fun (_ : List Nat) => False end
+        end in
+      concat_map LspImportAbi.ImpRule (Pair String String) (fun (rule : LspImportAbi.ImpRule) => match rule with
+        | LspImportAbi.ImpSelected path selectors =>
+            if matches_owner path then filter_map LspImportAbi.ImportSelector (Pair String String)
+              (fun (selector : LspImportAbi.ImportSelector) => match selector with
+                | LspImportAbi.MkImportSelector original local =>
+                    if str_eq (str_of_codes (if qualified then original else local)) name then
+                      Just (Pair String String) (MkPair String String (str_of_codes path) (str_of_codes original))
+                    else Nothing (Pair String String)
+                end) selectors else []
+        | LspImportAbi.ImpPlain path =>
+            if qualified && matches_owner path then [MkPair String String (str_of_codes path) name] else []
+        | LspImportAbi.ImpRecordGrant _ _ _ => []
+        | LspImportAbi.ImpFieldTypeGrant _ _ _ => []
+        end) rules);
 
 private def lsp_selected_target (root : String) (origin : String)
     (selections : List (Pair String String)) : IO (Maybe (Pair String String)) :=
@@ -654,6 +544,12 @@ private def lsp_lookup_symbol (st : Lsp) (origin text : String) (cursor : LspCur
           end
     end;
 
+private def lsp_reply_symbol (st : Lsp) (msg : Json) (origin text : String)
+    (cursor : LspCursor) (render : Sym -> Json) : IO (Pair Lsp Bool) :=
+    do let! lookup := lsp_lookup_symbol st origin text cursor;
+       let (MkPair symbol cache) := lookup in
+       lsp_reply_keep (lsp_with_navigation_cache st cache) msg (maybe Sym Json JNull render symbol)
+
 private def on_sym (st : Lsp) (msg : Json) (hover : Bool) : IO (Pair Lsp Bool) :=
     let params := rpc_params msg in
     let uri := lsp_doc_uri params in
@@ -664,52 +560,109 @@ private def on_sym (st : Lsp) (msg : Json) (hover : Bool) : IO (Pair Lsp Bool) :
       | Nothing => lsp_reply_keep st msg JNull
       | Just cursor =>
           let directive := if hover then
-              if let Just word := lsp_cursor_directive text cursor then Directives.lsp_directive_hover word
-              else Nothing Json
+              maybe_bind String Json (lsp_cursor_directive text cursor) Directives.lsp_directive_hover
             else Nothing Json in
           if let Just result := directive then lsp_reply_keep st msg result
-          else do let! lookup := lsp_lookup_symbol st origin text cursor;
-                  let (MkPair symbol cache) := lookup in
-                  let result := match symbol with | Nothing => JNull
-                    | Just found => if hover then hover_result found else location_result found end in
-                  lsp_reply_keep (lsp_with_navigation_cache st cache) msg result
+          else lsp_reply_symbol st msg origin text cursor (if hover then hover_result else location_result)
       end
+    end;
+
+private def lsp_completion_imports (origin text : String) : Map (Maybe (Map String)) :=
+    let path (spelling : String) := path_from_host (lsp_resolve_import_path origin spelling) in
+    let plain := map_from_pairs (Maybe (Map String))
+      (map String (Pair String (Maybe (Map String))) (fun (item : String) =>
+        MkPair String (Maybe (Map String)) (path item) (Nothing (Map String))) (imports_of text)) in
+    if notb (str_contains text "exposing") then plain else
+    let names (selector : LspImportAbi.ImportSelector) := match selector with
+      | LspImportAbi.MkImportSelector original local =>
+          MkPair String String (str_of_codes original) (str_of_codes local) end in
+    let update (acc : Map (Maybe (Map String))) (rule : LspImportAbi.ImpRule) := match rule with
+      | LspImportAbi.ImpSelected spelling selectors =>
+          let selected := map LspImportAbi.ImportSelector (Pair String String) names selectors in
+          map_insert (Maybe (Map String)) (path (str_of_codes spelling))
+            (Just (Map String) (map_of_strings selected)) acc
+      | LspImportAbi.ImpPlain _ => acc
+      | LspImportAbi.ImpRecordGrant _ _ _ => acc
+      | LspImportAbi.ImpFieldTypeGrant _ _ _ => acc end in
+    lsp_with_imports (Map (Maybe (Map String))) text (map_empty (Maybe (Map String)))
+      (fun _bindings rules => foldl LspImportAbi.ImpRule (Map (Maybe (Map String))) update plain rules);
+
+private def lsp_constructor_source (st : Lsp) (path : String) : IO (Maybe String) :=
+    let same (entry : LspModuleIndex) := let (MkLspModuleIndex file _ _ _) := entry in str_eq path file in
+    match find LspModuleIndex same (lsp_navigation_cache st) with
+    | Just entry => let (MkLspModuleIndex _ source _ _) := entry in io_pure (Maybe String) (Just String source)
+    | Nothing => match! lsp_existing_file (lsp_root st) path with
+      | Nothing => io_pure (Maybe String) (Nothing String)
+      | Just resolved => if str_eq path resolved then lsp_read_text path
+          else io_pure (Maybe String) (Nothing String)
+      end
+    end;
+
+private def lsp_constructor_names (st : Lsp) (origin text family : String)
+    (syms : List Sym) : IO (List String) :=
+    let imports := lsp_completion_imports origin text in
+    let selection (s : Sym) := map_get (Maybe (Map String)) (path_from_host (sym_path s)) imports in
+    let matches (s : Sym) : Bool :=
+      let decl := sym_decl s in
+      let name := decl_name decl in
+      if str_eq (sym_path s) origin then str_eq name family
+      else if str_eq (decl_kind decl) "inductive" then match selection s with
+        | Nothing => False
+        | Just names => match names with
+          | Nothing => str_eq name family
+          | Just aliases => str_eq (map_get_or String "" name aliases) family
+          end
+        end
+      else False in
+    let empty := io_pure (List String) [] in
+    match filter Sym matches syms with
+    | Nil => empty
+    | Cons candidate rest => if nullb Sym rest then match selection candidate with
+      | Nothing => empty
+      | Just names =>
+          match! lsp_constructor_source st (sym_path candidate) with
+          | Nothing => empty
+          | Just source => io_pure (List String) (completion_unshadowed origin text syms
+              (completion_imported_ctors source (decl_name (sym_decl candidate)) names))
+          end
+      end else empty
+    end;
+
+private def on_signature_help (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
+    let params := rpc_params msg in
+    let uri := lsp_doc_uri params in
+    let text := lsp_text st uri in
+    match lsp_signature_call text params with
+    | Nothing => lsp_reply_keep st msg JNull
+    | Just call => let (MkPair cursor render) := call in
+        match! lsp_document_path (lsp_root st) uri with
+        | Nothing => lsp_reply_keep st msg JNull
+        | Just origin => lsp_reply_symbol st msg origin text cursor render
+        end
     end;
 
 def on_completion (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
     let params : Json := rpc_params msg in
     let uri : String := lsp_doc_uri params in
     match! lsp_document_path(lsp_root st, uri) with
-    | Nothing => lsp_reply_keep st msg (JArr (Nil Json))
+    | Nothing => lsp_reply_keep st msg (JArr [])
     | Just path => let text : String := lsp_text st uri in
         do let! index := lsp_index_at LspIndexRemember st path text;
            let (MkPair syms cache) := index in
-           let result : Json := completion_result text (lsp_pos_line params) (lsp_pos_char params) syms in
-           lsp_reply_keep (lsp_with_navigation_cache st cache) msg result
+           let indexed := lsp_with_navigation_cache st cache in
+           let reply := lsp_reply_keep indexed msg in
+           match completion_plan text (lsp_pos_line params) (lsp_pos_char params) syms with
+             | CompletionReady result => reply result
+             | CompletionImport family prefix ordinary =>
+                 do let! names := lsp_constructor_names indexed path text family syms;
+                    reply (completion_finish family prefix ordinary names)
+             end
     end
 
 private def lsp_goal_error (st : Lsp) (msg code : Json) (message : String) : IO (Pair Lsp Bool) :=
     do lsp_send (rpc_error (rpc_id msg) code message); lsp_keep st
 
-private def lsp_goal_run (arguments : List String) (packet : String) : IO (Either NativeSiblingError ProcResult) :=
-    let name := "ouro-synthesize.exe" in
-    match! native_hosted_compiler_wrapper with
-    | Nothing => native_sibling_capture lsp_goal_limits name arguments packet
-    | Just _ =>
-        do let! args := prim_argv;
-           let! image := prim_fs_realpath (nth String "" Z args);
-           match native_sibling_command image name arguments with
-           | Left error => io_pure (Either NativeSiblingError ProcResult) (Left NativeSiblingError ProcResult error)
-           | Right command => match! process_run_spec_captured_bounded_with_input lsp_goal_limits command packet with
-             | Left error => io_pure (Either NativeSiblingError ProcResult)
-                 (Left NativeSiblingError ProcResult (NativeSiblingProcessError (command_program command) error))
-             | Right result => io_pure (Either NativeSiblingError ProcResult)
-                 (Right NativeSiblingError ProcResult (process_capture_proc_result result))
-             end
-           end
-    end
-
-private def lsp_goal_check (st : Lsp) (uri version : String) (start past : Nat)
+private def lsp_goal_check (workers : LspProcesses) (st : Lsp) (uri version : String) (start past : Nat)
     : IO (Either String (List (Pair String Json))) :=
     let failed (message : String) : IO (Either String (List (Pair String Json))) :=
       io_pure (Either String (List (Pair String Json))) (Left String (List (Pair String Json)) message) in
@@ -720,7 +673,7 @@ private def lsp_goal_check (st : Lsp) (uri version : String) (start past : Nat)
       | Right documents => let packet := lsp_snapshot_packet documents in
         let size := str_len packet in
         if leb_nat size lsp_snapshot_byte_limit then
-          do let! reply := lsp_goal_run
+          do let! reply := LspProcesses_goal workers
                [path_from_host path, str_of_nat size, version, str_of_nat start, str_of_nat past] packet;
              match lsp_goal_process reply with
              | Left cause => failed (lsp_goal_worker_message cause)
@@ -732,7 +685,7 @@ private def lsp_goal_check (st : Lsp) (uri version : String) (start past : Nat)
       end
     end
 
-private def lsp_goal_open (st : Lsp) (msg : Json) (uri : String) (requested : LspVersion)
+private def lsp_goal_open (workers : LspProcesses) (st : Lsp) (msg : Json) (uri : String) (requested : LspVersion)
     (range : LspGoalRange) : IO (Pair Lsp Bool) :=
     let (LspGoalRangeOf first column last past) := range in
     let version := lsp_version_json requested in
@@ -749,7 +702,7 @@ private def lsp_goal_open (st : Lsp) (msg : Json) (uri : String) (requested : Ls
         else match lsp_goal_bytes source range with
           | Nothing => lsp_goal_error st msg rpc_err_invalid_params "range must lie on UTF-16 boundaries in the open document"
           | Just bytes => let (MkPair start finish) := bytes in
-            match! lsp_goal_check st uri (gate_json_print version) start finish with
+            match! lsp_goal_check workers st uri (gate_json_print version) start finish with
             | Left error => lsp_goal_error st msg rpc_err_internal error
             | Right result => reply result
             end
@@ -757,23 +710,23 @@ private def lsp_goal_open (st : Lsp) (msg : Json) (uri : String) (requested : Ls
       else unavailable
     else unavailable
 
-private def on_synthesize (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
+private def on_synthesize (workers : LspProcesses) (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
     if lsp_message_is_notification msg then lsp_keep st
     else let params := rpc_params msg in
       let invalid := lsp_goal_error st msg rpc_err_invalid_params "expected textDocument.uri, integer version and nonempty range" in
       if let Just version := lsp_version_from_json (json_field (json_field params "textDocument") "version") then
         if let Just range := lsp_goal_range (json_field params "range") then
-          lsp_goal_open st msg (lsp_doc_uri params) version range
+          lsp_goal_open workers st msg (lsp_doc_uri params) version range
         else invalid
       else invalid
 
 -- Formatting delegates to the sibling formatter (see tools/lsp_model.ouro for
 -- why it is not linked in). The buffer is written to a scratch file first, so
 -- unsaved edits are formatted and no import of the document is needed.
-def lsp_fmt_run (st : Lsp) (msg : Json) (text : String) (scratch : String) : IO (Pair Lsp Bool) :=
+def lsp_fmt_run (workers : LspProcesses) (st : Lsp) (msg : Json) (text : String) (scratch : String) : IO (Pair Lsp Bool) :=
     do let! wrote := lsp_write scratch text;
        (if wrote then
-         do let! result := native_sibling_run lsp_format_process_limits "ouro-fmt.exe" (native_sibling_format_args scratch);
+         do let! result := LspProcesses_format workers (native_sibling_format_args scratch);
             fs_remove scratch;
             match result with
             | Left error => eprintln (str_concat("ouro-lsp: ", native_sibling_error_message error))
@@ -783,7 +736,7 @@ def lsp_fmt_run (st : Lsp) (msg : Json) (text : String) (scratch : String) : IO 
        else
          do fs_remove scratch; lsp_reply_keep st msg JNull)
 
-def on_formatting (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
+def on_formatting (workers : LspProcesses) (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
     let uri : String := lsp_doc_uri (rpc_params msg) in
     match! lsp_document_path(lsp_root st, uri) with
     | Nothing => lsp_reply_keep st msg JNull
@@ -791,7 +744,7 @@ def on_formatting (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
         | Nothing => lsp_reply_keep st msg JNull
         | Just text =>
             do let! scratch := lsp_scratch (lsp_root st);
-               if str_null scratch then lsp_reply_keep st msg JNull else lsp_fmt_run st msg text scratch
+               if str_null scratch then lsp_reply_keep st msg JNull else lsp_fmt_run workers st msg text scratch
         end
     end
 
@@ -825,8 +778,8 @@ def on_workspace_symbol (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
     do let! syms := workspace_symbols st uris (Nil Sym);
        lsp_reply_keep st msg (workspace_symbol_result query syms)
 
-def on_watched_files (st : Lsp) (_msg : Json) : IO (Pair Lsp Bool) :=
-    do io_foreach String (lsp_republish_open st) (map_keys (Maybe String) (lsp_docs st)); lsp_keep st
+def on_watched_files (workers : LspProcesses) (st : Lsp) (_msg : Json) : IO (Pair Lsp Bool) :=
+    do io_foreach String (lsp_republish_open workers st) (map_keys (Maybe String) (lsp_docs st)); lsp_keep st
 
 def on_unknown (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
     (if lsp_message_is_notification msg then lsp_keep st
@@ -835,15 +788,26 @@ def on_unknown (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
                      (str_concat("unsupported method: ", rpc_method msg)));
          lsp_keep st);
 
--- Split dispatch into two trees to avoid generated C path collisions
+private def lsp_dispatch_edit (st : Lsp) (msg : Json) (m : String) : IO (Pair Lsp Bool) :=
+    let params := rpc_params msg in
+    let uri := lsp_doc_uri params in
+    let reply := lsp_reply_keep st msg in
+    if str_eq m "textDocument/signatureHelp" then on_signature_help st msg
+    else if str_eq m "textDocument/references" then reply (lsp_references st params)
+    else if str_eq m "textDocument/prepareRename" then reply (lsp_prepare_rename st params)
+    else if str_eq m "textDocument/rename" then reply (lsp_rename st params)
+    else if str_eq m "textDocument/codeAction" then reply (lsp_code_actions (lsp_text st uri) params)
+    else on_unknown st msg;
+
+-- Split dispatch into small trees to avoid generated C path collisions
 -- along a long chain of False arms.
-def lsp_dispatch_more (st : Lsp) (msg : Json) (m : String) : IO (Pair Lsp Bool) :=
+def lsp_dispatch_more (workers : LspProcesses) (st : Lsp) (msg : Json) (m : String) : IO (Pair Lsp Bool) :=
     if str_eq m "textDocument/documentSymbol" then on_document_symbol st msg
     else if str_eq m "workspace/symbol" then on_workspace_symbol st msg
-      else if str_eq m "workspace/didChangeWatchedFiles" then on_watched_files st msg
-        else if str_eq m "ouro/synthesize" then on_synthesize st msg else on_unknown st msg;
+      else if str_eq m "workspace/didChangeWatchedFiles" then on_watched_files workers st msg
+        else if str_eq m "ouro/synthesize" then on_synthesize workers st msg else lsp_dispatch_edit st msg m;
 
-def lsp_dispatch (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
+def lsp_dispatch (workers : LspProcesses) (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
     let m : String := rpc_method msg in
     (if str_eq m "initialize" then
       do lsp_reply msg lsp_initialize_result; lsp_keep st
@@ -851,22 +815,22 @@ def lsp_dispatch (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
       else if str_eq m "shutdown" then
           do lsp_reply msg JNull; lsp_keep (lsp_shutdown st)
         else if str_eq m "exit" then lsp_stop st
-          else if str_eq m "textDocument/didOpen" then on_did_open st msg
-            else if str_eq m "textDocument/didChange" then on_did_change st msg
-              else if str_eq m "textDocument/didSave" then on_did_save st msg
+          else if str_eq m "textDocument/didOpen" then on_did_open workers st msg
+            else if str_eq m "textDocument/didChange" then on_did_change workers st msg
+              else if str_eq m "textDocument/didSave" then on_did_save workers st msg
                 else if str_eq m "textDocument/didClose" then on_did_close st msg
                   else if str_eq m "textDocument/hover" then on_sym st msg True
                     else if str_eq m "textDocument/definition" then on_sym st msg False
                       else if str_eq m "textDocument/completion" then on_completion st msg
-                        else if str_eq m "textDocument/formatting" then on_formatting st msg
-                          else lsp_dispatch_more st msg m);
+                        else if str_eq m "textDocument/formatting" then on_formatting workers st msg
+                          else lsp_dispatch_more workers st msg m);
 
 -- A body that is not JSON gets the standard parse error, with a null id
 -- because there is no id to read.
-def lsp_handle_body (st : Lsp) (body : String) : IO (Pair Lsp Bool) := match gate_parse_json body with
+def lsp_handle_body (workers : LspProcesses) (st : Lsp) (body : String) : IO (Pair Lsp Bool) := match gate_parse_json body with
     | Nothing =>
         do lsp_send (rpc_error JNull rpc_err_parse "invalid JSON"); lsp_keep st
-    | Just msg => if lsp_message_valid msg then lsp_dispatch st msg
+    | Just msg => if lsp_message_valid msg then lsp_dispatch workers st msg
       else
         do lsp_send (rpc_error (lsp_message_error_id msg) rpc_err_invalid_request "invalid JSON-RPC request");
            lsp_keep st
@@ -875,13 +839,13 @@ def lsp_handle_body (st : Lsp) (body : String) : IO (Pair Lsp Bool) := match gat
 private def lsp_session_continue (one : U8) (state : Pair Lsp Bool) : IO U8 :=
     let (MkPair _ running) := state in io_pure U8 (if running then one else u8_sub one one);
 
-private def lsp_session_step (state : Pair Lsp Bool) : IO (Pair Lsp Bool) :=
+private def lsp_session_step (workers : LspProcesses) (state : Pair Lsp Bool) : IO (Pair Lsp Bool) :=
     let (MkPair st _) := state in
-    match! lsp_read_message with | Nothing => lsp_stop st | Just body => lsp_handle_body st body end;
+    match! lsp_read_message with | Nothing => lsp_stop st | Just body => lsp_handle_body workers st body end;
 
 -- Exit with status 0 after shutdown and 1 otherwise.
 -- The same rule applies when the client closes the pipe.
-def main : IO Unit :=
+def lsp_main (workers : LspProcesses) : IO Unit :=
     do let! root := lsp_workspace_root;
        match u8_from_nat 1 with
        | Nothing =>
@@ -889,6 +853,12 @@ def main : IO Unit :=
        | Just one =>
            do let! final := runtime_loop (Pair Lsp Bool)
                 (MkPair Lsp Bool (lsp_with_root lsp_empty root) True)
-                (lsp_session_continue one) lsp_session_step;
+                (lsp_session_continue one) (lsp_session_step workers);
               match final with | MkPair st _ => exit (if lsp_down st then Z else S Z) end
        end
+
+def main : IO Unit :=
+    native_sibling_guard native_lsp_overrides "ouro-lsp: native lsp refuses hosted override: "
+      (lsp_main (MkLspProcesses lsp_publish_native_snapshot
+        (native_sibling_capture lsp_goal_limits "ouro-synthesize.exe")
+        (native_sibling_run lsp_format_process_limits "ouro-fmt.exe")))

@@ -1,7 +1,5 @@
--- Quoted fields can contain commas and use doubled quotes for literal quotes.
--- `csv_parse` splits on LF or CRLF before handling quotes, so input rows
--- must fit on one line. `csv_print` encloses fields that contain line feeds
--- in quotes.
+-- LF and CRLF separate records outside quoted fields. Quoted fields keep
+-- line breaks and commas. A doubled quote represents a literal quote.
 
 import "format.ouro";
 
@@ -20,62 +18,103 @@ def csv_unescape (s : String) : String :=
     else s;
 
 def csv_escape (s : String) : String :=
-    if orb(str_contains s ",", orb(str_contains s "\"", str_contains s "\n")) then
-      str_cat3 "\"" (str_replace s "\"" "\"\"") "\""
+    if str_contains s "," || str_contains s "\"" || str_contains s "\n" || str_ends s "\r" then
+      quote_str (str_replace s "\"" "\"\"")
     else s;
 
 def csv_split_row (s : String) : List String :=
-  -- The C host split primitive stops at NUL. The byte scanner preserves the remaining fields.
+  -- Preserve fields after an embedded NUL on hosts that split C strings.
   if orb(str_contains s "\"", str_contains s (str_of_codes [ch_nul])) then
-    (fix scan (fuel : Nat) (pending : List Nat) (reversed_field : List Nat) (in_quotes : Bool)
-        (reversed_fields : List String) : List String :=
-      match fuel with
-      | Z => reverse_lin(String, Cons String (str_of_codes (reverse_lin Nat reversed_field)) reversed_fields)
-      | S remaining_fuel => match pending with
-        | Nil => reverse_lin(String, Cons String (str_of_codes (reverse_lin Nat reversed_field)) reversed_fields)
-        | Cons byte rest =>
-          if in_quotes then
-            if eq_nat byte ch_quote then match rest with
-              | Cons next_byte after_next =>
-                if eq_nat next_byte ch_quote then
-                  scan remaining_fuel after_next (Cons Nat ch_quote reversed_field) True reversed_fields
-                else scan remaining_fuel rest reversed_field False reversed_fields
-              | Nil => scan remaining_fuel rest reversed_field False reversed_fields
-              end
-            else scan remaining_fuel rest (Cons Nat byte reversed_field) True reversed_fields
-          else if eq_nat byte ch_quote then scan remaining_fuel rest reversed_field True reversed_fields
-          else if eq_nat byte ch_comma then
-            scan remaining_fuel rest (Nil Nat) False
-              (Cons String (str_of_codes (reverse_lin Nat reversed_field)) reversed_fields)
-          else scan remaining_fuel rest (Cons Nat byte reversed_field) False reversed_fields
-        end
-      end) (S (str_len s)) (str_codes s) (Nil Nat) False (Nil String)
+    let push (field : List Nat) (fields : List String) :=
+      Cons String (str_of_codes (reverse_lin Nat field)) fields in
+    (fix scan (pending : List Nat) (field : List Nat) (quoted : Bool) (fields : List String) : List String :=
+      match pending with
+      | Nil => reverse_lin String (push field fields)
+      | Cons byte rest =>
+        if eq_nat byte ch_quote then
+          -- A doubled pair emits one quote and toggles the state twice.
+          let doubled := quoted && eq_nat (head Nat ch_nul rest) ch_quote in
+          scan rest (if doubled then Cons Nat byte field else field) (notb quoted) fields
+        else if notb quoted && eq_nat byte ch_comma then scan rest [] False (push field fields)
+        else scan rest (Cons Nat byte field) quoted fields
+      end) (str_codes s) [] False []
   else str_split s ch_comma;
 
-private def csv_parse_rows (keep : String -> Bool) (split_row : String -> List String)
-    (text : String) : List (List String) :=
+private def csv_plain_lines (text : String) : List String :=
     let rows : String := if str_contains text "\r\n" then str_replace text "\r\n" "\n" else text in
-    map String (List String) split_row (filter String keep (str_lines rows));
+    str_lines rows;
+
+private inductive CsvLineEnd : Type :=
+  | CsvBoundary : CsvLineEnd
+  | CsvContinuation : CsvLineEnd
+  | CsvMalformed : CsvLineEnd;
+
+private def csv_line_end (line : String) (inside : Bool) : CsvLineEnd :=
+    let finish (quoted : Bool) := if quoted then CsvContinuation else CsvBoundary in
+    if notb (str_contains line "\"") then finish inside
+    else
+      (fix scan (bytes : List Nat) (quoted : Bool) (can_open : Bool) : CsvLineEnd :=
+        match bytes with
+        | Nil => finish quoted
+        | Cons byte rest =>
+          if notb (eq_nat byte ch_quote) then scan rest quoted (eq_nat byte ch_comma)
+          else if quoted then match rest with
+            | Nil => CsvBoundary
+            | Cons next tail =>
+              if eq_nat next ch_quote then scan tail True False
+              else if eq_nat next ch_comma then scan tail False True
+              else if is_cr next && nullb Nat tail then CsvBoundary
+              else CsvMalformed
+            end
+          else if can_open then scan rest True False else CsvMalformed
+        end) (str_codes line) inside True;
+
+private def csv_records (text : String) : List String :=
+    if notb (str_contains text "\"") then csv_plain_lines text
+    else
+      (fix gather (lines : List String) (pending : List String) (rows : List String) : List String :=
+        match lines with
+        | Nil =>
+          -- Keep the original line boundaries when a quote never closes.
+          if nullb String pending then reverse_lin String rows
+          else rev_append String rows (csv_plain_lines (unlines (reverse_lin String pending)))
+        | Cons line rest =>
+          let inside : Bool := notb (nullb String pending) in
+          let ending : CsvLineEnd := csv_line_end line inside in
+          if let CsvContinuation := ending then
+            gather rest (Cons String line pending) rows
+          else
+            let last_line : String :=
+              if notb (nullb String rest) && str_ends line "\r" then str_slice line Z (pred (str_len line))
+              else line in
+            let record_text := if inside then unlines (rev_append String pending [last_line]) else last_line in
+            let next_rows : List String :=
+              if let CsvMalformed := ending then rev_append String (csv_plain_lines record_text) rows
+              else Cons String record_text rows in
+            gather rest (Nil String) next_rows
+        end) (str_lines text) (Nil String) (Nil String);
+
+private def csv_parse_rows (keep : String -> Bool) (split_row : String -> List String)
+    (lines : List String) : List (List String) :=
+    map String (List String) split_row (filter String keep lines);
 
 private def csv_row_nonempty (line : String) : Bool := notb (str_null line);
 
 def csv_parse (s : String) : List (List String) :=
-    csv_parse_rows (fun (line : String) => csv_row_nonempty (str_trim line)) csv_split_row s;
+    csv_parse_rows (fun (line : String) => csv_row_nonempty (str_trim line)) csv_split_row (csv_records s);
 
-def csv_join_row (cols : List String) : String := match cols with
-    | Nil => ""
-    | Cons cell rest => match rest with
-      | Nil =>
+def csv_join_row (cols : List String) : String :=
+    if let Cons cell rest := cols then
+      if nullb String rest then
         -- Quote blank fields so csv_parse keeps the row.
         if csv_row_nonempty (str_ltrim cell) then csv_escape cell else quote_str cell
-      | Cons _ _ => str_join(",", map String String csv_escape cols)
-      end
-    end;
+      else str_join "," (map String String csv_escape cols)
+    else "";
 
 def csv_print (rows : List (List String)) : String := unlines (map (List String) String csv_join_row rows);
 
 def csv_col (rows : List (List String)) (i : Nat) : List String :=
-    map(List String, String, fun (r : List String) => nth String "" i r, rows);
+    map (List String) String (nth String "" i) rows;
 
 def csv_header (rows : List (List String)) : List String := head (List String) (Nil String) rows;
 
@@ -90,18 +129,16 @@ def csv_ncols (rows : List (List String)) : Nat := length String (csv_header row
 
 def tsv_split_row (s : String) : List String := str_split s 9;
 
-def tsv_parse (s : String) : List (List String) := csv_parse_rows csv_row_nonempty tsv_split_row s;
+def tsv_parse (s : String) : List (List String) :=
+    csv_parse_rows csv_row_nonempty tsv_split_row (csv_plain_lines s);
 
 def tsv_print (rows : List (List String)) : String := unlines (map(List String, String, str_join "\t", rows));
 
 def pipe_parse (s : String) : List (List String) :=
-    csv_parse_rows csv_row_nonempty (fun (line : String) => str_split line ch_pipe) s;
+    csv_parse_rows csv_row_nonempty (fun (line : String) => str_split line ch_pipe) (csv_plain_lines s);
 
 def pipe_lookup (table : String) (key : String) : Maybe String :=
-    (fix go (rows : List (List String)) : Maybe String := match rows with
-      | Nil => Nothing String
-      | Cons r rest => match r with
-        | Cons k vs => if str_eq k key then Just(String, str_join "|" vs) else go rest
-        | Nil => go rest
-        end
-      end) (pipe_parse table);
+    let matches (row : List String) := if let Cons name _ := row then str_eq name key else False in
+    if let Just row := find (List String) matches (pipe_parse table) then
+      Just String (str_join "|" (tail String row))
+    else Nothing String;

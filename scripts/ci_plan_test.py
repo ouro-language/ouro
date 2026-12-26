@@ -310,13 +310,47 @@ def prepared_group_contract_failures(ci) -> list[str]:
     return failures
 
 
+def pr_compiler_download_failures(ci, workflow: str) -> list[str]:
+    failures = []
+    field = ci.workflow_field
+    for name, restore_name, checks in (
+        ("kernel-validation", "Restore cache", "Run additional compiler checks"),
+        ("docs", "Restore docs tools", "Check documentation, examples and API drift"),
+    ):
+        job = ci.workflow_job(workflow, name)
+        order = ["Checkout", "Download host compiler", "Select Linux worker budget", restore_name,
+                 "Wait for host compiler", "Verify and install host compiler", checks]
+        steps = re.findall(r"^      - (.+)$", job, re.MULTILINE)
+        if steps[:len(order)] != ["name: " + label for label in order]:
+            failures.append(f"{name}: restore the suite cache during the compiler download and wait before import")
+        setup = [ci.workflow_step(job, label) for label in order]
+        checkout, download, budget, restore, wait, verify, run = setup
+        if ("continue-on-error:" in job or any(not step or field(step, "if", 8) for step in setup)
+                or any(field(step, "background", 8) for step in (checkout, budget, restore, verify, run))
+                or field(download, "id", 8) != "compiler-download" or field(download, "background", 8) != "true"
+                or not re.fullmatch(r"actions/download-artifact@[a-f0-9]{40}(?: #.*)?", field(download, "uses", 8))
+                or field(download, "with", 8) != "name: ${{ needs.host-compiler.outputs.artifact }}\npath: _build/ci"
+                or not re.fullmatch(r"actions/cache/restore@[a-f0-9]{40}(?: #.*)?", field(restore, "uses", 8))
+                or field(restore, "path", 10) != "_cache/ouro" or wait.strip() != "wait: compiler-download"
+                or field(verify, "COMPILER_SHA256", 10) != "${{ needs.host-compiler.outputs.sha256 }}"
+                or field(verify, "run", 8) != 'python3 scripts/ci_gate.py --compiler-artifact import --compiler-sha256 "$COMPILER_SHA256"'):
+            failures.append(f"{name}: require isolated downloads and a verified compiler before checks")
+    return failures
+
+
 def suite_cache_workflow_failures(ci) -> list[str]:
     github = ci.ROOT / ".github"
     pr = (github / "workflows/ouro-pr.yml").read_text(encoding="utf-8")
     full = (github / "workflows/ouro-nightly-full.yml").read_text(encoding="utf-8")
     compiler_action = (github / "actions/pr-compiler-group/action.yml").read_text(encoding="utf-8")
     compiler_steps = indent(ci.workflow_field(ci.workflow_field(compiler_action, "runs", 0), "steps", 0), "      ")
-    failures = []
+    failures = ci.workflow_regression_failures(lambda content: pr_compiler_download_failures(ci, content), pr, (
+        ("docs", "      - name: Wait for host compiler\n        wait: compiler-download\n", ""),
+        ("kernel-validation", "wait: compiler-download", "wait: ouro-cache"),
+        ("docs", "background: true", "background: true\n        continue-on-error: true"),
+        ("kernel-validation", "path: _cache/ouro", "path: _build/ci"),
+        ("docs", "COMPILER_SHA256: ${{ needs.host-compiler.outputs.sha256 }}", "COMPILER_SHA256: ${{ github.sha }}"),
+    ))
     for content, producer, checkout, select in (
         (pr, "paths", "Checkout", "Select jobs"),
         (full, "groups", "Checkout caller revision", "Resolve immutable commit and validation inventory"),
@@ -346,6 +380,23 @@ def suite_cache_workflow_failures(ci) -> list[str]:
     kernel_restore = ci.workflow_step(kernel, "Restore cache")
     full_validation = ci.workflow_job(full, "validation")
     full_restore = ci.workflow_step(full_validation, "Restore cache")
+    for label, job, transfer, reports, wait in (
+        ("fast-host", ci.workflow_job(pr, "fast-host"), "Upload gate result", "Upload reports", "Wait for gate result"),
+        ("docs", ci.workflow_job(pr, "docs"), "Upload gate result", "Upload docs reports", "Wait for gate result"),
+        ("kernel", kernel, "Save cache", "Upload compiler reports", "Wait for cache save"),
+        ("Full", full_validation, "Save cache", "Upload reports", "Wait for cache save"),
+    ):
+        start, report, join = (ci.workflow_step(job, name) for name in (transfer, reports, wait))
+        order = re.findall(r"^      - name: (.+)$", job, re.MULTILINE)
+        expected = [transfer, reports, wait]
+        if label == "Full":
+            expected.append("Report failed validation gates")
+        if (order[-len(expected):] != expected or ci.workflow_field(start, "background", 8) != "true"
+                or ci.workflow_field(report, "background", 8) or ci.workflow_field(report, "if", 8) != "always()"
+                or "continue-on-error:" in start + report or join.strip() != "wait-all:"
+                or (transfer == "Upload gate result" and (ci.workflow_field(start, "if", 8) != "always()"
+                    or ci.workflow_field(start, "if-no-files-found", 10) != "error"))):
+            failures.append(f"{label}: wait for the background transfer after uploading reports")
     if ci.workflow_field(full_restore, "if", 8) != "${{ !inputs.disable_cache && !inputs.independent_bootstrap }}":
         failures.append("Full suite cache restore must respect cold runs")
     branch_miss = ("(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')"
@@ -547,8 +598,91 @@ def suite_cache_files_failures(ci) -> list[str]:
     return failures
 
 
+def native_image_group_failures(ci) -> list[str]:
+    from native_selfhost import verify_seed_description
+
+    github = ci.ROOT / ".github"
+    workflow = (github / "workflows/ouro-native-tools.yml").read_text(encoding="utf-8")
+    environment = ci.workflow_field(workflow, "env", 0)
+    pins = {key: ci.workflow_field(environment, key, 0).strip("'\"")
+            for key in ("P7_RUN_ID", "P7_REVISION", "P7_REPORT_SHA256", "P7_COMPILER_SHA256")}
+    try:
+        verify_seed_description(ci.ROOT, pins)
+    except (OSError, ValueError) as error:
+        return [f"Windows native seed description: {error}"]
+    for name in ("rebuild-2", "rebuild-3", "bootstrap", "tools"):
+        job = ci.workflow_job(workflow, name)
+        if ("actions/checkout@" in job or "name: native-source-inputs" not in job or
+                any(f"needs.seed.outputs.{pin}" not in job for pin in ("manifest", "units", "observer"))):
+            return [f"Windows {name} must use the sealed native inputs without a checkout"]
+    matrix = ci.workflow_job(workflow, "dev-images").partition("    steps:")[0]
+    assembly = ci.workflow_job(workflow, "assembly")
+    catalog = (github / "scripts/native-groups.ps1").read_text(encoding="utf-8")
+    clients = catalog.partition("elseif ($Family -eq 'client') {")[2].partition("} else {")[0]
+    expected = re.findall(r'"([^"]+)" = "([^"]+\.ouro)"', clients)
+    rows = re.split(r"^          - group: (.+)$", matrix, flags=re.MULTILINE)[1:]
+    groups = rows[::2]
+    inventory = re.findall(r"'([\w-]+)'", assembly.partition("foreach ($group in ")[2].partition(") {")[0])
+    if not groups or sorted(groups) != sorted(inventory) or len(set(groups)) != len(groups):
+        return ["Windows assembly must check each development image group once"]
+    sources = {}
+    for group, row in zip(groups, rows[1::2], strict=True):
+        for name, path in re.findall(r"([\w-]+)=([\w/.-]+\.ouro)", row):
+            if name in sources:
+                return [f"duplicate development image: {name}"]
+            sources[name] = (group, path)
+    excluded = assembly.partition("$group -notin $separate -and $group -notin ")[2].partition(") {")[0]
+    client_groups = re.findall(r'"([\w-]+)"', excluded)
+    routes = assembly.partition("$group = switch ($name) {")[2].partition("Copy-Item")[0]
+    assigned = {}
+    for names, group in re.findall(r'\{ \$_ -in (.+?) \} \{ "([\w-]+)" \}', routes):
+        for name in re.findall(r'"([\w-]+)"', names):
+            if name in assigned:
+                return [f"duplicate development client route: {name}"]
+            assigned[name] = group
+    actual = [(name, path) for name, (group, path) in sources.items() if group in client_groups]
+    if len(expected) != 80 or sorted(actual) != sorted(expected) or 'default { "clients" }' not in routes:
+        return ["development client images must match all 80 native client sources"]
+    return [f"wrong development client group: {name}" for name, _ in expected
+            if assigned.get(name, "clients") != sources[name][0]]
+
+
+def native_runtime_plan_failures(ci) -> list[str]:
+    """Catch drift in the independent Windows build, runtime and replay observations."""
+    from ourosmith.surface import io
+    from ourosmith.surface.library import FAMILIES as library
+    from selfhost_bootstrap_evidence import native_units
+
+    github = ci.ROOT / ".github"
+    workflow = (github / "workflows/ouro-native-tools.yml").read_text(encoding="utf-8")
+    runtime = ci.workflow_job(workflow, "runtime-images")
+    failures = []
+    counts = {}
+    for name, (_, modules) in library.items():
+        imports = ("std/io.ouro", "std/format.ouro", *modules)
+        # All imports share one closure plus the generated entry point.
+        counts[name] = 1 + len({unit for path in imports for unit in native_units(ci.ROOT, path)})
+    planned = runtime.partition("def library_programs():")[2].partition("counts = dict(")[2].partition(")")[0]
+    if re.findall(r"(\w+)=(\d+)", planned) != [(name, str(size)) for name, size in counts.items()]:
+        failures.append(f"Anvil library build requires these ordered unit counts: {counts}")
+    names = ",".join(repr(name) for name in counts)
+    sizes = ",".join(map(str, counts.values()))
+    for script in ("native-anvil-runtime.ps1", "native-anvil-seed-cases.ps1"):
+        text = (github / "scripts" / script).read_text(encoding="utf-8")
+        if f"@({names})[" not in text or f"@({sizes})[" not in text:
+            failures.append(f"{script} must check the same Anvil library names and unit counts: {counts}")
+    source, _, _ = io.native_program(1)
+    digest = sha256(source).hexdigest()
+    observer = (github / "scripts/native-anvil-io.ps1").read_text(encoding="utf-8")
+    if f'Confirm-Source "$out/src/main.ouro" \'{digest}\'' not in observer:
+        failures.append(f"Anvil runtime_io source SHA-256 differs from the Windows check: {digest}")
+    return failures
+
+
 def hosted_plan_contract_failures(ci) -> list[str]:
     failures = hosted_policy_scheduler_failures(ci) + prepared_group_contract_failures(ci)
+    failures.extend(native_image_group_failures(ci))
+    failures.extend(native_runtime_plan_failures(ci))
     failures.extend(hosted_pr_cache_contract_failures(ci))
     failures.extend(suite_cache_workflow_failures(ci))
     failures.extend(suite_cache_digest_failures(ci))

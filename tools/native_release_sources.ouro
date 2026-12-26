@@ -1,7 +1,7 @@
 -- Read-only preflight for the Git-backed release source selection. A trusted
 -- Git executable is explicit. Never fall back to a walk, PATH or a shell.
-import "native_release_model.ouro", "native_release_io.ouro", "quality/order.ouro",
-  "../std/collections.ouro", "../std/fs.ouro", "../std/pathx.ouro",
+import "native_source_policy.ouro", "native_release_model.ouro", "native_release_io.ouro", "quality/order.ouro",
+  "../std/collections.ouro", "../std/fs.ouro", "../std/fs_walk.ouro", "../std/pathx.ouro",
   "../std/io.ouro", "../std/process.ouro", "../std/stringx.ouro";
 
 inductive NativeReleaseSourceError : Type :=
@@ -14,6 +14,8 @@ inductive NativeReleaseSourceError : Type :=
   | ReleaseSourceConflict : NativeReleaseSourceError
   | ReleaseSourceLimit : NativeReleaseSourceError
   | ReleaseEmptyCheckout : NativeReleaseSourceError
+  | ReleaseNativeInventory : NativeReleaseSourceError
+  | ReleaseNativeSeedInGit : NativeReleaseSourceError
   | ReleaseMissingInput : String -> NativeReleaseSourceError;
 
 def native_release_source_error_message (cause : NativeReleaseSourceError) : String := match cause with
@@ -26,6 +28,8 @@ def native_release_source_error_message (cause : NativeReleaseSourceError) : Str
     | ReleaseSourceConflict => "conflicting release source paths"
     | ReleaseSourceLimit => "too many release sources"
     | ReleaseEmptyCheckout => "empty repository inventory"
+    | ReleaseNativeInventory => "native source inventory differs from the toolchain"
+    | ReleaseNativeSeedInGit => "seed directory must be separate from Git sources"
     | ReleaseMissingInput name => str_concat "missing required release input: " name
     end;
 
@@ -130,6 +134,20 @@ private def source_inventory (select : String -> Bool) (required_paths : List St
 def native_release_git_inventory : String -> String -> Either NativeReleaseSourceError (List String) :=
     source_inventory native_release_source_selected native_release_pr_required;
 
+-- Validate Git paths and folded collisions before selection. A case-only
+-- alias of a native input must not disappear behind the selection filter.
+-- The binary seed is provisioned separately. A tracked seed or any
+-- nonignored item in its directory is an error, even in an untagged check.
+def native_release_git_native_inventory (tracked others : String) : Either NativeReleaseSourceError (List String) :=
+    let seed (name : String) := str_eq (str_lower (head String "" (path_split name))) "seed" in
+    match source_inventory (fun (_ : String) => True) native_source_required tracked others with
+    | Left reason => Left NativeReleaseSourceError (List String) reason
+    | Right files => if any String seed files then Left NativeReleaseSourceError (List String) ReleaseNativeSeedInGit
+      else let names := filter String native_source_selected files in
+        if native_source_inventory_ok names then Right NativeReleaseSourceError (List String) names
+        else Left NativeReleaseSourceError (List String) ReleaseNativeInventory
+    end;
+
 -- Structural checks cover every Git input, including names omitted by
 -- release packaging. Retain the same path, index and file-kind guards.
 def native_checkout_git_inventory (tracked others : String) : Either NativeReleaseSourceError (List String) :=
@@ -182,6 +200,52 @@ private def release_source_files (root : String) : List String -> IO (Either Str
       end
     end;
 
+-- The API checker discovers fragments by suffix. Reject unknown inputs
+-- even when the checkout also contains unrelated, non-shipping files.
+private def release_api_fragments (root : String) : IO (Either String Unit) :=
+    match! release_source_files root native_source_api_fragments with
+    | Left cause => release_fail Unit cause
+    | Right _ => match! fs_list_checked (fs_child root "quality/api_surface") with
+      | Left cause => release_fail Unit (fs_error_message cause)
+      | Right names =>
+          let selected := filter String (fun (item : String) => str_ends item ".tsv") names in
+          let paths := map String String (fs_child "quality/api_surface") selected in
+          if list_eq String prim_string_eq (str_sort paths) native_source_api_fragments
+            then release_ok Unit MkUnit
+            else release_fail Unit "unexpected API fragment inventory"
+      end
+    end;
+
+-- Generation discovers the library before resolving imports. Recheck that
+-- same set for exports and Git receipts, including modules used only by apps.
+def native_release_source_library (root : String) : IO (Either String (List String)) :=
+    let folder := fs_child root "std" in
+    let bad := release_fail (List String) in
+    match! release_api_fragments root with
+    | Left cause => bad cause
+    | Right _ =>
+        do let! walked := fs_walk_ouro_checked folder;
+           if let FsWalkComplete paths := walked then
+             let relative (path : String) := fs_child "std" (path_relative folder path) in
+             let names := map String String relative paths in
+             if nullb String names || notb (all String native_source_unit_allowed names)
+               then bad "empty or invalid standard library inventory"
+               else release_ok (List String) (str_sort names)
+           else bad (fs_walk_message walked)
+    end;
+
+-- A source exporter may read the fixed native inputs from a larger checkout
+-- without Git. Check their ancestors as strictly as Git-selected paths.
+def native_release_inputs_present (root : String) : IO (Either String Unit) :=
+    let names := native_source_names in
+    if notb (native_source_layout_ok names) then
+      release_fail Unit (native_release_source_error_message ReleaseNativeInventory)
+    else match! fs_kind_checked root with
+      | Left cause => release_fail Unit (fs_error_message cause)
+      | Right kind => if let FsDirectory := kind then release_source_files root names
+          else release_fail Unit (str_concat "missing or unsafe native source root: " root)
+      end;
+
 private def release_source_collect (inventory : String -> String -> Either NativeReleaseSourceError (List String))
     (root git : String) : IO (Either String (List String)) :=
     match! release_git_query root git True with
@@ -219,6 +283,9 @@ private def source_names_checked (inventory : String -> String -> Either NativeR
 
 def native_release_source_names_checked : String -> String -> IO (Either String (List String)) :=
     source_names_checked native_release_git_inventory;
+
+def native_release_git_native_names : String -> String -> IO (Either String (List String)) :=
+    source_names_checked native_release_git_native_inventory;
 
 def native_checkout_names_checked : String -> String -> IO (Either String (List String)) :=
     source_names_checked native_checkout_git_inventory;

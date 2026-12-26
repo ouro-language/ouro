@@ -42,31 +42,27 @@ class Fault:
 # Count validation and the exhaustive branch walk independently enforce coverage.
 _COVERAGE_WALK = """def infer_check_branches
     (infer : CheckEnvironment -> List CoreTerm -> InferGoal -> CheckResult CoreTerm)
-    (fuel : Nat) (sig : CheckEnvironment) (ctx : List CoreTerm)
-    (ind : Nat) (nparams : Nat) (nindices : Nat)
+    (fuel : Nat) (sig : CheckEnvironment) (ctx : List CoreTerm) (ind : Nat) (nparams : Nat) (nindices : Nat)
     (args : List CoreTerm) (predicate : CoreTerm)
     : List Ctor -> List Nat -> List CoreTerm -> Nat -> CheckResult Unit :=
   fix branches (ctors : List Ctor) (arities : List Nat)
       (bodies : List CoreTerm) (index : Nat) : CheckResult Unit :=
     match ctors with
-    | Nil =>
-        match arities, bodies with
+    | Nil => match arities, bodies with
         | Nil, Nil => CheckOk Unit MkUnit
-        | Nil, Cons _ _ => CheckErr Unit (CheckMalformedCore CheckCaseMetadata)
-        | Cons _ _, Nil => CheckErr Unit (CheckMalformedCore CheckCaseMetadata)
-        | Cons _ _, Cons _ _ => CheckErr Unit (CheckMalformedCore CheckCaseMetadata)
+        | Nil, Cons _ _ => CheckErr(Unit, CheckMalformedCore CheckCaseMetadata)
+        | Cons _ _, Nil => CheckErr(Unit, CheckMalformedCore CheckCaseMetadata)
+        | Cons _ _, Cons _ _ => CheckErr(Unit, CheckMalformedCore CheckCaseMetadata)
         end
-    | Cons ctor rest =>
-        match arities, bodies with
-        | Cons arity arities', Cons body bodies' =>
-            check_bind CoreTerm Unit
+    | Cons ctor rest => match arities, bodies with
+        | Cons arity arities', Cons body bodies' => check_bind CoreTerm Unit
               (infer_branch_expected_checked fuel sig ind nparams nindices args predicate index arity ctor)
               (fun (expected : CoreTerm) =>
                 check_bind Unit Unit (check_term_using infer sig fuel ctx body expected)
                   (fun (_branch : Unit) => branches rest arities' bodies' (S index)))
-        | Nil, Nil => CheckErr Unit (CheckMalformedCore CheckCaseMetadata)
-        | Nil, Cons _ _ => CheckErr Unit (CheckMalformedCore CheckCaseMetadata)
-        | Cons _ _, Nil => CheckErr Unit (CheckMalformedCore CheckCaseMetadata)
+        | Nil, Nil => CheckErr(Unit, CheckMalformedCore CheckCaseMetadata)
+        | Nil, Cons _ _ => CheckErr(Unit, CheckMalformedCore CheckCaseMetadata)
+        | Cons _ _, Nil => CheckErr(Unit, CheckMalformedCore CheckCaseMetadata)
         end
     end;
 
@@ -85,7 +81,7 @@ OBSOLETE_CHECKER_CONTRACTS = (
 FAULTS: tuple[Fault, ...] = (
     Fault(
         'ouro-cumul-sort-any', "checker", 'compiler/file_elab_term.ouro',
-        '| Just u, Just v => CheckOk Bool (compiler_le_nat u v)',
+        '| Just u, Just v => CheckOk(Bool, compiler_le_nat u v)',
         '| Just u, Just v => CheckOk Bool True',
         'Sort cumulativity requires actual universe <= expected universe.', ('CHK.sort-cumul',),
         legacy=('py-cumul-sort-any', 'ml-cumul-sort-any'),
@@ -127,7 +123,7 @@ FAULTS: tuple[Fault, ...] = (
     ),
     Fault(
         'ouro-iota-keep-params', "checker", 'compiler/file_elab_core.ouro',
-        'reduce (mk_app branch (drop CoreTerm nparams arguments))',
+        'reduce (mk_app(branch, drop CoreTerm nparams arguments))',
         'reduce (mk_app branch arguments)',
         'Iota applies constructor fields to the branch after dropping uniform parameters.', ('CHK.iota-parameters',),
         legacy=('ml-iota-keep-params',),
@@ -155,11 +151,11 @@ FAULTS: tuple[Fault, ...] = (
     ),
     Fault(
         'ouro-coverage-off', "checker", 'compiler/file_elab_infer.ouro',
-        '(andb (eqNat (length CoreTerm bodies) (length Ctor ctors))\n                        (eqNat (length Nat arities) (length Ctor ctors)))',
+        '(let nctors : Nat := length Ctor ctors in\n                       andb (eqNat(length CoreTerm bodies, nctors)) (eqNat(length Nat arities, nctors)))',
         'True',
         'A case has exactly one branch and arity entry for each constructor.', ('CHK.case-coverage-missing', 'CHK.case-coverage-extra'),
         extra_patches=(("compiler/file_elab_infer.ouro", _COVERAGE_WALK,
-                        _COVERAGE_WALK.replace("CheckErr Unit (CheckMalformedCore CheckCaseMetadata)",
+                        _COVERAGE_WALK.replace("CheckErr(Unit, CheckMalformedCore CheckCaseMetadata)",
                                                "CheckOk Unit MkUnit")),),
         legacy=('py-coverage-off', 'ml-coverage-off'),
     ),
@@ -167,8 +163,8 @@ FAULTS: tuple[Fault, ...] = (
           "(check_convertible_indexed fuel sig annotation domain)", "(CheckOk Unit MkUnit)",
           "source lambda annotations are ignored", ("lambda-domain",), "mutation:lambda-domain"),
     Fault("fmt-trailing-space-off", "fmt", "tools/fmt_pipeline.ouro",
-          "fixContent (fixPipeSpace (stripTrailingWS (expandTabs line)))",
-          "fixContent (fixPipeSpace (expandTabs line))",
+          "fixContent (fixPipeSpace (stripTrailingWS expanded))",
+          "fixContent (fixPipeSpace expanded)",
           "formatter retains trailing whitespace", ("fmt-roundtrip",), "positive"),
     Fault("lint-hole-off", "lint", "compiler/lint.ouro",
           "| AHole id => wcons (WHole id) wnil", "| AHole _ => wnil",
@@ -177,7 +173,7 @@ FAULTS: tuple[Fault, ...] = (
           "def fx_rounds : Nat := 8;", "def fx_rounds : Nat := 0;",
           "fixer performs no rewrite rounds", ("fix-check-dirty", "fix-dead-let"), "recipe:fixer"),
     Fault("doc-signature-off", "doc", "tools/doc/model.ouro",
-          'str_cat3 "```" (str_concat "\\n" (decl_sig d))', 'str_cat3 "```" "\\n"',
+          'str_cat3 "```ouro" (str_concat("\\n", decl_sig d))', 'str_cat3 "```ouro" "\\n"',
           "documentation omits declaration signatures", ("doc-signature-comment",), "recipe:documentation"),
     Fault("lsp-line-shift", "lsp", "tools/lsp_model.ouro",
           '[ MkPair String Json "line" (json_num line)', '[ MkPair String Json "line" (json_num (S line))',
@@ -186,13 +182,13 @@ FAULTS: tuple[Fault, ...] = (
           "depth += cur->n;", "depth += cur->n + 1;",
           "native natural-number rendering adds one successor", ("runtime-reference",), "positive"),
     Fault("manifest-crash-as-reject", "test", "tools/test/manifest.ouro",
-          "| False => eq_nat (proc_code result) (S Z)", "| False => notb (proc_ok result)",
+          "else eq_nat(proc_code result, S Z) in", "else notb (proc_ok result) in",
           "manifest treats a crashed checker as the required rejection", ("manifest-status-139",), "recipe:manifest_contract"),
     Fault("eval-string-shims-off", "wrapper", "scripts/ouro1.sh",
           'OURO_EMIT_IO_SHIMS=1 "$COMPILER" "$wrap"', '"$COMPILER" "$wrap"',
           "eval omits the primitive implementations needed by pure string expressions", ("eval-reference",), "recipe:compiler_parity"),
     Fault("analyzer-truncated-walk", "analyzer", "tools/analyze/ast.ouro",
-          "end) (ast_size root) root;\n\n-- Variable occurrence", "end) 256 root;\n\n-- Variable occurrence",
+          "ast_exists_with_fuel pred (ast_size root) root;", "ast_exists_with_fuel pred 256 root;",
           "AST traversal silently truncates a valid deep path", ("analyzer-ast",), "recipe:analyzer_ast"),
     Fault("cache-source-digest-off", "cache", "scripts/selfhost_module_cache.py",
           "return FileDigest(rel(p), sha256_file(p), st.st_size)", 'return FileDigest(rel(p), "0" * 64, st.st_size)',

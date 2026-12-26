@@ -44,7 +44,7 @@ still use the transitional host build machinery.
 
 The [source driver](../compiler/driver.ouro) connects the
 [lexer](../compiler/lexer.ouro), parser, resolver and checker through the
-[pipeline](../compiler/pipeline.ouro). `compile_checked_units` takes the
+[pipeline](../compiler/pipeline_source.ouro). `compile_checked_units` takes the
 root path and a list of files, each represented by its path and source bytes.
 `compile_checked_source` takes a single byte stream and has no
 filesystem resolver. It rejects unresolved imports with code 92, even when
@@ -280,8 +280,15 @@ have to use the producer before passing a value to a later stage.
 
 ### Transitional C path
 
+The [host entry](../compiler/pipeline.ouro) preserves the historical
+`_pl` translation unit. It imports the shared source pipeline and the
+[checked C adapter](../compiler/checked_program_c.ouro). The native driver
+imports the source pipeline directly. Both paths use the same declaration
+checker. Only the [hosted producer](../tools/hosted/native_build.ouro)
+needs the C frontend export table.
+
 The [C host](../runtime/bootstrap.c) requests an
-[emission plan](../compiler/checked_program_output.ouro) for the checked
+[emission plan](../compiler/checked_program_c.ouro) for the checked
 program. It uses the checked primitive bindings for runtime adapters and
 the type globals for extraction. The [extractor](../compiler/extract.ouro)
 translates prepared bodies into [`JsIR`](../compiler/jsir.ouro), an
@@ -1244,7 +1251,7 @@ as follows.
 | Stage or target | Implemented slice | Required evidence |
 | --- | --- | --- |
 | Source checking on a C host or with native `coil` | The Ouro checker accepts or rejects the complete import closure and checks registry keys, signatures, and metadata. Check mode also serves modules without executable entries. | Preserve acceptance and rejection in the compiler-checking suites and kernel profile. Check results cover the declaration phase. [Checking entry points](kernel_design.md#entry-points-and-results) · [Local profiles](ci.md#local-profiles) |
-| C bootstrap and transitional C execution | The pinned generated C and handwritten runtime build the host producer. The C host implements `Runtime` pure, bind and loop. Word bindings include checked conversion from `Nat`, the pure operations in [numeric types](../runtime/numeric_types.ouro), conversion of `U32` bits to `Nat`, wrapping subtraction for `U8` and `U32`, and wrapping addition for `U32`. The C host reports unsupported raw operations, `RawFn` calls and Win64 externs on stderr and exits with status 70. | Record the producer, pinned inputs and artifact hashes. The stage loop compares generated frontend and backend C. The C runtime suite checks executable behavior separately. [Build and stage loop](build.md#generated-artifacts-and-stage-loop) · [Checked C binding keys](../compiler/checked_program_output.ouro) · [C bindings](../runtime/ouro_io.c) · [Runtime IO suite](../scripts/runtime_io_suite.sh) |
+| C bootstrap and transitional C execution | The pinned generated C and handwritten runtime build the host producer. The C host implements `Runtime` pure, bind and loop. Word bindings include checked conversion from `Nat`, the pure operations in [numeric types](../runtime/numeric_types.ouro), conversion of `U32` bits to `Nat`, wrapping subtraction for `U8` and `U32`, and wrapping addition for `U32`. The C host reports unsupported raw operations, `RawFn` calls and Win64 externs on stderr and exits with status 70. | Record the producer, pinned inputs and artifact hashes. The stage loop compares generated frontend and backend C. The C runtime suite checks executable behavior separately. [Build and stage loop](build.md#generated-artifacts-and-stage-loop) · [Checked C binding keys](../compiler/checked_program_c.ouro) · [C bindings](../runtime/ouro_io.c) · [Runtime IO suite](../scripts/runtime_io_suite.sh) |
 | Windows x86-64 scalar PE | `native_compile_units` lowers directly to x64 and PE with Win64 imports. It supports raw scalar operations, concrete indirect calls, and the bounded scalar `Runtime` slice. The raw user entry returns a `U32` representation from `U32` or `Runtime U32`. | Require checker and MIR verification, instruction and PE assertions, and the observed exit status and effects of the emitted PE on Windows x86-64. [Scalar source entry](../compiler/native/lower_source.ouro) |
 | Windows x86-64 managed PE | The managed path supports closures, deferred actions, checked boxed word cases, native roots and platform adapters. `coil build` and `ouro1 build FILE.ouro` use the Windows target by default. | Require isolated native tool acceptance and target behavior separately from compiler build and PE emission. Include GC stress, foreign outcomes and retained checked IO behavior. [Managed lowering](../compiler/native/managed_source.ouro) · [Compile commands](tooling.md#native-program-compile) · [Native tool acceptance](ci.md#native-tool-acceptance) |
 | Experimental Linux x86-64 ELF | `native_compile_linux_units` lowers checked scalar source to freestanding ELF with concrete System V calls. The MIR writer supports image-local data. The backend rejects managed values, foreign library imports and large frames. CLI target dispatch, a Linux runtime and a published seed are outside this subset. | Check the ELF and call bytes, then run a matching emitted image on Linux x86-64 for target behavior. `native_linux_source` can emit the byte vector for `--image exit42`. Record target execution separately from that vector. [Linux backend](#experimental-linux-backend) · [Linux source cases](../tests/native_linux_source_tests.ouro) |

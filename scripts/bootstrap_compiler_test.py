@@ -2806,6 +2806,8 @@ class BootstrapCompilerTests(unittest.TestCase):
         build = next(step for step in steps if "scripts/ouro_build.py build" in step)
         export = next(step for step in steps if "id: bundle\n" in step)
         upload = next(step for step in steps if step.startswith("Upload verified compiler\n"))
+        reports = next(step for step in steps if step.startswith("Upload bootstrap reports\n"))
+        wait = next(step for step in steps if step.startswith("Wait for the verified compiler upload\n"))
         main_seal = next(step for step in steps if step.startswith("Seal main compiler "))
         seal = steps[-1]
         self.assertIn("github.event.pull_request.head.repo.id == github.event.repository.id", ci_gate.workflow_field(restore, "if", 8))
@@ -2821,6 +2823,15 @@ class BootstrapCompilerTests(unittest.TestCase):
         self.assertLess(steps.index(build), steps.index(export))
         self.assertLess(steps.index(export), steps.index(upload))
         self.assertLess(steps.index(upload), steps.index(main_seal))
+        self.assertLess(steps.index(upload), steps.index(reports))
+        self.assertLess(steps.index(reports), steps.index(wait))
+        self.assertLess(steps.index(wait), steps.index(main_seal))
+        self.assertEqual(ci_gate.workflow_field(upload, "id", 8), "compiler-upload")
+        self.assertEqual(ci_gate.workflow_field(upload, "background", 8), "true")
+        self.assertEqual(ci_gate.workflow_field(reports, "if", 8), "always()")
+        self.assertEqual(wait.partition("\n")[2].strip(), "wait: compiler-upload")
+        for step in (upload, reports, wait):
+            self.assertNotIn("continue-on-error:", step)
         self.assertLess(steps.index(main_seal), steps.index(seal))
         for step in (export, upload):
             self.assertFalse(ci_gate.workflow_field(step, "if", 8))

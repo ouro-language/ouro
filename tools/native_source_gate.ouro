@@ -1,0 +1,150 @@
+-- Derive the entire native Ouro inventory from the shipping entry points.
+-- Generation and verification use the same path rules and import collector.
+import "collect_core.ouro", "native_tools_model.ouro", "native_source_policy.ouro",
+  "native_toolchain_model.ouro", "fix/lex.ouro", "../std/listx.ouro",
+  "../std/pathx.ouro", "../std/stringx.ouro", "../std/fs.ouro", "../std/io.ouro";
+
+def source_gate_roots : List String :=
+    let entry (tool : NativeTool) := let (NativeToolOf _ path) := tool in path in
+    Cons String native_toolchain_root (map NativeTool String entry native_tools_catalog);
+
+-- A library module can be used solely by programs outside the toolchain.
+-- Recheck its imports even if none of the installed tools uses it.
+def source_gate_entries (units : List String) : List String :=
+    append String source_gate_roots (filter String (fun path => str_starts path "std/") units);
+
+private inductive SourceGateState : Type :=
+  | SourceGateStateOf : Nat -> List String -> SourceGateState;
+
+-- Check the original spelling, including edges that resolve to an already
+-- visited unit. Permit leading parent segments in relative imports.
+private def source_gate_imports (owner : String) (parsed : Col) : Maybe CollectReadError :=
+    let bad (reason : String) := Just CollectReadError (CollectReadFailure (FsOperationFailed reason owner)) in
+    let invalid (name : String) :=
+      path_is_abs name || str_contains name ":" || notb (path_ends_ouro name) ||
+        notb (prim_string_eq name (collect_path_normalize name)) in
+    match parsed with
+    | ColErr detail => bad detail
+    | ColOk imports => match find String invalid imports with
+      | Nothing => Nothing CollectReadError
+      | Just name => bad (str_concat "invalid native import " name)
+      end
+    end;
+
+-- Record a unit only after all imports succeed. Keep the same depth and
+-- total byte bounds as the native compiler and share completed dependencies.
+def source_gate_collect (read : Nat -> String -> IO (Either String String))
+    (roots : List String) : IO (Either String (List String)) :=
+    let done := io_pure (Either String (List String)) in
+    let bad (reason : String) := done (Left String (List String) reason) in
+    let load (state : SourceGateState) (path : String) :=
+      let (SourceGateStateOf cap _) := state in
+      let failed (message : String) := io_pure (Either String String) (Left String String message) in
+      if notb (native_source_unit_allowed path) then failed (str_concat "undeclared source " path)
+      else match! read cap path with
+        | Left cause => failed cause
+        | Right text => if ltb_nat cap (str_len text) then failed (str_concat "source budget exceeded at " path)
+            else io_pure (Either String String) (Right String String text)
+        end in
+    let charge (state : SourceGateState) (text : String) :=
+      let (SourceGateStateOf cap seen) := state in SourceGateStateOf (sub cap (str_len text)) seen in
+    let record_path (state : SourceGateState) (path _text : String) :=
+      let (SourceGateStateOf cap seen) := state in
+      SourceGateStateOf cap (Cons String path seen) in
+    let visit := collect_visit_indexed SourceGateState source_gate_imports load charge record_path collect_fuel in
+    if nullb String roots || notb (eq_nat (length String roots) (length String (nub String str_eq roots)))
+      then bad "empty or duplicate native entry points"
+    else if let Just path := find String (fun name => notb (native_source_unit_allowed name)) roots then
+      bad (str_concat "undeclared native entry point " path)
+    else (fix check (pending : List String) (state : SourceGateState) : IO (Either String (List String)) :=
+        let (SourceGateStateOf _ seen) := state in
+        match pending with
+        | Nil => done (Right String (List String) (str_sort seen))
+        | Cons path rest => match! visit state seen [] path with
+          | Left cause => bad cause
+          | Right next => check rest next
+          end
+        end) roots (SourceGateStateOf (native_toolchain_source_cap native_toolchain_policy)
+          (Nil String));
+
+-- A verifier may only read members of the admitted manifest. Require
+-- exact equality afterwards, including order and absence of duplicates.
+def source_gate_closure (read : Nat -> String -> IO (Either String String))
+    (roots units : List String) : IO (Either String Unit) :=
+    let allowed := native_source_index units in
+    let load (cap : Nat) (path : String) :=
+      if allowed path then read cap path
+      else let reason := if elem String prim_string_eq path roots then "undeclared native entry point "
+                         else "undeclared source " in
+        io_pure (Either String String) (Left String String (str_concat reason path)) in
+    let done := io_pure (Either String Unit) in
+    match! source_gate_collect load roots with
+    | Left cause => done (Left String Unit cause)
+    | Right actual => if list_eq String prim_string_eq units actual then done (Right String Unit MkUnit)
+        else done (Left String Unit "source inventory differs from the native compiler, tools and library closures")
+    end;
+
+-- These source ownership checks complement the executable behavior tests.
+-- Compare token sequences so comments and strings cannot stand in for code.
+record SourceGateRoute : Type where
+    label : String;
+    owner : String;
+    required : List String;
+    forbidden : List String;
+end;
+
+def source_gate_routes : List SourceGateRoute :=
+    [ MkSourceGateRoute "collector" "tools/native_build_core.ouro"
+        ["collect_snapshot_with_reader reader collect_fuel source",
+         "compile_checked_units_with_origin fuel"] []
+    , MkSourceGateRoute "compiler" "tools/native_build.ouro"
+        ["native_build_check_files_with_origin fuel root files", "native_build_checked_bytes request checked",
+         "native_build_snapshot_files snapshot"] ["print_c_module_named"]
+    , MkSourceGateRoute "source-check" "compiler/driver.ouro"
+        ["stitch_indexed_units_with_origin", "compile_checked_from_decls_prepared desugar_file rewrite_declarations",
+         "driver_elaborate_surfaces elaborate check_module", "preprocess_imports_reg preprocess_records_reg"] []
+    , MkSourceGateRoute "declarations" "compiler/pipeline_support.ouro"
+        ["check_module fuel selected resolved"] []
+    , MkSourceGateRoute "replay" "compiler/native/lower_boundary.ouro"
+        ["check_prefix_declarations_with check_one CheckExactCore keep_checking",
+         "lower_recheck_prefix_with check_prefix_declaration fuel program", "lower_entries_equal fuel entries fresh",
+         "lower_bodies_equal fuel bodies (lower_expected_bodies (reverse_lin Entry fresh))"] []
+    , MkSourceGateRoute "erasure" "compiler/native/lower.ouro"
+        ["lower_recheck_program fuel program", "lower_recheck_input fuel input",
+         "execution_erasure_check_entries fuel (checked_program_entries program)"] []
+    , MkSourceGateRoute "lowering" "compiler/native/managed_stdio_compile.ouro"
+        ["native_prepare_rechecked_program fuel checked", "native_managed_lower_rechecked limits entry",
+         "native_scalar_lower_rechecked limits entry"] []
+    , MkSourceGateRoute "execution" "tools/native_build_execution_contracts.ouro"
+        ["native_lower_checked_by_name fuel native_build_limits entry checked",
+         "codegen_program_bytes native_build_limits program"] []
+    , MkSourceGateRoute "pe" "compiler/native/codegen.ouro"
+        ["mir_validate limits program", "codegen_program_with String codegen_buffer_checked",
+         "pe_write_segments pe"] []
+    , MkSourceGateRoute "eval" "tools/native_eval.ouro"
+        ["native_build_check_snapshot fuel snapshot", "native_eval_checked fuel program"] []
+    , MkSourceGateRoute "siblings" "tools/native_sibling.ouro"
+        ["native_sibling_command_checked located name arguments", "process_run_spec_captured_bounded_with_input"]
+        ["native_hosted_command", "native_hosted_compiler_wrapper", "process_run_spec"]
+    , MkSourceGateRoute "rebuild" "tools/native_toolchain_actions.ouro"
+        ["native_toolchain_validate_capture units files", "native_toolchain_verify_pair original snapshot files",
+         "native_toolchain_compare n2_image n3_image"] []
+    ];
+
+private def source_gate_contains (tokens : List String) (snippet : String) : Bool :=
+    let required := map FxTok String fx_tok_text (fx_lex snippet) in
+    (fix scan (words : List String) : Bool := match words with
+      | Nil => False
+      | Cons _ rest => if is_prefix String prim_string_eq required words then True else scan rest
+      end) tokens;
+
+def source_gate_wiring_issue (rule : SourceGateRoute) (text : String) : Maybe String :=
+    let (MkSourceGateRoute _ owner required forbidden) := rule in
+    let contains := source_gate_contains (map FxTok String fx_tok_text (fx_lex text)) in
+    match find String (fun (item : String) => notb (contains item)) required with
+    | Just item => Just String (str_cat3 owner " missing " item)
+    | Nothing => match find String contains forbidden with
+      | Just item => Just String (str_cat3 owner " unexpected " item)
+      | Nothing => Nothing String
+      end
+    end;

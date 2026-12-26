@@ -5,7 +5,7 @@
 import "structural_walk.ouro", "../../compiler/lexer.ouro", "../../compiler/lexer_intern.ouro",
   "../../compiler/token.ouro", "../../compiler/parser.ouro", "../../compiler/source_spans.ouro",
   "../../compiler/preprocess_import.ouro", "../../compiler/preprocess_record.ouro",
-  "../../compiler/source_text.ouro", "../../compiler/preprocess_record_text_base.ouro",
+  "../quality/plain_source.ouro", "../../compiler/preprocess_record_text_base.ouro",
   "../../std/collections.ouro";
 
 inductive CgSUnit : Type :=
@@ -20,21 +20,6 @@ def cg_s_original_spans (codes : List Nat) : Maybe TokenSpans :=
     match lex_spanned_result lexed with
     | LexOk _ _ => Just(TokenSpans, lex_spanned_tokens lexed)
     | LexMalformed _ | LexExhausted _ => Nothing TokenSpans
-    end;
-
--- Token positions in expanded text can identify different bytes in the original file.
-def cg_s_source_spans (source : String) : Maybe TokenSpans :=
-    let codes : List Nat := prim_string_to_char_codes source in
-    let (MkPair aliases imported) := preprocess_imports_reg empty_imp_reg codes in
-    match imported with
-  | ImpErr _ _ => Nothing TokenSpans
-  | ImpOk prepared => let (MkPair _ tagged) :=
-      preprocess_records_reg (Nil Nat) aliases empty_rec_reg prepared in
-    let (MkPair _ result) := tagged in
-    match result with
-  | PrepErr _ _ => Nothing TokenSpans
-  | PrepOk expanded => if eq_nat_list expanded codes then cg_s_original_spans codes else Nothing TokenSpans
-  end
     end;
 
 def cg_s_parse_expanded (codes : List Nat) : Either QualityInputError CgSUnit :=
@@ -141,9 +126,22 @@ def cm_discard_changes : List Token -> Bool -> LexerIntern -> Maybe (Pair (List 
         end
     end;
 
+private def cm_has_discard : List Token -> Bool -> Bool :=
+  fix go (tokens : List Token) (after_let : Bool) : Bool := match tokens with
+    | Nil => False
+    | Cons token rest =>
+        let starts := if let TKeyword k := token then eq_nat k kwLet else False in
+        if notb after_let then go rest starts
+        else if let Just hole := tokenIsHole token then
+          if let Nothing := hole then True else go rest False
+        else go rest (orb starts (is_exclam token))
+    end;
+
 def cm_discard_tokens (tokens : List Token) (after_let : Bool) (intern : LexerIntern)
     : Pair (List Token) LexerIntern :=
-    cm_discard_changes tokens after_let intern ?? MkPair (List Token) LexerIntern tokens intern;
+    let original := MkPair (List Token) LexerIntern tokens intern in
+    if cm_has_discard tokens after_let then cm_discard_changes tokens after_let intern ?? original
+    else original;
 
 inductive CmPreparedSource : Type :=
   | CmPreparedSourceOf : List Nat -> ImpReg -> Bool -> CmPreparedSource;
@@ -151,50 +149,12 @@ inductive CmPreparedSource : Type :=
 inductive CmParsedSource : Type :=
   | CmParsedSourceOf : ParsedFile -> LexerIntern -> ImpReg -> Bool -> CmParsedSource;
 
--- Only for the empty import and record registries below. An accepted
--- input cannot trigger import rewriting, a meta directive or record
--- expansion. Ambiguous tokens and exhausted scans use the full pipeline.
-private def cm_plain_keyword (c : Nat) (xs : List Nat) : Bool :=
-  if eqNat c source_ch_raw_r then source_word_at w_record xs
-  else if eqNat c 97 then source_word_at w_as xs
-  else if eqNat c 101 then source_word_at w_exposing xs
-  else if eqNat c 111 then source_word_at token_kw_chars_open xs
-  else False;
-
-private def cm_plain_punctuation (c : Nat) (rest : List Nat) : Bool :=
-  if eqNat c source_ch_quote then False
-  else if eqNat c source_ch_hash then False
-  else if eqNat c ch_marker_i then False
-  else if eqNat c ch_dot_p then False
-  else if source_is_digit c then match rest with
-    | Nil => True | Cons first _ => notb (source_is_ident_start first) end
-  else True;
-
-private def cm_plain_source : Nat -> List Nat -> Bool :=
-  fix go (fuel : Nat) (xs : List Nat) : Bool :=
-    match fuel with
-    | Z => False
-    | S remaining => match xs with | Nil => True
-      | Cons c rest =>
-          if leb_nat c source_ch_space then go remaining rest
-          else if leb_nat source_ch_upper_a c then
-            if source_is_ident_start c then
-              if cm_plain_keyword c xs then False else go remaining (source_skip_ident rest)
-            else go remaining rest
-          else if source_is_comment_after_head c rest then go remaining (source_skip_line rest)
-          else if eqNat c source_ch_double_quote then
-            if source_is_multiline_start xs then False else go remaining (source_skip_string rest)
-          else if cm_plain_punctuation c rest then go remaining rest
-          else False
-      end
-    end;
-
 -- Compare the selected source inside the preprocessing arena. Span lookup needs
 -- only the result of that comparison after the arena releases its byte lists.
 def cm_prepare_expanded (request : Pair String String) (spanned : Bool) : Either QualityInputError CmPreparedSource :=
     let (MkPair path source) := request in
     let codes : List Nat := prim_string_to_char_codes source in
-    if cm_plain_source (S (prim_string_length source)) codes then
+    if quality_plain_source (S (prim_string_length source)) codes then
       Right QualityInputError CmPreparedSource (CmPreparedSourceOf codes empty_imp_reg spanned)
     else
     let (MkPair aliases imported) := preprocess_imports_reg empty_imp_reg codes in
@@ -210,6 +170,14 @@ def cm_prepare_expanded (request : Pair String String) (spanned : Bool) : Either
       | PrepOk expanded => Right QualityInputError CmPreparedSource
           (CmPreparedSourceOf expanded recorded (if spanned then eq_nat_list expanded codes else False))
       end
+    end;
+
+-- Token positions in expanded text can identify different bytes in the original file.
+def cg_s_source_spans (source : String) : Maybe TokenSpans :=
+    match cm_prepare_expanded (MkPair String String "" source) True with
+    | Left _ => Nothing TokenSpans
+    | Right prepared => let (CmPreparedSourceOf codes _ original) := prepared in
+        if original then cg_s_original_spans codes else Nothing TokenSpans
     end;
 
 -- Return the lexer's exact fuel with its tokens. Parsing then reuses that

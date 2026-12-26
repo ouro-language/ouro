@@ -109,22 +109,24 @@ def st_chain_parse (bare_tail : Bool) (src : String) (ty : String) : Nat -> List
 
 def st_plain_type (tokens : List FxTok) : Bool := match tokens with
     | Nil => False
-    | Cons token _ => andb (fx_is_ident token) (notb (str_contains(fx_tok_text token, ".")))
+    | Cons token _ => fx_is_ident token && notb (str_contains (fx_tok_text token) ".")
     end;
+
+private def st_chain_at (src : String) (fuel : Nat) (tokens rest : List FxTok) : Maybe StChain :=
+    if st_plain_type rest then st_chain_parse True src (fx_tok_text (st_first_tok rest)) fuel tokens
+    else Nothing StChain;
 
 def st_literal_spans_go (src : String) (fuel : Nat) : List FxTok -> Nat
     -> List (Pair Nat Nat) -> List (Pair Nat Nat) :=
   fix go (tokens : List FxTok) (limit : Nat) (acc : List (Pair Nat Nat)) : List (Pair Nat Nat) :=
     match tokens with | Nil => reverse_lin(Pair Nat Nat, acc) | Cons token rest =>
-        match andb (leb_nat(limit, fx_tok_start token))
-            (andb(eq_nat(fx_tok_code token, fx_c_cons), st_plain_type rest)) with
-        | False => go rest limit acc
-        | True => match st_chain_parse True src (fx_tok_text (st_first_tok rest)) fuel tokens with
+        if fx_has_code token fx_c_cons && leb_nat limit (fx_tok_start token) then
+          match st_chain_at src fuel tokens rest with
           | Nothing => go rest limit acc
           | Just chain => let (MkStChain stop _) := chain in
               go rest stop (Cons (Pair Nat Nat) (MkPair Nat Nat (fx_tok_start token) stop) acc)
           end
-        end
+        else go rest limit acc
     end;
 
 def st_literal_spans_from_tokens (src : String) (tokens : List FxTok) : List (Pair Nat Nat) :=
@@ -157,13 +159,13 @@ def st_empty_at (assignment : FxTok) (tokens : List FxTok) : Maybe Nat :=
     | False => Nothing Nat
     | True => match tokens with
       | Nil => Nothing Nat
-      | Cons constructor rest => match rest with
-        | Nil => Nothing Nat
-        | Cons type_name after => let line : Nat := fx_tok_line assignment in
-            match andb (fx_has_code constructor fx_c_nil) (andb (st_plain_type ([type_name] : List FxTok))
-                  (andb (eq_nat(line, fx_tok_line constructor)) (eq_nat(line, fx_tok_line type_name)))) with
-            | False => Nothing Nat | True => st_empty_end line type_name after end
-        end
+      | Cons constructor rest => if fx_has_code constructor fx_c_nil then match rest with
+          | Nil => Nothing Nat
+          | Cons type_name after =>
+              let line := fx_tok_line assignment in
+              if eq_nat line (fx_tok_line constructor) && eq_nat line (fx_tok_line type_name) &&
+                  st_plain_type rest then st_empty_end line type_name after else Nothing Nat
+          end else Nothing Nat
       end
     end;
 
@@ -189,20 +191,34 @@ private def st_closed_at (line : Nat) (state : StClosedLines) : Pair Bool StClos
         else check first rows
     end;
 
-private def st_empty_literal_spans (input : List FxTok) (initial : StClosedLines) : List (Pair Nat Nat) :=
-    (fix go (tokens : List FxTok) (state : StClosedLines) (acc : List (Pair Nat Nat))
+private def st_literal_candidates (input : List FxTok) (initial : StClosedLines)
+    (chains : Bool) (src : String) : List (Pair Nat Nat) :=
+    -- Chains use fx_lex output only. Each lexer step adds at most one token.
+    -- Each recursive chain step consumes at least one, so the lexer budget suffices.
+    let fuel := S (str_len src) in
+    -- Only a chain suppresses later candidates inside its span.
+    (fix go (tokens : List FxTok) (limit : Nat) (state : StClosedLines) (acc : List (Pair Nat Nat))
         : List (Pair Nat Nat) := match tokens with
       | Nil => reverse_lin(Pair Nat Nat, acc)
-      | Cons token rest => match st_empty_at token rest with
-        | Nothing => go rest state acc
-        | Just finish => let (MkPair closed next) := st_closed_at (fx_tok_line token) state in
-            go rest next (if closed then acc
-              else Cons (Pair Nat Nat) (MkPair Nat Nat (fx_tok_start token) finish) acc)
+      | Cons token rest =>
+        if chains && fx_has_code token fx_c_cons && leb_nat limit (fx_tok_start token) then
+          match st_chain_at src fuel tokens rest with
+          | Nothing => go rest limit state acc
+          | Just chain => let (MkStChain stop _) := chain in
+              go rest stop state (Cons (Pair Nat Nat) (MkPair Nat Nat (fx_tok_start token) stop) acc)
+          end
+        else match st_empty_at token rest with
+        | Nothing => go rest limit state acc
+        | Just finish =>
+            let (MkPair closed next) := st_closed_at (fx_tok_line token) state in
+            let start := fx_tok_start token in
+            go rest limit next (if closed || ltb_nat start limit then acc
+              else Cons (Pair Nat Nat) (MkPair Nat Nat start finish) acc)
         end
-      end) input initial (Nil (Pair Nat Nat));
+      end) input Z initial [];
 
 def st_empty_literal_spans_from_tokens (input : List FxTok) (closed_lines : List Nat) : List (Pair Nat Nat) :=
-    st_empty_literal_spans input (StClosedKnown closed_lines);
+    st_literal_candidates input (StClosedKnown closed_lines) False "";
 
 def st_literal_merge : List (Pair Nat Nat) -> List (Pair Nat Nat) -> List (Pair Nat Nat) :=
   fix merge (chains : List (Pair Nat Nat)) (empty : List (Pair Nat Nat)) : List (Pair Nat Nat) :=
@@ -217,24 +233,26 @@ def st_literal_merge : List (Pair Nat Nat) -> List (Pair Nat Nat) -> List (Pair 
           end) empty
     end;
 
-private def st_scan_closed_literals (report_lines : Bool) (src : String) : Pair (List (Pair Nat Nat)) (List Nat) :=
+private def st_scan_closed_literals (report_lines : Bool) (src : String) (shared : Maybe (List Nat))
+    : Pair (List (Pair Nat Nat)) (List Nat) :=
     match str_contains src "Nil" with
     | False => MkPair (List (Pair Nat Nat)) (List Nat) [] []
-    | True => match str_contains src "Cons" with
-      | False => MkPair (List (Pair Nat Nat)) (List Nat)
-          (st_empty_literal_spans_from_tokens (fx_lex src) []) []
-      | True =>
-          let closed : List Nat := if report_lines then st_literal_lines(str_lines src, S Z, Nil Nat) else [] in
-          let tokens : List FxTok := fx_lex src in
-          let chains : List (Pair Nat Nat) := st_literal_spans_from_tokens src tokens in
-          let empty : List (Pair Nat Nat) := if report_lines then st_empty_literal_spans_from_tokens tokens closed
-            else st_empty_literal_spans tokens (StClosedPending src) in
-          MkPair (List (Pair Nat Nat)) (List Nat) (st_literal_merge chains empty) closed
-      end
+    | True =>
+        let chains := str_contains src "Cons" in
+        let closed : List Nat := if chains && report_lines then st_literal_lines (str_lines src) 1 [] else [] in
+        let initial := if chains && notb report_lines then StClosedPending src else StClosedKnown closed in
+        let tokens := match shared with
+          | Nothing => fx_lex src
+          | Just bytes => fx_lex_bytes src bytes
+          end in
+        MkPair (List (Pair Nat Nat)) (List Nat) (st_literal_candidates tokens initial chains src) closed
     end;
 
 def st_closed_literal_facts (src : String) : Pair (List (Pair Nat Nat)) (List Nat) :=
-    st_scan_closed_literals True src;
+    st_scan_closed_literals True src (Nothing (List Nat));
+
+def st_closed_literal_spans_with_bytes (src : String) (shared : Maybe (List Nat)) : List (Pair Nat Nat) :=
+    fst (List (Pair Nat Nat)) (List Nat) (st_scan_closed_literals False src shared);
 
 def st_closed_literal_spans (src : String) : List (Pair Nat Nat) :=
-    fst (List (Pair Nat Nat)) (List Nat) (st_scan_closed_literals False src);
+    st_closed_literal_spans_with_bytes src (Nothing (List Nat));

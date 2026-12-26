@@ -11,6 +11,7 @@ from ourosmith.surface.library import quote, string_list
 
 FEATURES = ("filesystem", "filesystem-errors", "walk", "walk-limit", "workspace-walk-errors", "workspace-remove-links", "workspace-remove-empty", "temporary-files",
             "process-argv", "process-status", "environment", "stdin", "clock", "delay-action")
+MODULES = ("workspace", "fs_walk", "processx", "json", "async")
 
 HELPERS = """
 def unit_value (r : Either FsError Unit) : String :=
@@ -32,7 +33,7 @@ def kind_value (r : Either FsError FsPathKind) : String :=
   end;
 def walk_value (r : FsWalkResult) : String :=
   match r with
-  | FsWalkComplete names => str_join "|" (str_sort_uniq names)
+  | FsWalkComplete names => str_join "|" names
   | FsWalkTruncated _ => "truncated"
   | FsWalkUnreadable _ => "unreadable"
   | FsWalkUnsafe _ => "unsafe"
@@ -174,6 +175,13 @@ def program(seed):
     return source, expected, files
 
 
+def native_program(seed):
+    """Source bytes relative to _build/anvil_io/src and the independent runtime oracle."""
+    body, values, files = program(seed)
+    header = "".join(f'import "../../../std/{name}.ouro";\n' for name in MODULES)
+    return (header + body).encode(), values, files
+
+
 def run_checks(run, directory, saved=None):
     from frontend_regen import collect_units
 
@@ -192,7 +200,7 @@ def run_checks(run, directory, saved=None):
                  "expected_files": {name: data.hex() for name, data in expected_files.items()},
                  "child_source": child_source, "env_value": env_value, "stdin": stdin, "arguments": arguments}
     imports = "".join(f'import {quote(os.path.relpath(ROOT / "std" / (name + ".ouro"), directory).replace(chr(92), "/"))};\n'
-                      for name in ("workspace", "fs_walk", "processx", "json", "async"))
+                      for name in MODULES)
     path = directory / "main.ouro"
     if "bounded" in expected:
         (directory / "stdin-expected.bin").write_bytes(stdin.split("\n", 1)[1][3:].encode())

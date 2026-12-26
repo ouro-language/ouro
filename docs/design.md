@@ -69,6 +69,13 @@ behavioral tests, and clean-host acceptance provide separate evidence. Git,
 the CI runner, signing tools, the website, and editor extensions remain external
 environment or integration components.
 
+The [native source tree](build.md#native-source-tree) defines the
+Windows compiler and installed tool inputs. A native rebuild takes its
+compiler from a fixed sibling image and rechecks the captured inputs.
+The [hosted reference](architecture.md#transitional-c-path) retains its own
+entry points for recovery and comparison. A failed native command cannot
+select one of these entry points to continue the build.
+
 Linux x86-64 follows Windows in the release plan. It needs its own ABI,
 executable writer and platform adapter. Each retained target requires separate
 acceptance evidence. Identify unsupported targets explicitly.

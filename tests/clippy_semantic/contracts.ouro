@@ -3,6 +3,7 @@ import "../quality_test_support.ouro",
   "imported_contracts.ouro",
   "../../tools/clippy/semantic_calls.ouro",
   "../../tools/clippy/semantic_contracts.ouro",
+  "../../tools/clippy/semantic_rules.ouro",
   "../../std/io.ouro";
 
 def ct_decl (name : Nat) (body : Expr) : ScDecl :=
@@ -254,12 +255,50 @@ private def ct_projection_view (root : CmIndexedRoot) (expected : Bool) : Bool :
 private def ct_projection_result (result : Either QualityInputError CmIndexedRoot) (expected : Bool) : Bool :=
     match result with | Left _ => False | Right root => ct_projection_view root expected end;
 
+private def ct_same_proof (left right : CgSProof) : Bool :=
+    let (MkCgSProof lc lo ln lr le) := left in
+    let (MkCgSProof rc ro rn rr re) := right in
+    let bounds (range : Maybe (Pair Nat Nat)) : List Nat := match range with
+      | Nothing => []
+      | Just pair => let (MkPair start stop) := pair in [start, stop]
+      end in
+    prim_string_eq lc rc && prim_string_eq lo ro && eq_nat ln rn
+      && eq_nat_list (bounds lr) (bounds rr) && prim_string_eq le re;
+
+private def ct_projection_matches (full projected : Either QualityInputError CmIndexedRoot)
+    (expected : List String) : Bool :=
+    if let Right before := full then
+      if let Right after := projected then
+        let (CmIndexedRootOf original _ _ _) := before in
+        let (CmIndexedRootOf current _ _ _) := after in
+        let local (unit : ClippySemanticUnit) (decl : ScDecl) : Bool :=
+          eq_nat (sc_decl_module decl) (cm_entry unit) in
+        let roots := filter ScDecl (local original) (cm_declarations original) in
+        let same (a b : ScDecl) : Bool := local current b
+          && prim_string_eq (cm_unit_name original (sc_decl_name a)) (cm_unit_name current (sc_decl_name b)) in
+        let code (proof : CgSProof) : String := let (MkCgSProof rule _ _ _ _) := proof in rule in
+        if let Right a := cm_indexed_semantic_proofs before then
+          if let Right b := cm_indexed_semantic_proofs after then
+            let (MkPair prior _) := a in
+            let (MkPair actual _) := b in
+            notb (nullb ScDecl roots)
+              && prim_string_eq (cm_source original) (cm_source current)
+              && any ScDecl (fun (decl : ScDecl) => notb (local original decl)) (cm_declarations original)
+              && list_eq ScDecl same roots (cm_declarations current)
+              && list_eq String prim_string_eq (map CgSProof String code prior) expected
+              && list_eq CgSProof ct_same_proof prior actual
+          else False
+        else False
+      else False
+    else False;
+
 private def ct_projection_law : IO Bool :=
     let indirect := "tests/clippy_semantic/fixtures/clone-transitive.ouro" in
     let direct := "tests/clippy_semantic/fixtures/clone-imported.ouro" in
     let cold := cm_load_session_root (fun (_ : InternState) => False) "." in
     let shared := cm_load_session_root (fun (_ : InternState) => True) "." in
     do let! full := cm_load_indexed_root False "." indirect empty_intern cm_cache0;
+       let! full_direct := cm_load_indexed_root False "." direct empty_intern cm_cache0;
        let! projected := cold indirect empty_intern cm_cache0;
        let! selected := cold direct empty_intern cm_cache0;
        match! shared indirect empty_intern cm_cache0 with
@@ -273,7 +312,10 @@ private def ct_projection_law : IO Bool :=
                   io_pure Bool (cm_snapshot_projection_contracts
                     && ct_projection_result full True && ct_projection_result projected False
                     && ct_projection_result selected True && ct_projection_view first True
-                    && ci_cache_hit cache ct_projection_provider source && ct_projection_result reused True)
+                    && ci_cache_hit cache ct_projection_provider source && ct_projection_result reused True
+                    && ct_projection_matches full projected []
+                    && ct_projection_matches full_direct selected ["OURO-CLIPPY-MAINT-012"]
+                    && ct_projection_matches full_direct reused ["OURO-CLIPPY-MAINT-012"])
            end
        end;
 
@@ -296,6 +338,23 @@ private def ct_registry_reuse (root : CmIndexedRoot) : IO Bool :=
       else io_pure Bool False
     else io_pure Bool False;
 
+private def ct_import_metadata : Bool :=
+    let define (name implicit_count : Nat) (params : List DefParam) :=
+      DDef name (ESort 0) (ENat 1) implicit_count params in
+    let inferred : List DefParam := [DefStaticEvaluation True] in
+    let decls : List Decl :=
+      [ DImport 8, define 1 0 [DefParamOf 1 1 (Nothing Expr)], define 2 0 inferred
+      , DImport 8, DAxiom 6 (ESort 0), define 2 1 [], define 3 1 [], define 3 0 inferred
+      , DImport 7, define 4 0 [DefParamOf 2 1 (Nothing Expr)], define 5 0 [DefParamOf 1 1 (Just Expr (ENat 9))]
+      ] in
+    let (MkPair imports signatures) := cs_import_metadata decls in
+    let tags (index : SourceNameIndex) := map Nat Nat (fun (name : Nat) =>
+      fromMaybe Nat 0 (source_name_index_lookup [name] index)) [1, 2, 3, 4, 5, 6, 7, 8] in
+    let actual := tags signatures in
+    eq_nat_list imports [8, 8, 7] && eq_nat_list imports (cm_import_ids decls) &&
+      eq_nat_list actual [0, cs_inferred_static, 1, 1, 1, 0, 0, 0] &&
+      eq_nat_list actual (tags (cs_special_signatures decls));
+
 def ct_laws : List (Pair String Bool) :=
     let incomplete_value (target : CmApi) : Bool :=
       notb (cs_complete (ct_value_run target (ct_value_family 2) ct_constructor_body 8 10)) in
@@ -305,7 +364,8 @@ def ct_laws : List (Pair String Bool) :=
         (cs_plain_parameter (DefParamOf 1 1 (Nothing Expr))
           && notb (cs_plain_parameter (DefParamOf 2 1 (Nothing Expr)))
           && notb (cs_plain_parameter (DefParamOf 1 1 (Just Expr (ENat 9))))
-          && notb (cs_plain_parameter (DefStaticEvaluation False)))
+          && notb (cs_plain_parameter (DefStaticEvaluation False))
+          && ct_import_metadata)
     , MkPair String Bool "shape-key-fails-closed"
         (nullb Nat (cs_shape_key [EDo []])
           && nullb Nat (cs_shape_key (replicate Expr (EVar 5) 65)))

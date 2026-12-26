@@ -1,5 +1,6 @@
 -- In-memory mutation tests. They never modify compiler or bootstrap files.
-import "../tools/native_hygiene_model.ouro", "../std/io.ouro";
+import "../tools/native_hygiene_model.ouro", "../tools/native_source_gate.ouro", "../tools/native_source_policy.ouro",
+  "../tools/native_toolchain_model.ouro", "../std/collections.ouro", "../std/io.ouro";
 
 private def hygiene_accepts (probe : HygieneProbe) (observation : HygieneObservation) : Bool :=
     if let Nothing := hygiene_issue probe observation then True else False;
@@ -42,16 +43,128 @@ private def hygiene_test (label : String) (ok : Bool) : IO Unit :=
     if ok then println (str_concat "NATIVE_HYGIENE_TEST_OK " label)
     else do eprintln (str_concat "NATIVE_HYGIENE_TEST_FAIL " label); exit 1;
 
+private def hygiene_native_inventory : Bool :=
+    let selected := native_source_selected in
+    let unique (count : Nat) (items : List String) :=
+      eq_nat (length String items) count && eq_nat (length String (str_sort_uniq items)) count in
+    let present (path : String) := native_source_unit_allowed path && selected path in
+    let absent (path : String) := notb (native_source_unit_allowed path || selected path) in
+    unique 32 source_gate_roots && all String present source_gate_roots &&
+      all String present ["compiler/pipeline_source.ouro", "compiler/checked_program_output.ouro",
+        "runtime/platform/windows_file.ouro", "std/io.ouro", "tools/native_build.ouro"] &&
+      all String absent ["compiler/stage0/driver.ouro", "compiler/bootstrap/check.ouro",
+        "scripts/check.ouro", "tests/check.ouro", "tools/hosted/fmt.ouro", "runtime/hosted/read.ouro",
+        "tools/HoStEd/cli.ouro", "compiler/backend.ouro", "compiler/checked_program_c.ouro",
+        "compiler/extract.ouro", "compiler/jsir.ouro", "compiler/pipeline.ouro", "compiler/print_c.ouro",
+        "std/io.c", "tools/../tools/native_build.ouro", "std/.ouro", "std/two.parts.ouro",
+        "std/future-module.ouro", "std/雪.ouro", "std/CON.ouro"] &&
+      unique 12 (map SourceGateRoute String SourceGateRoute_label source_gate_routes) &&
+      unique 12 (map SourceGateRoute String SourceGateRoute_owner source_gate_routes) &&
+      all SourceGateRoute (fun rule => present (SourceGateRoute_owner rule) &&
+        notb (nullb String (SourceGateRoute_required rule))) source_gate_routes;
+
+private def hygiene_native_accepts (rule : SourceGateRoute) (text : String) : Bool :=
+    if let Nothing := source_gate_wiring_issue rule text then True else False;
+
+private def hygiene_native_mutations (rule : SourceGateRoute) : Bool :=
+    let (MkSourceGateRoute _ _ required forbidden) := rule in
+    let text := str_join ";\n" required in
+    let accepts := hygiene_native_accepts rule in
+    let removed (part : String) := str_cat3 (str_replace text part "") "\n-- " part in
+    accepts text && all String (fun (item : String) => notb (accepts (removed item))) required &&
+      all String (fun (item : String) => notb (accepts (str_cat3 text "\n" item))) forbidden;
+
+private def hygiene_native_lex : Bool :=
+    let accepts := hygiene_native_accepts
+        (MkSourceGateRoute "test" "test.ouro" ["check input"] ["legacy"]) in
+    accepts "check -- legacy\n input" && accepts "check input; \"legacy\"" &&
+      notb (accepts "-- check input") && notb (accepts "\"check input\"") &&
+      notb (accepts "unchecked input") && notb (accepts "check input_more") &&
+      notb (accepts "check input; legacy");
+
+-- Both entry points import a shared unit. The reader deliberately accepts
+-- arbitrary names. The collector must refuse them before the read.
+private def hygiene_native_graph (mode : String) : IO Bool :=
+    let scenario := str_eq mode in
+    let compiler := "tools/root.ouro" in
+    let tool := "tools/tool.ouro" in
+    let library := "std/shared.ouro" in
+    let roots := if scenario "empty" then Nil String
+      else if scenario "root-alias" then ["tools/../tools/root.ouro", tool]
+      else if scenario "duplicate" then [compiler, compiler, tool] else [compiler, tool] in
+    let units := if scenario "order" then [compiler, library, tool]
+      else if scenario "old" then ["compiler/print_c.ouro", library, compiler, tool]
+      else if scenario "duplicate-unit" then [library, compiler, tool, tool]
+      else if scenario "extra" then [library, compiler, tool, "unused.ouro"]
+      else if scenario "omitted" then [compiler, tool] else [library, compiler, tool] in
+    let shared := "import \"../std/shared.ouro\";" in
+    let body (path : String) :=
+      if str_eq path library then
+        (if scenario "cycle" then "import \"../tools/root.ouro\";" else "def value : Nat := 1;")
+      else if str_eq path compiler then
+        (if scenario "absolute" then "import \"C:/other.ouro\";"
+         else if scenario "outside" then "import \"../../other.ouro\";"
+         else if scenario "old" then "import \"../compiler/print_c.ouro\";"
+         else if scenario "case" then "import \"../std/SHARED.ouro\";"
+         else if scenario "syntax" then "import \"../std/shared.ouro\" , broken;" else shared)
+      else if scenario "alias" then "import \"../std/./shared.ouro\";" else shared in
+    let budget := native_toolchain_source_cap native_toolchain_policy in
+    let remaining := sub budget (str_len shared) in
+    let expected (path : String) := if str_eq path compiler then budget
+      else if str_eq path library then remaining else sub remaining (str_len (body library)) in
+    let read (cap : Nat) (path : String) := io_pure (Either String String)
+      (if scenario "generated" && notb (eq_nat cap (expected path)) then Left String String "incorrect read budget"
+       else if scenario "unreadable" && str_eq path tool then Left String String "locked file"
+       else Right String String (body path)) in
+    if scenario "generated" then match! source_gate_collect read roots with
+      | Left _ => io_pure Bool False
+      | Right actual => io_pure Bool (list_eq String str_eq units actual)
+      end
+    else match! source_gate_closure read roots units with
+    | Right _ => io_pure Bool (scenario "shared")
+    | Left cause => io_pure Bool (notb (scenario "shared") &&
+        str_contains cause (if scenario "cycle" then "import cycle"
+          else if scenario "syntax" then "collect_units:"
+          else if scenario "absolute" || scenario "alias" then "invalid native import"
+          else if scenario "unreadable" then "locked file"
+          else if scenario "extra" || scenario "order" || scenario "duplicate-unit" then "source inventory differs"
+          else if scenario "empty" || scenario "duplicate" then "native entry points"
+          else if scenario "root-alias" then "undeclared native entry point"
+          else "undeclared source"))
+    end;
+
+private def hygiene_native_refusals : IO Bool :=
+    io_fold String Bool (fun (passed : Bool) (mode : String) =>
+      do let! ok := hygiene_native_graph mode;
+         if ok then io_pure Bool passed
+         else do eprintln (str_concat "unexpected native import result for " mode); io_pure Bool False) True
+      ["empty", "duplicate", "root-alias", "omitted", "extra", "order", "cycle", "syntax", "unreadable",
+       "absolute", "alias", "outside", "old", "case", "duplicate-unit"];
+
 -- @entry main
 def main : IO Unit :=
     let checks := hygiene_checks in
     let probes := concat_map HygieneCheck HygieneProbe HygieneCheck_probes checks in
     let paths := str_sort_uniq (map HygieneProbe String hygiene_path probes) in
     let labels := str_sort_uniq (map HygieneCheck String HygieneCheck_label checks) in
-    do hygiene_test "inventory" (eq_nat (length HygieneCheck checks) 22 && eq_nat (length String labels) 22 &&
-         eq_nat (length HygieneProbe probes) 47 && eq_nat (length String paths) 30);
+    do hygiene_test "inventory" (eq_nat (length HygieneCheck checks) 24 && eq_nat (length String labels) 24 &&
+         eq_nat (length HygieneProbe probes) 52 && eq_nat (length String paths) 33);
        hygiene_test "valid-entries" (all HygieneProbe (fun (probe : HygieneProbe) =>
          hygiene_accepts probe (hygiene_fixture probe)) probes);
        hygiene_test "missing-and-unreadable" (all HygieneProbe hygiene_status_test probes);
        hygiene_test "mutated-wiring" (all HygieneProbe hygiene_rejects_mutations probes);
+       hygiene_test "native-inventory" hygiene_native_inventory;
+       let entries := source_gate_entries native_source_names;
+       hygiene_test "native-library" (eq_nat (length String (str_sort_uniq entries)) (add 32 89) &&
+         native_source_distinct entries && notb (native_source_distinct ["std/io.ouro", "std/IO.ouro"]) &&
+         all String (fun path => elem String prim_string_eq path entries)
+           ["std/byte_view.ouro", "std/csv.ouro", "std/practical.ouro", "std/gate/share.ouro"] &&
+         notb (elem String prim_string_eq "compiler/pipeline_source.ouro" entries));
+       hygiene_test "native-wiring" (hygiene_native_lex &&
+         all SourceGateRoute hygiene_native_mutations source_gate_routes);
+       let! valid := hygiene_native_graph "shared";
+       let! generated := hygiene_native_graph "generated";
+       hygiene_test "native-closure" (valid && generated);
+       let! refused := hygiene_native_refusals;
+       hygiene_test "native-refusals" refused;
        println "NATIVE_HYGIENE_TESTS_OK";

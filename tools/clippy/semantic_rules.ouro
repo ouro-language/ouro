@@ -15,22 +15,34 @@ def cm_work_key (call : ClippyCallFact) : String :=
     prim_string_concat (cm_region_key call) (prim_string_concat
       (prim_string_of_nat (cm_call_callee call)) (cm_args_key (cm_call_args call)));
 
+private def cm_repeat_candidate (pure : Bool) (cost : Nat) : Bool := pure && eq_nat cost 1;
+
+private def cm_work_roles : List Nat := [15,16,17,42,47,50];
+private def cm_traversal_roles : List Nat := [18,19,20,22,43,48];
+
+private def cm_work_args (role : Nat) (args : List CmValue) : Bool :=
+    memNat role cm_work_roles && all CmValue cm_value_known args && cm_args_dynamic args;
+
+private def cm_traversal_args (role : Nat) (args : List CmValue) : Bool :=
+    memNat role cm_traversal_roles && all CmValue cm_value_known args &&
+      notb (cm_value_constant (cm_last_value args));
+
 def cm_work_eligible (call : ClippyCallFact) : Bool :=
     let (CmCall _ _ _ _ role pure cost args _) := call in
-    andb pure (eq_nat cost 1)
-      && elem Nat eq_nat role [15,16,17,42,47,50]
-      && all CmValue cm_value_known args
-      && cm_args_dynamic args;
+    cm_repeat_candidate pure cost && cm_work_args role args;
 
 def cm_traversal_eligible (call : ClippyCallFact) : Bool :=
     let (CmCall _ _ _ _ role pure cost args _) := call in
-    andb pure (eq_nat cost 1)
-      && elem Nat eq_nat role [18,19,20,22,43,48]
-      && all CmValue cm_value_known args
-      && notb (cm_value_constant (cm_last_value args));
+    cm_repeat_candidate pure cost && cm_traversal_args role args;
+
+def cm_has_two_calls (calls : List ClippyCallFact) : Bool := match calls with
+    | Nil => False
+    | Cons _ rest => match rest with | Nil => False | Cons _ _ => True end
+    end;
 
 private def cm_sorted_work (key : ClippyCallFact -> String) (selected : List ClippyCallFact)
     : List (Pair String ClippyCallFact) :=
+    if notb (cm_has_two_calls selected) then [] else
     let keyed : List (Pair String ClippyCallFact) := map ClippyCallFact (Pair String ClippyCallFact)
       (fun (call : ClippyCallFact) => MkPair String ClippyCallFact (key call) call) selected in
     quality_sort (Pair String ClippyCallFact)
@@ -83,35 +95,29 @@ private def cm_shared_prefix_zero_id (unit : ClippySemanticUnit) (apis : CmApiIn
     end;
 
 -- A forwarding summary can inherit a role. This rule needs the direct contracts.
-private def cm_shared_prefix_eligible (zero : Maybe Nat) (apis : CmApiIndex) (call : ClippyCallFact) : Bool :=
-    let (CmCall _ callee _ _ role pure cost args _) := call in
-    if orb(eq_nat role 40, eq_nat role 41) then
-      if andb pure (eq_nat cost 1) then
-        if andb (eq_nat(length CmValue args, 3))
-            (all CmValue cm_value_known_non_io args) then
-          let count : CmValue := cm_arg_at 1 args in
-          let zero_count : Bool := if cm_law_nat 0 count then True
-            else match zero with
-              | Nothing => False
-              | Just id => andb(eq_nat(cm_value_kind count, 2), eq_nat(cm_value_id count, id))
-            end in
-          if orb(zero_count, cm_value_constant (cm_arg_at 2 args)) then False
-          else match cm_api_lookup(callee, apis) with
-            | Nothing => False
-            | Just api => let contract : CmContract := cm_api_contract api in
-                andb(eq_nat(cm_contract_role contract, role),
-                  prim_string_eq(cm_contract_module contract, "std/data.ouro"))
-            end
-        else False
-      else False
+private def cm_shared_prefix_eligible (zero : Maybe Nat) (apis : CmApiIndex)
+    (callee role : Nat) (args : List CmValue) : Bool :=
+    if (eq_nat role 40 || eq_nat role 41) && eq_nat (length CmValue args) 3 &&
+        all CmValue cm_value_known_non_io args then
+      let count : CmValue := cm_arg_at 1 args in
+      let zero_count : Bool := if cm_law_nat 0 count then True
+        else match zero with
+          | Nothing => False
+          | Just id => eq_nat (cm_value_kind count) 2 && eq_nat (cm_value_id count) id
+        end in
+      if zero_count || cm_value_constant (cm_arg_at 2 args) then False
+      else match cm_api_lookup callee apis with
+        | Nothing => False
+        | Just api => let contract := cm_api_contract api in
+            eq_nat (cm_contract_role contract) role && prim_string_eq (cm_contract_module contract) "std/data.ouro"
+        end
     else False;
 
 private def cm_shared_prefix_key (call : ClippyCallFact) : String :=
     prim_string_concat (cm_region_key call) (cm_args_key (cm_call_args call));
 
-private def cm_shared_prefix_proofs (zero : Maybe Nat) (apis : CmApiIndex)
-    (decl : ScDecl) (owner : String) (calls : List ClippyCallFact) : List CgSProof :=
-    let selected : List ClippyCallFact := filter ClippyCallFact (cm_shared_prefix_eligible zero apis) calls in
+private def cm_shared_prefix_proofs (decl : ScDecl) (owner : String)
+    (selected : List ClippyCallFact) : List CgSProof :=
     (fix go (remaining : List (Pair String ClippyCallFact)) (reported : Bool) : List CgSProof :=
       match remaining with
       | Nil => []
@@ -131,6 +137,28 @@ private def cm_shared_prefix_proofs (zero : Maybe Nat) (apis : CmApiIndex)
             else go rest False
         end
       end) (cm_sorted_work cm_shared_prefix_key selected) False;
+
+-- The three role sets are disjoint. Stable ties must keep the original call order.
+private def cm_repeated_proofs (zero : Maybe Nat) (apis : CmApiIndex)
+    (decl : ScDecl) (owner : String) (calls : List ClippyCallFact) : List CgSProof :=
+    if notb (cm_has_two_calls calls) then [] else
+    (fix collect (remaining work traversals prefixes : List ClippyCallFact) : List CgSProof :=
+      match remaining with
+      | Nil => append CgSProof (cm_repeated decl owner CmRepeatedWorkProof
+          "the same registered pure conversion/parse/normalization consumes the same value in one effect-free region"
+          cm_work_key (reverse_lin ClippyCallFact work))
+          (append CgSProof (cm_repeated decl owner CmRepeatedTraversalProof
+              "the same registered pure traversal is repeated with identical callee and all argument identities in one effect-free region"
+              cm_work_key (reverse_lin ClippyCallFact traversals))
+            (cm_shared_prefix_proofs decl owner (reverse_lin ClippyCallFact prefixes)))
+      | Cons call rest => let (CmCall _ callee _ _ role pure cost args _) := call in
+          if notb (cm_repeat_candidate pure cost) then collect rest work traversals prefixes
+          else if cm_work_args role args then collect rest (Cons ClippyCallFact call work) traversals prefixes
+          else if cm_traversal_args role args then collect rest work (Cons ClippyCallFact call traversals) prefixes
+          else if cm_shared_prefix_eligible zero apis callee role args then
+            collect rest work traversals (Cons ClippyCallFact call prefixes)
+          else collect rest work traversals prefixes
+      end) calls [] [] [];
 
 -- Join producer ordinals with outer call arguments; no expression re-walk and
 -- no per-call scan of the entire event stream. Both cursors are sorted once.
@@ -369,10 +397,11 @@ def cm_composition_pair (decl : ScDecl) (owner : String) (outer : ClippyCallFact
        else if elem Nat eq_nat role [35,36] then cm_complement_pair decl owner outer inner
        else []);
 
+private def cm_nested_roles : List Nat := [18,20,21,33,34,35,36,37,40,41,42,43,44,45,51,52,53,55,56,57,61,62];
+
 private def cm_nested_request (call : ClippyCallFact) : Maybe (Pair Nat ClippyCallFact) :=
     let role : Nat := cm_call_role call in
-    if orb (cm_result_contract_role role)
-        (elem Nat eq_nat role [18,20,21,33,34,35,36,37,40,41,42,43,44,45,51,52,53,55,56,57,61,62]) then
+    if leb_nat 18 role && (cm_result_contract_role role || memNat role cm_nested_roles) then
       let source : CmValue := cm_nested_value call in
       if cm_nested_producer_value source then
         Just (Pair Nat ClippyCallFact) (MkPair Nat ClippyCallFact (cm_value_id source) call)
@@ -386,7 +415,7 @@ def cm_producers_at (id : Nat) : List ClippyCallFact -> List ClippyCallFact :=
       | True => advance rest | False => calls end
     end;
 
--- One sorted join serves both the built-in and collection-specific laws.
+-- For one request, find selects the same first producer as the stable sort.
 -- The optional consumer never receives expressions or an event stream.
 def cm_nested_laws_using (decl : ScDecl) (owner : String) (calls : List ClippyCallFact) (bound : List Nat)
     (extra : ClippyCallFact -> ClippyCallFact -> Bool -> List CgSProof) : List CgSProof :=
@@ -394,13 +423,20 @@ def cm_nested_laws_using (decl : ScDecl) (owner : String) (calls : List ClippyCa
         filter_map ClippyCallFact (Pair Nat ClippyCallFact) cm_nested_request calls in
     match selected with
     | Nil => []
-    | Cons _ _ => let requests : List (Pair Nat ClippyCallFact) := quality_sort (Pair Nat ClippyCallFact)
+    | Cons first more => let single := nullb (Pair Nat ClippyCallFact) more in
+        let requests := if single then selected else quality_sort (Pair Nat ClippyCallFact)
             (fun (left : Pair Nat ClippyCallFact) (right : Pair Nat ClippyCallFact) =>
               let (MkPair left_source left_call) := left in let (MkPair right_source right_call) := right in
               match eq_nat left_source right_source with
               | True => leb_nat(cm_call_node left_call, cm_call_node right_call)
               | False => leb_nat left_source right_source end) selected in
-        let producers : List ClippyCallFact := quality_sort ClippyCallFact
+        let producers : List ClippyCallFact := if single then
+            let (MkPair id _) := first in
+            match find ClippyCallFact (fun (call : ClippyCallFact) => eq_nat (cm_call_node call) id) calls with
+            | Nothing => []
+            | Just producer => [producer]
+            end
+          else quality_sort ClippyCallFact
             (fun (a : ClippyCallFact) (b : ClippyCallFact) => leb_nat(cm_call_node a, cm_call_node b)) calls in
         (fix join (pending : List (Pair Nat ClippyCallFact)) (available : List ClippyCallFact)
             (bindings : List Nat) : List CgSProof :=
@@ -472,14 +508,7 @@ def cm_definition_proofs_using_join (unit : ClippySemanticUnit) (apis : CmApiInd
     let paths : List CgSProof := cm_result_path_proofs (cm_render_proof(decl, owner)) decl events calls in
     append CgSProof (append CgSProof (cm_render_findings decl owner findings)
         (append CgSProof paths (nested(decl, owner, calls, bound))))
-      (append CgSProof required
-        (append CgSProof (cm_repeated decl owner CmRepeatedWorkProof
-          "the same registered pure conversion/parse/normalization consumes the same value in one effect-free region"
-          cm_work_key (filter ClippyCallFact cm_work_eligible calls))
-          (append CgSProof (cm_repeated decl owner CmRepeatedTraversalProof
-              "the same registered pure traversal is repeated with identical callee and all argument identities in one effect-free region"
-              cm_work_key (filter ClippyCallFact cm_traversal_eligible calls))
-            (cm_shared_prefix_proofs zero apis decl owner calls))));
+      (append CgSProof required (cm_repeated_proofs zero apis decl owner calls));
 
 -- Structural streams include signature and body. Only binder declarations
 -- and binder uses differ between exact and alpha streams.
@@ -558,13 +587,7 @@ def cm_clone_call_known (apis : CmApiIndex) (call : ClippyCallFact) : Bool := ma
 def cm_clone_calls_known (apis : CmApiIndex) : List ClippyCallFact -> Bool :=
   all ClippyCallFact (cm_clone_call_known apis);
 
--- These are eligibility checks, not truncated analysis. Every selected
--- candidate still retains and compares its complete alpha and exact streams.
-def cm_has_two_calls (calls : List ClippyCallFact) : Bool := match calls with
-    | Nil => False
-    | Cons _ rest => match rest with | Nil => False | Cons _ _ => True end
-    end;
-
+-- Each selected candidate retains its complete alpha and exact streams.
 def cm_has_tokens (needed : Nat) (events : List CmEvent) : Bool :=
   (fix go (pending : List CmEvent) (remaining : Nat) : Bool := match remaining with
     | Z => True

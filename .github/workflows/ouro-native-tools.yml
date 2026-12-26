@@ -680,9 +680,7 @@ jobs:
 
           def io_programs():
               seed = pr["seed_base"]
-              body, values, files = io.program(seed)
-              header = "".join(f'import "../../../std/{name}.ouro";\n'
-                               for name in ("workspace", "fs_walk", "processx", "json", "async"))
+              source, values, files = io.native_program(seed)
               # The native helper implements the same argument and exit contract as the C fixture.
               helper = r"""import "../../../std/io.ouro", "../../../std/text.ouro";
 
@@ -701,7 +699,7 @@ jobs:
                                  expected_files={name: data.hex() for name, data in files.items()},
                                  env_value=f"env-{seed}", arguments=["alpha", "space arg", ""])
               text = json.dumps(description, separators=(",", ":"), ensure_ascii=False) + "\n"
-              return [plan("io", "main", seed, (header + body).encode(), 88, BUILD_TIMEOUT_S),
+              return [plan("io", "main", seed, source, 88, BUILD_TIMEOUT_S),
                       plan("io", "helper", seed, helper.encode(), 71, BUILD_TIMEOUT_S)], hashlib.sha256(text.encode()).hexdigest()
 
           def expressions(rows):
@@ -751,7 +749,7 @@ jobs:
 
           def library_programs():
               seed = pr["seed_base"]
-              counts = dict(strings=71, paths=68, data=71, crypto=72, protocols=82, tables=76,
+              counts = dict(strings=71, paths=68, data=73, crypto=72, protocols=82, tables=76,
                             helpers=68, workflow=98, application=100)
               require(tuple(counts) == tuple(FAMILIES), "changed library inventory")
               rows, plans = [], []
@@ -909,6 +907,7 @@ jobs:
           - group: cli
             entries: >-
               coil=tools/coil.ouro ouro-fmt=tools/fmt.ouro ouro-lsp=tools/lsp.ouro
+              ouro-synthesize=tools/lsp_synthesis_worker.ouro
               ouro-pkg=tools/pkg/main.ouro ouro-test=tools/test/main.ouro
               ouro-tools=tools/native_tools.ouro ouro-toolchain=tools/native_toolchain.ouro
           - group: quality
@@ -935,10 +934,6 @@ jobs:
               ouro-suite-analyze-inputs=tests/native_analyze_inputs.ouro
               ouro-suite-analyze-provider=tests/native_analyze_provider.ouro
               ouro-analyze-report=tools/analyze/bounded_report_main.ouro
-              ouro-compiler-smith=tests/compiler_smith_runner.ouro
-              ouro-suite-anvil-kernel=tests/native_anvil_kernel_tests.ouro
-              ouro-suite-anvil-surface=tests/native_anvil_surface_tests.ouro
-              ouro-suite-anvil-negative=tests/native_anvil_surface_negative.ouro
           - group: performance-tests
             entries: >-
               ouro-suite-semantic-performance=tests/clippy_semantic/performance.ouro
@@ -980,6 +975,7 @@ jobs:
               native_http=tests/native_http_suite.ouro
           - group: clients
             entries: >-
+              ouro-anvil-module=tests/native_anvil_module_main.ouro
               ouro-suite-acceptance=tests/native_tools_acceptance.ouro ouro-suite-format=tests/native_format_suite.ouro
               ouro-suite-replace=tests/native_format_replace_tests.ouro
               ouro-suite-lsp=tests/native_lsp_suite.ouro ouro-suite-pkg=tests/native_pkg_suite.ouro
@@ -989,7 +985,12 @@ jobs:
               ouro-suite-imports=tests/native_imports_suite.ouro
               ouro-suite-ergonomics=tests/native_ergonomics.ouro
               ouro-suite-check-manifest=tests/native_check_manifest.ouro
-              ouro-anvil-module=tests/native_anvil_module_main.ouro
+          - group: integration-tests
+            entries: >-
+              ouro-compiler-smith=tests/compiler_smith_runner.ouro
+              ouro-suite-anvil-kernel=tests/native_anvil_kernel_tests.ouro
+              ouro-suite-anvil-surface=tests/native_anvil_surface_tests.ouro
+              ouro-suite-anvil-negative=tests/native_anvil_surface_negative.ouro
               ouro-suite-repo-controls=tests/native_repo_controls.ouro
               ouro-suite-retained=tests/compiler_retained_tests.ouro
               ouro-suite-shed=tests/native_shed_tests.ouro
@@ -1258,6 +1259,11 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[p8]') || contains(github.event.head_commit.message, '[p8-smoke]') || contains(github.event.head_commit.message, '[p8-probes]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      manifest: ${{ steps.transfer.outputs.manifest }}
+      units: ${{ steps.transfer.outputs.units }}
+      observer: ${{ steps.transfer.outputs.observer }}
+      snapshots: ${{ steps.transfer.outputs.snapshots }}
     permissions:
       actions: read
       contents: read
@@ -1266,6 +1272,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Verify the rebuild observer on isolated transfer fixtures
+        run: python3 -B scripts/test_native_selfhost.py RebuildTransferTests -v
       - name: Retrieve the unsigned N3
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -1302,6 +1310,117 @@ jobs:
           path: _build/p8/ouro-native-build.exe
           if-no-files-found: error
           retention-days: 7
+      - name: Seal the complete native source tree independently of the compiler graph
+        id: transfer
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHONPATH=scripts python3 -B - >> "$GITHUB_OUTPUT" <<'PY'
+          import os
+          import zipfile
+          from pathlib import Path
+          from native_selfhost import sha256_file, transfer_native_sources
+
+          transfer_native_sources(Path("_build/retirement"), os.environ)
+          # Keep CI observation scripts outside the sealed compiler and tool inputs.
+          archive = Path("_build/snapshot-observers.zip")
+          with zipfile.ZipFile(archive, "x") as bundle:
+              for name in ("native-snapshots.ps1", "native-groups.ps1", "native-anvil-observation.ps1"):
+                  bundle.write(Path(".github/scripts") / name, name)
+              for fixture in ("tests/analyze/format_good/lf.ouro", "tests/analyze/format_bad/crlf.ouro"):
+                  bundle.write(fixture, fixture)
+          print("snapshots=" + sha256_file(archive))
+          PY
+      - name: Transfer the Windows snapshot observers separately
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: native-snapshot-observers
+          path: _build/snapshot-observers.zip
+          if-no-files-found: error
+          retention-days: 7
+      - name: Transfer the clean sources without a repository checkout
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: native-source-inputs
+          path: _build/retirement
+          if-no-files-found: error
+          retention-days: 7
+
+  rebuild-2:
+    name: Rebuild N2 on Windows from a source-only tree
+    needs: seed
+    if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[p8]') }}
+    runs-on: windows-2025
+    timeout-minutes: 360
+    outputs:
+      receipt: ${{ steps.rebuild.outputs.receipt }}
+    steps:
+      - name: Restore only the sealed source inputs and the external observer
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: native-source-inputs
+          path: retirement
+      - name: Recheck the input inventory and compare complete N2 bytes
+        id: rebuild
+        env:
+          MANIFEST_SHA256: ${{ needs.seed.outputs.manifest }}
+          UNITS_SHA256: ${{ needs.seed.outputs.units }}
+          OBSERVER_SHA256: ${{ needs.seed.outputs.observer }}
+        shell: pwsh
+        run: |
+          if ((Get-FileHash retirement/observe.ps1).Hash.ToLowerInvariant() -cne $env:OBSERVER_SHA256) {
+            throw 'Unexpected rebuild observer'
+          }
+          ./retirement/observe.ps1 -Stage N2
+          "receipt=$((Get-FileHash retirement/N2.json).Hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+      - name: Retain the compared image and rebuild receipt
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rebuilt-N2
+          path: |
+            retirement/N2.exe
+            retirement/N2.json
+          if-no-files-found: error
+          retention-days: 7
+
+  rebuild-3:
+    name: Rebuild N3 on Windows from a source-only tree
+    needs: [seed, rebuild-2]
+    if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[p8]') }}
+    runs-on: windows-2025
+    timeout-minutes: 360
+    steps:
+      - name: Restore only the sealed source inputs and the external observer
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: native-source-inputs
+          path: retirement
+      - name: Restore the previously matched N2
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: rebuilt-N2
+          path: retirement
+      - name: Recheck the input inventory and compare complete N3 bytes
+        env:
+          PREDECESSOR_RECEIPT_SHA256: ${{ needs.rebuild-2.outputs.receipt }}
+          MANIFEST_SHA256: ${{ needs.seed.outputs.manifest }}
+          UNITS_SHA256: ${{ needs.seed.outputs.units }}
+          OBSERVER_SHA256: ${{ needs.seed.outputs.observer }}
+        shell: pwsh
+        run: |
+          if ((Get-FileHash retirement/observe.ps1).Hash.ToLowerInvariant() -cne $env:OBSERVER_SHA256) {
+            throw 'Unexpected rebuild observer'
+          }
+          ./retirement/observe.ps1 -Stage N3
+      - name: Retain the compared image and rebuild receipt
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rebuilt-N3
+          path: |
+            retirement/N3.exe
+            retirement/N3.json
+          if-no-files-found: error
+          retention-days: 7
 
   bootstrap:
     name: Build ${{ matrix.name }} directly with N3
@@ -1318,10 +1437,11 @@ jobs:
           - name: ouro-tools
             source: tools/native_tools.ouro
     steps:
-      - name: Checkout the tool sources
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Restore only the sealed tool sources and rebuild observer
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          persist-credentials: false
+          name: native-source-inputs
+          path: retirement
       - name: Restore the checked native compiler
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -1331,15 +1451,28 @@ jobs:
         env:
           ENTRY: ${{ matrix.source }}
           IMAGE: _build/p8/${{ matrix.name }}.exe
+          MANIFEST_SHA256: ${{ needs.seed.outputs.manifest }}
+          UNITS_SHA256: ${{ needs.seed.outputs.units }}
+          OBSERVER_SHA256: ${{ needs.seed.outputs.observer }}
         run: |
-          $seed = "_build/p8/ouro-native-build.exe"
+          $seed = (Get-Item _build/p8/ouro-native-build.exe).FullName
+          $image = [IO.Path]::GetFullPath($env:IMAGE)
           $hash = $env:P7_COMPILER_SHA256
-          if ((Get-FileHash $seed).Hash -ne $hash -or (Test-Path $env:IMAGE)) { throw "Invalid compiler or stale output" }
+          if ((Get-FileHash $seed).Hash -ne $hash -or (Test-Path $image)) { throw "Invalid compiler or stale output" }
           $env:PATH = ""
-          & $seed $env:ENTRY $env:IMAGE
-          if ($LASTEXITCODE -ne 0) { throw "Native build failed for $env:ENTRY" }
+          function Confirm-Inputs {
+            if ((Get-FileHash retirement/observe.ps1).Hash -ne $env:OBSERVER_SHA256) { throw 'Unexpected rebuild observer' }
+            & ./retirement/observe.ps1 -Stage Inputs
+          }
+          Confirm-Inputs
+          Push-Location retirement/source
+          try {
+            & $seed $env:ENTRY $image
+            if ($LASTEXITCODE -ne 0) { throw "Native build failed for $env:ENTRY" }
+          } finally { Pop-Location }
+          Confirm-Inputs
           if ((Get-FileHash $seed).Hash -ne $hash) { throw "Compiler changed" }
-          Get-FileHash $env:IMAGE
+          Get-FileHash $image
       - name: Transfer the directly emitted executable
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -1350,19 +1483,25 @@ jobs:
 
   tools:
     name: Compile native tool group / ${{ matrix.group }}
-    needs: bootstrap
+    needs: [seed, bootstrap]
     runs-on: windows-2025
     timeout-minutes: 360
     strategy:
       fail-fast: false
       max-parallel: 4
       matrix:
-        group: ${{ fromJSON(contains(github.event.head_commit.message, '[p8-smoke]') && '["fmt"]' || '[1,2,3,4,5,6,7]') }}
+        group: ${{ fromJSON(contains(github.event.head_commit.message, '[p8-smoke]') && '["fmt"]' || '[1,2,3,4,5,6,7,8]') }}
     steps:
-      - name: Checkout the tool sources
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Restore only the sealed tool sources and rebuild observer
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          persist-credentials: false
+          name: native-source-inputs
+          path: retirement
+      - name: Restore the external snapshot observers
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: native-snapshot-observers
+          path: _build
       - name: Restore the compiler and native drivers
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -1372,8 +1511,23 @@ jobs:
       - name: Build assigned tool snapshots through the native driver
         env:
           GROUP: ${{ matrix.group }}
+          MANIFEST_SHA256: ${{ needs.seed.outputs.manifest }}
+          UNITS_SHA256: ${{ needs.seed.outputs.units }}
+          OBSERVER_SHA256: ${{ needs.seed.outputs.observer }}
+          SNAPSHOTS_SHA256: ${{ needs.seed.outputs.snapshots }}
         run: |
-          ./.github/scripts/native-snapshots.ps1 -Family tool -Group $env:GROUP
+          function Confirm-Inputs {
+            if ((Get-FileHash retirement/observe.ps1).Hash -ne $env:OBSERVER_SHA256) { throw 'Unexpected rebuild observer' }
+            & ./retirement/observe.ps1 -Stage Inputs
+          }
+          Confirm-Inputs
+          $archive = '_build/snapshot-observers.zip'
+          if ((Get-FileHash $archive).Hash -ne $env:SNAPSHOTS_SHA256 -or (Test-Path observers)) {
+            throw 'Unexpected snapshot observers'
+          }
+          [IO.Compression.ZipFile]::ExtractToDirectory($archive, 'observers')
+          ./observers/native-snapshots.ps1 -Family tool -Group $env:GROUP
+          Confirm-Inputs
           exit 0
       - name: Transfer the assigned tool images and hashes
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -1499,23 +1653,14 @@ jobs:
           if ($env:SUITE -in "http", "sleep") {
             ./.github/scripts/native-platform.ps1 -Compiler $seed -Out _build/probes -Suite $env:SUITE
           } else {
-            $count = @{"native-tools"=9; "native-check"=122; "native-config"=16; "native-shard-summary"=72; "native-release-cli"=30; "native-toolchain-model"=69; "native-analyze-executor"=40}[$env:SUITE]
-            if (!$count) { throw "Unknown test suite" }
-            $label = $env:SUITE -replace "-model$", ""
+            . ./.github/scripts/native-probes.ps1
             $name = $env:SUITE.Replace("-", "_")
+            if (!(Get-NativeProbeCounts).Contains($name)) { throw "Unknown test suite $name" }
             $test = "_build/probes/$name.exe"
             New-Item -ItemType Directory _build/probes | Out-Null
             & $seed "tests/${name}_tests.ouro" $test
             if ($LASTEXITCODE -ne 0) { throw "Cannot compile $name" }
-            $before = (Get-FileHash $test).Hash
-            & $test 1> _build/probes/stdout 2> _build/probes/stderr
-            if ($LASTEXITCODE -ne 0 -or (Get-Item _build/probes/stderr).Length) { throw "Failed $name" }
-            $lines = @(Get-Content _build/probes/stdout)
-            $rows = @($lines | Where-Object { $_ -cmatch '^PRECISION_OK [^ ]+$' } | Sort-Object -Unique)
-            if ($rows.Count -ne $count -or $lines.Count -ne ($count + 1) -or
-                $lines[-1] -cne "PRECISION_SUITE $label rows=$count") { throw "Incomplete suite $name" }
-            if ((Get-FileHash $test).Hash -ne $before) { throw "Test changed" }
-            $lines
+            Invoke-NativeProbe $name $test _build/probes/stdout _build/probes/stderr
           }
           if ((Get-FileHash $seed).Hash -ne $hash) { throw "Compiler changed" }
           exit 0
@@ -1647,7 +1792,7 @@ jobs:
             }
           }
           $separate = 'probes','clippy','precision','loopback'
-          foreach ($group in 'compiler','checks','cli','analysis','quality','structural','release','workers','quality-tests','strict','firewall-tests','performance-tests','session-tests','source-law-tests','clients','probes','clippy','precision','loopback') {
+          foreach ($group in 'compiler','checks','cli','analysis','quality','structural','release','workers','quality-tests','strict','firewall-tests','performance-tests','session-tests','source-law-tests','clients','integration-tests','probes','clippy','precision','loopback') {
             $folder = "_build/dev-pe/dev-pe-$group"
             if ($group -in $separate) { New-Item -ItemType Directory "_build/suites/$group" | Out-Null }
             $inventory = Get-Content "$folder/$group.json" -Raw | ConvertFrom-Json -AsHashtable
@@ -1678,7 +1823,7 @@ jobs:
               $target = if ($group -in $separate) { "_build/suites/$group/$name.exe" } else { "_build/bin/$name.exe" }
               if ($group -in $separate) { Copy-Item -LiteralPath $file -Destination $target }
               $expected += [ordered]@{ path = $target.Replace('/', [IO.Path]::DirectorySeparatorChar); hash = $hash }
-              if ($group -notin $separate -and $group -notin "clients","quality-tests","firewall-tests","performance-tests","session-tests","source-law-tests") {
+              if ($group -notin $separate -and $group -notin "clients","integration-tests","quality-tests","firewall-tests","performance-tests","session-tests","source-law-tests") {
                 if (Test-Path "_build/bin/$name.exe") { throw "Duplicate tool" }
                 Copy-Item -LiteralPath $file -Destination _build/bin
               }
@@ -1738,7 +1883,7 @@ jobs:
               throw "Unexpected compiler at assembly"
             }
             $tools = ./.github/scripts/native-transfers.ps1 -Family tool
-            if ($tools.Count -ne 28) { throw "Missing tool snapshot" }
+            if ($tools.Count -ne 29) { throw "Missing tool snapshot" }
             foreach ($name in $tools.Keys) {
               if (Test-Path "$dir/$name.exe") { throw "Duplicate tool" }
               Copy-Item -LiteralPath $tools[$name] -Destination $dir
@@ -1746,12 +1891,12 @@ jobs:
           }
           New-Item -ItemType Directory _build/results | Out-Null
           $manifest = "_build/results/SHA256SUMS"
-          & $coil toolchain release check --root .
+          & $coil toolchain release check-hosted --root .
           if ($LASTEXITCODE -ne 0) { throw "Invalid release metadata or generated artifacts" }
           & $coil toolchain release sums --root $dir > $manifest
           if ($LASTEXITCODE -ne 0) { throw "Cannot enumerate unsigned tools" }
           [string[]]$names = Get-ChildItem $dir -Name
-          if ($names.Count -ne 31) { throw "Incomplete directory" }
+          if ($names.Count -ne 32) { throw "Incomplete directory" }
           [Array]::Sort($names, [StringComparer]::Ordinal)
           $expected = -join $(foreach ($name in $names) {
             (Get-FileHash "$dir/$name").Hash.ToLowerInvariant() + "  $name`n"
@@ -1785,7 +1930,8 @@ jobs:
             if (Test-Path _build/dev-pe) {
               $group = switch ($name) {
                 { $_ -in "ouro-fix-laws","ouro-suite-fix","ouro-suite-api","ouro-suite-archive","ouro-suite-release-platform","ouro-suite-release-package","ouro-suite-pack","ouro-suite-package-cli","ouro-suite-release-sources","ouro-suite-zstd","ouro-suite-assemble","ouro-suite-structural-report","ouro-anvil-cache","ouro-suite-anvil-status" } { "quality-tests" }
-                { $_ -in "ouro-suite-syntax","ouro-suite-lint","ouro-suite-strict","ouro-suite-quality","ouro-suite-quality-inputs","ouro-suite-quality-diagnostics","ouro-suite-analyze-production","ouro-suite-analyze-project","ouro-suite-analyze-contracts","ouro-suite-analyze-inputs","ouro-suite-analyze-provider","ouro-analyze-report","ouro-compiler-smith","ouro-suite-anvil-kernel","ouro-suite-anvil-surface","ouro-suite-anvil-negative" } { "firewall-tests" }
+                { $_ -in "ouro-suite-syntax","ouro-suite-lint","ouro-suite-strict","ouro-suite-quality","ouro-suite-quality-inputs","ouro-suite-quality-diagnostics","ouro-suite-analyze-production","ouro-suite-analyze-project","ouro-suite-analyze-contracts","ouro-suite-analyze-inputs","ouro-suite-analyze-provider","ouro-analyze-report" } { "firewall-tests" }
+                { $_ -in "ouro-compiler-smith","ouro-suite-anvil-kernel","ouro-suite-anvil-surface","ouro-suite-anvil-negative","ouro-suite-repo-controls","ouro-suite-retained","ouro-suite-shed","ouro-suite-shed-cli","ouro-suite-hygiene","ouro-suite-release-bundle","ouro-suite-admission","ouro-suite-release-check" } { "integration-tests" }
                 { $_ -in "ouro-suite-semantic-performance","ouro-suite-quickstart","ouro-suite-clippy-grade","ouro-suite-analyze-projection","ouro-suite-anvil-positive","ouro-suite-anvil-typed" } { "performance-tests" }
                 { $_ -in "ouro-suite-semantic-session","ouro-suite-semantic-wire","ouro-anvil-check","ouro-suite-clippy-precision","ouro-suite-clippy-closed","ouro-suite-clippy-summary","ouro-suite-anvil-run","ouro-suite-analyze-aggregation" } { "session-tests" }
                 { $_ -in "ouro-suite-source-laws","ouro-suite-toolchain-reader","ouro-suite-toolchain-io","ouro-suite-toolchain-child","ouro-suite-release-model","ouro-suite-release-stage","ouro-suite-fs-bounded","ouro-suite-fs-order","ouro-suite-cli-args","ouro-suite-capture-laws","ouro-suite-fs-run","ouro-suite-fs-probe","ouro-suite-fs-calls","ouro-suite-fs-status","ouro-suite-fs-raw" } { "source-law-tests" }
@@ -1867,6 +2013,7 @@ jobs:
           - clients
           - quality
           - repository
+          - sources
           - structural-checkout
           - analyzer
           - quickstart
@@ -1921,6 +2068,17 @@ jobs:
               throw "Image changed before acceptance: $($item.path)"
             }
           }
+      - name: Refuse direct hosted overrides, scripts and extensionless worker fallbacks
+        if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'sources' }}
+        env:
+          EXPECTED: ${{ needs.assembly.outputs.digest }}
+        run: ./.github/scripts/native-direct.ps1
+      - name: Generate the source inventory and exercise standalone controls
+        if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'sources' }}
+        env:
+          EXPECTED: ${{ needs.assembly.outputs.digest }}
+          DEVELOPMENT: ${{ needs.assembly.outputs.development }}
+        run: ./.github/scripts/native-sources.ps1
       - name: Check, compile and run source spans
         if: ${{ !cancelled() && steps.verified.outcome == 'success' && matrix.suite == 'repository' }}
         run: |
@@ -2388,6 +2546,21 @@ jobs:
               $settings.jobs.value -is [string] -or $settings.jobs.value -ne 10 -or
               $settings.jobs.source -cne "environment:OURO_JOBS" -or $settings.cache_dir.value -cne "env-cache" -or
               $settings.cache_dir.source -cne "environment:OURO_CACHE_DIR") { throw "Wrong build setting precedence" }
+          $env:CC = "missing-compiler"
+          $env:OURO_CCACHE = "invalid-host-choice"
+          & $coil config show --native --profile release 1> _build/results/native.json 2> _build/results/native.err
+          if ($LASTEXITCODE -ne 0 -or (Get-Item _build/results/native.err).Length) { throw "Cannot resolve native settings" }
+          $native = Get-Content _build/results/native.json -Raw | ConvertFrom-Json -AsHashtable
+          $keys = "build_dir,cache_cleanup_policy,cache_dir,cache_enabled,cache_size_mb,jobs,profile,reproducible,verbosity"
+          if (($native.Keys -join ',') -cne $keys -or $native.jobs.value -ne 10 -or
+              $native.profile.source -cne "CLI" -or $native.profile.value -cne "release") {
+            throw "Incorrect native setting names or precedence"
+          }
+          foreach ($flag in '--cc','--ccache','--opt-level','--c-build-dir') {
+            & $coil config show --native $flag unused
+            if ($LASTEXITCODE -ne 2) { throw "Hosted option accepted in native config mode $flag" }
+          }
+          Remove-Item Env:OURO_CCACHE
           & $coil config show --jobs 0
           if ($LASTEXITCODE -ne 1) { throw "Zero jobs accepted" }
           & $coil config show --dune disabled
@@ -2402,7 +2575,7 @@ jobs:
           & $coil toolchain check --profile release-check-laws-native --out _build/results/check-laws --echo-output
           if ($LASTEXITCODE -ne 0) { throw "Incomplete release check laws" }
           $dir = "_build/results/preflight"
-          & $coil toolchain release-check --git $git --out $dir 1> "$dir.log" 2> "$dir.err"
+          & $coil toolchain release-check --hosted --git $git --out $dir 1> "$dir.log" 2> "$dir.err"
           if ($LASTEXITCODE -ne 0 -or (Get-Item "$dir.err").Length -or
               @(Get-ChildItem -LiteralPath $dir -Force).Count -ne 3) { throw "Incomplete release check" }
           $report = Get-Content "$dir/release-package-report.json" -Raw | ConvertFrom-Json -AsHashtable
@@ -2438,11 +2611,11 @@ jobs:
           }
           ./.github/scripts/native-release-replay.ps1 -Coil $coil -Git $git -Directory $dir `
             -Revision $env:GITHUB_SHA -Manifest $manifestName -Count $count
-          & $coil toolchain release-check --git $git --out $dir
+          & $coil toolchain release-check --hosted --git $git --out $dir
           if ($LASTEXITCODE -ne 1) { throw "Reused release output" }
-          & $coil toolchain release-check --git $git --out "$dir-invalid" --expect-tag invalid
+          & $coil toolchain release-check --hosted --git $git --out "$dir-invalid" --expect-tag invalid
           if ($LASTEXITCODE -ne 1 -or (Test-Path "$dir-invalid/release-package-report.json")) { throw "Accepted an invalid tag" }
-          & $coil toolchain release-check --git git.exe --out "$dir-relative"
+          & $coil toolchain release-check --hosted --git git.exe --out "$dir-relative"
           if ($LASTEXITCODE -ne 2) { throw "Relative Git accepted for preflight" }
           exit 0
       - name: Check the release source tree and native bootstrap wiring
@@ -2451,8 +2624,8 @@ jobs:
           $git = (Get-Command git.exe -CommandType Application -TotalCount 1 -ErrorAction Stop).Source
           $env:PATH = ""
           & _build/bin/ouro-suite-release-sources.exe | Tee-Object _build/results/sources.log
-          if ($LASTEXITCODE -ne 0 -or (Get-Content _build/results/sources.log -Tail 1) -cne "PRECISION_SUITE native-release-sources rows=20" -or
-              @(Select-String -Path _build/results/sources.log -CaseSensitive -Pattern '^PRECISION_OK release-sources/').Count -ne 20) {
+          if ($LASTEXITCODE -ne 0 -or (Get-Content _build/results/sources.log -Tail 1) -cne "PRECISION_SUITE native-release-sources rows=28" -or
+              @(Select-String -Path _build/results/sources.log -CaseSensitive -Pattern '^PRECISION_OK release-sources/').Count -ne 28) {
             throw "Release source tests failed"
           }
           $coil = "_build/bin/coil.exe"
@@ -2476,14 +2649,14 @@ jobs:
               -Words @("toolchain", "release", "--snapshot-due", "--date", $invalid) `
               -ExitCode 1 -StderrText "release: invalid snapshot date`n"
           }
-          & $coil toolchain release check --root . --git $git 1> _build/results/tracked.log 2> _build/results/tracked.err
+          & $coil toolchain release check-hosted --root . --git $git 1> _build/results/tracked.log 2> _build/results/tracked.err
           if ($LASTEXITCODE -ne 0 -or (Get-Content _build/results/tracked.log -Raw) -cne "NATIVE_RELEASE_CHECK_OK`n" -or
               (Get-Item _build/results/tracked.err).Length) { throw "Git source check failed" }
-          & $coil toolchain release check --root . --git git.exe
+          & $coil toolchain release check-hosted --root . --git git.exe
           if ($LASTEXITCODE -ne 2) { throw "Relative Git path accepted" }
           & _build/bin/ouro-suite-hygiene.exe | Tee-Object _build/results/hygiene-tests.log
           if ($LASTEXITCODE -ne 0 -or (Get-Content _build/results/hygiene-tests.log -Tail 1) -cne "NATIVE_HYGIENE_TESTS_OK" -or
-              @(Select-String -Path _build/results/hygiene-tests.log -CaseSensitive -Pattern '^NATIVE_HYGIENE_TEST_OK ').Count -ne 4) {
+              @(Select-String -Path _build/results/hygiene-tests.log -CaseSensitive -Pattern '^NATIVE_HYGIENE_TEST_OK ').Count -ne 9) {
             throw "Hygiene tests failed"
           }
           foreach ($profile in "hygiene-sources-native","generated-native") {
@@ -2632,8 +2805,8 @@ jobs:
           & _build/bin/coil.exe toolchain check --profile api-native --out _build/results/api --quiet --echo-output 1> _build/results/api.log 2> _build/results/api.err
           # Canonical output of scripts/api_baseline_regen.py --check --report FILE.
           if ($LASTEXITCODE -ne 0 -or (Get-Item _build/results/api.err).Length -or
-              (Get-Content _build/results/api.log -Raw) -cne "API_BASELINE: OK unchanged rows=1254 sources=82 report=$report`n" -or
-              (Get-FileHash $report).Hash -cne "2C768DF52E8DF1D1023BE2676D4A04A8EF1AEDE9D90E6B9BDA836DD3ECCAD75D") {
+              (Get-Content _build/results/api.log -Raw) -cne "API_BASELINE: OK unchanged rows=1344 sources=89 report=$report`n" -or
+              (Get-FileHash $report).Hash -cne "7DE0208A478E93B7454E2CA2940BB79606D664FBE0A0F5B7BECF359F01E878D2") {
             throw "API baseline or report differs"
           }
       - name: Check source archives, wrappers, report checksums and packaging refusals
@@ -3353,20 +3526,9 @@ jobs:
           $env:PATH = ""
           if ('${{ needs.assembly.outputs.development }}' -ceq 'success') {
             $probes = "_build/suites/probes"
-            $counts = @{native_tools=9; native_check=122; native_config=16; native_shard_summary=72; native_toolchain_model=69; native_release_cli=30; native_analyze_executor=40}
-            foreach ($suite in $counts.Keys) {
-              $log = "_build/results/$suite.log"
-              $err = "_build/results/$suite.err"
-              $before = (Get-FileHash "$probes/$suite.exe").Hash
-              & "$probes/$suite.exe" 1> $log 2> $err
-              if ($LASTEXITCODE -ne 0 -or (Get-Item $err).Length) { throw "Failed $suite" }
-              $label = $suite.Replace('_','-') -replace '-model$', ''
-              $count = $counts[$suite]
-              $lines = @(Get-Content $log)
-              $rows = @($lines | Where-Object { $_ -cmatch '^PRECISION_OK [^ ]+$' } | Sort-Object -Unique)
-              if ($rows.Count -ne $count -or $lines.Count -ne ($count + 1) -or
-                  $lines[-1] -cne "PRECISION_SUITE $label rows=$count") { throw "Incomplete suite $suite" }
-              if ((Get-FileHash "$probes/$suite.exe").Hash -ne $before) { throw "Test changed" }
+            . ./.github/scripts/native-probes.ps1
+            foreach ($suite in (Get-NativeProbeCounts).Keys) {
+              $null = Invoke-NativeProbe $suite "$probes/$suite.exe" "_build/results/$suite.log" "_build/results/$suite.err"
             }
           }
           & _build/bin/coil.exe toolchain check --profile tools-native --out _build/results/acceptance --quiet --echo-output | Tee-Object _build/results/acceptance.log
@@ -3618,6 +3780,8 @@ jobs:
             _build/ouro-fmt/
             _build/images/tools.json
             !_build/results/source-laws/bounded/files/reparse.bin
+            !_build/results/sources/standalone/
+            !_build/results/sources/other-seed/
             _build/user/
             _build/user-suite.log
             _build/analyze_production/
@@ -3818,7 +3982,7 @@ jobs:
 
   acceptance-result:
     name: Require completed Windows tool acceptance
-    needs: [assembly, acceptance, clippy-summary, runtime-images, anvil-seed-cases, probes, dev-platform, clients, tools, companions]
+    needs: [assembly, acceptance, clippy-summary, runtime-images, anvil-seed-cases, probes, dev-platform, clients, tools, companions, rebuild-2, rebuild-3]
     if: >-
       ${{ !cancelled() && (github.event_name == 'workflow_dispatch' ||
            contains(github.event.head_commit.message, '[p8-dev]') ||
@@ -3838,6 +4002,8 @@ jobs:
           DEV_PLATFORM: ${{ needs.dev-platform.result }}
           PROBES: ${{ needs.probes.result }}
           COMPANIONS: ${{ needs.companions.result }}
+          SECOND: ${{ needs.rebuild-2.result }}
+          THIRD: ${{ needs.rebuild-3.result }}
           CLIENTS: ${{ needs.clients.result }}
           TOOLS: ${{ needs.tools.result }}
         run: |
@@ -3855,4 +4021,6 @@ jobs:
             test "$CLIENTS" = success
             test "$COMPANIONS" = success
             test "$TOOLS" = success
+            test "$SECOND" = success
+            test "$THIRD" = success
           fi

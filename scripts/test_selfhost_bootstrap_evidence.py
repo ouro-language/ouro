@@ -49,6 +49,8 @@ def native_fixture(root: Path) -> dict:
         write("_build/seed-work/o/" + name, data)
     write("compiler/native_wire.ouro")
     write(evidence.NATIVE_ENTRY, b'import "../compiler/native_wire.ouro";\n')
+    write("compiler/checked_program_c.ouro")
+    write("tools/hosted/native_build.ouro", b'import "../native_build.ouro", "../../compiler/checked_program_c.ouro";\n')
     units = evidence.native_units(root, evidence.NATIVE_ENTRY)
     inputs = {"entry": evidence.NATIVE_ENTRY, "units": units, "sources": inventory(units),
               "config": dict(evidence.NATIVE_CONFIG)}
@@ -157,6 +159,174 @@ def native_fixture(root: Path) -> dict:
 
 
 class SelfhostBootstrapEvidenceTests(unittest.TestCase):
+    def test_checkout_matches_native_source_inventory(self):
+        import native_selfhost as stages
+
+        # Exercise the actual shipping catalog in the PR gate, even when the
+        # Windows transfer and self-host workflows have not been dispatched.
+        shipped = stages.source_inventory(ROOT)
+        compiler = stages.inputs()
+        self.assertEqual({name: shipped[name] for name in compiler["units"]}, compiler["sources"])
+        self.assertTrue(stages.SOURCE_METADATA <= shipped.keys())
+        self.assertTrue(stages.SOURCE_RETIRED.isdisjoint(shipped))
+
+    def test_native_source_only_inventory(self):
+        import native_selfhost as stages
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            groups = root / ".github/scripts/native-groups.ps1"
+            groups.parent.mkdir(parents=True)
+            workers = [(f"worker{i}", f"tools/worker{i}.ouro") for i in range(29)]
+            entries = [("coil", "tools/coil.ouro"), ("tools", "tools/native_tools.ouro"), *workers]
+            groups.write_bytes("".join(f'"ouro-{name}" = "{path}"\n' for name, path in workers).encode())
+            model = "tools/native_tools_model.ouro"
+            names = sorted([*stages.SOURCE_METADATA, stages.SOURCE_CATALOG, stages.evidence.NATIVE_ENTRY, model,
+                            "std/string.ouro", "std/user_only.ouro", *(path for _, path in entries)])
+            for name in names:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"fixture\n")
+            (root / model).write_bytes("".join(f'NativeToolOf "{k}" "{v}"\n' for k, v in entries).encode())
+            (root / "tools/native_tools.ouro").write_bytes(b'import "native_tools_model.ouro";\n')
+            compiler = root / stages.evidence.NATIVE_ENTRY
+            compiler.write_bytes(b'import "native_source_catalog.ouro";\n')
+            catalog = root / stages.SOURCE_CATALOG
+            catalog.write_bytes(stages.source_catalog(names))
+            manifest = root / stages.SOURCE_MANIFEST
+
+            def refresh():
+                rows = (f"{stages.sha256_file(root / n)}  {n}\n" for n in names if n != stages.SOURCE_MANIFEST)
+                manifest.write_bytes("".join(rows).encode())
+
+            refresh()
+            (root / "unrelated.c").write_bytes(b"not shipped")
+            self.assertEqual(list(stages.source_inventory(root)), names)
+            extra = root / "quality/api_surface/unlisted.tsv"
+            extra.write_bytes(b"fixture\n")
+            with self.assertRaisesRegex(ValueError, "unexpected API fragment inventory"):
+                stages.source_inventory(root)
+            extra.unlink()
+            moved = extra.parent.rename(root / "quality/moved")
+            with self.assertRaisesRegex(ValueError, "missing or unsafe API fragment directory"):
+                stages.source_inventory(root)
+            moved.rename(extra.parent)
+            for policy in ("quality/diagnostics.json", "quality/clippy_grade_rules.json", "quality/api_surface.tsv",
+                           *sorted(stages.SOURCE_API_FRAGMENTS)):
+                with self.subTest(policy=policy):
+                    path = root / policy
+                    saved = path.read_bytes()
+                    path.write_bytes(b"changed")
+                    with self.assertRaisesRegex(ValueError, "digest or path"):
+                        stages.source_inventory(root)
+                    path.write_bytes(saved)
+            library = root / "std/user_only.ouro"
+            library.write_bytes(b'import "../tools/hosted/lint.ouro";\n')
+            with self.assertRaisesRegex(ValueError, "non-native toolchain input"):
+                stages.source_inventory(root)
+            library.write_bytes(b"fixture\n")
+            original = manifest.read_bytes()
+            for body in (original.replace(b"\n", b"\r\n"), original.split(b"\n", 1)[1],
+                         original + b"0" * 64 + b"  unrelated.c\n"):
+                manifest.write_bytes(body)
+                with self.assertRaisesRegex(ValueError, "digest or path"):
+                    stages.source_inventory(root)
+            manifest.write_bytes(original)
+            (root / "std/string.ouro").write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "digest or path"):
+                stages.source_inventory(root)
+            catalog.write_bytes(stages.source_catalog(names[1:]))
+            refresh()
+            with self.assertRaisesRegex(ValueError, "source catalog"):
+                stages.source_inventory(root)
+            compiler.write_bytes(b'import "../compiler/checked_program_c.ouro";\n')
+            with self.assertRaisesRegex(ValueError, "non-native toolchain input"):
+                stages.source_inventory(root)
+            groups.write_bytes(groups.read_bytes().split(b"\n", 1)[1])
+            with self.assertRaisesRegex(ValueError, "catalogs disagree"):
+                stages.source_inventory(root)
+
+    def test_native_retired_units_refused_independently_of_manifest(self):
+        import native_selfhost as stages
+
+        for name in ("compiler/pipeline_source.ouro", "compiler/checked_program_output.ouro",
+                     "runtime/platform/windows_x64.ouro", "tools/native_build.ouro"):
+            self.assertTrue(stages.source_unit_allowed(name), name)
+        for name in (*stages.SOURCE_RETIRED, "compiler/STAGE0/example.ouro", "tools/Hosted/a.ouro",
+                     "compiler/bootstrap/b.ouro", "runtime/hosted/c.ouro", "runtime/ouro_rt.c",
+                     "tools/../compiler/pipeline.ouro", "scripts/wrapper.ouro", "std/colon:name.ouro",
+                     "std/.ouro", "std/two.parts.ouro", "std/future-module.ouro", "std/雪.ouro",
+                     "std/CON.ouro", "tools/Lpt9/client.ouro"):
+            self.assertFalse(stages.source_unit_allowed(name), name)
+
+    def test_native_source_transfer_pins_and_rechecks_copies(self):
+        import native_selfhost as stages
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            seed = root / stages.DIR / "N3/N3.exe"
+            report = root / stages.DIR / "evidence.json"
+            observer = root / ".github/scripts/native-rebuild.ps1"
+            for path in (seed, report, observer):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(path.name.encode())
+            doc = {"kind": "ouro.native-seed.v1", "target": "x86_64-windows", "repository": "ouro-language/ouro",
+                   "run": 1, "revision": "a" * 40, "evidence_sha256": stages.sha256_file(report),
+                   "artifact": "N3", "file": "N3.exe", "sha256": stages.sha256_file(seed)}
+            pins = {"P7_RUN_ID": "1", "P7_REVISION": doc["revision"], "P7_COMPILER_SHA256": doc["sha256"],
+                    "P7_REPORT_SHA256": doc["evidence_sha256"]}
+            entry = stages.evidence.NATIVE_ENTRY
+            description = "docs/native_seed.json"
+            files = {entry: b"fixture", stages.SOURCE_MANIFEST: b"manifest",
+                     description: (json.dumps(doc, indent=2) + "\n").encode()}
+            for name, body in files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_bytes(body)
+            digests = {name: stages.sha256_bytes(body) for name, body in files.items()}
+            out = root / "transfer"
+            with (patch.object(stages, "ROOT", root), patch.object(stages, "source_inventory", return_value=digests),
+                  patch("sys.stdout", new_callable=io.StringIO) as stdout):
+                for bad in ({}, {**pins, "P7_RUN_ID": "01"}, {**pins, "P7_REVISION": "f" * 39},
+                            {**pins, "P7_COMPILER_SHA256": "F" * 64}, {**pins, "P7_REPORT_SHA256": "f" * 63}):
+                    with self.assertRaisesRegex(ValueError, "invalid P7 seed pins"):
+                        stages.transfer_native_sources(out, bad)
+                    self.assertFalse(out.exists())
+                for key, value in pins.items():
+                    replacement = "2" if key == "P7_RUN_ID" else "0" * len(value)
+                    with self.assertRaisesRegex(ValueError, "native seed pin drift"):
+                        stages.transfer_native_sources(out, {**pins, key: replacement})
+                    self.assertFalse(out.exists())
+                # Matching parsed JSON and a regenerated inventory are insufficient.
+                # The native release checker compares the original document bytes.
+                for body in (json.dumps(doc).encode(), (json.dumps(doc, sort_keys=True, indent=2) + "\n").encode(),
+                             files[description].rstrip(b"\n"),
+                             files[description].replace(b"\n", b"\r\n")):
+                    self.assertEqual(json.loads(body), doc)
+                    (root / description).write_bytes(body)
+                    digests[description] = stages.sha256_bytes(body)
+                    with self.assertRaisesRegex(ValueError, "native seed pin drift"):
+                        stages.transfer_native_sources(out, pins)
+                    self.assertFalse(out.exists())
+                (root / description).write_bytes(files[description])
+                digests[description] = stages.sha256_bytes(files[description])
+                stages.transfer_native_sources(out, pins)
+                self.assertEqual((out / "compiler.units").read_bytes(), (entry + "\n").encode())
+                self.assertEqual((out / "N1.exe").read_bytes(), seed.read_bytes())
+                self.assertEqual((out / "observe.ps1").read_bytes(), observer.read_bytes())
+                self.assertEqual({p.relative_to(out / "source").as_posix(): p.read_bytes()
+                                  for p in (out / "source").rglob("*") if p.is_file()}, files)
+                outputs = dict(row.split("=") for row in stdout.getvalue().splitlines())
+                self.assertEqual(outputs, {"manifest": digests[stages.SOURCE_MANIFEST],
+                                           "observer": stages.sha256_file(observer),
+                                           "units": stages.sha256_file(out / "compiler.units")})
+                (root / entry).write_bytes(b"changed")
+                with self.assertRaisesRegex(ValueError, "compiler and tool sources differ"):
+                    stages.transfer_native_sources(root / "mismatch", pins)
+                (root / entry).write_bytes(files[entry])
+                (root / stages.SOURCE_MANIFEST).write_bytes(b"changed")
+                with self.assertRaisesRegex(ValueError, "native input changed"):
+                    stages.transfer_native_sources(root / "stale", pins)
+
     def native_report(self, root: Path, result: dict):
         path = root / "_build/native-result.json"
         path.write_text(json.dumps(result), encoding="utf-8")

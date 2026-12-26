@@ -1,5 +1,5 @@
 -- Shared bounded import traversal for the collector and native build driver.
-import "../std/io.ouro", "../std/fs.ouro", "../std/string.ouro", "../std/pathx.ouro",
+import "../std/io.ouro", "../std/fs.ouro", "../std/string.ouro", "../std/pathx.ouro", "../std/set.ouro",
   "../std/data.ouro", "../std/listx.ouro", "../compiler/lexer.ouro", "../compiler/preprocess_import.ouro";
 
 def collect_byte_span : Nat := 256;
@@ -209,6 +209,28 @@ private def collect_literal_window (candidate : String) : Pair String String :=
           else MkPair String String prefix (str_slice candidate width (str_len candidate))
       end;
 
+private def collect_import_group (fuel : Nat) (source : List Nat) (paths : List String)
+    : Either CollectImportError (Pair (List Nat) (List String)) :=
+    if let StrOk path tail := collect_take_literal fuel source then
+      collect_import_tail fuel tail (Cons String (str_of_codes path) paths)
+    else Left CollectImportError (Pair (List Nat) (List String)) CollectImportMalformedString;
+
+-- A semicolon can occur in a path or a comment. Use the prefix only if
+-- the decoder leaves that byte alone. Resume at the same byte as a full scan.
+private def collect_import_window (fuel : Nat) (suffix : String) (paths : List String)
+    : Maybe (Pair String (List String)) :=
+    let retry := Nothing (Pair String (List String)) in
+    if let Just semi := str_index suffix ";" then
+      let prefix := str_slice suffix Z (S semi) in
+      if let Right group := collect_import_group fuel (skip_ws_i (str_codes prefix)) paths then
+        let (MkPair rest imports) := group in
+        if eq_nat_list rest [ch_semi_i] then
+          Just (Pair String (List String))
+            (MkPair String (List String) (str_slice suffix semi (str_len suffix)) imports)
+        else retry
+      else retry
+    else retry;
+
 def import_paths (original : String) : Col :=
     let original_size : Nat := str_len original in
     (fix scan (fuel : Nat) (src : String) (previous_size : Nat) (previous : CollectCandidates)
@@ -257,6 +279,9 @@ def import_paths (original : String) : Col :=
                 | True => let suffix : String := str_slice src (add index 6) size in
                   if collect_projection_before src index then
                     scan remaining suffix size candidates paths
+                  else if let Just short := collect_import_window fuel suffix paths then
+                    let (MkPair rest imports) := short in
+                    scan remaining rest size candidates imports
                   else
                     let after : List Nat := skip_ws_i (str_codes suffix) in
                     match after with
@@ -264,14 +289,10 @@ def import_paths (original : String) : Col :=
                     | Cons quote body => match orb(eqNat quote ch_dq_i,
                         source_is_raw_start (Cons Nat quote body)) with
                       | False => scan remaining (str_of_codes after) size candidates paths
-                      | True => match collect_take_literal fuel (Cons Nat quote body) with
-                        | StrErr => ColErr "collect_units: malformed import string"
-                        | StrOk path tail =>
-                            match collect_import_tail fuel tail (Cons String (str_of_codes path) paths) with
-                            | Left error => ColErr (collect_import_error_message error)
-                            | Right group => let (MkPair group_rest imports) := group in
-                                scan remaining (str_of_codes group_rest) size candidates imports
-                            end
+                      | True => match collect_import_group fuel after paths with
+                        | Left error => ColErr (collect_import_error_message error)
+                        | Right group => let (MkPair group_rest imports) := group in
+                            scan remaining (str_of_codes group_rest) size candidates imports
                         end
                       end
                     end
@@ -437,24 +458,36 @@ private def collect_visit_checked (State : Type) (check : String -> Col -> Maybe
           end
     end;
 
-def collect_visit_with (State : Type) (reader : State -> String -> IO (Either String String))
-  (contains : State -> String -> Bool) (enter : State -> String -> State)
-  (record_unit : State -> String -> String -> State) : Nat -> State -> List String -> String -> IO (Either String State) :=
-  collect_visit_checked State collect_allow_imports reader contains enter record_unit;
+private def collect_path_order (a b : String) : Ordering :=
+    if prim_string_eq a b then EQ else if prim_string_le a b then LT else GT;
 
-private def collect_visit (State : Type) (reader : String -> IO (Either CollectReadError String))
-  (check : String -> Col -> Maybe CollectReadError)
-  (contains : State -> String -> Bool) : (State -> String -> String -> State) ->
-    Nat -> State -> List String -> String -> IO (Either String State) :=
-  collect_visit_checked State check (fun (_state : State) => collect_read_source reader) contains
-    (fun (state : State) (_source : String) => state);
+-- Index only completed paths. The caller retains the order and duplicates of its initial list.
+def collect_visit_indexed (State : Type) (check : String -> Col -> Maybe CollectReadError)
+  (reader : State -> String -> IO (Either String String)) (enter : State -> String -> State)
+  (record_unit : State -> String -> String -> State) (fuel : Nat) (initial : State)
+  (seen visiting : List String) (path : String) : IO (Either String State) :=
+  let index := ordered_set_from_list String collect_path_order seen in
+  match! collect_visit_checked (Pair (Set String) State) check
+    (fun (item : Pair (Set String) State) => reader (snd (Set String) State item))
+    (fun (item : Pair (Set String) State) (name : String) =>
+      ordered_set_mem String collect_path_order name (fst (Set String) State item))
+    (fun (item : Pair (Set String) State) (source : String) =>
+      let (MkPair done state) := item in MkPair (Set String) State done (enter state source))
+    (fun (item : Pair (Set String) State) (name source : String) =>
+      let (MkPair done state) := item in MkPair (Set String) State
+        (ordered_set_insert String collect_path_order name done) (record_unit state name source))
+    fuel (MkPair (Set String) State index initial) visiting path with
+  | Left error => io_pure (Either String State) (Left String State error)
+  | Right item => io_pure (Either String State) (Right String State (snd (Set String) State item))
+  end;
 
 def collect_walk_with_reader (reader : String -> IO (Either CollectReadError String))
   (fuel : Nat) (seen : List String) (visiting : List String) (path : String) : IO Col :=
-  match! collect_visit (List String) reader collect_allow_imports
-    (fun (paths : List String) (name : String) => any String (prim_string_eq name) paths)
+  match! collect_visit_indexed (List String) collect_allow_imports
+    (fun (_paths : List String) => collect_read_source reader)
+    (fun (paths : List String) (_source : String) => paths)
     (fun (paths : List String) (name : String) (_source : String) => Cons String name paths)
-    fuel (reverse_lin String seen) visiting path with
+    fuel (reverse_lin String seen) seen visiting path with
   | Left error => io_pure (Col, ColErr error)
   | Right paths => io_pure (Col, ColOk (reverse_lin String paths))
   end;
@@ -473,13 +506,11 @@ def collect_snapshot_files (snapshot : CollectSnapshot) : List (Pair String Stri
 -- The check may reject raw spellings. The collector follows its own parse of the captured source.
 def collect_snapshot_with_import_check (reader : String -> IO (Either CollectReadError String))
   (check : String -> Col -> Maybe CollectReadError) (fuel : Nat) (input : String) : IO (Either String CollectSnapshot) :=
-  match! collect_visit (List (Pair String String)) reader check
-    (fun (files : List (Pair String String)) (path : String) =>
-      let same_path : String -> Bool := prim_string_eq path in
-      any (Pair String String) (fun (file : Pair String String) =>
-        let (MkPair name _) := file in same_path name) files)
+  match! collect_visit_indexed (List (Pair String String)) check
+    (fun (_files : List (Pair String String)) => collect_read_source reader)
+    (fun (files : List (Pair String String)) (_source : String) => files)
     (fun (files : List (Pair String String)) (path : String) (source : String) =>
-      Cons (Pair String String) (MkPair String String path source) files) fuel [] [] input with
+      Cons (Pair String String) (MkPair String String path source) files) fuel [] [] [] input with
   | Left error => io_pure (Either String CollectSnapshot) (Left String CollectSnapshot error)
   | Right files => match files with
     | Nil => io_pure (Either String CollectSnapshot) (Left String CollectSnapshot "empty source closure")

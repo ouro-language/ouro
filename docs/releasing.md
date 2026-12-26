@@ -75,9 +75,11 @@ Require `RELEASE_PACKAGE: PASS` and passing CI results before continuing.
 Review the PR profile reports under `_build/ci/release-pr/`.
 
 On Windows x86-64, use the [native release preflight](tooling.md#native-release-checks)
-to produce the source manifest from a Git checkout. Its read-only
-`--verify-source` mode compares the complete saved inventory, report and
-checksums with the expected clean revision. The release workflow also
+to produce the source manifest from a Git checkout. Use `release-check`
+for the Windows native sources and `release-check --hosted` for the
+five-platform package. Repeat the same mode with `--verify-source` to
+compare the saved inventory, report and checksums with the expected clean
+revision. The release workflow also
 requires the platform jobs and the [candidate checks](#candidate-validation).
 
 Add the `kernel` compatibility profile for compiler-checking changes.
