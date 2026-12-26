@@ -4,6 +4,7 @@ import "pipeline_support.ouro" as Roles exposing (pipeline_role_choice, pipeline
 
 private inductive ExpressionIssue : Type :=
   | ExpressionMismatch : Nat -> Nat -> ExpressionIssue
+  | ExpressionGuardMismatch : Nat -> Nat -> ExpressionIssue
   | ExpressionHole : Nat -> ExpressionIssue
   | ExpressionUnbound : Nat -> List Nat -> ExpressionIssue
   | ExpressionMissing : List Nat -> ExpressionIssue;
@@ -54,6 +55,24 @@ private def location_bool_family (state : InternState) (symbols : List Decl) : M
     if eqNat family Z then Nothing Nat else
     match source_match_missing symbol family [] with | Nothing => Nothing Nat | Just names =>
       if andb (eqNat (length Nat names) 2) (all Nat nullary names) then Just Nat family else Nothing Nat end;
+
+-- A non-Boolean case subject can fail Core case metadata checks (46).
+-- That code also covers unrelated faults. Only attribute it to a guard
+-- when the mismatch is on the guard itself, not an argument inside it.
+private def location_guard_issue (fuel family : Nat) (condition : Expr) (outcome : ExpressionTrace) : ExpressionTrace :=
+    if let TraceIssue range cause := (outcome : ExpressionTrace) then
+      if let ExpressionMismatch expected actual := (cause : ExpressionIssue) then
+        let (MkPair location _) := span_peel fuel (Nothing (Pair Nat Nat)) condition in
+        match location with | Nothing => outcome
+        | Just full =>
+            let (MkPair first past) := full in
+            let (MkPair start stop) := range in
+            if andb (eqNat family expected) (andb (eqNat first start) (eqNat past stop)) then
+              TraceIssue range (ExpressionGuardMismatch expected actual)
+            else outcome
+        end
+      else outcome
+    else outcome;
 
 private def location_branch_trace (symbols : List Decl) (subject result : Nat) (at : Maybe (Pair Nat Nat))
     (check : List (Pair Nat Nat) -> Expr -> ExpressionTrace) (branches : Expr) : ExpressionTrace :=
@@ -141,8 +160,10 @@ private def location_expression (state : InternState) (symbols : List Decl) (clo
             (fun (family : Nat) (value : Expr) => visit next locals (Just Nat family) value) want at callee argument
         | EIf condition yes no => match location_bool_family state symbols with
           | Nothing => TraceUnavailable | Just family =>
-            checked (Just Nat family) condition (fun (_ : Nat) =>
-              checked want yes (fun (result : Nat) => visit next locals (Just Nat result) no)) end
+            let guard := visit next locals (Just Nat family) condition in
+            if let TraceFamily _ := (guard : ExpressionTrace) then
+              checked want yes (fun (result : Nat) => visit next locals (Just Nat result) no)
+            else location_guard_issue next family condition guard end
         | EMatch subject branches => match want with
           | Nothing => TraceUnavailable | Just result => checked (Nothing Nat) subject (fun (family : Nat) =>
               location_branch_trace symbols family result at (fun (fields : List (Pair Nat Nat)) (body : Expr) =>
@@ -215,14 +236,17 @@ private def location_unknown_label (state : InternState) (decls : List Decl) (ow
 def source_expression_location (fuel : Nat) (state : InternState) (decls : List Decl) (owner : Nat)
     (signature body : Expr) (code : Nat) : Maybe (Pair (Pair Nat Nat) (List Nat)) :=
     let absent := Nothing (Pair (Pair Nat Nat) (List Nat)) in
-    if orb (eqNat code 2) (eqNat code 41) then
+    if orb (eqNat code 2) (orb (eqNat code 41) (eqNat code 46)) then
       let closed : Bool := notb (any Decl (fun (decl : Decl) => if let DImport _ := decl then True else False) decls) in
       match location_definition_trace fuel state decls closed signature body with
       | TraceIssue span cause =>
           let name := lexer_intern_name_bytes state in
+          let mismatch (expected actual : Nat) :=
+            flatten Nat [b"expected ", name expected, b", found ", name actual] in
           let label : List Nat := match cause with
-            | ExpressionMismatch expected actual => if eqNat code 41 then
-                flatten Nat [b"expected ", name expected, b", found ", name actual] else []
+            | ExpressionMismatch expected actual => if eqNat code 41 then mismatch expected actual else []
+            | ExpressionGuardMismatch expected actual =>
+                if orb (eqNat code 41) (eqNat code 46) then mismatch expected actual else []
             | ExpressionHole id => if eqNat code 2 then append Nat b"OURO-HOLE-001: unresolved named hole ?" (name id) else []
             | ExpressionUnbound id locals => if eqNat code 2 then location_unknown_label state decls owner id locals else []
             | ExpressionMissing missing => if eqNat code 2 then source_match_label state missing else []
