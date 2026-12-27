@@ -454,6 +454,9 @@ def hook_named_getter(text: str, export_name: str, wrapper: str, *, installed: b
     return text
 
 
+_WRAPPER_DECL = re.compile(r"ouro_v \*ouro_wrap_[A-Za-z0-9_]+\(ouro_v \*raw\);\n")
+
+
 def _install_named_getters(text: str, hooks: list[tuple[str, str]]) -> str:
     view = installed_hook_view(text)
     index = view["static_index"]
@@ -486,8 +489,13 @@ def _install_named_getters(text: str, hooks: list[tuple[str, str]]) -> str:
     insertion = text.find(include)
     if insertion >= 0:
         insertion += len(include)
+        batched = len(declarations) > 2
+        if batched:
+            for match in _WRAPPER_DECL.finditer(text):
+                declarations.pop(match[0], None)
         # Repeated insertions at the same include reverse declaration order.
-        added = "".join(decl for decl in reversed(declarations) if decl not in text)
+        added = "".join(decl for decl in reversed(declarations)
+                        if (batched and _WRAPPER_DECL.fullmatch(decl)) or decl not in text)
         edits.append((insertion, insertion, added))
     return packer.replace_spans(text, edits)
 

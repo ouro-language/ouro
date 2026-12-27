@@ -468,6 +468,29 @@ class SurfaceRunner:
                                    for name, value in stats.items() if value is not None})
         return {item: results[task.name] for item, task in zip(items, tasks, strict=True)}
 
+    def run_generated_forms(self):
+        from ourosmith.surface.forms import programs, run_forms
+
+        if self.worker_jobs() < 2 or self.memory_budget_mib is None or self.memory_budget_mib < 2 * self.memory_mb:
+            run_forms(self)
+            return
+
+        def run_form(item, allocation):
+            index, (name, source, expected, units_needed) = item
+            report = Report(profile=self.report.profile, generator_hash=self.report.generator_hash,
+                            seeds=[self.seed], command=self.report.command)
+            worker = SurfaceRunner(report, self.work / "forms" / str(index), [self.seed], depth=self.depth,
+                                   timeout=self.timeout, memory_mb=self.memory_mb, shrink_budget=self.shrink_budget,
+                                   overrides=self.overrides, native_work=self.native_work, bound_tools_only=self.bound_tools_only,
+                                   allocation=allocation, host_setup=self._host)
+            worker.seed = self.seed
+            run_forms(worker, only=name, saved={"source": source, "expected": expected, "units_needed": units_needed})
+            return report
+
+        reports = self._parallel_reports("forms", list(enumerate(programs(self.seed))), run_form)
+        for report in reports.values():
+            self.merge_seed(report)
+
     def run_recipes(self):
         from ourosmith.surface.tools import PROPERTIES
         from selfhost_module_cache import cached_import_parser
@@ -493,9 +516,7 @@ class SurfaceRunner:
         started = time.perf_counter()
         if self.seeds:
             self.run_seed(0, self.seeds[0])
-            from ourosmith.surface.forms import run_forms
-
-            run_forms(self)
+            self.run_generated_forms()
             self.run_recipes()
         reports = self._parallel_reports("seeds", list(enumerate(self.seeds[1:], 1)), self.seed_report)
         for report in reports.values():

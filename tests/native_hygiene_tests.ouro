@@ -1,6 +1,6 @@
 -- In-memory mutation tests. They never modify compiler or bootstrap files.
 import "../tools/native_hygiene_model.ouro", "../tools/native_source_gate.ouro", "../tools/native_source_policy.ouro",
-  "../tools/native_toolchain_model.ouro", "../std/collections.ouro", "../std/io.ouro";
+  "../tools/native_toolchain_model.ouro", "../tools/collect_core.ouro", "../std/collections.ouro", "../std/io.ouro";
 
 private def hygiene_accepts (probe : HygieneProbe) (observation : HygieneObservation) : Bool :=
     if let Nothing := hygiene_issue probe observation then True else False;
@@ -86,11 +86,13 @@ private def hygiene_native_lex : Bool :=
 -- arbitrary names. The collector must refuse them before the read.
 private def hygiene_native_graph (mode : String) : IO Bool :=
     let scenario := str_eq mode in
+    let generated := scenario "generated" || scenario "completed-root" in
     let compiler := "tools/root.ouro" in
     let tool := "tools/tool.ouro" in
     let library := "std/shared.ouro" in
     let roots := if scenario "empty" then Nil String
       else if scenario "root-alias" then ["tools/../tools/root.ouro", tool]
+      else if scenario "completed-root" then [compiler, library, tool]
       else if scenario "duplicate" then [compiler, compiler, tool] else [compiler, tool] in
     let units := if scenario "order" then [compiler, library, tool]
       else if scenario "old" then ["compiler/print_c.ouro", library, compiler, tool]
@@ -107,25 +109,28 @@ private def hygiene_native_graph (mode : String) : IO Bool :=
          else if scenario "old" then "import \"../compiler/print_c.ouro\";"
          else if scenario "case" then "import \"../std/SHARED.ouro\";"
          else if scenario "syntax" then "import \"../std/shared.ouro\" , broken;" else shared)
+      else if scenario "late-cycle" then "import \"../std/shared.ouro\", \"tool.ouro\";"
       else if scenario "alias" then "import \"../std/./shared.ouro\";" else shared in
     let budget := native_toolchain_source_cap native_toolchain_policy in
     let remaining := sub budget (str_len shared) in
     let expected (path : String) := if str_eq path compiler then budget
       else if str_eq path library then remaining else sub remaining (str_len (body library)) in
     let read (cap : Nat) (path : String) := io_pure (Either String String)
-      (if scenario "generated" && notb (eq_nat cap (expected path)) then Left String String "incorrect read budget"
+      (if generated && notb (eq_nat cap (expected path)) then Left String String "incorrect read budget"
        else if scenario "unreadable" && str_eq path tool then Left String String "locked file"
        else Right String String (body path)) in
-    if scenario "generated" then match! source_gate_collect read roots with
+    if generated then match! source_gate_collect read roots with
       | Left _ => io_pure Bool False
       | Right actual => io_pure Bool (list_eq String str_eq units actual)
       end
     else match! source_gate_closure read roots units with
     | Right _ => io_pure Bool (scenario "shared")
     | Left cause => io_pure Bool (notb (scenario "shared") &&
-        str_contains cause (if scenario "cycle" then "import cycle"
+        str_contains cause (if scenario "cycle" then "collect_units: import cycle at tools/root.ouro"
+          else if scenario "late-cycle" then "collect_units: import cycle at tools/tool.ouro"
           else if scenario "syntax" then "collect_units:"
-          else if scenario "absolute" || scenario "alias" then "invalid native import"
+          else if scenario "absolute" then "invalid native import C:/other.ouro"
+          else if scenario "alias" then "invalid native import ../std/./shared.ouro"
           else if scenario "unreadable" then "locked file"
           else if scenario "extra" || scenario "order" || scenario "duplicate-unit" then "source inventory differs"
           else if scenario "empty" || scenario "duplicate" then "native entry points"
@@ -133,12 +138,30 @@ private def hygiene_native_graph (mode : String) : IO Bool :=
           else "undeclared source"))
     end;
 
+-- The second root needs two levels even though its import is complete.
+private def hygiene_native_fuel : IO Bool :=
+    let library := "std/shared.ouro" in
+    let owner := "tools/root.ouro" in
+    let read (_paths : List String) (path : String) := io_pure (Either String String)
+      (Right String String (if str_eq path owner then "import \"../std/shared.ouro\";" else "")) in
+    let visit (fuel : Nat) := collect_visit_roots_indexed (List String)
+      (fun (_path : String) (_parsed : Col) => Nothing CollectReadError) read
+      (fun (paths : List String) (_source : String) => paths)
+      (fun (paths : List String) (name _source : String) => Cons String name paths)
+      fuel [] [] [] [library, owner] in
+    do let! short := visit 1;
+       let! exact := visit 2;
+       io_pure Bool ((match short with
+         | Left cause => str_eq cause "collect_units: too many units" | Right _ => False end) &&
+         (match exact with
+         | Left _ => False | Right paths => list_eq String str_eq paths [owner, library] end));
+
 private def hygiene_native_refusals : IO Bool :=
     io_fold String Bool (fun (passed : Bool) (mode : String) =>
       do let! ok := hygiene_native_graph mode;
          if ok then io_pure Bool passed
          else do eprintln (str_concat "unexpected native import result for " mode); io_pure Bool False) True
-      ["empty", "duplicate", "root-alias", "omitted", "extra", "order", "cycle", "syntax", "unreadable",
+      ["empty", "duplicate", "root-alias", "omitted", "extra", "order", "cycle", "late-cycle", "syntax", "unreadable",
        "absolute", "alias", "outside", "old", "case", "duplicate-unit"];
 
 -- @entry main
@@ -164,7 +187,9 @@ def main : IO Unit :=
          all SourceGateRoute hygiene_native_mutations source_gate_routes);
        let! valid := hygiene_native_graph "shared";
        let! generated := hygiene_native_graph "generated";
-       hygiene_test "native-closure" (valid && generated);
+       let! completed := hygiene_native_graph "completed-root";
+       let! fuel := hygiene_native_fuel;
+       hygiene_test "native-closure" (valid && generated && completed && fuel);
        let! refused := hygiene_native_refusals;
        hygiene_test "native-refusals" refused;
        println "NATIVE_HYGIENE_TESTS_OK";

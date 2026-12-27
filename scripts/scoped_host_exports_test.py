@@ -27,6 +27,7 @@ import bootstrap_compiler as bootstrap
 import native_tool_build as native
 import pack_frontend as packer
 from bootstrap_compiler import _checked_backend_exports
+from native_tool_build import _install_named_getters
 from pack_frontend import static_symbol_matches, _static_symbol_starts
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -218,6 +219,30 @@ class StaticSymbolMatches(unittest.TestCase):
                 self.assertEqual(len(edits.call_args.args[1]), 6)
             self.assertEqual(generated.read_text(encoding="utf-8"), expected)
             native.hook_compile_checked_units(generated, installed=True)
+
+    def test_native_install_matches_wrapper_declarations_as_literals(self):
+        hooks = [("one", "ouro_wrap_one"), ("two", "ouro_wrap_two"), ("three", "ouro_wrap_v3"),
+                 ("four", "custom_wrapper"), ("five", "ouro_wrap_quality_io")]
+        rows = [(name, index) for index, (name, _wrapper) in enumerate(hooks)]
+        custom = "ouro_v *custom_wrapper(ouro_v *raw);\n"
+        original = (source(rows) + "/*prefixouro_v *ouro_wrap_one(ouro_v *raw);\n"
+                    "againouro_v *ouro_wrap_one(ouro_v *raw);\n"
+                    "ouro_v *ouro_wrap_two(ouro_v *raw);\r\n"
+                    "ouro_v *ouro_wrap_v30(ouro_v *raw);\n" + custom + "*/\n")
+        expected = original
+        for name, wrapper in hooks:
+            expected = native.hook_named_getter(expected, name, wrapper)
+        searches = []
+
+        class ObservedText(str):
+            __slots__ = ()
+
+            def __contains__(self, value):
+                searches.append(value)
+                return super().__contains__(value)
+
+        self.assertEqual(_install_named_getters(ObservedText(original), hooks), expected)
+        self.assertEqual(searches, ['#include "ouro_quality_scope.h"\n', custom])
 
     def test_native_install_avoids_indexes_for_zero_or_one_named_getter(self):
         cases = ((("main", 1),), (("main", 1), ("x64_encode", 2)))

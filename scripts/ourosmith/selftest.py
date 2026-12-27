@@ -1062,6 +1062,72 @@ class HarnessTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "worker failed"):
                 runner.seed_report((1, 1))
 
+    @scheduler_host(4)
+    def test_parallel_forms_preserve_order_inputs_and_limits(self):
+        import threading
+        from local_scheduler import Allocation, MEMORY_ENV
+        from ourosmith.surface.run import SurfaceRunner
+
+        forms = [("first", "a", 11, True), ("second", "b", 22, False), ("third", "c", 33, True)]
+        started = threading.Event()
+        last = threading.Event()
+
+        def reject_format(_argv, *, cwd, env, timeout_s, memory_mb, **_kwargs):
+            self.assertEqual((env["OURO_JOBS"], env[JOBS_ENV], env[MEMORY_ENV]), ("1", "1", "16"))
+            self.assertEqual((timeout_s, memory_mb), (9, 16))
+            # With two slots, the third form starts only after the second finishes.
+            if cwd.name.endswith("-first"):
+                started.set()
+                self.assertTrue(last.wait(timeout=5))
+            elif cwd.name.endswith("-second"):
+                self.assertTrue(started.wait(timeout=5))
+            else:
+                last.set()
+            return RunResult("ok", 1, "", cwd.name, 0, 0)
+
+        with (tempfile.TemporaryDirectory() as directory,
+              patch("ourosmith.surface.run.environment", return_value={}),
+              patch("ourosmith.surface.run.job_count", return_value=4),
+              patch("ourosmith.surface.forms.programs", return_value=forms) as generate,
+              patch.object(SurfaceRunner, "accepts", return_value="core"),
+              patch("ourosmith.surface.run.run_limited", side_effect=reject_format)):
+            runner = SurfaceRunner(report(), Path(directory), [1], timeout=9, memory_mb=16,
+                                   allocation=Allocation(3, 32), overrides={"ouro1": Path("cc"), "ouro-fmt": Path("fmt")})
+            runner.seed = 1
+            runner.run_generated_forms()
+            generate.assert_called_once_with(1)
+            self.assertEqual(runner.report.timing["surface.forms.scheduler.jobs"], 3)
+            self.assertEqual(runner.report.timing["surface.forms.scheduler.peak_tasks"], 2)
+            self.assertEqual(runner.report.timing["surface.forms.scheduler.peak_memory_mib"], 32)
+            self.assertEqual(runner.summary.positive_checks, len(forms))
+            self.assertEqual(runner.coverage["properties"], {"form-format": len(forms)})
+            self.assertEqual(len(runner.report.findings), len(forms))
+            for index, (name, source, expected, units) in enumerate(forms):
+                finding = runner.report.findings[index]
+                self.assertEqual(finding.case_id, f"surface-1-form-{name}")
+                self.assertEqual(finding.minimal_input, {"recipe": "form-" + name, "source": source,
+                                                         "expected": expected, "units_needed": units})
+                log = runner.work / "forms" / str(index) / "logs/00001-form-format.log"
+                self.assertTrue(log.read_text(encoding="utf-8").endswith(finding.case_id))
+            with patch("ourosmith.surface.forms.run_forms", side_effect=RuntimeError("form failed")):
+                with self.assertRaisesRegex(RuntimeError, "form failed"):
+                    runner.run_generated_forms()
+
+    @scheduler_host(4)
+    def test_forms_keep_serial_path_with_one_slot_or_limited_memory(self):
+        from local_scheduler import Allocation
+        from ourosmith.surface.run import SurfaceRunner
+
+        for allocation in (Allocation(1, 32), Allocation(3, 31), None):
+            with (self.subTest(allocation=allocation), patch("ourosmith.surface.run.environment", return_value={}),
+                  patch("ourosmith.surface.run.job_count", return_value=4),
+                  patch("ourosmith.surface.run.available_memory_mib", return_value=None),
+                  patch("ourosmith.surface.forms.run_forms") as run_forms):
+                runner = SurfaceRunner(report(), ROOT / "_build/smith/selftest/forms", [1], memory_mb=16, allocation=allocation,
+                                       overrides={"ouro1": Path("unused")})
+                runner.run_generated_forms()
+                run_forms.assert_called_once_with(runner)
+
     @scheduler_host(2)
     def test_parallel_recipes_isolate_work_and_preserve_failures(self):
         import threading
