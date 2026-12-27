@@ -755,48 +755,80 @@ def module_shadow_exports (owned : List (Pair Nat Nat))
     end
   end;
 
+-- A re-export can repeat a run in either direction. Keep the earlier
+-- distinct rows in reverse order and the original suffix in forward order.
+private inductive ModuleExportRun : Type :=
+  | MkModuleExportRun : Nat -> List (Pair Nat Nat) -> List (Pair Nat Nat) -> ModuleExportRun;
+
 -- Order exports by both name and symbol. Plain nat_index_lookup compares only names.
 -- Insertion grows a child by at most one level. Only a child reaching the
 -- old parent height can change that height or require a rotation.
-private def module_export_insert_fresh (short symbol : Nat) : NatIndex Nat -> NatIndex Nat :=
+private def module_export_insert_fresh (short symbol : Nat) (previous following : List (Pair Nat Nat))
+    : NatIndex ModuleExportRun -> NatIndex ModuleExportRun :=
   let compare_short : Nat -> Ordering := compareNat short in
-  fix insert (tree : NatIndex Nat) : NatIndex Nat := match tree with
-    | NatIndexEmpty => NatIndexNode Nat (S Z) short symbol tree tree
+  fix insert (tree : NatIndex ModuleExportRun) : NatIndex ModuleExportRun := match tree with
+    | NatIndexEmpty => NatIndexNode ModuleExportRun (S Z) short (MkModuleExportRun symbol previous following) tree tree
     | NatIndexNode height current stored left right =>
         let order : Ordering := match compare_short current with
-          | EQ => compareNat symbol stored
+          | EQ => let (MkModuleExportRun prior _ _) := stored in compareNat symbol prior
           | LT => LT | GT => GT end in
         match order with
-        | EQ => NatIndexEmpty Nat
+        | EQ => NatIndexEmpty ModuleExportRun
         | LT => let updated := insert left in match updated with
           | NatIndexEmpty => updated
           | NatIndexNode h _ _ _ _ =>
               if eqNat h height then
-                if compiler_lt_nat (S (nat_index_height Nat right)) h then
-                  nat_index_left_heavy Nat current stored updated right
-                else NatIndexNode Nat (S h) current stored updated right
-              else NatIndexNode Nat height current stored updated right end
+                if compiler_lt_nat (S (nat_index_height ModuleExportRun right)) h then
+                  nat_index_left_heavy ModuleExportRun current stored updated right
+                else NatIndexNode ModuleExportRun (S h) current stored updated right
+              else NatIndexNode ModuleExportRun height current stored updated right end
         | GT => let updated := insert right in match updated with
           | NatIndexEmpty => updated
           | NatIndexNode h _ _ _ _ =>
               if eqNat h height then
-                if compiler_lt_nat (S (nat_index_height Nat left)) h then
-                  nat_index_right_heavy Nat current stored left updated
-                else NatIndexNode Nat (S h) current stored left updated
-              else NatIndexNode Nat height current stored left updated end
+                if compiler_lt_nat (S (nat_index_height ModuleExportRun left)) h then
+                  nat_index_right_heavy ModuleExportRun current stored left updated
+                else NatIndexNode ModuleExportRun (S h) current stored left updated
+              else NatIndexNode ModuleExportRun height current stored left updated end
         end
+    end;
+
+-- A lookup by name can return a different symbol. Check both fields
+-- for each skipped row. Even for overlapping runs, the older cursor
+-- always refers to an earlier occurrence.
+private def module_skip_export_run : List (Pair Nat Nat) -> List (Pair Nat Nat) -> List (Pair Nat Nat) :=
+  fix go (older newer : List (Pair Nat Nat)) : List (Pair Nat Nat) :=
+    match newer with
+    | Nil => newer
+    | Cons row rows => match older with
+      | Nil => newer
+      | Cons first pending =>
+          let (MkPair short symbol) := row in
+          let (MkPair key prior) := first in
+          if eqNat key short then (if eqNat prior symbol then go pending rows else newer) else newer
+      end
     end;
 
 -- A shared dependency can be reached through many plain-import diamonds.
 -- Collapse only identical bindings; distinct symbols for one name must still
 -- reach the ambiguity decision.
 def module_unique_exports (rows : List (Pair Nat Nat)) : List (Pair Nat Nat) :=
-  (fix go (pending_rows : List (Pair Nat Nat)) (seen : List (Pair Nat Nat))
-      (index : NatIndex Nat) : List (Pair Nat Nat) :=
-    match pending_rows with | Nil => seen
-    | Cons item rest => let (MkPair short symbol) := item in
-      let updated := module_export_insert_fresh (add short Z) symbol index in
-      match updated with | NatIndexEmpty => go rest seen index
-      | NatIndexNode _ _ _ _ _ => go rest (Cons (Pair Nat Nat) item seen) updated
+  -- Each iteration consumes at least one row. The original list bounds the recursion.
+  (fix go (budget pending_rows : List (Pair Nat Nat)) (seen : List (Pair Nat Nat))
+      (index : NatIndex ModuleExportRun) : List (Pair Nat Nat) :=
+    match budget with | Nil => seen | Cons _ smaller =>
+      match pending_rows with | Nil => seen
+      | Cons item rest => let (MkPair short symbol) := item in
+        let updated := module_export_insert_fresh (add short Z) symbol seen rest index in
+        match updated with
+        | NatIndexEmpty =>
+            match nat_index_lookup ModuleExportRun index short with
+            | Nothing => go smaller rest seen index
+            | Just saved =>
+                let (MkModuleExportRun _ previous following) := saved in
+                go smaller (module_skip_export_run previous (module_skip_export_run following rest)) seen index
+            end
+        | NatIndexNode _ _ _ _ _ => go smaller rest (Cons (Pair Nat Nat) item seen) updated
+        end
       end
-    end) rows (Nil (Pair Nat Nat)) (NatIndexEmpty Nat);
+    end) rows rows (Nil (Pair Nat Nat)) (NatIndexEmpty ModuleExportRun);

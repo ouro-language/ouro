@@ -509,6 +509,22 @@ class PrecisionScheduleTests(unittest.TestCase):
             checks.prepare_precision_tools(self.out, "seed", contract_cores=["host", "style"])
         self.assertIn(b"case=precision_build_host rc=17 ", self.log.getvalue())
 
+    def test_contract_build_failure_follows_plan_order(self):
+        def build(argv, *, stderr, **_kwargs):
+            host = Path(argv[4]).name == "precision-host"
+            stderr.write(b"failed host" if host else b"failed imports")
+            return subprocess.CompletedProcess(argv, 17 if host else 21)
+
+        def finish_reversed(tasks, *, run, **_kwargs):
+            return {task.name: run(task, scheduler.Allocation(1, 3072)) for task in reversed(tasks)}, {}
+
+        self.run_tool.side_effect = build
+        with patch.object(checks, "run_tasks", side_effect=finish_reversed):
+            with self.assertRaisesRegex(RuntimeError, "precision_build_host native build failed, exit=17"):
+                checks.prepare_precision_tools(self.out, "seed", contract_cores=["host", "imports"])
+        self.assertIn(b"failed host", self.log.getvalue())
+        self.assertNotIn(b"failed imports", self.log.getvalue())
+
     def test_overlapping_builds_share_one_checked_companion(self):
         started = []
         first = Barrier(2, timeout=5)

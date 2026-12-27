@@ -102,9 +102,9 @@ def prepare_precision_tools(out: Path, compiler: str, *, contract_cores: list[st
     cfg = build_config()
     with cache_build_access(cfg), tempfile.TemporaryDirectory(dir=out, prefix="proofs-") as proofs:
         results, _ = run_tasks(tasks, jobs=jobs, memory_mib=memory, run=prepare, stop=bool)
-    for entry, rc in results.items():
+    for entry, (_, case) in builds.items():
+        rc = results.get(entry)
         if rc:
-            _, case = builds[entry]
             for suffix in (".out", ".err"):
                 sys.stderr.buffer.write((out / (case + suffix)).read_bytes())
             raise RuntimeError(f"{case} native build failed, exit={rc}")

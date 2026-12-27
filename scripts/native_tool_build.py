@@ -1139,6 +1139,20 @@ def _build_bootstrap_abi_tool(args: argparse.Namespace, emission: BootstrapAbiEm
     return report
 
 
+def _check_precision_source(compiler: Path, units: list[str], fuel: int) -> None:
+    argv = [*frontend.ouro1_cmd(compiler), "check", units[-1], str(fuel)]
+    for unit in units:
+        argv.extend(("--unit", unit))
+    env = dict(os.environ, **emission_environment())
+    try:
+        result = subprocess.run(argv, cwd=ROOT, env=env, capture_output=True, check=False)
+    except OSError as exc:
+        raise ValueError(f"{units[-1]}: compiler check failed: {exc}") from exc
+    if result.returncode != 0 or result.stdout != b"CHECK_OK\n":
+        raise ValueError(f"{units[-1]}: compiler check exit {result.returncode}: "
+                         f"{result.stdout[-160:]!r} {result.stderr[-320:]!r}")
+
+
 def _build_tool(args: argparse.Namespace, cfg: build.ResolvedConfig, *,
                 parse_bytes: frontend.ImportBytesParser | None = None,
                 locked_outputs: set[Path] | None = None,
@@ -1172,7 +1186,16 @@ def _build_tool(args: argparse.Namespace, cfg: build.ResolvedConfig, *,
     if bootstrap_abi is not None and (enabled or args.check or isolated or units[-1] != "tests/compiler_abi_tests.ouro"):
         raise ValueError("checked bootstrap ABI C requires an uncached ABI build")
     cache_root = cfg.path("cache_dir") / "native-tools"
-    if isolated:
+    shared_precision = False
+    if enabled and isolated and inputs["entry"].startswith("tests/analyze/precision/"):
+        from quality_shadow import ANALYZER_CORES
+
+        shared_precision = (inputs["entry"] in {f"tests/analyze/precision/{core}.ouro" for core in ANALYZER_CORES}
+                            and not tool_companions(inputs["entry"]))
+    if shared_precision:
+        # Full and affected suites share artifacts but keep separate outputs and receipts.
+        cache_root /= "s-precision"
+    elif isolated:
         # The scheduler owns the output directory and its cache namespace.
         cache_root /= "s-" + hash_json(os.path.normcase(str(output.parent)))[:16]
     artifact_root = cache_root if enabled else companion_proofs
@@ -1192,6 +1215,15 @@ def _build_tool(args: argparse.Namespace, cfg: build.ResolvedConfig, *,
         installed = complete_tool(output, receipt, key, artifact_directory, cfg, inputs, isolated=isolated,
                                   parse_bytes=parse_bytes)
         return installed if installed is not None and installed_sources_current() else None
+
+    def check_precision_hit(evidence_current: Callable[[], bool]) -> None:
+        _check_precision_source(compiler, units, args.fuel)
+        changed = f"{units[-1]}: inputs or evidence changed during compiler check"
+        try:
+            if read_inputs() != (units, inputs) or not evidence_current():
+                raise ValueError(changed)
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(f"{changed}: {exc}") from exc
 
     with ExitStack() as locks:
         if locked_outputs is None and not args.check:
@@ -1251,6 +1283,8 @@ def _build_tool(args: argparse.Namespace, cfg: build.ResolvedConfig, *,
         if installed is None and enabled and artifact_directory is not None:
             locks.enter_context(build.cache_access(artifact_directory / "build", exclusive=True))
             installed = installed_tool()
+        if shared_precision and installed is not None:
+            check_precision_hit(lambda: installed_tool() == installed)
         output.parent.mkdir(parents=True, exist_ok=True)
         report = dict(installed) if installed is not None else {"kind": KIND, "key": key, "inputs": inputs}
         report["cache"] = "installed-hit"
@@ -1266,9 +1300,15 @@ def _build_tool(args: argparse.Namespace, cfg: build.ResolvedConfig, *,
                 directory.mkdir(parents=True, exist_ok=enabled or artifact_directory is None)
                 binary = directory / ("tool.exe" if os.name == "nt" else "tool")
                 metadata = directory / "tool.json"
-                cached = (complete_tool(binary, metadata, key, directory, cfg, inputs, isolated=isolated,
-                                        parse_bytes=parse_bytes) if enabled else None)
+
+                def cached_tool() -> dict | None:
+                    return complete_tool(binary, metadata, key, directory, cfg, inputs, isolated=isolated,
+                                         parse_bytes=parse_bytes)
+
+                cached = cached_tool() if enabled else None
                 if cached is not None:
+                    if shared_precision:
+                        check_precision_hit(lambda: cached_tool() == cached)
                     report = dict(cached)
                 report["cache"] = "hit" if cached is not None else "miss"
                 if report["cache"] == "miss":
@@ -1279,6 +1319,11 @@ def _build_tool(args: argparse.Namespace, cfg: build.ResolvedConfig, *,
                         compiler, units, args.fuel, generated, cfg, inputs, cache_enabled=enabled,
                         parse_bytes=parse_bytes, lint_companions=lint_companions, **emission_options)
                     generated_hash = sha256_file(generated)
+                    if shared_precision and report["emission_cache"] == "hit":
+                        emission_receipt = generated.with_suffix(".json")
+                        receipt_hash = sha256_file(emission_receipt)
+                        check_precision_hit(lambda: sha256_file(generated) == generated_hash
+                                            and sha256_file(emission_receipt) == receipt_hash)
                     shard_sources, shard_report = build.GCS.materialize_generated_c_shards(
                         frontend_c=None, backend_c=generated, out_dir=directory / "generated-c-shards",
                         label_prefix="native-tool", cache_enabled=enabled, backend_group_size=SHARD_GROUP_SIZE,

@@ -782,8 +782,7 @@ class BuildContracts(unittest.TestCase):
         self.assertEqual(len(self.emissions), 1)
         self.assertEqual(len(self.links), 1)
 
-    def test_installed_hit_requires_no_artifact_cache_writes(self):
-        self.run_build()
+    def read_only_cache(self):
         cache_dir = self.cfg.path("cache_dir").resolve()
         open_path = Path.open
 
@@ -792,12 +791,152 @@ class BuildContracts(unittest.TestCase):
                 raise PermissionError(f"read-only artifact cache: {path}")
             return open_path(path, mode, *args, **kwargs)
 
-        with patch.object(Path, "open", open_read_only):
+        return patch.object(Path, "open", open_read_only)
+
+    def test_installed_hit_requires_no_artifact_cache_writes(self):
+        self.run_build()
+        with self.read_only_cache():
             self.assertEqual(self.run_build()["cache"], "installed-hit")
             self.output().write_bytes(b"corrupt")
             with self.assertRaisesRegex(PermissionError, "read-only artifact cache"):
                 self.run_build()
         self.assertEqual((len(self.emissions), len(self.links)), (1, 1))
+
+    def precision_core(self, name="imports"):
+        self.args.entry = f"tests/analyze/precision/{name}.ouro"
+        self.write(self.args.entry, b'import "../../../lib/base.ouro";\n')
+
+    def isolated_build(self, profile):
+        self.args.output = self.root / profile / Path(self.args.entry).stem
+        self.args.prepared_companions = self.args.output.parent / "proofs"
+        return self.run_build()
+
+    def test_precision_profiles_share_verified_artifacts_and_recheck_imports(self):
+        self.precision_core()
+        with patch.object(native, "_check_precision_source") as check:
+            first = self.isolated_build("extended")
+            check.assert_not_called()
+            second = self.isolated_build("contracts")
+            self.assertEqual((first["cache"], second["cache"]), ("miss", "hit"))
+            self.assertEqual(first["key"], second["key"])
+            with self.read_only_cache():
+                self.assertEqual(self.run_build()["cache"], "installed-hit")
+            self.assertEqual((len(self.emissions), len(self.links)), (1, 1))
+            self.args.check = True
+            self.assertTrue(self.run_build()["current"])
+            self.mutate(self.root / "lib/base.ouro")
+            self.assertFalse(self.run_build()["current"])
+            self.args.check = False
+            changed = self.run_build()
+            self.assertEqual(changed["cache"], "miss")
+            self.assertNotEqual(first["key"], changed["key"])
+            self.assertEqual(check.call_args_list, [call(self.compiler, ["lib/base.ouro", self.args.entry], 60000)] * 2)
+        self.assertEqual((len(self.emissions), len(self.links)), (2, 2))
+
+    def test_precision_rejection_prevents_install_refresh_and_cached_emission_link(self):
+        self.precision_core()
+        first = self.isolated_build("extended")
+        receipt = Path(str(self.args.output) + ".build.json")
+        previous = receipt.read_bytes()
+        cache = self.cfg.path("cache_dir") / "native-tools" / "s-precision" / first["key"]
+        with (patch.object(native, "_check_precision_source", side_effect=ValueError("rejected source")) as check,
+              patch.object(native, "publish", side_effect=AssertionError("published rejected tool"))):
+            with self.assertRaisesRegex(ValueError, "rejected source"):
+                self.run_build()
+            self.assertEqual(receipt.read_bytes(), previous)
+            with self.assertRaisesRegex(ValueError, "rejected source"):
+                self.isolated_build("contracts")
+            (cache / "tool.json").unlink()
+            with self.assertRaisesRegex(ValueError, "rejected source"):
+                self.run_build()
+            self.assertEqual(check.call_count, 3)
+        self.assertFalse(self.output().exists())
+        self.assertFalse(Path(str(self.args.output) + ".build.json").exists())
+        self.assertFalse(Path(str(self.args.output) + ".sources").exists())
+        self.assertEqual((len(self.emissions), len(self.links)), (1, 1))
+
+    def test_precision_rechecks_evidence_changed_during_successful_source_check(self):
+        for core, stage in (("imports", "installed"), ("host", "cached"), ("absint", "emission"),
+                            ("architecture", "receipt")):
+            with self.subTest(stage=stage):
+                self.precision_core(core)
+                first = self.isolated_build("extended")
+                self.assertEqual(first["cache"], "miss")
+                cache = self.cfg.path("cache_dir") / "native-tools" / "s-precision" / first["key"]
+                receipt = Path(str(self.args.output) + ".build.json")
+                previous = receipt.read_bytes()
+                counts = len(self.emissions), len(self.links)
+                if stage == "installed":
+                    target = Path(str(self.args.output) + ".sources")
+                elif stage == "cached":
+                    target = cache / ("tool.exe" if os.name == "nt" else "tool")
+                else:
+                    (cache / "tool.json").unlink()
+                    target = cache / ("tool.gen.json" if stage == "receipt" else "tool.gen.c")
+
+                def change_evidence(_compiler, _units, _fuel, path=target):
+                    if path.suffix == ".json":
+                        path.unlink()
+                    else:
+                        self.mutate(path)
+
+                with (patch.object(native, "_check_precision_source", side_effect=change_evidence) as check,
+                      patch.object(native, "publish", side_effect=AssertionError("published changed tool")),
+                      self.assertRaisesRegex(ValueError, "changed")):
+                    if stage == "installed":
+                        self.run_build()
+                    else:
+                        self.isolated_build("contracts")
+                check.assert_called_once()
+                self.assertEqual((len(self.emissions), len(self.links)), counts)
+                self.assertEqual(receipt.read_bytes(), previous)
+                if stage != "installed":
+                    self.assertFalse(self.output().exists())
+                    self.assertFalse(Path(str(self.args.output) + ".build.json").exists())
+
+    def test_precision_check_requires_exact_success_for_the_full_closure(self):
+        self.precision_core()
+        self.assertEqual(self.isolated_build("extended")["cache"], "miss")
+        units = ["lib/base.ouro", self.args.entry]
+        command = [str(self.compiler), "check", self.args.entry, "60000", "--unit", units[0], "--unit", units[1]]
+        for rc, stdout in ((0, b"CHECK_OK\n"), (1, b"CHECK_OK\n"), (0, b"CHECK_OK\nextra\n")):
+            result = subprocess.CompletedProcess(command, rc, stdout, b"")
+            with self.subTest(rc=rc, stdout=stdout), patch.object(native.subprocess, "run", return_value=result) as run:
+                if rc == 0 and stdout == b"CHECK_OK\n":
+                    self.assertEqual(self.run_build()["cache"], "installed-hit")
+                else:
+                    with self.assertRaisesRegex(ValueError, "compiler check"):
+                        self.run_build()
+                run.assert_called_once()
+                self.assertEqual(run.call_args.args[0], command)
+                self.assertEqual(run.call_args.kwargs["cwd"], self.root)
+        with patch.object(native.subprocess, "run", side_effect=OSError("cannot launch compiler")):
+            with self.assertRaisesRegex(ValueError, "cannot launch compiler"):
+                self.run_build()
+
+    def test_shared_precision_cache_excludes_other_entries_and_disabled_or_direct_builds(self):
+        shared = self.cfg.path("cache_dir") / "native-tools" / "s-precision"
+        self.precision_core("assertions")
+        with patch.object(native, "_check_precision_source", side_effect=AssertionError("unexpected shared reuse")):
+            for entry in ("tools/main.ouro", self.args.entry):
+                with self.subTest(entry=entry):
+                    self.args.entry = entry
+                    self.assertEqual(self.isolated_build("extended")["cache"], "miss")
+                    self.assertEqual(self.isolated_build("contracts")["cache"], "miss")
+            self.precision_core()
+            self.args.prepared_companions = None
+            self.assertEqual(self.run_build()["cache"], "miss")
+            core = self.args.entry
+            self.args.entry = "tools/companion.ouro"
+            self.isolated_build("extended")
+            self.args.entry = core
+            dependencies = {core: (("tools/companion.ouro", "companion"),)}
+            with patch.object(native, "tool_companions", side_effect=lambda name: dependencies.get(name, ())):
+                self.assertEqual(self.isolated_build("extended")["cache"], "miss")
+            self.enabled = False
+            self.assertEqual(self.isolated_build("extended")["cache"], "miss")
+            self.assertEqual(self.isolated_build("contracts")["cache"], "miss")
+        self.assertFalse(shared.exists())
 
     def test_shared_cache_prepares_same_key_once(self):
         emitting, waiting, release = Event(), Event(), Event()

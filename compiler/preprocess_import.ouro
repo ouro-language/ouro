@@ -247,48 +247,61 @@ private def import_alias_before_dot (aliases : List (List Nat)) (input : List Na
     end
   else False;
 
+private inductive ImportChunk : Type :=
+  | ImportChunkMore : Nat -> ImpReg -> List Nat -> Bool -> List Nat -> ImportChunk
+  | ImportChunkEof : ImpReg -> List Nat -> ImportChunk
+  | ImportChunkError : ImpReg -> Nat -> ImportChunk;
+
+private def import_scan_registry (aliases : List (List Nat)) (bindings : List (Pair (List Nat) (List Nat)))
+    (rules : List ImpRule) : ImpReg :=
+  MkImpReg (MkPair (List (List Nat)) (List (Pair (List Nat) (List Nat))) aliases bindings) rules;
+
+private def import_scan_resume (reg0 : ImpReg) (src : List Nat)
+    (chunk : Nat -> Nat -> List (List Nat) -> List (Pair (List Nat) (List Nat)) ->
+        List ImpRule -> List Nat -> Bool -> List Nat -> ImportChunk) : Pair ImpReg ImpPrep :=
+  let fuel := S (length Nat src) in
+  -- Each full chunk consumes 256 units of fuel and one unit of the outer budget.
+  (fix resume (budget : Nat) (left : Nat) (reg : ImpReg) (xs : List Nat) (prior : Bool)
+      (acc : List Nat) : Pair ImpReg ImpPrep :=
+    let (MkImpReg entries rules) := reg in
+    let (MkPair aliases bindings) := entries in
+    match chunk 256 left aliases bindings rules xs prior acc with
+    | ImportChunkEof final rev => MkPair ImpReg ImpPrep final (ImpOk (source_emit_reversed (Nil Nat) rev))
+    | ImportChunkError partial code => MkPair ImpReg ImpPrep partial (ImpErr code Z)
+    | ImportChunkMore remaining updated tail literal bytes => match budget with
+      | Z => MkPair ImpReg ImpPrep updated (ImpErr imp_code_malformed Z)
+      | S next => resume next remaining updated tail literal bytes end
+    end) fuel fuel reg0 src False (Nil Nat);
+
 -- @bound(cyclo <= 77)
 def preprocess_imports_reg (reg0 : ImpReg) (src : List Nat) : Pair ImpReg ImpPrep :=
   match imports_maybe_needed src with | False => MkPair ImpReg ImpPrep reg0 (ImpOk src)
-  | True =>
-      (fix go (fuel : Nat) (aliases : List (List Nat))
+  | True => import_scan_resume reg0 src
+      (fix go (steps : Nat) (fuel : Nat) (aliases : List (List Nat))
           (bindings : List (Pair (List Nat) (List Nat))) (rules : List ImpRule)
-          (xs : List Nat) (literal_prior : Bool) (acc : List Nat) : Pair ImpReg ImpPrep := match fuel with
-        | Z => MkPair(ImpReg, ImpPrep,
-            MkImpReg (MkPair (List (List Nat)) (List (Pair (List Nat) (List Nat)))
-                aliases bindings) rules,
-            ImpErr imp_code_malformed Z)
+          (xs : List Nat) (literal_prior : Bool) (acc : List Nat) : ImportChunk := match steps with
+      | Z => ImportChunkMore fuel (import_scan_registry aliases bindings rules) xs literal_prior acc
+      | S next => match fuel with
+        | Z => ImportChunkError (import_scan_registry aliases bindings rules) imp_code_malformed
         | S remaining => match xs with
-          | Nil => MkPair(ImpReg, ImpPrep,
-              MkImpReg (MkPair (List (List Nat)) (List (Pair (List Nat) (List Nat)))
-                  aliases bindings) rules,
-              ImpOk (source_emit_reversed (Nil Nat) acc))
+          | Nil => ImportChunkEof (import_scan_registry aliases bindings rules) acc
           | Cons c rest => match source_copy_comment_or_literal_at literal_prior acc xs with
-            | Just p => let (MkPair acc2 xs2) := p in go remaining aliases bindings rules xs2 False acc2
+            | Just p => let (MkPair acc2 xs2) := p in go next remaining aliases bindings rules xs2 False acc2
             | Nothing =>
                 if source_word_at w_import xs then
                   let after_kw : List Nat := source_drop_prefix w_import xs in
                   let (MkPair acc2 xs2) := copy_ws_i(source_emit_reversed acc w_import, after_kw) in
                   -- Each prior step consumed at least one byte. The remaining fuel covers all of xs2.
                   match import_path_spelling_using (Just Nat remaining) xs2 with
-                  | Nothing => MkPair ImpReg ImpPrep
-                      (MkImpReg (MkPair (List (List Nat)) (List (Pair (List Nat) (List Nat)))
-                          aliases bindings) rules)
-                      (ImpErr imp_code_malformed Z)
+                  | Nothing => ImportChunkError (import_scan_registry aliases bindings rules) imp_code_malformed
                   | Just spelling => match source_copy_literal acc2 xs2 with
-                    | Nothing => MkPair ImpReg ImpPrep
-                        (MkImpReg (MkPair (List (List Nat)) (List (Pair (List Nat) (List Nat)))
-                            aliases bindings) rules)
-                        (ImpErr imp_code_malformed Z)
+                    | Nothing => ImportChunkError (import_scan_registry aliases bindings rules) imp_code_malformed
                     | Just sp => let (MkPair acc3 xs3) := sp in
                       let (MkPair acc4 xs4) := copy_ws_i acc3 xs3 in
                       match source_word_at w_as xs4 with
                       | False => match import_clause spelling xs4 with
-                        | ImpClauseBad => MkPair ImpReg ImpPrep
-                            (MkImpReg (MkPair (List (List Nat))
-                                (List (Pair (List Nat) (List Nat))) aliases bindings) rules)
-                            (ImpErr imp_code_malformed Z)
-                        | ImpClauseOk rule tail => go remaining aliases bindings
+                        | ImpClauseBad => ImportChunkError (import_scan_registry aliases bindings rules) imp_code_malformed
+                        | ImpClauseOk rule tail => go next remaining aliases bindings
                             (Cons ImpRule rule rules) tail False
                             (import_mask_unaliased_clause rule acc4 xs4 tail)
                         end
@@ -296,32 +309,21 @@ def preprocess_imports_reg (reg0 : ImpReg) (src : List Nat) : Pair ImpReg ImpPre
                         let (MkPair alias xs6) := source_take_ident xs5 in
                         match import_single_alias_error alias aliases xs6 with
                         | Z => match import_clause spelling xs6 with
-                          | ImpClauseBad => MkPair ImpReg ImpPrep
-                              (MkImpReg (MkPair (List (List Nat))
-                                  (List (Pair (List Nat) (List Nat))) aliases bindings) rules)
-                              (ImpErr imp_code_malformed Z)
-                          | ImpClauseOk rule tail => go remaining (Cons (List Nat) alias aliases)
+                          | ImpClauseBad => ImportChunkError (import_scan_registry aliases bindings rules) imp_code_malformed
+                          | ImpClauseOk rule tail => go next remaining (Cons (List Nat) alias aliases)
                                 (Cons (Pair(List Nat, List Nat))
                                   (MkPair(List Nat, List Nat, alias, spelling)) bindings)
                                 (Cons ImpRule rule rules) tail False (import_mask_consumed acc4 xs4 tail)
                           end
-                        | S code => MkPair ImpReg ImpPrep
-                            (MkImpReg (MkPair (List (List Nat))
-                                (List (Pair (List Nat) (List Nat))) aliases bindings) rules)
-                            (ImpErr(S code, Z))
+                        | S code => ImportChunkError (import_scan_registry aliases bindings rules) (S code)
                         end
                       end
                     end
                   end
                 else if source_word_at token_kw_chars_open xs then match import_open_clause aliases xs with
-                  | Left code => MkPair ImpReg ImpPrep
-                      (MkImpReg (MkPair (List (List Nat)) (List (Pair (List Nat) (List Nat)))
-                          aliases bindings) rules)
-                      (ImpErr code Z)
+                  | Left code => ImportChunkError (import_scan_registry aliases bindings rules) code
                   | Right parsed => let (MkPair tail keep) := parsed in
-                    go remaining aliases bindings rules tail False
-                      (if keep then import_copy_consumed acc xs tail
-                       else import_mask_consumed acc xs tail)
+                    go next remaining aliases bindings rules tail False (import_emit_consumed (notb keep) acc xs tail)
                   end
                 else if source_is_ident_start c then
                   let (MkPair emitted after) := import_emit_ident (Cons Nat c acc) rest in
@@ -330,24 +332,19 @@ def preprocess_imports_reg (reg0 : ImpReg) (src : List Nat) : Pair ImpReg ImpPre
                       if import_alias_before_dot aliases xs d then
                         let (MkPair fld after3) := source_take_ident after2 in
                         match fld with
-                        | Nil => MkPair ImpReg ImpPrep
-                            (MkImpReg (MkPair (List (List Nat)) (List (Pair (List Nat) (List Nat)))
-                                aliases bindings) rules)
-                            (ImpErr imp_code_malformed Z)
-                        | Cons _ _ => go remaining aliases bindings rules after3 True
+                        | Nil => ImportChunkError (import_scan_registry aliases bindings rules) imp_code_malformed
+                        | Cons _ _ => go next remaining aliases bindings rules after3 True
                               (source_emit_reversed (Cons Nat ch_marker_i emitted) fld)
                         end
-                      else go remaining aliases bindings rules after True emitted
-                  | Nil => go remaining aliases bindings rules after True emitted end
-                else if eqNat c ch_marker_i then MkPair ImpReg ImpPrep
-                    (MkImpReg (MkPair (List (List Nat)) (List (Pair (List Nat) (List Nat)))
-                        aliases bindings) rules)
-                    (ImpErr imp_code_raw_marker Z)
-                else go remaining aliases bindings rules rest (source_is_ident_char c) (Cons Nat c acc)
+                      else go next remaining aliases bindings rules after True emitted
+                  | Nil => go next remaining aliases bindings rules after True emitted end
+                else if eqNat c ch_marker_i then
+                  ImportChunkError (import_scan_registry aliases bindings rules) imp_code_raw_marker
+                else go next remaining aliases bindings rules rest (source_is_ident_char c) (Cons Nat c acc)
             end
           end
-        end) (S (length Nat src)) (imp_reg_names reg0) (imp_reg_bindings reg0)
-          (match reg0 with | MkImpReg _ r => r end) src False (Nil Nat)
+        end
+      end)
   end;
 
 def preprocess_imports (src : List Nat) : ImpPrep :=
