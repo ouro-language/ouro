@@ -8,6 +8,8 @@
 -- @entry arch_cycle_path
 
 import "../../std/data.ouro", "../../std/listx.ouro", "../../std/natx.ouro";
+import "../../compiler/native/nat_index.ouro" exposing
+    (NatIndex, NatIndexEmpty, nat_index_lookup, nat_index_lookup_from, nat_index_set);
 
 -- module id, layer, trusted, compiler-internal, std-runtime.
 inductive ArchNode : Type :=
@@ -103,32 +105,52 @@ def arch_graph_targets (graph : ArchGraph) (source : Nat) : List Nat :=
     let (MkArchGraph _ rows) := graph in
     fromMaybe(List Nat, Nil Nat, lookup Nat (List Nat) eq_nat source rows);
 
--- Only fully visited nodes enter complete. Sharing it across siblings and
--- roots proves a DAG without repeating its shared descendants. An active
--- ancestor or an exhausted depth budget refuses the DAG proof.
-def arch_dag_visit (graph : ArchGraph) : Nat -> Nat -> List Nat -> List Nat -> Maybe (List Nat) :=
-  fix visit (fuel : Nat) (node : Nat) (active : List Nat) (complete : List Nat) : Maybe (List Nat) :=
+-- False marks an active ancestor. True marks a completed node. The list
+-- preserves completion order for callers of arch_dag_visit.
+private def ArchVisits : Type := Pair (NatIndex Bool) (List Nat);
+
+private def arch_visit_indexed (neighbors : Nat -> List Nat) : Nat -> Nat -> ArchVisits -> Maybe ArchVisits :=
+  fix visit (fuel : Nat) (node : Nat) (state : ArchVisits) : Maybe ArchVisits :=
     if let S fuel' := fuel then
-      if any Nat (eq_nat node) complete then Just(List Nat, complete)
-      else if any Nat (eq_nat node) active then Nothing (List Nat)
-      else let active' : List Nat := Cons Nat node active in
-        (fix scan (targets : List Nat) (finished : List Nat) : Maybe (List Nat) :=
-          if let Cons next rest := targets then
-            if let Just updated := visit fuel' next active' finished then scan rest updated
-            else Nothing (List Nat)
-          else Just(List Nat, Cons Nat node finished)) (arch_graph_targets graph node) complete
-    else Nothing (List Nat);
+      let (MkPair seen complete) := state in
+      match nat_index_lookup Bool seen node with
+      | Just done => if done then Just ArchVisits state else Nothing ArchVisits
+      | Nothing =>
+          (fix scan (targets : List Nat) (current : ArchVisits) : Maybe ArchVisits :=
+            match targets with
+            | Cons next rest => match visit fuel' next current with
+              | Just updated => scan rest updated | Nothing => Nothing ArchVisits end
+            | Nil => let (MkPair visited finished) := current in
+                Just ArchVisits (MkPair (NatIndex Bool) (List Nat)
+                  (nat_index_set Bool node True visited) (Cons Nat node finished))
+            end) (neighbors node) (MkPair (NatIndex Bool) (List Nat) (nat_index_set Bool node False seen) complete)
+      end
+    else Nothing ArchVisits;
+
+def arch_dag_visit (graph : ArchGraph) : Nat -> Nat -> List Nat -> List Nat -> Maybe (List Nat) :=
+  fun (fuel node : Nat) (active complete : List Nat) =>
+    let mark (done : Bool) (seen : NatIndex Bool) (id : Nat) := nat_index_set Bool id done seen in
+    let pending := foldl Nat (NatIndex Bool) (mark False) (NatIndexEmpty Bool) active in
+    let visited := foldl Nat (NatIndex Bool) (mark True) pending complete in
+    match arch_visit_indexed (arch_graph_targets graph) fuel node
+        (MkPair (NatIndex Bool) (List Nat) visited complete) with
+    | Nothing => Nothing (List Nat)
+    | Just result => Just (List Nat) (snd (NatIndex Bool) (List Nat) result)
+    end;
 
 -- Source rows plus edges bound all path vertices, including target-only
 -- nodes. A failed proof retains the original ordered cycle queries.
 def arch_graph_acyclic (graph : ArchGraph) : Bool :=
     let (MkArchGraph budget rows) := graph in
     let fuel : Nat := add budget (length (Pair Nat (List Nat)) rows) in
-    (fix roots (remaining : List (Pair Nat (List Nat))) (complete : List Nat) : Bool :=
+    let find_row := nat_index_lookup_from (Pair Nat (List Nat)) (fst Nat (List Nat)) rows in
+    let neighbors (node : Nat) : List Nat := match find_row node with
+      | Nothing => Nil Nat | Just row => snd Nat (List Nat) row end in
+    let visit := arch_visit_indexed neighbors fuel in
+    (fix roots (remaining : List (Pair Nat (List Nat))) (state : ArchVisits) : Bool :=
       if let Cons row rest := remaining then let (MkPair node _) := row in
-        if let Just updated := arch_dag_visit graph fuel node (Nil Nat) complete then roots rest updated
-        else False
-      else True) rows (Nil Nat);
+        match visit node state with | Just updated => roots rest updated | Nothing => False end
+      else True) rows (MkPair (NatIndex Bool) (List Nat) (NatIndexEmpty Bool) (Nil Nat));
 
 -- A shared descendant in a DAG must not make the witness walk enumerate all
 -- paths to that descendant. This worklist proves reachability with one visit
@@ -180,50 +202,82 @@ def arch_cycle_issue_graph (fuel : Nat) (graph : ArchGraph) (e : ArchEdge) : Lis
       ([IArchCycle(arch_edge_span e, path)] : List ArchIssue)
     else Nil ArchIssue;
 
-def arch_with_ends (nodes : List ArchNode) (e : ArchEdge)
+private def arch_resolve_ends (find_node : Nat -> Maybe ArchNode) (e : ArchEdge)
     (rule : ArchNode -> ArchNode -> List ArchIssue) : List ArchIssue :=
-    if let Just src := arch_node_find(arch_edge_src e, nodes) then
-      if let Just dst := arch_node_find(arch_edge_dst e, nodes) then rule src dst else Nil ArchIssue
+    if let Just src := find_node (arch_edge_src e) then
+      if let Just dst := find_node (arch_edge_dst e) then rule src dst else Nil ArchIssue
     else Nil ArchIssue;
 
-def arch_direction_issue (nodes : List ArchNode) (e : ArchEdge) : List ArchIssue :=
+def arch_with_ends (nodes : List ArchNode) (e : ArchEdge)
+    (rule : ArchNode -> ArchNode -> List ArchIssue) : List ArchIssue :=
+    arch_resolve_ends (fun (id : Nat) => arch_node_find id nodes) e rule;
+
+-- Individual checks resolve nodes only after the exception guard.
+-- The combined check runs all four rules on the same pair of nodes.
+private def ArchRule : Type := ArchNode -> ArchNode -> List ArchIssue;
+
+private def arch_direction_using (e : ArchEdge) (run : ArchRule -> List ArchIssue) : List ArchIssue :=
     if arch_edge_allows_layer e then Nil ArchIssue
-    else arch_with_ends nodes e (fun (src : ArchNode) (dst : ArchNode) =>
-      arch_flag (ltb_nat(arch_node_layer src, arch_node_layer dst))
+    else run (fun (src dst : ArchNode) =>
+      arch_flag (ltb_nat (arch_node_layer src) (arch_node_layer dst))
         (IArchForbiddenDirection (arch_edge_span e)));
 
 -- An adjacent outward edge is the direction rule's case; ARCH004 marks a
 -- wider layer escape.
-def arch_boundary_issue (nodes : List ArchNode) (e : ArchEdge) : List ArchIssue :=
+private def arch_boundary_using (e : ArchEdge) (run : ArchRule -> List ArchIssue) : List ArchIssue :=
     if arch_edge_allows_layer e then Nil ArchIssue
-    else arch_with_ends nodes e (fun (src : ArchNode) (dst : ArchNode) =>
-      arch_flag (ltb_nat(S (arch_node_layer src), arch_node_layer dst))
+    else run (fun (src dst : ArchNode) =>
+      arch_flag (ltb_nat (S (arch_node_layer src)) (arch_node_layer dst))
         (IArchLayerBoundary (arch_edge_span e)));
 
-def arch_std_runtime_issue (nodes : List ArchNode) (e : ArchEdge) : List ArchIssue :=
-    arch_with_ends nodes e (fun (src : ArchNode) (dst : ArchNode) =>
-      arch_flag (andb(arch_node_std_runtime src, arch_node_compiler_internal dst))
+private def arch_std_runtime_using (e : ArchEdge) (run : ArchRule -> List ArchIssue) : List ArchIssue :=
+    run (fun (src dst : ArchNode) =>
+      arch_flag (andb (arch_node_std_runtime src) (arch_node_compiler_internal dst))
         (IArchStdRuntimeCompilerInternal (arch_edge_span e)));
 
-def arch_trust_issue (nodes : List ArchNode) (e : ArchEdge) : List ArchIssue :=
+private def arch_trust_using (e : ArchEdge) (run : ArchRule -> List ArchIssue) : List ArchIssue :=
     if arch_edge_allows_trust e then Nil ArchIssue
-    else arch_with_ends nodes e (fun (src : ArchNode) (dst : ArchNode) =>
-      arch_flag (andb(notb (arch_node_trusted src), arch_node_trusted dst))
+    else run (fun (src dst : ArchNode) =>
+      arch_flag (andb (notb (arch_node_trusted src)) (arch_node_trusted dst))
         (IArchTCBBoundary (arch_edge_span e)));
 
--- Each rule needs only the first match for each endpoint, even for duplicate ids.
+def arch_direction_issue (nodes : List ArchNode) (e : ArchEdge) : List ArchIssue :=
+    arch_direction_using e (arch_with_ends nodes e);
+
+def arch_boundary_issue (nodes : List ArchNode) (e : ArchEdge) : List ArchIssue :=
+    arch_boundary_using e (arch_with_ends nodes e);
+
+def arch_std_runtime_issue (nodes : List ArchNode) (e : ArchEdge) : List ArchIssue :=
+    arch_std_runtime_using e (arch_with_ends nodes e);
+
+def arch_trust_issue (nodes : List ArchNode) (e : ArchEdge) : List ArchIssue :=
+    arch_trust_using e (arch_with_ends nodes e);
+
+private def arch_policy_at (e : ArchEdge) (src dst : ArchNode) : List ArchIssue :=
+    let run (rule : ArchRule) : List ArchIssue := rule src dst in
+    append ArchIssue (arch_direction_using e run)
+      (append ArchIssue (arch_std_runtime_using e run)
+        (append ArchIssue (arch_boundary_using e run) (arch_trust_using e run)));
+
 def arch_policy_issues (nodes : List ArchNode) (e : ArchEdge) : List ArchIssue :=
-    arch_with_ends nodes e (fun (src dst : ArchNode) =>
-      let ends : List ArchNode := [src, dst] in
-      append ArchIssue (arch_direction_issue ends e)
-        (append ArchIssue (arch_std_runtime_issue ends e)
-          (append(ArchIssue, arch_boundary_issue ends e, arch_trust_issue ends e))));
+    arch_with_ends nodes e (arch_policy_at e);
+
+private def arch_with_cycle (fuel : Nat) (graph : ArchGraph) (policy : ArchEdge -> List ArchIssue)
+    (e : ArchEdge) : List ArchIssue :=
+    append ArchIssue (arch_cycle_issue_graph fuel graph e) (policy e);
 
 def arch_edge_issues_graph (fuel : Nat) (nodes : List ArchNode) (graph : ArchGraph)
     (e : ArchEdge) : List ArchIssue :=
-    append ArchIssue (arch_cycle_issue_graph fuel graph e) (arch_policy_issues nodes e);
+    arch_with_cycle fuel graph (arch_policy_issues nodes) e;
+
+-- Missing nodes disable policy rules. The edge still participates in cycle checks.
+private def arch_edge_policy (nodes : List ArchNode) (edges : List ArchEdge) : ArchEdge -> List ArchIssue :=
+    if nullb ArchEdge (tail ArchEdge edges) then arch_policy_issues nodes
+    else let find_node := nat_index_lookup_from ArchNode arch_node_id nodes in
+      fun (e : ArchEdge) => arch_resolve_ends find_node e (arch_policy_at e);
 
 def analyze_architecture (fuel : Nat) (nodes : List ArchNode) (edges : List ArchEdge) : List ArchIssue :=
     let graph : ArchGraph := arch_graph edges in
-    if arch_graph_acyclic graph then concat_map ArchEdge ArchIssue (arch_policy_issues nodes) edges
-    else concat_map ArchEdge ArchIssue (arch_edge_issues_graph fuel nodes graph) edges;
+    let policy := arch_edge_policy nodes edges in
+    if arch_graph_acyclic graph then concat_map ArchEdge ArchIssue policy edges
+    else concat_map ArchEdge ArchIssue (arch_with_cycle fuel graph policy) edges;

@@ -289,6 +289,15 @@ class PreludeArithmeticControls(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "unbound or duplicate"):
             hook(installed + '// ouro_fast ("add")', installed=True)
 
+    def test_versioned_helper_reference_after_comment(self):
+        comment = "/* ouro_f0_0_171__d2 */"
+        call = "ouro_f0_0_171__d2(env,arg)"
+        for installed in (False, True):
+            source = arithmetic_source(fast=installed) + comment
+            self.assertEqual(hook(source, installed=installed), arithmetic_source(fast=True) + comment)
+            with self.subTest(installed=installed), self.assertRaisesRegex(RuntimeError, "external reference"):
+                hook(source + call, installed=installed)
+
     def test_indexed_fast_getter_counts_embedded_duplicates(self):
         installed = arithmetic_source(fast=True)
         getter = next(line for line in installed.splitlines() if 'ouro_fast("add")' in line)

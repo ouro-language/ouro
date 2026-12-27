@@ -171,6 +171,13 @@ def _compact_lower_source(raw: bytes) -> str:
     return compact_source.compact_source(raw).decode("utf-8")
 
 
+@lru_cache(maxsize=len(LOWER_CTOR_LOOKUP_SOURCE_SHAPES))
+def _lower_source_matches(text: str, pattern: str, expected: str) -> bool:
+    matches = re.findall(pattern, text)
+    token = r"[A-Za-z_][A-Za-z0-9_']*|:=|->|[^\s]"
+    return len(matches) == 1 and re.findall(token, matches[0]) == re.findall(token, expected)
+
+
 def lower_ctor_lookup_contract(digests: Mapping[str, "FileDigest"]) -> dict:
     current, runtime_text = _frontend_runtime(digests, "lower ctor lookup")
     available = lower_ctor_lookup_capability(runtime_text)
@@ -186,10 +193,7 @@ def lower_ctor_lookup_contract(digests: Mapping[str, "FileDigest"]) -> dict:
                                         "lower ctor lookup source input changed or is missing: " + path)
                 compacted[path] = _compact_lower_source(raw)
                 sources.append(asdict(digests[path]))
-            matches = re.findall(pattern, compacted[path])
-            def tokens(value):
-                return re.findall(r"[A-Za-z_][A-Za-z0-9_']*|:=|->|[^\s]", value)
-            if len(matches) != 1 or tokens(matches[0]) != tokens(expected):
+            if not _lower_source_matches(compacted[path], pattern, expected):
                 raise RuntimeError("lower ctor lookup source shape changed: " + path)
     return {"capability": available, "def_info": def_info, "runtime": asdict(current), "sources": sources}
 

@@ -295,6 +295,28 @@ class ExportDeclarationMatches(unittest.TestCase):
                     RuntimeError, "missing or duplicate " + kind + " table declaration"):
                 normalize(original + "\n" + declaration)
 
+    def test_strict_tables_skip_prior_functions_and_require_the_exact_return_type(self):
+        for module in ("", "_pl"):
+            text = "/* π */\n" + source((("_ouro_m_0_target", 7), ("main", 2)), module)
+            inventory = _read_export_tables(text, module)
+            for kind, result, match in (("count", "int ", inventory.count_match),
+                                        ("name", "const char *", inventory.tables[0]),
+                                        ("value", "ouro_v *", inventory.tables[1])):
+                with self.subTest(module=module, kind=kind):
+                    symbol = "ouro_export_" + kind + module
+                    self.assertIs(match.string, text)
+                    self.assertEqual(match.pos, text.index(result + symbol))
+                    label = "export count" if kind == "count" else kind
+                    with self.assertRaisesRegex(RuntimeError, f"^missing or duplicate {label} table$"):
+                        _read_export_tables(text.replace(result + symbol, symbol, 1), module)
+
+    def test_overlapping_raw_suffix_preserves_later_strict_match(self):
+        prefix = "ouro_export_count"
+        module = "(void){int " + prefix
+        text = prefix + module * 2 + "(void){return 0;}"
+        with self.assertRaisesRegex(RuntimeError, "^missing or duplicate name table declaration$"):
+            _read_export_tables(text, module)
+
 
 class ScopedHostExports(unittest.TestCase):
     def test_export_index_rechecks_text_suffix_and_sources(self):

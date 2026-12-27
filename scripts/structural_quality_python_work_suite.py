@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import structural_quality as structural
+import structural_quality_python_work as work
 from bootstrap_compiler import HELPERS
 from redundant_work_fix import _candidate
 from structural_quality_python_work import PYTHON_WORK_RULES, _bound_names, python_redundant_work
@@ -189,6 +190,23 @@ class PythonWorkPrecision(unittest.TestCase):
         source = "values = [1] + [2]\n"
         self.assertEqual(python_redundant_work("fixture.py", source, tree=ast.parse(source)),
                          python_redundant_work("fixture.py", source))
+
+    def test_one_local_scan_keeps_type_facts_and_multi_target_aliases(self):
+        source = """def scan(text: str, keys: list, rows):
+    label = text
+    left = right = keys
+    for row in rows:
+        right.append(row)
+        seen = row in set(keys)
+        value = label.strip()
+"""
+        tree = ast.parse(source)
+        with patch.object(work, "_scope_nodes", wraps=work._scope_nodes) as scopes:
+            found = python_redundant_work("fixture.py", source, tree=tree)
+        self.assertEqual([call.args[0] for call in scopes.call_args_list], [tree, tree.body[0]])
+        self.assertEqual([row["snippet"] for row in found], ["label.strip()"])
+        escaped = source + "    def change():\n        nonlocal label\n        label = 'other'\n"
+        self.assertEqual(python_redundant_work("fixture.py", escaped), [])
 
     def test_bound_names_use_one_walk(self):
         tree = ast.parse("""import package.module

@@ -41,6 +41,11 @@ CATEGORIES = {"independent-oracle", "trust-boundary", "bootstrap-seed",
 MARKER = "ouro-structural:"
 IDENT = re.compile(r"[A-Za-z_][A-Za-z_0-9']*\Z")
 WORD = re.compile(r"[A-Za-z_][A-Za-z_0-9']*")
+_IDENTIFIER_TAIL = re.compile(r"[\w']*")
+_C_TAIL = re.compile(r"\w*")
+_SHELL_TAIL = re.compile(r"[^\W_]*")
+_NUMBER_TAIL = re.compile(r"[\w.]*")
+_INDENT = re.compile(r"[ \t]*")
 OPERATORS = (":=", "=>", "->", "<-", "|>", "&&", "||", "==", "!=", "<=", ">=",
              "::", "++", "--", "<<", ">>", "+=", "-=", "...", "${", "$(")
 _OPERATORS_BY_FIRST: dict[str, list[str]] = {}
@@ -106,7 +111,7 @@ RULES = {
 }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Token:
     value: str
     start: int
@@ -153,23 +158,30 @@ def lex(source, language, *, only_lexeme: str | None = None, collect_comments: b
     """
     result, comments, i, line, heredocs = [], [], 0, 1, []
     lexeme_width = len(only_lexeme) if only_lexeme is not None else 0
+    identifier_tail = _SHELL_TAIL if language == "sh" else _C_TAIL if language in {"c", "h"} else _IDENTIFIER_TAIL
+    match_tail = identifier_tail.match
     line_opener = {"ouro": "--", "sh": "#", "c": "//", "h": "//"}.get(language)
     block = {"ml": ("(*", "*)"), "mli": ("(*", "*)"), "c": ("/*", "*/"), "h": ("/*", "*/")}.get(language)
-    while i < len(source):
+    size = len(source)
+    while i < size:
         start, first_line = i, line
         char = source[i]
         if char.isspace():
-            line += char == "\n"
             i += 1
-            if char == "\n" and heredocs:
+            if char != "\n":
+                continue
+            line += 1
+            if not heredocs:
+                i = _INDENT.match(source, i).end()
+            else:
                 for delimiter, tabs in heredocs:
                     begin, begin_line = i, line
-                    while i < len(source):
+                    while i < size:
                         end = source.find("\n", i)
-                        end = len(source) if end < 0 else end
+                        end = size if end < 0 else end
                         current = source[i:end].lstrip("\t") if tabs else source[i:end]
-                        i = min(len(source), end + 1)
-                        line += end < len(source)
+                        i = min(size, end + 1)
+                        line += end < size
                         if current == delimiter:
                             break
                     else:
@@ -271,16 +283,9 @@ def lex(source, language, *, only_lexeme: str | None = None, collect_comments: b
                     raise ValueError(f"unclosed string at line {line}")
             line += source.count("\n", start, i)
         elif char.isalpha() or char == "_":
-            i += 1
-            while i < len(source) and (
-                source[i].isalnum() or (source[i] in "_'" and language != "sh"
-                                       and (source[i] != "'" or language not in {"c", "h"}))
-            ):
-                i += 1
+            i = match_tail(source, i + 1).end()
         elif char.isdigit():
-            i += 1
-            while i < len(source) and (source[i].isalnum() or source[i] in "._"):
-                i += 1
+            i = _NUMBER_TAIL.match(source, i + 1).end()
         else:
             op = char
             for candidate in _OPERATORS_BY_FIRST.get(char, ()):
@@ -411,9 +416,9 @@ def normalize(tokens, name, bound):
     return tuple(mapping.get(x, x) for x in tokens)
 
 
-def call_names(tokens, bound):
-    return tuple(x for x in tokens if IDENT.fullmatch(x) and x not in RESERVED
-                 and x not in bound and x != "_")
+def call_names(tokens, bound, *, identifiers=None):
+    is_identifier = IDENT.fullmatch if identifiers is None else identifiers.__contains__
+    return tuple(x for x in tokens if is_identifier(x) and x not in RESERVED and x not in bound and x != "_")
 
 
 def lexical_symbols(path, source):
@@ -441,6 +446,7 @@ def lexical_symbols(path, source):
                     links[opening] = i
                 elif value == ")" and i and values[i - 1] == "(":
                     links[i] = i - 1
+        covered_until = 0
         for i, lexeme in enumerate(values):
             if lexeme != "{" or i not in links or i < 2 or values[i - 1] != ")":
                 continue
@@ -448,12 +454,13 @@ def lexical_symbols(path, source):
             name = opening - 1
             if name < 0 or not IDENT.fullmatch(values[name]) or values[name] in RESERVED:
                 continue
-            if any(a <= name < b for a, b, _, _ in regions):
+            if name < covered_until and any(a <= name < b for a, b, _, _ in regions):
                 continue
             start = name
             while start and values[start - 1] not in {";", "}", "{"} and tokens[start - 1].line == tokens[name].line:
                 start -= 1
             regions.append((start, links[i] + 1, name, "def"))
+            covered_until = max(covered_until, links[i] + 1)
         if language == "sh":
             regions.append((0, len(tokens), -1, "script"))
     elif language in {"ml", "mli"}:
@@ -487,12 +494,12 @@ def lexical_symbols(path, source):
         wrapper = ""
         if language == "ouro" and ":=" in ts:
             at = ts.index(":=")
-            body = ts[at + 1:]
-            args = binders(ts[:at], language)
-            if body[-1:] == [";"]:
-                body = body[:-1]
-            if body and IDENT.fullmatch(body[0]) and body[1:] == args and (args or "->" in ts[:at]):
-                wrapper = body[0]
+            body = ts[at + 1:-1] if ts[-1] == ";" else ts[at + 1:]
+            if body and all(map(IDENT.fullmatch, body)):
+                header = ts[:at]
+                args = binders(header, language)
+                if body[1:] == args and (args or "->" in header):
+                    wrapper = body[0]
             # The outer declaration name is not part of the fingerprint.
             ts = ts[2:]
         elif language == 'sh' and kind == 'def':
@@ -514,18 +521,22 @@ def lexical_symbols(path, source):
         public = public or export_lines.get(name, start_line) < start_line
         marks = [json.loads(comment.split(MARKER, 1)[1].removesuffix("*/").removesuffix("*)").strip())
                  for comment in mark_comments.get(start_line - 1, ())]
-        refs = set(x for x in ts if IDENT.fullmatch(x)) - set(bound) - {name}
+        bound_names = set(bound)
+        refs = {x for x in set(ts) if x not in bound_names and IDENT.fullmatch(x)}
+        if language in {'c', 'h'}:
+            # Declarations and argument names are not call operations.
+            calls = tuple(value for value, following in pairwise(body)
+                          if following == '(' and IDENT.fullmatch(value)
+                          and value not in RESERVED and value not in {name, 'sizeof'})
+        else:
+            calls = call_names(body, bound_names, identifiers=refs)
+        refs.discard(name)
         symbols.append(Symbol(path, name, start_line, tokens[end - 1].line,
                               language, kind, ts, normalize(ts, name, bound), refs,
-                              call_names(body, bound), public, wrapper,
+                              calls, public, wrapper,
                               tuple(x for x in body if x in CONTROL), classifications=marks,
                               bindings=tuple(bound), token_lines=tuple(t.line for t in tokens[start:end]),
                               module_private=module_private))
-        if language in {'c', 'h'}:
-            # Declarations and argument names are not call operations.
-            symbols[-1].calls = tuple(value for i, value in enumerate(body[:-1])
-                                     if IDENT.fullmatch(value) and body[i + 1] == '('
-                                     and value not in RESERVED and value not in {name, 'sizeof'})
     # OCaml rebinding and C platform branches may define one spelling more than
     # once. They have distinct bodies and must never overwrite fingerprint keys.
     occurrences = collections.Counter(s.name for s in symbols)
@@ -548,10 +559,25 @@ def ast_name(node):
 
 
 def python_symbols(path, source):
+    symbols, tree, _, _ = _python_file_symbols(path, source)
+    return symbols, tree
+
+
+def _python_file_symbols(path, source):
     tree = ast.parse(source, filename=path)
     symbols = []
     lines = source.splitlines()
-    for parent in [tree, *(n for n in ast.walk(tree) if isinstance(n, ast.ClassDef))]:
+    parents, strings, references = [tree], [], set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            parents.append(node)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            strings.append(node.value)
+        elif isinstance(node, ast.Name):
+            references.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            references.add(node.attr)
+    for parent in parents:
         for node in parent.body:
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
@@ -620,7 +646,7 @@ def python_symbols(path, source):
                           {n.id for n in top_nodes if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)},
                           tuple(ast_name(n.func) for n in top_nodes if isinstance(n, ast.Call)),
                           public=True, tree=top))
-    return symbols, tree
+    return symbols, tree, strings, references
 
 
 def make_finding(rule, symbols, evidence, reason, suggestion, confidence="high", blocking=True):
@@ -638,6 +664,10 @@ def make_finding(rule, symbols, evidence, reason, suggestion, confidence="high",
 
 def purposes(symbol):
     words = set(re.findall(r"[a-z]+", re.sub(r"([a-z])([A-Z])", r"\1_\2", symbol.name).lower()))
+    candidates = [(purpose, primitives) for purpose, (names, primitives) in PURPOSES.items()
+                  if not words.isdisjoint(names)]
+    if not candidates:
+        return {}
     operations = set(symbol.calls) | set(symbol.tokens)
     if symbol.tree is not None:
         for node in ast.walk(symbol.tree):
@@ -664,11 +694,11 @@ def purposes(symbol):
         if parts & {"proc", "subprocess", "spawn", "exec"}:
             operations.add("run")
     result = {}
-    for purpose, (names, primitives) in PURPOSES.items():
+    for purpose, primitives in candidates:
         evidence = operations & primitives
         if purpose == 'process' and not any(set(re.split(r'[._]', call)) & {'run', 'Popen', 'exec', 'spawn', 'execve', 'fork'} for call in symbol.calls):
             continue
-        if words & names and evidence:
+        if evidence:
             result[purpose] = evidence
     return result
 
@@ -718,14 +748,15 @@ def _ouro_scope_bindings(symbols):
             yield name, key + "/" + name, symbol.module_private
 
 
-def owned_fingerprints(symbols, sources, *, python_bindings=None):
+def owned_fingerprints(symbols, sources, *, python_bindings=None, by_path=None):
     """Resolve Ouro's flat import scopes before claiming equality.
 
     Distinct nominal datatypes/constructors remain distinct even when their
     spellings agree. Equivalent helper groups are interned before their callers,
     allowing renamed helpers without erasing arbitrary global identities.
     """
-    _by_name, by_path = symbol_index(symbols)
+    if by_path is None:
+        _, by_path = symbol_index(symbols)
     imports, python_owners = {}, {}
     for path, source in sources.items():
         if path.endswith(".ouro"):
@@ -739,9 +770,21 @@ def owned_fingerprints(symbols, sources, *, python_bindings=None):
                 owners[name] = (imported[0] + '#' + imported[1]
                                 if imported is not None and imported[0] in sources else fallback)
             python_owners[path] = owners
-    scopes, module_bindings = {}, {}
-    for path in imports:
-        if path not in by_path:
+    needed = collections.defaultdict(set)
+    for symbol in symbols:
+        if symbol.language == 'ouro':
+            needed[symbol.path].update(symbol.normalized)
+    bindings_by_name = collections.defaultdict(list)
+    imported = {target for targets in imports.values() for target in targets}
+    for path, declarations in by_path.items():
+        if path not in needed and path not in imported:
+            continue
+        for name, owner, private in _ouro_scope_bindings(declarations.values()):
+            bindings_by_name[name].append((path, owner, private))
+    scopes = {}
+    ambiguous = object()
+    for path, names in needed.items():
+        if path not in imports:
             continue
         todo, seen = [path], set()
         while todo:
@@ -749,13 +792,13 @@ def owned_fingerprints(symbols, sources, *, python_bindings=None):
             if p not in seen:
                 seen.add(p)
                 todo.extend(imports.get(p, []))
-        scope = collections.defaultdict(set)
-        for p in sorted(seen):
-            if p not in module_bindings:
-                module_bindings[p] = list(_ouro_scope_bindings(by_path.get(p, {}).values()))
-            for name, owner, module_private in module_bindings[p]:
-                if p == path or not module_private:
-                    scope[name].add(owner)
+        scope = {}
+        for name in names:
+            for p, owner, private in bindings_by_name.get(name, ()):
+                if p == path or (p in seen and not private):
+                    if scope.setdefault(name, owner) != owner:
+                        scope[name] = ambiguous
+                        break
         scopes[path] = scope
     symbol_keys = [symbol.key for symbol in symbols]
     representatives = {key: key for key in symbol_keys}
@@ -769,11 +812,14 @@ def owned_fingerprints(symbols, sources, *, python_bindings=None):
             def resolve(value):
                 if not isinstance(value, tuple):
                     return value
-                if len(value) == 2 and value[0] == 'id' and isinstance(value[1], str):
-                    owner = owners.get(value[1])
-                    if owner:
-                        dependencies.add(owner)
-                        return ('id', '@' + representatives.get(owner, owner))
+                if len(value) == 2 and isinstance(value[0], str):
+                    key, item = value
+                    if key == 'id' and isinstance(item, str):
+                        owner = owners.get(item)
+                        if owner:
+                            dependencies.add(owner)
+                            return ('id', '@' + representatives.get(owner, owner))
+                    return (key, resolve(item)) if isinstance(item, tuple) else value
                 return tuple(resolve(v) for v in value)
 
             normalized = resolve(normalized)
@@ -781,15 +827,14 @@ def owned_fingerprints(symbols, sources, *, python_bindings=None):
             normalized = []
             scope = scopes.get(symbol.path, {})
             for lexeme in symbol.normalized:
-                candidates = scope.get(lexeme)
-                if not candidates:
+                owner = scope.get(lexeme)
+                if owner is None:
                     normalized.append(lexeme)
-                elif len(candidates) == 1:
-                    owner = next(iter(candidates))
+                elif owner is ambiguous:
+                    normalized.append("@ambiguous:" + symbol.path + ":" + lexeme)
+                else:
                     dependencies.add(owner)
                     normalized.append("@" + representatives.get(owner, owner))
-                else:
-                    normalized.append("@ambiguous:" + symbol.path + ":" + lexeme)
         return digest(normalized), tuple(dependencies)
 
     fingerprints = {}
@@ -811,6 +856,8 @@ def owned_fingerprints(symbols, sources, *, python_bindings=None):
                 groups[(symbol.language, fingerprint)].append(key)
         changed_owners = set()
         for group in groups.values():
+            if len(group) < 2:
+                continue
             owner = min(representatives[key] for key in group)
             for key in group:
                 if representatives[key] != owner:
@@ -962,6 +1009,8 @@ def fallback_findings(symbols):
     findings = []
     for s in symbols:
         if s.tree is not None:
+            if s.kind != 'module' and 'try' not in s.controls:
+                continue
             for node in ast.walk(s.tree):
                 if not isinstance(node, ast.Try):
                     continue
@@ -1108,7 +1157,7 @@ def surface_findings(symbols, source_refs):
             findings.append(make_finding(rule, [s], {'target': s.wrapper, 'external_api': True},
                 'An externally visible adapter forwards arguments unchanged.',
                 'Preserve stable API adapters; share their implementation and review undocumented aliases.', 'candidate', False))
-        if s.tree is not None:
+        if s.tree is not None and not {'os.getenv', 'os.environ.get'}.isdisjoint(s.calls):
             for node in ast.walk(s.tree):
                 if not isinstance(node, ast.Call) or ast_name(node.func) not in {'os.getenv', 'os.environ.get'}:
                     continue
@@ -1160,10 +1209,6 @@ def surface_findings(symbols, source_refs):
 
 
 def dead_findings(symbols, source_refs):
-    referrers = collections.defaultdict(set)
-    for s in symbols:
-        for ref in s.refs:
-            referrers[ref].add(s.key)
     by_name, by_path = symbol_index(symbols)
     private_members = {}
     for symbol in symbols:
@@ -1182,7 +1227,7 @@ def dead_findings(symbols, source_refs):
         for ref in current.refs:
             local = by_path[current.path].get(ref)
             pending.extend([local] if local else by_name.get(ref, []))
-    findings = []
+    unused = []
     for s in symbols:
         if s.public or s.kind == "script" or s.language not in {"py", "ouro", "c"}:
             continue
@@ -1190,16 +1235,25 @@ def dead_findings(symbols, source_refs):
             continue
         if s.kind not in {"def", "inductive", "record", "type", 'mode', 'config'}:
             continue
-        rule = {'def': 'STRUCT_UNUSED_DEF', 'mode': 'STRUCT_UNUSED_MODE', 'config': 'STRUCT_UNUSED_CONFIG'}.get(s.kind, 'STRUCT_UNUSED_TYPE')
         internal = s.language != "ouro" or s.path.startswith(("compiler/", "runtime/", "tools/")) or s.name.startswith("_")
-        if not internal:
-            continue  # externally checkable examples do not declare privacy
+        if internal:
+            unused.append(s)
+    if not unused:
+        return []
+    referrers = {name: set() for s in unused for name in (s.name, *private_members.get(s.key, ()))}
+    for symbol in symbols:
+        for ref in symbol.refs:
+            if ref in referrers:
+                referrers[ref].add(symbol.key)
+    findings = []
+    for s in unused:
+        rule = {'def': 'STRUCT_UNUSED_DEF', 'mode': 'STRUCT_UNUSED_MODE', 'config': 'STRUCT_UNUSED_CONFIG'}.get(s.kind, 'STRUCT_UNUSED_TYPE')
         incoming = sorted({key for name in (s.name, *private_members.get(s.key, ())) for key in referrers.get(name, ())
                            if key != s.key and (not s.module_private or key.rsplit("#", 1)[0] == s.path)})
         findings.append(make_finding(rule, [s], {"incoming_references": incoming, "visibility": "internal", "self_recursion_is_not_a_root": True},
             "No public, protocol, top-level or external repository reference reaches this internal declaration.",
             "Confirm no external protocol root is missing, then remove the definition and its private dependency tail.",
-            "high" if internal else "candidate", internal))
+            "high", True))
     return findings
 
 
@@ -1235,7 +1289,7 @@ def unreachable_findings(symbols):
                 findings.append(make_finding('STRUCT_UNREACHABLE_BRANCH', [s], {'condition': 'literal Boolean match'},
                     'A literal Boolean scrutinee fixes the selected branch.',
                     'Replace the match with its selected expression.'))
-        if s.tree is None:
+        if s.tree is None or (s.kind != 'module' and 'if' not in s.controls):
             continue
         for node in ast.walk(s.tree):
             if isinstance(node, ast.If) and isinstance(node.test, ast.Constant) and isinstance(node.test.value, bool):
@@ -1441,28 +1495,22 @@ def analyze(root, *, supplied=None):
         try:
             sources[path] = source
             if suffix == ".py":
-                found, tree = python_symbols(path, source)
+                found, tree, strings, refs = _python_file_symbols(path, source)
                 if boundary:
                     comment_tokens = tokenize.generate_tokens(io.StringIO(source).readline)
                 else:
                     findings, comment_tokens = structural_python_work_analysis(path, source, tree=tree)
                     work_findings.extend(findings)
                 comments = [(t.start[0], t.string) for t in comment_tokens if t.type == tokenize.COMMENT]
-                strings, refs = [], set()
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                        strings.append(node.value)
-                    elif isinstance(node, ast.Name):
-                        refs.add(node.id)
-                    elif isinstance(node, ast.Attribute):
-                        refs.add(node.attr)
                 python_bindings[path] = _python_owner_bindings(path, tree.body)
             else:
                 found, tokens, comments = lexical_symbols(path, source)
-                strings = [t.value for t in tokens if t.value.startswith(('"', "'"))]
-                refs = set(t.value for t in tokens if IDENT.fullmatch(t.value))
+                values = {t.value for t in tokens}
+                strings = [value for value in values if value.startswith(('"', "'"))]
+                refs = {value for value in values if IDENT.fullmatch(value)}
                 if suffix == '.ouro':
-                    refs.update(encoded_symbol_names(tokens))
+                    if '[' in values or 'b"' in source:
+                        refs.update(encoded_symbol_names(tokens))
                     if path.startswith("compiler/native/") and "managed_runtime_symbol" in refs and not boundary:
                         runtime_lookups.update(_managed_runtime_lookups(found, source, path))
                 # Macro tables and top-level dispatch glue are references too;
@@ -1496,9 +1544,9 @@ def analyze(root, *, supplied=None):
     for symbol in symbols:
         if symbol.path.startswith("runtime/") and symbol.language == "ouro" and symbol.name in runtime_lookups:
             symbol.public = True
-    fingerprints = owned_fingerprints(symbols, sources, python_bindings=python_bindings)
-    clones = clone_findings(symbols, fingerprints)
     by_name, by_path = symbol_index(symbols)
+    fingerprints = owned_fingerprints(symbols, sources, python_bindings=python_bindings, by_path=by_path)
+    clones = clone_findings(symbols, fingerprints)
     findings = [*clones, *work_findings, *semantic_findings(symbols, clones),
                 *wrapper_findings(symbols, by_name, by_path), *dead_findings(symbols, source_refs),
                 *fallback_findings(symbols), *unreachable_findings(symbols),

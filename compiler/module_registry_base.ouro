@@ -152,28 +152,12 @@ def module_ctor_names : List Decl -> List Nat :=
         else go rest
     end;
 
--- A fresh key always produces a node. Empty signals a duplicate so the
--- caller can keep the original index without rebuilding the search path.
-private def module_insert_fresh_key (key : List Nat) : SourceNameIndex -> SourceNameIndex :=
-  fix insert (tree : SourceNameIndex) : SourceNameIndex := match tree with
-    | SourceNameIndexEmpty => source_name_index_node key Z SourceNameIndexEmpty SourceNameIndexEmpty
-    | SourceNameIndexNode _ current stored left right => match source_name_compare key current with
-      | EQ => SourceNameIndexEmpty
-      | LT => let updated : SourceNameIndex := insert left in
-          match updated with | SourceNameIndexEmpty => SourceNameIndexEmpty
-          | SourceNameIndexNode _ _ _ _ _ => source_name_index_balance current stored updated right end
-      | GT => let updated : SourceNameIndex := insert right in
-          match updated with | SourceNameIndexEmpty => SourceNameIndexEmpty
-          | SourceNameIndexNode _ _ _ _ _ => source_name_index_balance current stored left updated end
-      end
-    end;
-
 def module_collect_unique_names : List Nat -> List Nat -> SourceNameIndex
     -> Pair (List Nat) SourceNameIndex :=
   fix go (remaining : List Nat) (names : List Nat)
       (index : SourceNameIndex) : Pair (List Nat) SourceNameIndex :=
     match remaining with | Nil => MkPair (List Nat) SourceNameIndex names index
-    | Cons name rest => let updated : SourceNameIndex := module_insert_fresh_key [name] index in
+    | Cons name rest => let updated : SourceNameIndex := source_name_index_insert_fresh [name] Z index in
       match updated with | SourceNameIndexEmpty => go rest names index
       | SourceNameIndexNode _ _ _ _ _ => go rest (Cons Nat name names) updated end
     end;
@@ -191,7 +175,7 @@ def module_seed_names (owner : Nat) (names : List Nat)
     (initial : List (Pair Nat Nat)) : List (Pair Nat Nat) :=
   (fix go (xs : List Nat) (seen : SourceNameIndex) (acc : List (Pair Nat Nat)) : List (Pair Nat Nat) :=
     match xs with | Nil => acc
-    | Cons name rest => let updated : SourceNameIndex := module_insert_fresh_key [name] seen in
+    | Cons name rest => let updated : SourceNameIndex := source_name_index_insert_fresh [name] Z seen in
       match updated with | SourceNameIndexEmpty => go rest seen acc
       | SourceNameIndexNode _ _ _ _ _ => go rest updated (Cons (Pair Nat Nat) (MkPair Nat Nat owner name) acc)
       end
@@ -339,9 +323,14 @@ def module_conflict_index_from (seeds : List (Pair Nat Nat)) : ModuleConflictInd
     end) seeds ModuleConflictIndexEmpty;
 
 def module_public_collision (seeds : List (Pair Nat Nat)) (units : List SrcUnit) : Maybe Nat :=
+  if nullb (Pair Nat Nat) seeds then Nothing Nat else
+  let find_owner : Nat -> Maybe SrcUnit := nat_index_lookup_from SrcUnit
+    (fun (unit : SrcUnit) => let (MkSrcUnit path _) := unit in path) units in
   let public_rows : List (Pair Nat Nat) :=
     filter (Pair Nat Nat) (fun (row : Pair Nat Nat) =>
-        let (MkPair owner name) := row in notb(module_is_private owner name units)) seeds in
+      let (MkPair owner name) := row in
+      match find_owner owner with | Nothing => True
+      | Just unit => notb (memNat name (src_unit_private_names unit)) end) seeds in
   let index : ModuleConflictIndex := module_conflict_index_from public_rows in
   (fix go (rows : List (Pair Nat Nat)) : Maybe Nat := match rows with | Nil => Nothing Nat
     | Cons row rest => let (MkPair _ name) := row in
@@ -371,6 +360,7 @@ def module_conflict_names (seeds : List (Pair Nat Nat)) : List Nat :=
 -- those forms have per-module operation metadata, a colliding wrapper cannot
 -- be selected from an unrelated file by its bare spelling.
 def module_legacy_special_collision (st : InternState) (conflicts : List Nat) : Maybe Nat :=
+  if nullb Nat conflicts then Nothing Nat else
   let (MkIntern identifiers _ _ _) := st in
   (fix find (names : List (List Nat)) : Maybe Nat := match names with | Nil => Nothing Nat
     | Cons spelling rest => match source_lookup_id identifiers spelling with | Nothing => find rest
@@ -401,7 +391,7 @@ def module_duplicate_units (units : List SrcUnit) : Maybe Nat :=
   (fix go (remaining : List SrcUnit) (seen : SourceNameIndex) : Maybe Nat := match remaining with
     | Nil => Nothing Nat
     | Cons unit rest => let (MkSrcUnit path _) := unit in
-      let updated : SourceNameIndex := module_insert_fresh_key [path] seen in
+      let updated : SourceNameIndex := source_name_index_insert_fresh [path] Z seen in
       match updated with | SourceNameIndexEmpty => Just Nat path
       | SourceNameIndexNode _ _ _ _ _ => go rest updated end
     end) units SourceNameIndexEmpty;
@@ -526,17 +516,19 @@ def module_members (st0 : InternState) (root : Nat) (reached : List Nat)
               let (MkPair spellings names) := prepared in
               let generated : List Nat := module_symbol_bytes ordinal
                   (match lookup_name name names with | Nothing => Nil Nat | Just spelling => spelling end) in
-              match source_name_index_lookup generated spellings with
-              | Just existing => RErr (Pair (List ModuleMember) InternState) 8 existing
-              | Nothing => let (MkIntern ids nextId strs nextStr) := st in
+              let (MkIntern ids nextId strs nextStr) := st in
+              let updated : SourceNameIndex := source_name_index_insert_fresh generated nextId spellings in
+              -- Empty proves the old index contains this spelling and its diagnostic ID.
+              match updated with
+              | SourceNameIndexEmpty => RErr (Pair (List ModuleMember) InternState) 8
+                  (fromMaybe Nat 0 (source_name_index_lookup generated spellings))
+              | SourceNameIndexNode _ _ _ _ _ =>
                 let next_st : InternState :=
                   MkIntern (Cons (Pair(List Nat, Nat)) (MkPair (List Nat) Nat generated nextId) ids)
                     (add(nextId, S Z)) strs nextStr in
                 let next_indexes : Maybe (Pair SourceNameIndex SourceNameIndex) :=
                   Just (Pair SourceNameIndex SourceNameIndex)
-                    (MkPair SourceNameIndex SourceNameIndex
-                      (source_name_index_insert generated nextId spellings)
-                      (put_name True generated nextId names)) in
+                    (MkPair SourceNameIndex SourceNameIndex updated (put_name True generated nextId names)) in
                 match go rest next_st next_indexes owner selected_ordinal owner_privacy with
                 | RErr code detail => RErr (Pair (List ModuleMember) InternState) code detail
                 | ROk result => let (MkPair tail final_st) := result in
@@ -738,7 +730,7 @@ def module_unique_exports (rows : List (Pair Nat Nat)) : List (Pair Nat Nat) :=
       (index : SourceNameIndex) : List (Pair Nat Nat) :=
     match pending_rows with | Nil => seen
     | Cons item rest => let (MkPair short symbol) := item in
-      let updated : SourceNameIndex := module_insert_fresh_key [short, symbol] index in
+      let updated : SourceNameIndex := source_name_index_insert_fresh [short, symbol] Z index in
       match updated with | SourceNameIndexEmpty => go rest seen index
       | SourceNameIndexNode _ _ _ _ _ => go rest (Cons (Pair Nat Nat) item seen) updated
       end

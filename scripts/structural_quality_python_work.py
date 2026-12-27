@@ -9,7 +9,7 @@ import ast
 import hashlib
 import io
 import tokenize
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass
 
 from structural_quality_legacy import PYTHON_WORK_RULES
@@ -54,12 +54,19 @@ def _inferred_type(node, facts):
     return ""
 
 
-def _scope_facts(node):
-    nodes = list(_scope_nodes(node))
-    writes = Counter(part.id for part in nodes if isinstance(part, ast.Name)
-                     and isinstance(part.ctx, (ast.Store, ast.Del)))
-    escaped = {name for part in ast.walk(node) if isinstance(part, (ast.Global, ast.Nonlocal))
-               for name in part.names}
+def _scope_facts(node, has_escapes):
+    writes = Counter()
+    assignments = []
+    for part in _scope_nodes(node):
+        if isinstance(part, ast.Name) and isinstance(part.ctx, (ast.Store, ast.Del)):
+            writes[part.id] += 1
+        elif isinstance(part, (ast.Assign, ast.AnnAssign)):
+            assignments.append(part)
+    escaped = set()
+    if has_escapes:
+        # A nested global or nonlocal declaration can invalidate an outer fact.
+        escaped = {name for part in ast.walk(node) if isinstance(part, (ast.Global, ast.Nonlocal))
+                   for name in part.names}
     facts = {}
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         arguments = [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]
@@ -67,7 +74,7 @@ def _scope_facts(node):
             kind = _annotation(argument.annotation)
             if kind and not writes[argument.arg] and argument.arg not in escaped:
                 facts[argument.arg] = (kind, node.lineno)
-    for part in nodes:
+    for part in assignments:
         if isinstance(part, ast.Assign) and len(part.targets) == 1:
             target, value, annotation = part.targets[0], part.value, None
         elif isinstance(part, ast.AnnAssign):
@@ -78,7 +85,7 @@ def _scope_facts(node):
             kind = _inferred_type(value, facts) or _annotation(annotation)
             if kind:
                 facts[target.id] = (kind, part.lineno)
-    return facts
+    return facts, _aliases(assignments)
 
 
 def _names(node):
@@ -101,7 +108,7 @@ def _bound_names(node):
     return result
 
 
-def _aliases(node):
+def _aliases(assignments):
     parents = {}
 
     def root(name):
@@ -109,7 +116,7 @@ def _aliases(node):
             name = parents[name]
         return name
 
-    for part in _scope_nodes(node):
+    for part in assignments:
         if isinstance(part, ast.Assign) and isinstance(part.value, ast.Name):
             for target in part.targets:
                 if isinstance(target, ast.Name):
@@ -147,14 +154,23 @@ class _WorkAnalyzer(ast.NodeVisitor):
     def __init__(self, path, source, tree):
         self.path, self.source = path, source
         self.findings = []
-        self.facts, self.loops, self.symbol = _scope_facts(tree), [], "<module>"
-        self.aliases = _aliases(tree)
-        self.parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+        self.loops, self.symbol = [], "<module>"
+        self.parents = {}
+        self.has_escapes = self.dynamic = False
+        pending = deque([tree])
+        while pending:
+            node = pending.popleft()
+            for child in ast.iter_child_nodes(node):
+                self.parents[child] = node
+                pending.append(child)
+            if isinstance(node, (ast.Global, ast.Nonlocal)):
+                self.has_escapes = True
+            elif not self.dynamic:
+                self.dynamic = ((isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names))
+                                or (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                                    and node.func.id in {"exec", "eval", "globals", "locals"}))
+        self.facts, self.aliases = _scope_facts(tree, self.has_escapes)
         self.bound = _bound_names(tree)
-        self.dynamic = any((isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names))
-                           or (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                           and node.func.id in {"exec", "eval", "globals", "locals"})
-                           for node in ast.walk(tree))
         self.lines = source.splitlines(keepends=True)
         self.starts = [0]
         for line in self.lines:
@@ -241,7 +257,7 @@ class _WorkAnalyzer(ast.NodeVisitor):
         if isinstance(node, ast.ClassDef):
             self.facts, self.aliases = {}, {}
         else:
-            self.facts, self.aliases = _scope_facts(node), _aliases(node)
+            self.facts, self.aliases = _scope_facts(node, self.has_escapes)
         self.loops, self.symbol = [], node.name
         for statement in node.body:
             self.visit(statement)

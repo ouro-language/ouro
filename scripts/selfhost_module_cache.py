@@ -689,7 +689,12 @@ def materialize_module_artifacts(
             }
         )
 
-    impacted = reverse_dependency_closure(direct_changed, modules, plans) if direct_changed else []
+    if len(direct_changed) == len(modules):
+        impacted = modules
+    elif direct_changed:
+        impacted = reverse_dependency_closure(direct_changed, modules, plans)
+    else:
+        impacted = []
     direct_changed_paths = set(direct_changed)
     closure_changed_paths = set(closure_changed)
     root_reports: List[dict] = []

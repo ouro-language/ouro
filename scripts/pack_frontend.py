@@ -799,9 +799,12 @@ def hook_elem_scope(text, units, canonical_units, entry, sources, module="", *, 
         raise RuntimeError("missing, unexpected or duplicate elem scope helper family")
     if definition_counts[getter] != 1:
         raise RuntimeError("missing or duplicate elem scope function family")
-    for symbol in (thunk, *(function for function, _body in bodies)):
-        if len(re.findall(r"\b" + re.escape(symbol) + r"\b", text)) != 2:
-            raise RuntimeError("unexpected elem scope helper reference")
+    # Keep a literal prefix for fast search. The lookbehind checks its left word boundary.
+    suffixes = "|".join(re.escape(symbol.removeprefix("ouro_")) for symbol in sorted(family))
+    references = re.finditer(rf"ouro_(?<!\wouro_)(?:{suffixes})\b", text)
+    counts = Counter(match[0] for match in references)
+    if any(counts[symbol] != 2 for symbol in family):
+        raise RuntimeError("unexpected elem scope helper reference")
     checks.check_cache(cache)
     for function, body in bodies:
         header = f"static ouro_v *{function}(ouro_env *env0,ouro_v *arg){{"
@@ -1131,11 +1134,13 @@ def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
             replacements.append((body.start(), body.end(), ""))
     transformed = replace_spans(text, replacements)
     getter_ids = "|".join(map(re.escape, helpers_by_getter))
-    references = re.finditer(
-        r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\''
-        + rf"|(?P<helper>ouro_(?<!\wouro_)[ft](?:[0-9]+_)*(?:{getter_ids})_(?:_d[0-9]+)?\b)", transformed, re.DOTALL)
-    if any(match.group("helper") is not None for match in references):
-        raise RuntimeError("external reference to replaced canonical Nat/List fast value body")
+    helper_pattern = rf"ouro_(?<!\wouro_)[ft](?:[0-9]+_)*(?:{getter_ids})_(?:_d[0-9]+)?\b"
+    if re.search(helper_pattern, transformed):
+        references = re.finditer(
+            r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\''
+            + rf"|(?P<helper>{helper_pattern})", transformed, re.DOTALL)
+        if any(match.group("helper") is not None for match in references):
+            raise RuntimeError("external reference to replaced canonical Nat/List fast value body")
     fast_calls = re.findall(fast_pattern, transformed)
     if len(fast_calls) != len(names) or any(fast_calls.count(name) != 1 for name in names):
         raise RuntimeError("unbound or duplicate canonical Nat/List fast getter")

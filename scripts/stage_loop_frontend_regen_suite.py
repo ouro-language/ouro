@@ -24,7 +24,7 @@ import frontend_regen
 import pack_frontend
 import scoped_host_exports
 from build_cache_config_suite import counts
-from frontend_regen import _compact_lower_source
+from frontend_regen import _compact_lower_source, _lower_source_matches
 from local_scheduler import MEMORY_ENV, MIB, Allocation
 from scoped_host_exports import _declarations, _read_export_tables
 
@@ -324,6 +324,7 @@ def test_shared_source_preparation(tmp: Path) -> None:
         return subprocess.CompletedProcess(command, 0)
 
     _compact_lower_source.cache_clear()
+    _lower_source_matches.cache_clear()
     with (patch.object(frontend_regen, "collect_units_many", return_value=graph),
           patch.object(frontend_regen.subprocess, "run", side_effect=emit) as producer,
           patch.object(frontend_regen.compact_source, "compact_source",
@@ -345,6 +346,8 @@ def test_shared_source_preparation(tmp: Path) -> None:
             pieces.append((tag, tmp / filename))
         key = frontend_regen.pack_key(pieces, digests, _shape_tokens=tokens)
         assert producer.call_count == len(pieces) == 2 and compact.call_count == 2
+        checks = _lower_source_matches.cache_info()
+        assert checks.misses == len(frontend_regen.LOWER_CTOR_LOOKUP_SOURCE_SHAPES) and checks.hits > 0
         assert tokens
         for owner in tokens:
             text = (ROOT / owner).read_text(encoding="utf-8")
@@ -368,6 +371,11 @@ def test_shared_source_preparation(tmp: Path) -> None:
             assert str(error) == "lower ctor lookup source shape changed: " + owner
         else:
             raise AssertionError("constructor check reused a different source")
+    _, pattern, expected = frontend_regen.LOWER_CTOR_LOOKUP_SOURCE_SHAPES[0]
+    assert _lower_source_matches(expected, pattern, expected)
+    assert not _lower_source_matches(expected, pattern, expected + " extra")
+    assert not _lower_source_matches(expected, "missing", expected)
+    assert not _lower_source_matches(expected * 2, pattern, expected)
 
 
 def check_checked_pipeline_emission(tmp: Path, repo: Path, seed: Path, baseline_work: Path,

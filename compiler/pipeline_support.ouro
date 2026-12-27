@@ -13,7 +13,7 @@ import "source_text.ouro", "lexer_intern.ouro", "../std/data.ouro", "../std/list
   "pipeline_check.ouro", "file_check_model.ouro", "file_check_environment.ouro", "path.ouro",
   "import_paths.ouro", "lower_env.ouro", "lower_decl_types.ouro", "checked_program.ouro",
   "execution_erasure.ouro", "repeated_work.ouro", "core_literals.ouro", "primitive_contracts.ouro",
-  "static_eval.ouro";
+  "static_eval.ouro", "native/nat_index.ouro";
 
 def pipeline_thousand : Nat := fuel1k;
 
@@ -360,12 +360,13 @@ def source_origin_capture_occurrences (unit : Nat) (before : List Decl) (after :
     : Either SourceOriginError (List OwnedSourceOccurrence) := match original_map_lookup mapping with
   | Left error => Left SourceOriginError (List OwnedSourceOccurrence) error
   | Right cover => match mapping with | OriginalSourceMapOf totals _ => match totals with
-    | MkPair _ prepared_total => match spans with | MkTokenSpans actual_total _ =>
+    | MkPair _ prepared_total => match spans with | MkTokenSpans actual_total marks =>
       match eqNat prepared_total actual_total with
       | False => Left SourceOriginError (List OwnedSourceOccurrence) SourceOriginCoverage
       | True =>
           (fix go (originals : List Decl) (canonical : List Decl)
               (rows : List ParsedSourceOccurrence) (ordinal : Nat) (previous : Maybe (Pair Nat (Pair Nat Nat)))
+              (base : Nat) (remaining : List (Pair (List Nat) (List Nat))) (prior : Maybe OriginalEnvelope)
               : Either SourceOriginError (List OwnedSourceOccurrence) := match originals with
             | Nil => match canonical with
               | Cons _ _ => Left SourceOriginError (List OwnedSourceOccurrence) SourceOriginOccurrence
@@ -396,12 +397,19 @@ def source_origin_capture_occurrences (unit : Nat) (before : List Decl) (after :
                                       end), source_origin_occurrence_follows previous kind interval)))) with
                         | False => Left SourceOriginError (List OwnedSourceOccurrence) SourceOriginOccurrence
                         | True => match interval with | MkPair first past =>
-                          match token_span_bytes spans first past with
-                          | Nothing => Left SourceOriginError (List OwnedSourceOccurrence) SourceOriginOccurrence
-                          | Just bytes => match cover bytes with
+                          let width : Nat := sub past base in
+                          -- After the order check, only grouped imports can repeat the previous range.
+                          let result : Either SourceOriginError (Maybe OriginalEnvelope) :=
+                            if eqNat past base then Right SourceOriginError (Maybe OriginalEnvelope) prior
+                            else match token_span_bytes (MkTokenSpans actual_total remaining) (sub first base) width with
+                              | Nothing => Left SourceOriginError (Maybe OriginalEnvelope) SourceOriginOccurrence
+                              | Just bytes => cover bytes
+                            end in
+                          match result with
                             | Left error => Left SourceOriginError (List OwnedSourceOccurrence) error
                             | Right envelope => match go rest tail more (S ordinal)
-                                  (Just (Pair Nat (Pair Nat Nat)) (MkPair Nat (Pair Nat Nat) kind interval)) with
+                                  (Just (Pair Nat (Pair Nat Nat)) (MkPair Nat (Pair Nat Nat) kind interval))
+                                  past (drop (Pair (List Nat) (List Nat)) width remaining) envelope with
                               | Left error => Left SourceOriginError (List OwnedSourceOccurrence) error
                               | Right others => Right SourceOriginError (List OwnedSourceOccurrence)
                                   (Cons OwnedSourceOccurrence
@@ -409,7 +417,6 @@ def source_origin_capture_occurrences (unit : Nat) (before : List Decl) (after :
                                       (MkPair ParsedSourceOccurrence (Maybe OriginalEnvelope)
                                         (ParsedSourceOccurrenceOf current position) envelope)) others)
                               end
-                            end
                           end
                         end
                         end
@@ -417,7 +424,7 @@ def source_origin_capture_occurrences (unit : Nat) (before : List Decl) (after :
                     end end
                   end
                 end
-            end) before after occurrences 0 (Nothing (Pair Nat (Pair Nat Nat)))
+            end) before after occurrences 0 (Nothing (Pair Nat (Pair Nat Nat))) 0 marks (Nothing OriginalEnvelope)
       end
     end end end
   end;
@@ -519,70 +526,93 @@ def source_checked_entry_slot (entry : Entry) : Pair Nat Nat := match entry with
     end
   end;
 
-def source_checked_unaligned_candidates (slot : Pair Nat Nat)
-    : List SourceDecl -> List (Maybe (Pair Nat (Pair Nat Nat))) :=
-  fix go (sources : List SourceDecl) : List (Maybe (Pair Nat (Pair Nat Nat))) := match sources with
-    | Nil => []
-    | Cons source rest => match source with | SourceDeclOf _ decl =>
-        let tail : List (Maybe (Pair Nat (Pair Nat Nat))) := go rest in
-        match source_slot_equal slot (source_decl_slot decl) with
-        | True => Cons (Maybe (Pair Nat (Pair Nat Nat))) (Nothing (Pair Nat (Pair Nat Nat))) tail
-        | False => tail end
-      end
-    end;
+-- Missing or conflicting evidence blocks a key even if a later row is valid.
+-- Keep this set separate because zero is a valid unit and a valid name.
+private inductive SourceOwnerIndex : Type :=
+  | SourceOwnerIndexOf : SourceNameIndex -> SourceNameIndex -> SourceOwnerIndex;
 
--- Exhausted/misaligned origins still contribute unknown matching candidates.
-def source_checked_owner_candidates (slot : Pair Nat Nat) (slots : List SourceModuleSlot)
-    (sources : List SourceDecl) (decls : List Decl) : List (Maybe (Pair Nat (Pair Nat Nat))) :=
-  (fix go (remaining : List Decl) (origins : List SourceDecl) : List (Maybe (Pair Nat (Pair Nat Nat))) :=
-    match remaining with | Nil => source_checked_unaligned_candidates slot origins
+private def source_owner_empty : SourceOwnerIndex :=
+  SourceOwnerIndexOf SourceNameIndexEmpty SourceNameIndexEmpty;
+
+private def source_owner_key (slot : Pair Nat Nat) : List Nat :=
+  let (MkPair kind name) := slot in [add kind Z, add name Z];
+
+private def source_owner_add (index : SourceOwnerIndex) (key : List Nat) (candidate : Maybe Nat)
+    : SourceOwnerIndex :=
+  let (SourceOwnerIndexOf known blocked) := index in
+  let updated : SourceNameIndex := match candidate with
+    | Nothing => SourceNameIndexEmpty
+    | Just value => source_name_index_insert_fresh key value known
+    end in
+  match updated with
+  | SourceNameIndexEmpty => SourceOwnerIndexOf known (source_name_index_insert key Z blocked)
+  | SourceNameIndexNode _ _ _ _ _ => SourceOwnerIndexOf updated blocked
+  end;
+
+private def source_owner_lookup (index : SourceOwnerIndex) (key : List Nat) : Maybe Nat :=
+  let (SourceOwnerIndexOf known blocked) := index in
+  match source_name_index_lookup key blocked with
+  | Just _ => Nothing Nat
+  | Nothing => source_name_index_lookup key known
+  end;
+
+-- Align by position before indexing. An extra origin blocks its own slot.
+private def source_owner_declarations (sources : List SourceDecl) (decls : List Decl) : SourceOwnerIndex :=
+  (fix go (remaining : List Decl) (origins : List SourceDecl) (index : SourceOwnerIndex) : SourceOwnerIndex :=
+    match remaining with
+    | Nil => foldl SourceDecl SourceOwnerIndex (fun (acc : SourceOwnerIndex) (row : SourceDecl) =>
+        let (SourceDeclOf _ extra) := row in
+        source_owner_add acc (source_owner_key (source_decl_slot extra)) (Nothing Nat)) index origins
     | Cons decl rest =>
-        let position : Pair (Maybe Nat) (List SourceDecl) := match origins with
-          | Nil => MkPair (Maybe Nat) (List SourceDecl) (Nothing Nat) []
-          | Cons source tail => match source with | SourceDeclOf unit prior =>
-              MkPair (Maybe Nat) (List SourceDecl)
-                (match source_decl_same_slot prior decl with | False => Nothing Nat | True => unit end) tail
-            end
-          end in
-        match position with | MkPair unit tail =>
-          let others : List (Maybe (Pair Nat (Pair Nat Nat))) := go rest tail in
-          match source_slot_equal slot (source_decl_slot decl) with | False => others
-          | True => Cons (Maybe (Pair Nat (Pair Nat Nat)))
-              (match unit with | Nothing => Nothing (Pair Nat (Pair Nat Nat))
-               | Just owner => match source_module_original_slot owner (source_decl_slot decl) slots with
-                   | Nothing => Nothing (Pair Nat (Pair Nat Nat))
-                   | Just original => Just (Pair Nat (Pair Nat Nat))
-                       (MkPair Nat (Pair Nat Nat) owner original)
-                   end
-               end) others
-          end
+        let slot : Pair Nat Nat := source_decl_slot decl in
+        let key : List Nat := source_owner_key slot in
+        match origins with
+        | Nil => go rest origins (source_owner_add index key (Nothing Nat))
+        | Cons source tail => let (SourceDeclOf unit prior) := source in
+            let candidate : Maybe Nat :=
+              if source_slot_equal slot (source_decl_slot prior) then unit else Nothing Nat in
+            go rest tail (source_owner_add index key candidate)
         end
-    end) decls sources;
+    end) decls sources source_owner_empty;
+
+private def source_owner_originals (slots : List SourceModuleSlot) : SourceOwnerIndex :=
+  foldl SourceModuleSlot SourceOwnerIndex (fun (index : SourceOwnerIndex) (row : SourceModuleSlot) =>
+    let (SourceModuleSlotOf unit relation) := row in
+    let (MkPair current original) := relation in
+    let candidate : Maybe Nat := match original with
+      | Nothing => Nothing Nat
+      | Just prior =>
+          let (MkPair kind _) := current in
+          let (MkPair original_kind name) := prior in
+          if eqNat kind original_kind then Just Nat name else Nothing Nat
+      end in
+    source_owner_add index (Cons Nat (add unit Z) (source_owner_key current)) candidate)
+    source_owner_empty slots;
 
 def source_checked_owners (slots : List SourceModuleSlot)
     (sources : List SourceDecl) (decls : List Decl) (entries : List Entry) : List SourceCheckedOwner :=
-  let slot_key (slot : Pair Nat Nat) : List Nat :=
-    let (MkPair kind name) := slot in [add kind Z, add name Z] in
-  let duplicates : SourceNameIndex :=
-    (fix collect (remaining : List Entry) (seen : SourceNameIndex)
-        (repeated : SourceNameIndex) : SourceNameIndex :=
-      match remaining with | Nil => repeated
-      | Cons entry rest => let key : List Nat := slot_key (source_checked_entry_slot entry) in
-          match source_name_index_lookup key seen with
-          | Nothing => collect rest (source_name_index_insert key Z seen) repeated
-          | Just _ => collect rest seen (source_name_index_insert key Z repeated) end
-      end) entries SourceNameIndexEmpty SourceNameIndexEmpty in
+  if let Nil := entries then Nil SourceCheckedOwner else
+  let checked := foldl Entry SourceOwnerIndex (fun (index : SourceOwnerIndex) (entry : Entry) =>
+    source_owner_add index (source_owner_key (source_checked_entry_slot entry)) (Just Nat Z))
+    source_owner_empty entries in
+  let (SourceOwnerIndexOf _ duplicates) := checked in
+  let units : SourceOwnerIndex := source_owner_declarations sources decls in
+  let originals : SourceOwnerIndex := source_owner_originals slots in
+  let unknown := Nothing (Pair Nat (Pair Nat Nat)) in
   map Entry SourceCheckedOwner (fun (entry : Entry) =>
     let slot : Pair Nat Nat := source_checked_entry_slot entry in
-    SourceCheckedOwnerOf entry
-      (match source_name_index_lookup (slot_key slot) duplicates with
-       | Just _ => Nothing (Pair Nat (Pair Nat Nat))
-       | Nothing => match source_checked_owner_candidates slot slots sources decls with
-           | Nil => Nothing (Pair Nat (Pair Nat Nat))
-           | Cons owner rest => match rest with | Nil => owner
-               | Cons _ _ => Nothing (Pair Nat (Pair Nat Nat)) end
-           end
-       end)) entries;
+    let key : List Nat := source_owner_key slot in
+    SourceCheckedOwnerOf entry (match source_name_index_lookup key duplicates with
+      | Just _ => unknown
+      | Nothing => match source_owner_lookup units key with
+        | Nothing => unknown
+        | Just unit => match source_owner_lookup originals (Cons Nat (add unit Z) key) with
+          | Nothing => unknown
+          | Just name => let (MkPair kind _) := slot in
+              Just (Pair Nat (Pair Nat Nat)) (MkPair Nat (Pair Nat Nat) unit (MkPair Nat Nat kind name))
+          end
+        end
+      end)) entries;
 
 def checked_source_packet_program (packet : CheckedSourcePacket) : CheckedProgram :=
   match packet with | CheckedSourcePacketOf checked _ => checked end;
@@ -612,17 +642,45 @@ inductive SourceOriginCompilation : Type :=
   | SourceOriginCompilationOf : Pair (SourceResult CheckedSourcePacket) InternState ->
       Either SourceOriginError SourceOriginMetadata -> SourceOriginCompilation;
 
+-- Parser ordinals restart in each unit. Assign local IDs only to stored envelopes.
+private def source_origin_lookup (occurrences : List OwnedSourceOccurrence)
+    : Nat -> Pair Nat Nat -> Maybe OriginalEnvelope :=
+  let key (unit : Nat) (slot : Pair Nat Nat) := Cons Nat (add unit Z) (source_owner_key slot) in
+  (fix build (rows : List OwnedSourceOccurrence) (index : SourceOwnerIndex)
+      (values : NatIndex OriginalEnvelope) (next : Nat)
+      : Nat -> Pair Nat Nat -> Maybe OriginalEnvelope := match rows with
+    | Nil => fun (unit : Nat) (slot : Pair Nat Nat) =>
+        match source_owner_lookup index (key unit slot) with
+        | Nothing => Nothing OriginalEnvelope
+        | Just id => nat_index_lookup OriginalEnvelope values id
+        end
+    | Cons row rest => let (OwnedSourceOccurrenceOf unit captured) := row in
+        let (MkPair occurrence envelope) := captured in
+        let (ParsedSourceOccurrenceOf decl _) := occurrence in
+        let name := key unit (source_decl_slot decl) in
+        match envelope with
+        | Nothing => build rest (source_owner_add index name (Nothing Nat)) values next
+        | Just value => build rest (source_owner_add index name (Just Nat next))
+            (nat_index_set OriginalEnvelope next value values) (S next)
+        end
+    end) occurrences source_owner_empty (NatIndexEmpty OriginalEnvelope) Z;
+
 def source_origin_entry_rows (packet : CheckedSourcePacket) (occurrences : List OwnedSourceOccurrence)
     : List (Pair Entry (Maybe OriginalEnvelope)) :=
+  let owners : List SourceCheckedOwner := checked_source_packet_owners packet in
+  let lookup : Nat -> Pair Nat Nat -> Maybe OriginalEnvelope :=
+    if nullb SourceCheckedOwner (tail SourceCheckedOwner owners) then
+      fun (unit : Nat) (slot : Pair Nat Nat) => source_origin_occurrence unit slot occurrences
+    else source_origin_lookup occurrences in
   map SourceCheckedOwner (Pair Entry (Maybe OriginalEnvelope))
     (fun (row : SourceCheckedOwner) => match row with | SourceCheckedOwnerOf entry owner =>
       MkPair Entry (Maybe OriginalEnvelope) entry
         (match owner with | Nothing => Nothing OriginalEnvelope
          | Just location => match location with | MkPair unit slot =>
-           source_origin_occurrence unit slot occurrences
+           lookup unit slot
            end
          end)
-      end) (checked_source_packet_owners packet);
+      end) owners;
 
 def source_origin_compilation_finish
     (observed : Pair (Pair (SourceResult CheckedSourcePacket) InternState)

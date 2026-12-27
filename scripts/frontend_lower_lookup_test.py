@@ -559,6 +559,17 @@ class ElemScopeControls(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 self.hook(raw, units, {**sources, owner: sources[owner] + extra})
 
+    def test_helper_reference_counts_and_unicode_boundaries(self):
+        raw, units, sources = elem_scope_fixture()
+        extra = "/* αouro_f31_ ouro_f31_β _ouro_t1_0_0_0_31_ ouro_f31_7 */\n"
+        bound = self.hook(raw + extra, units, sources)
+        self.assertEqual(self.hook(bound, units, sources, installed=True), bound)
+        for changed in (raw + "/* ouro_f31_ */\n",
+                        raw.replace("ouro_f31_,env", "ouro_f31_β,env", 1),
+                        raw.replace("ouro_f31_,env", "ouro_f0_31_,env", 1)):
+            with self.assertRaisesRegex(RuntimeError, "^unexpected elem scope helper reference$"):
+                self.hook(changed, units, sources)
+
     def test_all_six_helper_bodies_cache_owner_and_getter_refusals(self):
         raw, units, sources = elem_scope_fixture()
         for body in elem_helpers(31, 41).splitlines(keepends=True):

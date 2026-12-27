@@ -74,11 +74,14 @@ def test_supplied_root_closures(tmp: Path) -> None:
     original_read_bytes = Path.read_bytes
     with patch.object(module_cache, "ROOT", tmp), \
          patch.object(module_cache, "import_targets", wraps=module_cache.import_targets) as read_imports, \
+         patch.object(module_cache, "reverse_dependency_closure", wraps=module_cache.reverse_dependency_closure) as reverse, \
          patch.object(Path, "read_bytes", autospec=True, side_effect=original_read_bytes) as read_snapshot:
         first = module_cache.materialize_module_artifacts(**options)
         assert read_imports.call_args_list == expected_reads, read_imports.call_args_list
         assert read_snapshot.call_args_list == expected_snapshots, read_snapshot.call_args_list
         assert first["unit_graph"] == {root: [leaf, middle, root], middle: [leaf, middle]}
+        assert first["summary"]["affected_modules"] == [leaf, middle, root]
+        assert first["summary"]["affected_modules"] is not first["summary"]["direct_changed_modules"]
         assert supplied == {root: [leaf, middle, root]}
 
         uncached_options = {**options, "cache_enabled": False, "work": tmp / "uncached",
@@ -87,6 +90,7 @@ def test_supplied_root_closures(tmp: Path) -> None:
             with patch.object(module_cache.json, "dumps", wraps=json.dumps) as dump:
                 report = module_cache.materialize_module_artifacts(**invocation)
             assert report["summary"]["direct_hits"] == report["summary"]["closure_hits"] == hits
+            assert report["summary"]["affected_modules"] == ([] if hits else [leaf, middle, root])
             assert report["unit_graph"] == first["unit_graph"]
             assert [row["phase_keys"] for row in report["modules"]] == [
                 row["phase_keys"] for row in first["modules"]
@@ -101,15 +105,18 @@ def test_supplied_root_closures(tmp: Path) -> None:
             assert len(artifact_payloads) == 2 * hits, artifact_payloads
             assert all("artifact_sha256" not in payload for payload in artifact_payloads)
         assert not uncached_options["cache_root"].exists()
+        reverse.assert_not_called()
 
         (tmp / leaf).write_text("def a : Nat := S Z;\n", encoding="utf-8")
         read_imports.reset_mock()
         read_snapshot.reset_mock()
         second = module_cache.materialize_module_artifacts(**options)
+        reverse.assert_called_once()
         assert read_imports.call_args_list == expected_reads, read_imports.call_args_list
         assert read_snapshot.call_args_list == expected_snapshots, read_snapshot.call_args_list
     summary = second["summary"]
     assert summary["direct_changed_modules"] == [leaf], summary
+    assert summary["affected_modules"] == [leaf, middle, root], summary
     assert summary["closure_changed_modules"] == [leaf, middle, root], summary
 
 

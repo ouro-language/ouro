@@ -113,6 +113,28 @@ class StructuralContracts(unittest.TestCase):
                 self.assertEqual([token.line for token in tokens], [1] * (len(tokens) - 1) + [2])
                 self.assertEqual(seen_comments, comments)
 
+    def test_lex_skips_indentation_without_moving_source_positions_or_heredocs(self):
+        source = TrackedSource("x\r\n" + " \t" * 100 + "\n  -- kept\n\t y")
+        tokens, comments = sq.lex(source, 'ouro')
+        self.assertEqual([(t.value, t.start, t.end, t.line) for t in tokens],
+                         [('x', 0, 1, 1), ('y', len(source) - 1, len(source), 4)])
+        self.assertEqual(comments, [(3, '-- kept')])
+        self.assertLess(sum(isinstance(i, int) for i in source.accesses), 32)
+        tokens, _ = sq.lex('cat <<END\n  text\nEND\n\t  next', 'sh')
+        self.assertEqual([(t.value, t.line) for t in tokens[-2:]], [('"  text\nEND\n"', 2), ('next', 4)])
+
+    def test_identifier_and_number_boundaries_preserve_language_and_offsets(self):
+        for language, expected in (
+            ('ouro', ["α_9'x'"]), ('ml', ["α_9'x'"]), ('mli', ["α_9'x'"]),
+            ('c', ['α_9', "'x'"]), ('h', ['α_9', "'x'"]), ('sh', ['α', '_9', "'x'"]),
+        ):
+            with self.subTest(language=language):
+                source = TrackedSource("α_9'x'\n١.2_β import")
+                tokens, _ = sq.lex(source, language)
+                self.assertEqual([t.value for t in tokens], [*expected, '١.2_β', 'import'])
+                self.assertEqual([(t.start, t.end, t.line) for t in tokens[-2:]], [(7, 12, 2), (13, 19, 2)])
+                self.assertNotIn(10, source.accesses)
+
     def test_dedented_multiline_is_one_opaque_ouro_token(self):
         literal = '"""\r\n  import "fake.ouro"; -- @entry fake\r\n  mid"""line\r\n  """'
         tokens, comments = sq.lex('def text : String := ' + literal + ';', 'ouro')
@@ -218,6 +240,22 @@ class StructuralContracts(unittest.TestCase):
         self.assertEqual(fingerprints['rebind.py#repeated'], legacy.digest(repeated[-1].normalized))
         self.assertEqual(hashes.call_count, len(symbols) + 2)
 
+    def test_python_owner_resolution_keeps_literals_and_nested_references_distinct(self):
+        import structural_quality_legacy as legacy
+
+        def consumer(alias, literal, target):
+            return (f'from helpers import {target} as {alias}\n'
+                    f'def read(value):\n    return ({literal!r}, [{alias}(value), {alias}(0)])\n')
+
+        files = {'helpers.py': declaration('first') + declaration('second', value=2),
+                 'a.py': consumer('one', 'one', 'first'), 'b.py': consumer('two', 'one', 'first'),
+                 'c.py': consumer('two', 'two', 'first'), 'd.py': consumer('two', 'one', 'second')}
+        symbols = [s for path, source in files.items() for s in legacy.python_symbols(path, source)[0]]
+        fingerprints = legacy.owned_fingerprints(symbols, files)
+        self.assertEqual(fingerprints['a.py#read'], fingerprints['b.py#read'])
+        self.assertNotEqual(fingerprints['a.py#read'], fingerprints['c.py#read'])
+        self.assertNotEqual(fingerprints['a.py#read'], fingerprints['d.py#read'])
+
     def test_python_scopes_and_defaults(self):
         for a, b in [('def a(x=x):\n    return x + 1\n', 'def b(y=y):\n    return y + 1\n'),
                      ('def a(x):\n    return [x for x in x]\n', 'def b(y):\n    return [y for x in y]\n')]:
@@ -260,6 +298,17 @@ notify(config.path, 'external')
         for node in (task.tree, module.tree, tree):
             self.assertEqual(roots.count(node), 1)
 
+    def test_python_file_references_include_nested_class_without_an_extra_tree_walk(self):
+        import structural_quality_legacy as legacy
+
+        source = 'class Outer:\n    class Inner:\n        def call(self): return service.send("topic")\n'
+        with patch.object(ast, 'walk', wraps=ast.walk) as walks:
+            symbols, tree, strings, refs = legacy._python_file_symbols('worker.py', source)
+        self.assertEqual([s.name for s in symbols], ['Inner.call', '<module>'])
+        self.assertEqual(strings, ['topic'])
+        self.assertEqual(refs, {'service', 'send'})
+        self.assertEqual(sum(call.args[0] is tree for call in walks.call_args_list), 1)
+
     def test_ouro_renaming_and_second_parser_abi(self):
         source = 'def first (x : Nat) : Nat := match x with | Z => 1 | S y => add y 2 end;\n'
         r = scan({'tools/a.ouro': '-- @entry first\n' + source,
@@ -268,6 +317,29 @@ notify(config.path, 'external')
         nominal = scan({'a.ouro': 'inductive Item : Type := | One : Item;\n' + source.replace('Nat', 'Item').replace('Z', 'One'),
                         'b.ouro': 'inductive Item : Type := | One : Item;\n' + source.replace('Nat', 'Item').replace('Z', 'One')})
         self.assertNotIn(DUP, rules(nominal))
+
+    def test_only_possible_wrappers_reparse_parameters(self):
+        import structural_quality_legacy as legacy
+
+        source = ('def f (x y : Nat) : Nat := f (g x) (g y);\n'
+                  'def alias (x y : Nat) : Nat := g x y;\n'
+                  'def eta : Nat -> Nat := g;\n')
+        with patch.object(legacy, 'binders', wraps=legacy.binders) as scans:
+            (func, alias, eta), _, _ = legacy.lexical_symbols('tools/sample.ouro', source)
+        self.assertEqual(func.bindings, ('x', 'y'))
+        self.assertEqual(func.refs, {'Nat', 'g'})
+        self.assertEqual(func.calls, ('f', 'g', 'g'))
+        self.assertEqual([s.wrapper for s in (func, alias, eta)], ['', 'g', 'g'])
+        self.assertEqual(scans.call_count, 5)
+
+    def test_ouro_calls_reuse_identifiers_without_losing_recursion_or_argument_order(self):
+        body = 'if ready x then loop (next x) else fallback _ (next "loop")'
+        source = f'def loop (x : Nat) : Nat := {body};'
+        (symbol,), _, _ = sq.lexical_symbols('tools/loop.ouro', source)
+        tokens, _ = sq.lex(body, 'ouro')
+        self.assertEqual(symbol.calls, ('ready', 'loop', 'next', 'fallback', 'next'))
+        self.assertEqual(symbol.calls, sq.call_names((t.value for t in tokens), {'x'}))
+        self.assertNotIn('loop', symbol.refs)
 
     def test_ouro_control_expression_keeps_called_definition_reachable(self):
         report = scan({'tools/bindings.ouro': """def check (value : Bool) : Bool := value;
@@ -440,6 +512,48 @@ def third (item : Choice) : Nat := if let Two field := item then add (add field 
         self.assertEqual(fingerprints['a.ouro#choose'], fingerprints['b.ouro#choose'])
         self.assertEqual(nominal.tokens.iterations + nominal.tokens.slices, 1)
 
+    def test_repeated_constructor_binding_has_one_owner(self):
+        body = 'import "types.ouro";\ndef choose : Item := One;\n'
+        files = {'types.ouro': 'inductive Item : Type := | One : Item | One : Item;\n',
+                 'a.ouro': body, 'b.ouro': body}
+        symbols = [s for path, source in files.items() for s in sq.lexical_symbols(path, source)[0]]
+        fingerprints = sq.owned_fingerprints(symbols, files)
+        self.assertEqual(fingerprints['a.ouro#choose'], fingerprints['b.ouro#choose'])
+
+    def test_renamed_helpers_propagate_through_repeated_calls(self):
+        files = {f'{side}.ouro': (
+            f'def leaf_{side} (x : Nat) : Nat := add x 1;\n'
+            f'def middle_{side} (x : Nat) : Nat := leaf_{side} (leaf_{side} x);\n'
+            f'def outer_{side} (x : Nat) : Nat := middle_{side} (middle_{side} x);\n')
+            for side in ('left', 'right')}
+        symbols = [s for path, source in files.items() for s in sq.lexical_symbols(path, source)[0]]
+        fingerprints = sq.owned_fingerprints(symbols, files)
+        for name in ('leaf', 'middle', 'outer'):
+            self.assertEqual(fingerprints[f'left.ouro#{name}_left'], fingerprints[f'right.ouro#{name}_right'])
+
+    def test_import_scopes_distinguish_ambiguous_and_private_constructors(self):
+        body = 'def choose : Item := One;\n'
+        declaration = 'inductive Item : Type := | One : Item;\n'
+        files = {'base.ouro': declaration, 'bridge.ouro': 'import "base.ouro";\n',
+                 'a.ouro': 'import "bridge.ouro", "other.ouro";\n' + body,
+                 'b.ouro': 'import "base.ouro";\n' + body}
+        for visibility in ('', 'private '):
+            with self.subTest(visibility=visibility):
+                files['other.ouro'] = visibility + declaration
+                symbols = [s for path, source in files.items() for s in sq.lexical_symbols(path, source)[0]]
+                fingerprints = sq.owned_fingerprints(symbols, files)
+                self.assertEqual(fingerprints['a.ouro#choose'] == fingerprints['b.ouro#choose'], bool(visibility))
+
+    def test_import_scopes_preserve_external_owner_identity(self):
+        body = 'def choose (x : Nat) : Nat := if eqNat x 0 then helper (add x 8) else helper (add x 1);'
+        files = {'a.ouro': 'import "left.py";\n' + body, 'b.ouro': 'import "right.py";\n' + body,
+                 'left.py': 'def helper(x): return x + 1\n', 'right.py': 'def helper(x): return x + 2\n'}
+        report = scan(files)
+        self.assertTrue(report['complete'], report['issues'])
+        self.assertNotIn(DUP, rules(report))
+        files['b.ouro'] = files['a.ouro']
+        self.assertIn(DUP, rules(scan(files)))
+
     def test_wrapper_chain_and_validation_boundary(self):
         source = 'def _a(x):\n    return _b(x)\ndef _b(x):\n    return work(x)\ndef work(x):\n    return x + 1\n_a(1)\n'
         self.assertIn('STRUCT_WRAPPER_CHAIN', rules(scan({'tools/a.py': source})))
@@ -461,6 +575,7 @@ def third (item : Choice) : Nat := if let Two field := item then add (add field 
             'static int literal_target(void) { return 4; }\n'
             '#define ENTRY macro_target\n'
             'const char *dynamic_entries = "literal_target";\n'
+            'const char *more[] = {"literal_target", "internal_", "target"};\n'
         )
         token_lists = []
         extract = legacy.lexical_symbols
@@ -477,7 +592,7 @@ def third (item : Choice) : Nat := if let Two field := item then add (add field 
         self.assertTrue(report['complete'], report['issues'])
         public = {symbol.name for symbol in check.call_args.args[0] if symbol.public}
         self.assertEqual(public, {'macro_target', 'literal_target'})
-        self.assertEqual(sum(tokens.iterations for tokens in token_lists), 3)
+        self.assertEqual(sum(tokens.iterations for tokens in token_lists), 2)
 
     def test_dead_private_public_and_dynamic_roots(self):
         self.assertIn('STRUCT_UNUSED_DEF', rules(scan({'a.py': 'def _unused():\n    return 1\n'})))
@@ -498,6 +613,19 @@ def third (item : Choice) : Nat := if let Two field := item then add (add field 
     def test_dead_ouro_type(self):
         self.assertIn('STRUCT_UNUSED_TYPE', rules(scan({'tools/a.ouro': 'inductive Unused : Type := | UnusedC : Unused;'})))
         self.assertNotIn('STRUCT_UNUSED_TYPE', rules(scan({'std/a.ouro': 'inductive Public : Type := | PublicC : Public;'})))
+
+    def test_dead_evidence_only_indexes_unreachable_names(self):
+        path = 'compiler/item.ouro'
+        source = 'private inductive Item : Type := | Pick : Item;\nprivate def make := Pick;\n'
+        symbols, _, _ = sq.lexical_symbols(path, source)
+        findings = sq.dead_findings(symbols, {})
+        self.assertEqual({f['symbol']: f['evidence']['incoming_references'] for f in findings},
+                         {'Item': [path + '#make'], 'make': []})
+        symbols[-1].public = True
+        for symbol in symbols:
+            symbol.refs = TrackedTokens(list(symbol.refs))
+        self.assertEqual(sq.dead_findings(symbols, {}), [])
+        self.assertEqual([s.refs.iterations for s in symbols], [1, 1])
 
     def test_private_ouro_definition_requires_a_reference_in_its_owner(self):
         path = 'compiler/a.ouro'
@@ -625,6 +753,30 @@ def third (item : Choice) : Nat := if let Two field := item then add (add field 
                 f = next(f for f in r['findings'] if f['rule_id'] == DUP)
                 self.assertIn(sq.SPECIAL_RULES[family], f['evidence']['rule_families'])
 
+    def test_responsibility_name_filters_before_operation_scan(self):
+        source = ('def compute(): return subprocess.run(argv)\n'
+                  'def collectSources(): return list(seen), files.rglob(pattern)\n'
+                  'def run_process(): return result.stdout\n')
+        (compute, collect, run, _), _tree = sq.python_symbols('a.py', source)
+        with patch.object(ast, 'walk', side_effect=AssertionError('unexpected AST walk')):
+            self.assertEqual(sq.purposes(compute), {})
+            self.assertEqual(sq.fallback_findings([compute]), [])
+            self.assertEqual(sq.unreachable_findings([compute]), [])
+            self.assertEqual(sq.surface_findings([compute], {}), [])
+        self.assertEqual(sq.purposes(collect), {'walk': {'rglob', 'walk'}, 'graph': {'seen'}})
+        self.assertEqual(sq.purposes(run), {})
+
+    def test_module_and_nested_python_branches_retain_findings(self):
+        body = ('if False:\n    try:\n        run()\n    except:\n        pass\n'
+                'flag = os.environ.get("A", os.getenv("B"))\n')
+        nested = 'def outer():\n    def inner():\n' + ''.join('        ' + line for line in body.splitlines(True))
+        for source in (body, nested):
+            with self.subTest(source=source):
+                symbols, _ = sq.python_symbols('a.py', source)
+                self.assertEqual([f['rule_id'] for f in sq.fallback_findings(symbols)], ['STRUCT_SILENT_FALLBACK'])
+                self.assertEqual([f['rule_id'] for f in sq.unreachable_findings(symbols)], ['STRUCT_UNREACHABLE_BRANCH'])
+                self.assertEqual([f['rule_id'] for f in sq.surface_findings(symbols, {})], ['STRUCT_CONFIG_ALIAS_CHAIN'])
+
     def test_cross_language_responsibility_candidate(self):
         r = scan({'a.py': 'def normalize_path(path):\n    if path.is_absolute():\n        return path.resolve()\n    return root.resolve()\n',
                   'tools/b.ouro': 'def normalize_path (path : String) : String := match path_is_absolute path with | True => path_resolve path | False => path_resolve root end;'})
@@ -674,6 +826,17 @@ def third (item : Choice) : Nat := if let Two field := item then add (add field 
         source = '# _unused is mentioned in a comment\ndef _unused():\n    return 2\n'
         self.assertIn('STRUCT_UNUSED_DEF', rules(scan({'a.py': source})))
         self.assertTrue(scan({'a.py': 'value = "ouro-structural: garbage"\n'})['complete'])
+
+    def test_adjacent_functions_keep_nested_regions_in_their_owner(self):
+        for language, source, expected in (
+            ('c', 'int a() { int b() { return 1; } return b(); } int c() { return 2; }', ['a', 'c']),
+            ('sh', 'a() { b() { echo ok; }; b; }; c() { echo end; }', ['a', 'c', '<module>']),
+        ):
+            with self.subTest(language=language):
+                symbols, _, _ = sq.lexical_symbols('sample.' + language, source)
+                self.assertEqual([s.name for s in symbols], expected)
+                self.assertIn('b', symbols[0].tokens)
+                self.assertNotIn('c', symbols[0].tokens)
 
     def test_encoded_native_symbol_roots(self):
         helper = 'def raw_helper (value : Nat) : Nat := add value 1;'
