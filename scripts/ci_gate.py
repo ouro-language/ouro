@@ -4891,7 +4891,11 @@ def tool_build_allocation_contract_failures(all_gates: Sequence[Gate]) -> list[s
 
     failures = []
     by_name = {gate.name: gate for gate in all_gates}
-    for name, group in (("ouro-smith", "smith"), ("analyze-precision", "analyzer")):
+    affected = "analyze-precision-affected"
+    selection = PathSelection("changed", True, False, False, False, (), gates=(affected,),
+                              analyzer_families=("all",), analyzer_cores=("host", "imports", "style", "lint"))
+    by_name[affected], = hosted_contract_gates(selection, pull_request=True)
+    for name, group in (("ouro-smith", "smith"), ("analyze-precision", "analyzer"), (affected, "analyzer")):
         for hosted, event, jobs, budget, expected in (
             ("true", "pull_request", 4, 13604, Allocation(4, 12288)),
             ("true", "pull_request", 4, 7168, Allocation(4, 7168)),
@@ -4910,6 +4914,15 @@ def tool_build_allocation_contract_failures(all_gates: Sequence[Gate]) -> list[s
                 schedule_gates([by_name[name]], out=ROOT, profile="pr", group=group, jobs=jobs, fail_fast=False)
                 if run.call_count != 1 or run.call_args.kwargs["allocation"] != expected:
                     failures.append(f"incorrect native build allocation for {name} on {hosted=}, {event=}, {jobs=}, {budget=}")
+    for cores, expected in (((), 4608), (("host",), 4608), (("host", "host"), 4608),
+                            (("host", "imports"), 7168), (("host", "imports", "style"), 9728)):
+        gates = hosted_contract_gates(replace(selection, analyzer_cores=cores), pull_request=True)
+        with (scheduler_host(4), patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "pull_request"}),
+              patch(__name__ + ".available_memory_mib", return_value=13604),
+              patch(__name__ + ".run_gate", return_value={"name": affected, "status": "pass", "blocking": True}) as run):
+            schedule_gates(gates, out=ROOT, profile="pr", group="analyzer", jobs=4, fail_fast=False)
+            if run.call_count != 1 or run.call_args.kwargs["allocation"] != Allocation(4, expected):
+                failures.append(f"incorrect native build allocation for {affected} on {cores=}")
     return failures
 
 
@@ -6160,13 +6173,16 @@ def schedule_gates(selected: Sequence[Gate], *, out: Path, profile: str, group: 
         else:
             serial = not hosted and gate.name in LOCAL_SERIAL_BUILD_GATES
             reserve = 0
+            selected_cores = (len({arg for arg in gate.cmd if arg.startswith("--core=")})
+                              if (group, gate.name) == ("analyzer", "analyze-precision-affected") else 0)
             if (hosted and profile == "pr" and event == "pull_request" and memory_mib is not None
-                    and (group, gate.name) in {("smith", "ouro-smith"), ("analyzer", "analyze-precision")}):
+                    and (selected_cores >= 2 or (group, gate.name) in {("smith", "ouro-smith"), ("analyzer", "analyze-precision")})):
                 slots = bounded_jobs(jobs)
                 # Smith can use all slots for C compilation even with two simultaneous builds.
                 workers = slots if group == "smith" else 2
                 if memory_mib >= 2 * C_BUILD_BASE_MEMORY_MIB + workers * C_WORKER_MEMORY_MIB:
-                    reserve = min(slots * (C_BUILD_BASE_MEMORY_MIB + C_WORKER_MEMORY_MIB), memory_mib)
+                    builds = min(slots, selected_cores) if selected_cores else slots
+                    reserve = min(builds * C_BUILD_BASE_MEMORY_MIB + slots * C_WORKER_MEMORY_MIB, memory_mib)
             task = Task(gate.name, dependencies, max_jobs=1 if serial else None,
                         base_memory_mib=2560, memory_mib=512, preferred_parallel_memory_mib=reserve)
         tasks.append(task)

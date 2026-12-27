@@ -36,11 +36,20 @@ def command_environment():
     return env
 
 
-def prepare_precision_tools(out: Path, compiler: str) -> bool:
-    """Prepare the extended suite's tools, or return False to retain serial builds."""
+def prepare_precision_tools(out: Path, compiler: str, *, contract_cores: list[str] | None = None) -> bool:
+    """Prepare selected contract cores or the extended suite. False retains serial builds."""
     from native_tool_build import C_BUILD_BASE_MEMORY_MIB, C_WORKER_MEMORY_MIB, tool_companions
     from ouro_build import cache_build_access, trim_cache
     from quality_shadow import ANALYZER_CORES
+
+    cores = ANALYZER_CORES
+    if contract_cores is not None:
+        selected = set(contract_cores)
+        if unknown := selected.difference(cores):
+            raise ValueError(f"unknown analyzer precision cores: {', '.join(sorted(unknown))}")
+        if len(selected) < 2 or not os.environ.get(JOBS_ENV) or not os.environ.get(MEMORY_ENV):
+            return False
+        cores = tuple(core for core in cores if core in selected)
 
     jobs = configured_jobs()
     memory = available_memory_mib()
@@ -60,9 +69,10 @@ def prepare_precision_tools(out: Path, compiler: str) -> bool:
         tasks.append(Task(entry, tuple(path for path, _ in companions),
                           base_memory_mib=C_BUILD_BASE_MEMORY_MIB, memory_mib=C_WORKER_MEMORY_MIB))
 
-    for tool in ("fix", "fmt"):
-        add(tool_entry(tool), "style-" + tool, "style_build_" + tool)
-    for core in sorted(ANALYZER_CORES, key=lambda name: name not in EXPENSIVE_CORES):
+    if contract_cores is None:
+        for tool in ("fix", "fmt"):
+            add(tool_entry(tool), "style-" + tool, "style_build_" + tool)
+    for core in sorted(cores, key=lambda name: name not in EXPENSIVE_CORES):
         add(f"tests/analyze/precision/{core}.ouro", "precision-" + core, "precision_build_" + core)
 
     timing_lock = Lock()

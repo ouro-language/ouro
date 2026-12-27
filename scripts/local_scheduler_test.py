@@ -465,7 +465,49 @@ class PrecisionScheduleTests(unittest.TestCase):
             with self.subTest(slots=slots, memory=memory):
                 os.environ.update({scheduler.JOBS_ENV: slots, scheduler.MEMORY_ENV: memory})
                 self.assertFalse(checks.prepare_precision_tools(self.out, "seed"))
+                self.assertFalse(checks.prepare_precision_tools(self.out, "seed", contract_cores=["host", "imports"]))
         self.run_tool.assert_not_called()
+
+    def test_contracts_need_two_distinct_cores_and_both_reservations(self):
+        for cores in ([], ["host"], ["host", "host"]):
+            with self.subTest(cores=cores):
+                self.assertFalse(checks.prepare_precision_tools(self.out, "seed", contract_cores=cores))
+        for key in (scheduler.JOBS_ENV, scheduler.MEMORY_ENV):
+            with self.subTest(missing=key), patch.dict(os.environ):
+                del os.environ[key]
+                self.assertFalse(checks.prepare_precision_tools(self.out, "seed", contract_cores=["host", "style"]))
+        with self.assertRaisesRegex(ValueError, "unknown analyzer precision cores"):
+            checks.prepare_precision_tools(self.out, "seed", contract_cores=["host", "unknown"])
+        self.run_tool.assert_not_called()
+
+    def test_contracts_prepare_only_selected_cores_within_budget(self):
+        started = []
+        first = Barrier(2, timeout=5)
+
+        def build(argv, *, env, **_kwargs):
+            binary = Path(argv[4]).name
+            started.append(binary)
+            self.assertEqual(argv[3], f"tests/analyze/precision/{binary.removeprefix('precision-')}.ouro")
+            if binary in {"precision-host", "precision-imports"}:
+                self.assertEqual(("2", "3584"), (env[scheduler.JOBS_ENV], env[scheduler.MEMORY_ENV]))
+                first.wait()
+            return subprocess.CompletedProcess(argv, 0)
+
+        self.run_tool.side_effect = build
+        cores = ["style", "imports", "host", "style"]
+        self.assertTrue(checks.prepare_precision_tools(self.out, "seed", contract_cores=cores))
+        self.assertCountEqual(["precision-host", "precision-imports"], started[:2])
+        self.assertEqual(["precision-style"], started[2:])
+        self.assertEqual(["style", "imports", "host", "style"], cores)
+
+    def test_failed_contract_build_cannot_authorize_preparation(self):
+        def build(argv, **_kwargs):
+            return subprocess.CompletedProcess(argv, 17 if Path(argv[4]).name == "precision-host" else 0)
+
+        self.run_tool.side_effect = build
+        with self.assertRaisesRegex(RuntimeError, "precision_build_host native build failed, exit=17"):
+            checks.prepare_precision_tools(self.out, "seed", contract_cores=["host", "style"])
+        self.assertIn(b"case=precision_build_host rc=17 ", self.log.getvalue())
 
     def test_overlapping_builds_share_one_checked_companion(self):
         started = []

@@ -355,14 +355,15 @@ verify_precision_core() {
 
 prepare_precision_tools() {
 	ulimit -s unlimited 2>/dev/null || echo "BUILD_TOOL: stack limit unchanged" >&2
-	"$PYTHON" -B - "$OUT_DIR" "${OURO_BUILD_TOOL_COMPILER-${OURO_C_BUILD_DIR:?}/ouro1}" <<'PY'
+	"$PYTHON" -B - "$OUT_DIR" "${OURO_BUILD_TOOL_COMPILER-${OURO_C_BUILD_DIR:?}/ouro1}" "$profile" "$@" <<'PY'
 from pathlib import Path
 import sys
 sys.path.insert(0, "scripts")
 from analyze_core_checks import prepare_precision_tools
 
 try:
-    prepared = prepare_precision_tools(Path(sys.argv[1]), sys.argv[2])
+    cores = sys.argv[4:] if sys.argv[3] == "contracts" else None
+    prepared = prepare_precision_tools(Path(sys.argv[1]), sys.argv[2], contract_cores=cores)
 except (OSError, RuntimeError, ValueError) as error:
     sys.exit(f"ANALYZE_SUITE_FAIL {error}")
 sys.stdout.write("prepared" if prepared else "serial")
@@ -370,14 +371,7 @@ PY
 }
 
 run_precision_cores() {
-	precision_mode=serial
-	if [ "$profile" = extended ] && [ -n "${OURO_SCHEDULER_JOBS:-}" ] && [ -n "${OURO_SCHEDULER_MEMORY_MIB:-}" ]; then
-		precision_mode=$(prepare_precision_tools) || exit 1
-		case "$precision_mode" in
-		serial|prepared) ;;
-		*) echo "ANALYZE_SUITE_FAIL invalid native preparation result" >&2; exit 1 ;;
-		esac
-	fi
+	set --
 	for precision_core in absint lint format_fix host style kernel_mirror frontend_helpers deadcode_patterns architecture imports bounded_report; do
 		if [ "$profile" = contracts ]; then
 			case " $contract_cases " in
@@ -385,6 +379,17 @@ run_precision_cores() {
 			*) continue ;;
 			esac
 		fi
+		set -- "$@" "$precision_core"
+	done
+	precision_mode=serial
+	if [ "$#" -ge 2 ] && [ -n "${OURO_SCHEDULER_JOBS:-}" ] && [ -n "${OURO_SCHEDULER_MEMORY_MIB:-}" ]; then
+		precision_mode=$(prepare_precision_tools "$@") || exit 1
+		case "$precision_mode" in
+		serial|prepared) ;;
+		*) echo "ANALYZE_SUITE_FAIL invalid native preparation result" >&2; exit 1 ;;
+		esac
+	fi
+	for precision_core in "$@"; do
 		precision_bin="$OUT_DIR/precision-$precision_core"
 		if [ "$precision_mode" = serial ]; then
 			prepare_case "precision_build_$precision_core" env OURO_BUILD_TOOL_MODE=native \
