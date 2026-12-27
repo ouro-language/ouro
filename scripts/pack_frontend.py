@@ -688,6 +688,9 @@ class _StaticChecks:
                     prefix + "cache declaration", symbol=cache)
         self.unique(re.escape(f"static ouro_v *{cache};"), prefix + "cache", symbol=cache)
 
+    def has_unique_fast_getter(self, getter: str, fast: str) -> bool:
+        return sum(self.text.startswith(fast, start) for start in self.index.starts.get(getter, ())) == 1
+
     def check_body(self, body: str, label: str) -> None:
         try:
             tokens, _comments = lex(body, "c")
@@ -731,7 +734,7 @@ class _StaticChecks:
         header, tail, cache, gid = self.lookup_envelope(getter)
         fast = (f'static ouro_v *{getter}(void){{if({cache}==0)'
                 f'{cache}=ouro_fast("eqNat");return {cache};}}')
-        if name == "eqNat" and self.text.count(fast) == 1:
+        if name == "eqNat" and self.has_unique_fast_getter(getter, fast):
             return
         raw = rf"ouro_(?:clos|fix)\(ouro_f{gid}_,env\)"
         value = rf"{wrapper}\({raw}\)" if wrapper is not None else raw
@@ -1019,7 +1022,7 @@ def _list_reverse_helper_bodies(gid, append):
 
 def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
                            module="", *, installed=False, static_index: StaticSymbolIndex | None = None):
-    fast_pattern = r'\bouro_fast\s*\(\s*"([^"\\]*)"\s*\)'
+    fast_pattern = r'ouro_fast(?<!\wouro_fast)\s*\(\s*"([^"\\]*)"\s*\)'
     value_routes = (*PRELUDE_ARITHMETIC_ROUTES, PRELUDE_LIST_LENGTH_ROUTE[:2],
                     PRELUDE_LIST_APPEND_ROUTE[:2])
     if not module and PE_UNWIND_OWNER in units:
@@ -1064,7 +1067,6 @@ def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
     unique = checks.unique
 
     replacements = []
-    removed_families = []
     for name in names:
         getter = getters[name]
         gid = getter[len("ouro_g"):]
@@ -1074,10 +1076,8 @@ def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
         checks.check_cache(cache, name + " ")
         fast = (f'static ouro_v *{getter}(void){{if({cache}==0)'
                 f'{cache}=ouro_fast("{name}");return {cache};}}')
-        family = rf"ouro_[ft](?:[0-9]+_)*{re.escape(gid)}_(?:_d[0-9]+)?"
-        removed_families.append(family)
         helpers = helpers_by_getter[gid]
-        already_fast = text.count(fast) == 1
+        already_fast = checks.has_unique_fast_getter(getter, fast)
         if name == "memNat" and already_fast and not installed:
             raise RuntimeError("unexpected canonical Nat membership fast getter in raw emission")
         if name == "drop" and already_fast and not installed:
@@ -1130,9 +1130,10 @@ def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
             checks.check_body(body.group(), "helper")
             replacements.append((body.start(), body.end(), ""))
     transformed = replace_spans(text, replacements)
+    getter_ids = "|".join(map(re.escape, helpers_by_getter))
     references = re.finditer(
         r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\''
-        + rf"|(?P<helper>\b(?:{'|'.join(removed_families)})\b)", transformed, re.DOTALL)
+        + rf"|(?P<helper>ouro_(?<!\wouro_)[ft](?:[0-9]+_)*(?:{getter_ids})_(?:_d[0-9]+)?\b)", transformed, re.DOTALL)
     if any(match.group("helper") is not None for match in references):
         raise RuntimeError("external reference to replaced canonical Nat/List fast value body")
     fast_calls = re.findall(fast_pattern, transformed)
@@ -1510,6 +1511,8 @@ def uniquify(src: str) -> str:
         by_name[m.group(1)].append(m)
     dups = {n: ms for n, ms in by_name.items() if len(ms) > 1}
     if not dups:
+        if not re.search(r"_d\d", src):
+            return src
         return spread_case_arms(src, static_names=by_name)
     uses_by_name: dict[str, list[re.Match[str]]] = {name: [] for name in dups}
     for match in IDENT.finditer(src):
@@ -1532,18 +1535,13 @@ def uniquify(src: str) -> str:
         has_between = any(
             bounds[0] <= u.start() < bounds[nver - 1] for u in uses
         )
-        later_i = 0
-        for m in uses:
-            pos = m.start()
+        ver = 0
+        for index, m in enumerate(uses):
             if has_between:
-                ver = 0
-                for i in range(nver):
-                    if bounds[i] <= pos < bounds[i + 1]:
-                        ver = i
-                        break
+                while m.start() >= bounds[ver + 1]:
+                    ver += 1
             else:
-                ver = later_i if later_i < nver else nver - 1
-                later_i += 1
+                ver = min(index, nver - 1)
             if ver:
                 repls.append((m.start(), m.end(), f"{name}_d{ver + 1}"))
     return spread_case_arms(replace_spans(src, repls))
@@ -1632,12 +1630,13 @@ def spread_case_arms(src: str, *, static_names: Iterable[str] | None = None) -> 
             if len(arms) < 2:
                 continue
             olds = [(am.group(1) or am.group(2)) for am in arms]
-            if len(set(olds)) == len(olds):
+            counts = Counter(olds)
+            if len(counts) == len(olds):
                 continue
             # Nested False-arm matches can share a path in print_c output.
             # If both slots name the last definition, the prior definition
             # is the True arm and the last definition is the continuation.
-            if len(set(olds)) == 1 and len(olds) == 2:
+            if len(counts) == 1 and len(olds) == 2:
                 old = olds[0]
                 _b, ver = _base_ver(old)
                 prev_ver = ver - 1
@@ -1662,7 +1661,7 @@ def spread_case_arms(src: str, *, static_names: Iterable[str] | None = None) -> 
             unique_vers = []
             for old in olds:
                 _, v = _base_ver(old)
-                if olds.count(old) == 1:
+                if counts[old] == 1:
                     taken.add(v)
                     unique_vers.append(v)
                 else:
@@ -2297,6 +2296,8 @@ def _getter_scan_checks() -> list[tuple[str, bool]]:
 
 def _selftest() -> int:
     """Tiny rewrite checks for 2/3/4-arg poly spines."""
+    from unittest.mock import patch
+
     blob = """
 int ouro_export_count_x(void){return 4;}
 const char *ouro_export_name_x(int i){
@@ -2419,6 +2420,12 @@ static ouro_v *use4(void){
         "(ouro_v *[]){ouro_thunk(foo_d2,e),ouro_thunk(foo_d2,e)});}\n"
     )
     nout = spread_case_arms(nested)
+    only_base = nested.replace("static ouro_v *foo_d2(ouro_env *e,ouro_v *a){return e->v;}\n", "")
+    checks.append(("version references without a matching definition",
+                   uniquify(only_base) == only_base.replace("foo_d2", "foo", 1)))
+    unversioned = only_base.replace("foo_d2", "foo")
+    with patch.object(sys.modules[__name__], "spread_case_arms", wraps=spread_case_arms) as spread:
+        checks.append(("skip unversioned case arrays", uniquify(unversioned) is unversioned and not spread.called))
     checks.append(
         (
             "spread nested ouro_case first-arg",

@@ -58,10 +58,10 @@ private def lexer_keyword_buckets (table : LexerKeywordBucket)
 private def lexer_keyword_split : Nat := 110;
 
 private def lexer_keyword_buckets_a_to_m : List LexerKeywordBucket :=
-  lexer_keyword_buckets kw_table 13 source_ch_lower_a;
+  lexer_keyword_buckets token_keyword_spellings 13 source_ch_lower_a;
 
 private def lexer_keyword_buckets_n_to_z : List LexerKeywordBucket :=
-  lexer_keyword_buckets kw_table 13 lexer_keyword_split;
+  lexer_keyword_buckets token_keyword_spellings 13 lexer_keyword_split;
 
 private def lexer_keyword_lookup (lower upper : Unit -> List LexerKeywordBucket)
     (first : Nat) (name : List Nat) : Maybe Nat :=
@@ -72,18 +72,22 @@ private def lexer_keyword_lookup (lower upper : Unit -> List LexerKeywordBucket)
         (sub first lexer_keyword_split) (upper MkUnit) in
   source_lookup_id rows name;
 
--- Every spelling in kw_table starts with a lowercase ASCII letter.
-private def lexer_classify_ident (lookup : Nat -> List Nat -> Maybe Nat)
-    (name : List Nat) : Maybe Token := match name with | Nil => Nothing Token
-  | Cons first _ => if ltb_nat first source_ch_lower_a then
-      if source_bytes_equal name kw_chars_uscore then Just(Token, THole (Nothing Nat)) else Nothing Token
-    else match lookup first name with | Just kid => Just(Token, TKeyword kid)
-      | Nothing => Nothing Token end
-  end;
+private def lexer_keyword_id : Nat -> List Nat -> Maybe Nat :=
+    lexer_keyword_lookup (fun (_ : Unit) => lexer_keyword_buckets_a_to_m)
+      (fun (_ : Unit) => lexer_keyword_buckets_n_to_z);
 
+-- Interpolation names have no declaration, loop or import context.
 def classify_ident (name : List Nat) : Maybe Token :=
-    lexer_classify_ident (lexer_keyword_lookup (fun (_ : Unit) => lexer_keyword_buckets_a_to_m)
-      (fun (_ : Unit) => lexer_keyword_buckets_n_to_z)) name;
+    match name with | Nil => Nothing Token
+    | Cons first _ => if ltb_nat first source_ch_lower_a then
+        if source_bytes_equal name kw_chars_uscore then Just Token (THole (Nothing Nat)) else Nothing Token
+      else match lexer_keyword_id first name with | Nothing => Nothing Token
+        | Just key => if eqNat key kwOpen then Nothing Token
+          else if eqNat key kwStatic then Nothing Token
+          else if eqNat key kwFor then Nothing Token
+          else Just Token (TKeyword key)
+        end
+    end;
 
 -- Bind the bytes of "Type" once. The caller checks the suffix for digits.
 def starts_with_Type : List Nat -> Maybe (List Nat) :=
@@ -146,14 +150,22 @@ private def lexer_for_binder (fuel : Nat) (tail : List Nat) : Bool :=
         if source_word_end after then source_word_at token_kw_chars_in (skip_ws fuel after) else False
       else False end;
 
-private def classify_source_ident (classify : List Nat -> Maybe Token)
-    (fuel : Nat) (name tail : List Nat) : Maybe Token :=
-    if source_bytes_equal name token_kw_chars_static then
-      if source_word_at token_kw_chars_def (skip_ws fuel tail) then Just Token (TKeyword kwStatic)
-      else Nothing Token
-    else if source_bytes_equal name token_kw_chars_for then
-      if lexer_for_binder fuel tail then Just Token (TKeyword kwFor) else Nothing Token
-    else classify name;
+-- Keyword spellings start with lowercase ASCII. Type levels start with uppercase T.
+private def classify_source_ident (lookup : Nat -> List Nat -> Maybe Nat)
+    (imports : Bool) (fuel : Nat) (name tail : List Nat) : Maybe Token :=
+    match name with | Nil => Nothing Token
+    | Cons first _ => if ltb_nat first source_ch_lower_a then
+        if source_bytes_equal name kw_chars_uscore then Just Token (THole (Nothing Nat)) else try_type_token name
+      else match lookup first name with | Nothing => Nothing Token
+        | Just key =>
+            let active : Bool :=
+              if eqNat key kwOpen then imports
+              else if eqNat key kwStatic then source_word_at token_kw_chars_def (skip_ws fuel tail)
+              else if eqNat key kwFor then lexer_for_binder fuel tail
+              else True in
+            if active then Just Token (TKeyword key) else Nothing Token
+        end
+    end;
 
 -- A number must consume the whole identifier-shaped word. Otherwise 0xG or
 -- 12abc could be accepted as a shorter Nat followed by a separate identifier.
@@ -431,10 +443,9 @@ private def lexer_number (State : Type) (negative : Bool) (fuel c : Nat)
 private def lexer_tok_ident (State : Type)
     (intern_ident_fn : State -> List Nat -> Pair Nat State) (fuel' : Nat) (c : Nat) (rest : List Nat) (st : State) : LexerStep State :=
     let (MkPair name src') := take_ident(fuel', Cons Nat c rest, Nil Nat) in
-    if source_word_end src' then match classify_source_ident classify_ident fuel' name src' with
+    if source_word_end src' then match classify_source_ident lexer_keyword_id False fuel' name src' with
       | Just tok => LexerToken State tok src' st
-      | Nothing => match try_type_token name with | Just tok => LexerToken State tok src' st
-        | Nothing => let (MkPair id st') := intern_ident_fn st name in LexerToken State (TIdent id) src' st' end
+      | Nothing => let (MkPair id st') := intern_ident_fn st name in LexerToken State (TIdent id) src' st'
       end
     else LexerExhausted State st;
 
@@ -444,28 +455,46 @@ def lexer_tok_nat_or_ident (State : Type)
     else if source_is_ident_start c then lexer_tok_ident State intern_ident_fn fuel' c rest st
     else LexerMalformed State st;
 
-private def lexer_import_ident_using (classify : List Nat -> Maybe Token) (State : Type)
+private def lexer_import_ident_using (lookup : Nat -> List Nat -> Maybe Nat) (State : Type)
     (intern_ident_fn : State -> List Nat -> Pair Nat State) (fuel' : Nat) (c : Nat) (rest : List Nat)
     (st : State) : LexerStep State :=
   match lexer_scan_import_ident fuel' (Cons Nat c rest) (Nil Nat) with
   | LexerImportTruncatedRev _ _ => LexerExhausted State st
   | LexerImportComplete name src' =>
-    if source_bytes_equal name token_kw_chars_open then LexerToken State (TKeyword kwOpen) src' st
-    else match classify_source_ident classify fuel' name src' with | Just tok => LexerToken State tok src' st
-      | Nothing => match try_type_token name with | Just tok => LexerToken State tok src' st
-        | Nothing => let (MkPair id st') := intern_ident_fn st name in LexerToken State (TIdent id) src' st'
-        end
-      end
+    match classify_source_ident lookup True fuel' name src' with
+    | Just tok => LexerToken State tok src' st
+    | Nothing => let (MkPair id st') := intern_ident_fn st name in LexerToken State (TIdent id) src' st'
+    end
   end;
 
 def lexer_tok_import_ident (State : Type)
     (intern_ident_fn : State -> List Nat -> Pair Nat State) (fuel' : Nat) (c : Nat) (rest : List Nat)
     (st : State) : LexerStep State :=
-    lexer_import_ident_using classify_ident State intern_ident_fn fuel' c rest st;
+    lexer_import_ident_using lexer_keyword_id State intern_ident_fn fuel' c rest st;
 
-def lexer_next_token_char (State : Type) (intern_ident_fn : State -> List Nat -> Pair Nat State)
+-- The prefixes f", b" and r#" start like identifiers in both lexer modes.
+private def lexer_token_char_using (State : Type)
+    (identifier : Nat -> Nat -> List Nat -> State -> LexerStep State)
+    (intern_ident_fn : State -> List Nat -> Pair Nat State)
     (intern_string_fn : State -> List Nat -> Pair Nat State) (fuel' : Nat) (c : Nat) (rest : List Nat) (st : State) : LexerStep State :=
-    match lexer_tok_simple1 State c rest st with | Just s => s
+    if source_is_ident_start c then
+      if interpolation_start c rest then lexer_tok_interpolated State intern_ident_fn intern_string_fn fuel'
+          (source_drop_prefix [source_ch_double_quote] rest) st
+      else if eq_nat c source_ch_raw_r then
+        let src : List Nat := Cons Nat c rest in
+        if source_is_raw_start src then match source_take_raw_bounded (S fuel') src with
+          | Nothing => LexerMalformed State st
+          | Just parsed => let (MkPair content tail) := parsed in
+              let (MkPair id st') := intern_string_fn st content in LexerToken State (TString id) tail st'
+          end
+        else identifier fuel' c rest st
+      else
+        let byte_start : Bool := match source_byte_prefix with | Nil => True
+          | Cons first tail => if eq_nat c first then source_starts tail rest else False end in
+        if byte_start then lexer_tok_byte_string State fuel'
+          (source_drop_prefix source_byte_prefix (Cons Nat c rest)) st
+        else identifier fuel' c rest st
+    else match lexer_tok_simple1 State c rest st with | Just s => s
     | Nothing => match lexer_tok_simple2 State c rest st with | Just s => s
       | Nothing => if eqNat c ch_qmark then lexer_tok_hole State intern_ident_fn fuel' rest st
         else if eqNat c source_ch_quote then lexer_tok_character State (S fuel') (Cons Nat c rest) st
@@ -473,16 +502,6 @@ def lexer_next_token_char (State : Type) (intern_ident_fn : State -> List Nat ->
             if source_is_multiline_start (Cons Nat c rest) then
                 lexer_tok_multiline State intern_string_fn fuel' (Cons Nat c rest) st
             else lexer_tok_string State intern_string_fn fuel' rest st
-        else if interpolation_start c rest then lexer_tok_interpolated State intern_ident_fn intern_string_fn fuel'
-              (source_drop_prefix [source_ch_double_quote] rest) st
-        else if source_is_byte_start (Cons Nat c rest) then lexer_tok_byte_string State fuel'
-              (source_drop_prefix source_byte_prefix (Cons Nat c rest)) st
-        else if source_is_raw_start (Cons Nat c rest) then
-            match source_take_raw_bounded (S fuel') (Cons Nat c rest) with
-            | Nothing => LexerMalformed State st
-            | Just parsed => let (MkPair content tail) := parsed in
-                let (MkPair id st') := intern_string_fn st content in LexerToken State (TString id) tail st'
-            end
         else if eqNat c 46 then match rest with
             | Cons next tail => if eqNat next 46 then
                 match tail with
@@ -499,46 +518,32 @@ def lexer_next_token_char (State : Type) (intern_ident_fn : State -> List Nat ->
               else lexer_tok_arrowish State intern_ident_fn c rest st
           | Nil => lexer_tok_arrowish State intern_ident_fn c rest st end
         else if source_is_digit c then lexer_number State False fuel' c rest st
-        else if source_is_ident_start c then lexer_tok_ident State intern_ident_fn fuel' c rest st
         else lexer_tok_arrowish State intern_ident_fn c rest st
       end
     end;
 
-def lexer_next_token (State : Type) (intern_ident_fn : State -> List Nat -> Pair Nat State)
-    (intern_string_fn : State -> List Nat -> Pair Nat State) (fuel : Nat) (src0 : List Nat) (st : State) : LexerStep State :=
-    match fuel with | Z => LexerMalformed State st
-    | S fuel' => match skip_ws fuel' src0 with | Nil => LexerEnd State st
-        | Cons c rest => lexer_next_token_char State intern_ident_fn intern_string_fn fuel' c rest st
-        end
-    end;
+def lexer_next_token_char (State : Type) (intern_ident_fn : State -> List Nat -> Pair Nat State)
+    (intern_string_fn : State -> List Nat -> Pair Nat State) (fuel' : Nat) (c : Nat) (rest : List Nat) (st : State) : LexerStep State :=
+    lexer_token_char_using State (lexer_tok_ident State intern_ident_fn)
+      intern_ident_fn intern_string_fn fuel' c rest st;
 
-private def lexer_import_step (State : Type)
-    (identifier : Nat -> Nat -> List Nat -> State -> LexerStep State)
-    (intern_ident_fn : State -> List Nat -> Pair Nat State)
-    (intern_string_fn : State -> List Nat -> Pair Nat State) (fuel : Nat) (src0 : List Nat) (st : State) : LexerStep State :=
+private def lexer_step_using (State : Type)
+    (read_char : Nat -> Nat -> List Nat -> State -> LexerStep State)
+    (fuel : Nat) (src0 : List Nat) (st : State) : LexerStep State :=
   match fuel with | Z => LexerMalformed State st
-  | S remaining => let src : List Nat := skip_ws remaining src0 in
-      match src with | Nil => LexerEnd State st
-      | Cons c rest => match source_is_ident_start c with
-        | False => lexer_next_token_char State intern_ident_fn intern_string_fn remaining c rest st
-        | True =>
-            let literal_start : Bool :=
-              if interpolation_start c rest then True
-              else if eq_nat c source_ch_raw_r then source_is_raw_start src
-              else match source_byte_prefix with | Nil => True
-                | Cons first tail => if eq_nat c first then source_starts tail rest else False
-              end in
-            if literal_start then
-              lexer_next_token_char State intern_ident_fn intern_string_fn remaining c rest st
-            else identifier remaining c rest st
-        end
+  | S remaining => match skip_ws remaining src0 with | Nil => LexerEnd State st
+      | Cons c rest => read_char remaining c rest st
       end
   end;
 
+def lexer_next_token (State : Type) (intern_ident_fn : State -> List Nat -> Pair Nat State)
+    (intern_string_fn : State -> List Nat -> Pair Nat State) (fuel : Nat) (src0 : List Nat) (st : State) : LexerStep State :=
+    lexer_step_using State (lexer_next_token_char State intern_ident_fn intern_string_fn) fuel src0 st;
+
 def lexer_next_import_token (State : Type) (intern_ident_fn : State -> List Nat -> Pair Nat State)
     (intern_string_fn : State -> List Nat -> Pair Nat State) (fuel : Nat) (src0 : List Nat) (st : State) : LexerStep State :=
-    lexer_import_step State (lexer_tok_import_ident State intern_ident_fn)
-      intern_ident_fn intern_string_fn fuel src0 st;
+    lexer_step_using State (lexer_token_char_using State (lexer_tok_import_ident State intern_ident_fn)
+      intern_ident_fn intern_string_fn) fuel src0 st;
 
 def tok_simple1 (c : Nat) (rest : List Nat) (st : InternState) : Maybe Step :=
   match lexer_tok_simple1 InternState c rest st with | Nothing => Nothing Step
@@ -659,10 +664,9 @@ def lex_go : Nat -> List Nat -> InternState -> List Token -> LexResult :=
 -- Capture both tables once, before scanning identifiers in an import unit.
 private def lexer_import_with_buckets (lower upper : List LexerKeywordBucket)
     : Nat -> List Nat -> LexerIntern -> LexerStep LexerIntern :=
-  let classify : List Nat -> Maybe Token :=
-    lexer_classify_ident (lexer_keyword_lookup (fun (_ : Unit) => lower) (fun (_ : Unit) => upper)) in
-  lexer_import_step LexerIntern (lexer_import_ident_using classify LexerIntern lexer_intern_ident)
-    lexer_intern_ident lexer_intern_string;
+  let lookup : Nat -> List Nat -> Maybe Nat := lexer_keyword_lookup (fun (_ : Unit) => lower) (fun (_ : Unit) => upper) in
+  lexer_step_using LexerIntern (lexer_token_char_using LexerIntern
+    (lexer_import_ident_using lookup LexerIntern lexer_intern_ident) lexer_intern_ident lexer_intern_string);
 
 def lexer_import_indexed : Nat -> List Nat -> LexerIntern -> LexerStep LexerIntern :=
   lexer_import_with_buckets lexer_keyword_buckets_a_to_m lexer_keyword_buckets_n_to_z;

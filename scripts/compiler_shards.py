@@ -739,7 +739,11 @@ def verify_prepared_runner(logical: Path, runner: Path, compiler: Path) -> None:
 
 
 def prewarm_fixture_order(names: list[str]) -> list[str]:
-    long_builds = {"native_source_debug", "native_codegen_phase", "compiler_abi", "source_origin"}
+    long_builds = {
+        "native_source_debug", "native_codegen_phase", "compiler_abi", "source_origin",
+        "compiler_nat_literals", "enum_list", "native_analyze_skeleton", "lsp_synthesis",
+        "native_sibling_process", "native_linux_source",
+    }
     return sorted(names, key=lambda name: name not in long_builds)
 
 

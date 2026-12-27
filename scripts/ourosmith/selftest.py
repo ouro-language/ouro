@@ -449,14 +449,16 @@ class HarnessTests(unittest.TestCase):
 
     def test_analyzer_core_pool_uses_platform_memory_policy(self):
         import analyze_core_checks as checks
+        import ouro_build
 
         cases = (("nt", 20, "20", 10, 3072), ("nt", 20, "2", 2, 3072),
                  ("nt", 4, "20", 4, 3072), ("posix", 20, "20", 1, 2944))
         for platform, slots, budget, jobs, memory in cases:
+            env = {"OURO_JOBS": budget, JOBS_ENV: budget, "OURO_FRONTEND_JOBS": budget}
             with self.subTest(platform=platform, slots=slots, budget=budget), tempfile.TemporaryDirectory() as directory, \
                  scheduler_host(slots), patch.dict(os.environ, {JOBS_ENV: budget}), \
                  patch.object(checks, "os", SimpleNamespace(name=platform)), \
-                 patch.object(checks, "command_environment", return_value={}), \
+                 patch.object(checks, "command_environment", return_value=env.copy()), \
                  patch.object(checks, "shell", return_value=Path("sh")), \
                  patch.object(checks, "run_limited", return_value=RunResult("ok", 0, "CHECK_OK\n", "", 0, 0)) as execute, \
                  contextlib.redirect_stdout(io.StringIO()):
@@ -465,6 +467,58 @@ class HarnessTests(unittest.TestCase):
                 self.assertEqual(report["jobs"], jobs)
                 self.assertEqual(report["wrapper_launches"], 12)
                 self.assertTrue(all(call.kwargs["memory_mb"] == memory for call in execute.call_args_list))
+                warm, *workers = [call.kwargs["env"] for call in execute.call_args_list]
+                self.assertEqual(warm, env)
+                self.assertEqual(workers, [{**env, JOBS_ENV: "1", "OURO_FRONTEND_JOBS": "1"}] * 11)
+                with patch.dict(os.environ, workers[0], clear=True):
+                    self.assertEqual(ouro_build.jobs_value(ouro_build.load_config(SimpleNamespace())), 1)
+
+    @scheduler_host(4)
+    def test_analyzer_core_pool_caps_linux_checks_and_preserves_report_order(self):
+        import threading
+        import analyze_core_checks as checks
+        from local_scheduler import MEMORY_ENV
+
+        files = ["warm.ouro", "small.ouro", "drive.ouro", "imports.ouro", "last.ouro"]
+        for memory, cache, jobs in (("6144", "1", 2), ("6143", "1", 1), ("12288", "0", 1), ("12288", "off", 1)):
+            started = []
+            barrier = threading.Barrier(jobs, timeout=5)
+
+            def execute(argv, *, env, memory_mb, timeout_s, cwd, started=started, jobs=jobs, barrier=barrier):
+                self.assertEqual(cwd, ROOT)
+                path = argv[3]
+                self.assertEqual((memory_mb, timeout_s), (2944, 300))
+                self.assertEqual(env["OURO_JOBS"], "4")
+                if path == files[0]:
+                    self.assertFalse(started)
+                else:
+                    self.assertEqual(started[0], files[0])
+                    self.assertEqual(env[JOBS_ENV], "1")
+                    if jobs > 1:
+                        self.assertEqual(env[MEMORY_ENV], "3072")
+                started.append(path)
+                if path in files[2:4]:
+                    barrier.wait()
+                return RunResult("ok", int(path == files[3]), "", "", 1, 2)
+
+            env = {JOBS_ENV: "4", MEMORY_ENV: memory, "OURO_CACHE": cache, "OURO_JOBS": "4"}
+            with (self.subTest(memory=memory, cache=cache), tempfile.TemporaryDirectory() as directory,
+                  patch.dict(os.environ, env), patch.object(checks, "sys", SimpleNamespace(platform="linux")),
+                  patch.object(checks, "os", SimpleNamespace(name="posix")),
+                  patch.object(checks, "command_environment", return_value=env),
+                  patch.object(checks, "shell", return_value=Path("sh")),
+                  patch.object(checks, "run_limited", side_effect=execute),
+                  contextlib.redirect_stdout(io.StringIO())):
+                report = checks.run_checks(files, Path(directory), 4)
+                self.assertEqual(report["jobs"], jobs)
+                self.assertEqual([row["file"] for row in report["checks"]], files)
+                self.assertEqual([row["exit_code"] for row in report["checks"]], [0, 0, 0, 1, 0])
+                self.assertFalse(report["pass"])
+                self.assertCountEqual(started, files)
+                if jobs > 1:
+                    self.assertCountEqual(started[1:3], files[2:4])
+                else:
+                    self.assertEqual(started, files)
 
     @scheduler_host(2)
     def test_analyzer_core_pool_orders_results_and_preserves_failures(self):
@@ -569,11 +623,13 @@ class HarnessTests(unittest.TestCase):
              patch.object(checks, "command_environment", return_value={}), \
              patch.object(checks, "shell", return_value=Path("sh")), \
              patch.object(checks, "run_limited", return_value=RunResult("ok", 0, "CHECK_OK\n", "", 0, 0)) as execute, \
+             patch.object(checks, "ThreadPoolExecutor") as pool, \
              contextlib.redirect_stdout(io.StringIO()):
             value = checks.run_checks(files, Path(directory), 2)
             self.assertTrue(value["pass"])
             self.assertEqual([call.args[0][3] for call in execute.call_args_list], files)
             self.assertEqual(value["jobs"], 1)
+            pool.assert_not_called()
 
     def test_native_inputs_are_isolated_and_invalid_requests_do_not_write(self):
         import csv
@@ -1078,6 +1134,33 @@ class HarnessTests(unittest.TestCase):
         conflict.sections["stage_parity"] = {"status": "unavailable"}
         with self.assertRaisesRegex(ValueError, "conflicting surface report section"):
             runner.merge_seed(conflict)
+
+    @scheduler_host(4)
+    def test_surface_dispatch_starts_slow_recipes_first_and_merges_in_order(self):
+        from ourosmith.surface.run import SurfaceRunner
+
+        names = ["documentation", "stdlib_workflow", "parser_contract", "runtime_io", "analyzer_lines", "module_cache"]
+        reports = []
+        launched = []
+
+        def pool(phase, items, run, **_kwargs):
+            self.assertEqual(phase, "recipes")
+            launched.extend(name for _, name in items)
+            return {item: run(item, None) for item in items}
+
+        with (patch("ourosmith.surface.tools.PROPERTIES", [SimpleNamespace(__name__=name) for name in names]),
+              patch("ourosmith.surface.run.overlap_enabled", return_value=True),
+              patch("ourosmith.surface.run.measure_recipe_pool", side_effect=lambda schedule, run, _timing: schedule(run)),
+              patch("ourosmith.surface.run.environment", return_value={}),
+              patch("ourosmith.surface.run.available_memory_mib", return_value=12288)):
+            report = Report(profile="pr", generator_hash="selftest", seeds=[1], command="recipes")
+            runner = SurfaceRunner(report, ROOT, [1], overrides={"ouro1": Path("unused")})
+            with (patch.object(runner, "_parallel_reports", side_effect=pool),
+                  patch.object(runner, "recipe_report", side_effect=lambda item, _allocation, **_kw: item),
+                  patch.object(runner, "merge_seed", side_effect=reports.append)):
+                runner.run_recipes()
+        self.assertEqual(launched, ["parser_contract", "analyzer_lines", "stdlib_workflow", "runtime_io", "documentation"])
+        self.assertEqual(reports, list(enumerate(names)))
 
     @scheduler_host(3)
     def test_large_recipe_group_bounds_children_and_measures_paired_processes(self):

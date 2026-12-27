@@ -198,6 +198,25 @@ private def record_test_scanned_bytes : Bool :=
     str_eq (str_of_codes (trim_bytes (str_codes (str_cat3 " \t" enclosed " \n")))) enclosed &&
     nullb Nat (strip_braces [123]) && nullb Nat (strip_braces (Nil Nat));
 
+private def record_test_update_names : Bool :=
+  let fresh (input : List Nat) (used : List (List Nat)) (expected : List Nat) :=
+    match fresh_update_name input used with
+    | Nothing => False
+    | Just name => source_bytes_equal name expected end in
+  let describe (value : RecUpdateValue) :=
+    let (MkRecUpdateValue path _ ty _) := value in
+    str_cat3 (str_join "." (map (List Nat) String str_of_codes path)) ":" (str_of_codes ty) in
+  fresh [] [] b"__ouro_update" &&
+    fresh [] [b"__ouro_update", b"__ouro_update_"] b"__ouro_update__" &&
+    fresh b"A@__ouro_update r#\"__ouro_update__\"# -- __ouro_update__\n" [b"__ouro_update_"] b"__ouro_update__" &&
+    source_ident_used b"x" b"1x" && source_ident_used b"x" b"A@x" &&
+    notb (source_ident_used b"x" b"x'") && notb (source_ident_used [] b"x") &&
+    notb (source_ident_used b"x+y" b"x+y") &&
+    (match parse_update_fields record_test_registry [] record_test_no_imports Z b"flag := True, x := Z, " with
+     | RecUpdateErr _ => False
+     | RecUpdateOk values => str_eq (str_join "," (map RecUpdateValue String describe values)) "flag:Bool,x:Nat"
+     end);
+
 def record_test_update_lowering : Bool :=
   record_test_output record_test_registry (str_codes
     "def result : Point := { make_point Z with flag := rhs_flag, x := rhs_x };")
@@ -205,7 +224,8 @@ def record_test_update_lowering : Bool :=
       andb(eqNat(record_test_count (str_codes "make_point Z") source, S Z),
         andb(eqNat(record_test_count (str_codes "rhs_flag") source, S Z),
           andb(eqNat(record_test_count (str_codes "rhs_x") source, S Z),
-            record_test_before (str_codes "rhs_flag") (str_codes "rhs_x") source))));
+            record_test_before (str_codes "rhs_flag") (str_codes "rhs_x") source)))) &&
+    record_test_update_names;
 
 def record_test_literal_match_value : Bool :=
   record_test_output record_test_registry (str_codes
@@ -486,6 +506,30 @@ def record_test_scanners : List Test :=
         (andb(source_word_at [] [], andb(source_word_at [] [46], notb (source_word_at [] [97]))))
     , assert_true "NUL and UTF-8 bytes end an ASCII source word"
         (andb(source_word_at [97] [97, 0], source_word_at [97] [97, 195, 169]))
+    , assert_true "an explicit delimiter budget counts each literal and comment as one step"
+        (let split (fuel : Nat) := record_test_split (record_take_until
+           (fun (_ : Bool) (c : Nat) (_ : List Nat) => eqNat c ch_semi_p) fuel b"\";\"-- ;\n;tail") in
+         str_eq (split 0) "|" && str_eq (split 1) "\";\"|" && str_eq (split 2) "\";\"-- ;|" &&
+           str_eq (split 3) "\";\"-- ;\n|" && str_eq (split 4) "\";\"-- ;\n|;tail" &&
+           str_eq (split 20) "\";\"-- ;\n|;tail")
+    , assert_true "record delimiters retain the complete suffix after a nested group"
+        (let suffix := replicate Nat 120 1024 in
+         let prefix := b"(; := end, ) " in
+         let check (scan : List Nat -> Pair (List Nat) (List Nat)) (marker : List Nat) :=
+           let expected := append Nat marker suffix in
+           let (MkPair text tail) := scan (append Nat prefix expected) in
+           source_bytes_equal text prefix && source_bytes_equal tail expected in
+         check (take_until_char ch_semi_p) b";" && check take_until_coloneq b":=" &&
+           check (take_until_word w_end) b"end " && check take_until_comma_or_end b"," &&
+           check take_until_comma_or_end b"}")
+    , assert_true "record fields preserve trailing input and reject a missing end"
+        (let tail := replicate Nat 120 1024 in
+         match parse_record_fields (append Nat b"x : Nat; end;" tail) [] with
+         | RecPErr _ => False
+         | RecPOk _ _ rest => source_bytes_equal rest tail &&
+             (match parse_record_fields b"x : Nat;" [] with
+              | RecPErr code => eqNat code rec_code_malformed | RecPOk _ _ _ => False end)
+         end)
     , assert_eq "word delimiter ignores nesting, comments and escaped quotes"
         (record_test_split (take_until_word w_end
           (str_codes "(end) -- end\n\"end\\\" still\" end;")))
@@ -691,6 +735,8 @@ def record_test_scanners : List Test :=
         (top_has_assign (str_codes "(x := y) \"a := b\" -- :=\n x := y"))
     , assert_true "nested and hidden assignments do not count"
         (notb (top_has_assign (str_codes "(x := y) \"a := b\" -- :=")))
+    , assert_true "field type scan ignores nested arrows and a trailing dash"
+        (field_type_has_top_arrow b"(A -> B) -> C" && notb (field_type_has_top_arrow b"(A -> B) -"))
     , assert_true "pure punned field list is detected"
         (top_starts_pun (str_codes " x, -- comment\n y "))
     , assert_true "single punned field is detected"
@@ -737,6 +783,19 @@ def record_test_scanners : List Test :=
         (notb (any String (fun (text : String) => src_has_record_keyword_or_projection (str_codes text))
           (["", "1x.y", "'a'.field", "   'a'.field", "recorded", "r#\"record Unknown.Shared\"#",
             "0ar#\"raw\"quoted.x\"#"] : List String)))
+    , assert_true "record probes reach the final token after single-byte steps"
+        (let prefix := append Nat (replicate Nat ch_space_p 128) [9, 13, 10, 48, 0] in
+         let keyword := append Nat prefix b"record" in
+         let projection := append Nat prefix b"x.y" in
+         src_has_record_keyword keyword && src_has_record_keyword_or_projection keyword &&
+           notb (src_has_record_projection keyword) && notb (src_has_record_keyword projection) &&
+           src_has_record_projection projection && src_has_record_keyword_or_projection projection)
+    , assert_true "record preprocessing rejects a projection after a skipped literal and comment"
+        (match preprocess_records (str_codes
+             "def s : String := \"record\"; -- p.x\r\ndef value : Type := Unknown.Shared;") with
+         | PrepErr code detail => eqNat code rec_code_proj && eqNat detail Z
+         | PrepOk _ => False
+         end)
     , assert_true "empty record registry still validates unknown projections"
         (match preprocess_records (str_codes "def value : Type := Unknown.Shared;") with
          | PrepOk _ => False
@@ -790,6 +849,10 @@ def record_test_scanners : List Test :=
         "a,b,R,E,I"
     , assert_eq "empty declaration source has no names"
         (str_join(",", map(List Nat, String, str_of_codes, collect_decl_names []))) ""
+    , assert_eq "split record readers retain the last bare name after a numeric member"
+        (record_test_names "A@3 x") "/x"
+    , assert_true "record atom search keeps the final qualified member intact"
+        (record_atom_present b"A@x" b"-- A@x\nA@x" && notb (record_atom_present b"x" b"-- A@x\nA@x"))
     , assert_eq "declaration and bare names retain order across constructors and qualified keywords"
         (record_test_names "record R where constructor -- def hidden\n Named end; A@def M; def def Next; bare bare A@")
         "R,M,def/A@,bare,bare,Next,def,def,M,end,constructor,where,R,record"

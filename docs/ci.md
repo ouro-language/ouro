@@ -531,6 +531,16 @@ upload `contracts-shadow.json` as `ci-shadow-<attempt>-<group>`. The gate
 log's `QUALITY_TIMING` rows record the suite, preparation or execution phase,
 case, exit status and elapsed milliseconds.
 
+On Linux, precision runs the first core check alone to warm the collector.
+With caching enabled and explicit scheduler limits, further checks can run
+in parallel. Each worker reserves 3072 MiB and retains the 2944 MiB process
+limit and 300 second timeout. The report follows input order.
+
+With at least two allocated slots and 6144 MiB, extended precision can
+build the native cases and style tools in parallel. Both style tools
+verify the same prepared checker. The suite runs the cases in their usual
+order. Smaller allocations keep serial preparation.
+
 ### Manifest batches and shared artifacts
 
 Local `ergonomics` and `imports` use one CPU slot and 3072 MiB per manifest
@@ -573,8 +583,10 @@ deadline across all workers and retains up to 16 MiB per output stream.
 An exact or fallback suite-cache hit skips parallel preparation. On an
 eligible miss, the supervisor compares the runner's `--list` output with
 the planned shard before starting workers. It schedules any of
-`native_source_debug`, `native_codegen_phase`, `compiler_abi` and
-`source_origin` first, preserving their relative order within the shard.
+`native_source_debug`, `native_codegen_phase`, `compiler_abi`,
+`source_origin`, `compiler_nat_literals`, `enum_list`,
+`native_analyze_skeleton`, `lsp_synthesis`, `native_sibling_process` and
+`native_linux_source` first, preserving their relative order within the shard.
 This priority applies even when only one of them is present. The native
 runner still checks, builds and runs the fixtures in inventory order if
 preparation succeeds or falls back. The dedicated `source_spans` shard
@@ -1965,8 +1977,23 @@ selected. Other CI events run them in `host-smith`. In the hosted
 `PR (smith)` job for a pull request with exactly two
 CPU slots, `ouro-smith` reserves 6144 MiB when that much memory is available
 after headroom. This allows two native tool builds at 3072 MiB each. With
-4096 to 6143 MiB available it reserves 4096 MiB. The hosted `kernel-extra`
-Anvil gate reserves 4096 MiB with two slots and at least that much memory.
+4096 to 6143 MiB available it reserves 4096 MiB. With three or more slots,
+Smith can reserve up to 3072 MiB per slot when the budget fits two native
+builds and all C workers. Hosted pull requests use the same upper bound for
+`analyze-precision` when two builds fit. Both reservations stay within the
+available memory after headroom.
+
+Smith starts the fix checker and structural analyzer early so their
+dependents can start as soon as possible. In Smith and analyzer precision
+runs, the formatter and fixer can build concurrently after the checker
+finishes. Both hold a shared lock on the prepared checker and independently
+verify its receipt. Writers still need an exclusive lock.
+On Linux pull requests, Smith
+can also [schedule a large recipe alongside ordinary ones](ouro_smith.md#scheduling-and-memory-measurements).
+The parser contract and analyzer line scanner still run one at a time.
+
+The hosted `kernel-extra` Anvil gate reserves 4096 MiB with two slots and
+at least that much memory.
 A smaller or unknown budget uses the ordinary scheduling policy. The one-slot
 minimum is 3072 MiB. Child processes keep their existing limits.
 

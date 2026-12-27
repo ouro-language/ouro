@@ -57,32 +57,38 @@ def _read_normalized_source(path: Path, chunk_bytes: int, *, retain_text: bool,
     if chunk_bytes <= 0:
         raise ValueError("generated C read size must be positive")
     normalized_digest = hashlib.sha256()
-    raw_digest = hashlib.sha256() if expected_raw_sha256 is not None else None
+    raw_digest = None
     normalized_byte_count = 0
     decoder = codecs.getincrementaldecoder("utf-8")(errors="surrogateescape") if retain_text else None
     parts: list[str] = []
     previous_cr = False
     with path.open("rb") as source:
         while chunk := source.read(chunk_bytes):
+            has_cr = b"\r" in chunk
+            # The raw and normalized byte streams agree until the first CR.
+            if has_cr and expected_raw_sha256 is not None and raw_digest is None:
+                raw_digest = normalized_digest.copy()
             if raw_digest is not None:
                 raw_digest.update(chunk)
             # The prior chunk already emitted LF for a trailing CR.
             if previous_cr and chunk.startswith(b"\n"):
                 chunk = chunk[1:]
             previous_cr = chunk.endswith(b"\r")
-            if b"\r" in chunk:
+            if has_cr:
                 chunk = chunk.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
             normalized_digest.update(chunk)
             normalized_byte_count += len(chunk)
             if decoder is not None:
                 parts.append(decoder.decode(chunk))
-    if raw_digest is not None and raw_digest.hexdigest() != expected_raw_sha256:
+    digest = normalized_digest.hexdigest()
+    raw_sha256 = raw_digest.hexdigest() if raw_digest is not None else digest
+    if expected_raw_sha256 is not None and raw_sha256 != expected_raw_sha256:
         raise ValueError(f"{path}: generated C raw digest changed")
     if decoder is not None:
         parts.append(decoder.decode(b"", final=True))
     return "".join(parts), {
         "path": rel(path),
-        "sha256": normalized_digest.hexdigest(),
+        "sha256": digest,
         "bytes": normalized_byte_count,
     }
 
@@ -277,9 +283,12 @@ def split_frontend_module(
     escaped = re.escape(module)
     getter = rf"ouro_{escaped}_g[0-9][A-Za-z0-9_]*"
     getter_proto = re.compile(rf"static ouro_v \*({getter})\(void\);")
-    cache_decl = re.compile(rf"static ouro_v \*(ouro_{escaped}_c[0-9][A-Za-z0-9_]*);")
-    getter_def = re.compile(rf"static ouro_v \*({getter})\(void\)\{{")
-    helper_def = re.compile(rf"static ouro_v \*(ouro_{escaped}_[ft][0-9][A-Za-z0-9_]*)\(([^;{{}}()]*)\)\{{")
+    body_item = re.compile(
+        rf"static ouro_v \*(?:"
+        rf"(?P<cache>ouro_{escaped}_c[0-9][A-Za-z0-9_]*);$|"
+        rf"(?P<getter>{getter})\(void\)\{{|"
+        rf"(?P<helper>ouro_{escaped}_[ft][0-9][A-Za-z0-9_]*)\((?P<params>[^;{{}}()]*)\)\{{)"
+    )
     # Matching inside a longer identifier or a literal can only add a promotion or force the fallback.
     symbol = re.compile(rf"ouro_{escaped}_[gftc][0-9][A-Za-z0-9_]*")
     case = r"case [0-9]+:"
@@ -326,28 +335,31 @@ def split_frontend_module(
     cache_lines: Dict[str, int] = {}
     defined: set[str] = set()
     while position < len(lines):
-        text = lines[position].rstrip("\n")
-        if export_forms[0][1].fullmatch(text):
-            break
-        cache = cache_decl.fullmatch(text)
-        if cache is not None:
-            role, name = "cache", cache.group(1)
+        text = lines[position]
+        item = body_item.match(text)
+        if item is None:
+            if export_forms[0][1].fullmatch(text.rstrip("\n")):
+                break
+            return [], f"unrecognized line {where(position)}"
+        name = item["cache"]
+        if name is not None:
+            role = "cache"
             cache_lines.setdefault(name, position)
         else:
-            definition = getter_def.match(text) or helper_def.match(text)
-            if definition is None or not text.endswith("}") or not braces_balanced(text):
+            if not text.endswith(("}", "}\n")) or not braces_balanced(text):
                 return [], f"unrecognized line {where(position)}"
-            name = definition.group(1)
+            getter_name = item["getter"]
+            name = getter_name or item["helper"]
             if name in defined:
                 return [], f"duplicate definition {name} at line {where(position)}"
             defined.add(name)
-            if definition.re is getter_def:
+            if getter_name is not None:
                 role = "getter"
                 getters[name] = None
             else:
                 role = "helper"
                 helper_lines[name] = position
-                helper_params[name] = definition.group(2)
+                helper_params[name] = item["params"]
         roles.append(role)
         names.append(name)
         position += 1

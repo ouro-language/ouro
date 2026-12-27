@@ -163,10 +163,10 @@ def metrics_findings (e : DriveEnv) (d : DriveDefInfo) : List Finding :=
 -- An @ensures clause that promises a positive or non-empty result.
 def asserts_positive (d : DriveDefInfo) : Bool :=
     any CtrAnno (fun (a : CtrAnno) =>
-        andb (anno_named "ensures" a)
-          (orb (prim_string_contains(ctr_anno_text a, "positive"))
-            (orb (prim_string_contains(ctr_anno_text a, "nonzero"))
-              (prim_string_contains(ctr_anno_text a, "non-empty")))))
+        anno_named "ensures" a &&
+          (prim_string_contains (ctr_anno_text a) "positive" ||
+            prim_string_contains (ctr_anno_text a) "nonzero" ||
+            prim_string_contains (ctr_anno_text a) "non-empty"))
       (info_annos d);
 
 def abs_ids_of (e : DriveEnv) : AbsIds :=
@@ -180,10 +180,12 @@ def taint_ids_of (e : DriveEnv) : TaintIds :=
       (append(Nat, marks_sinks m, unit_ids_of st taint_sink_prims)) (marks_secrets m);
 
 -- Effect operations declared in the unit plus the effectful primitives.
-def effect_ops_of (e : DriveEnv) : List Nat :=
-    let st : InternState := env_intern e in
+private def effect_ops_with_sources (e : DriveEnv) (sources : List Nat) : List Nat :=
     append Nat (marks_effect_ops (env_marks e))
-      (append(Nat, unit_ids_of st taint_sink_prims, unit_ids_of st taint_source_prims));
+      (append Nat (unit_ids_of (env_intern e) taint_sink_prims) sources);
+
+def effect_ops_of (e : DriveEnv) : List Nat :=
+    effect_ops_with_sources e (unit_ids_of (env_intern e) taint_source_prims);
 
 def capability_findings (e : DriveEnv) (d : DriveDefInfo) : List Finding :=
     map CapIssue Finding (cap_finding e d) (analyze_capability(info_ast d, env_layer e, env_cap e));
@@ -214,33 +216,40 @@ def contracts_findings (e : DriveEnv) : DriveDefInfo -> List Finding :=
 -- effectful primitives it performs or mentions, the trusted checking entries
 -- it reaches, and the taint sources it reads. The compiler layer is the
 -- kernel's caller, so reaching a checking entry from it is not a fact.
-def trust_mentions (ids : List Nat) (a : Ast) : List Nat :=
+private def trust_select (ids vars : List Nat) : List Nat :=
     if let Nil := ids then Nil Nat
-    else nub Nat eq_nat (filter(Nat, fun (id : Nat) => mem Nat eq_nat id ids, taint_vars a));
+    else nub Nat eq_nat (filter Nat (fun (id : Nat) => any Nat (eq_nat id) ids) vars);
+
+def trust_mentions (ids : List Nat) (a : Ast) : List Nat :=
+    if let Nil := ids then Nil Nat else trust_select ids (taint_vars a);
+
+private def trust_merge_effects (a : Ast) (mentioned : List Nat) : List Nat :=
+    nub Nat eq_nat (append Nat (performs_in a) mentioned);
 
 def trust_effects_of (e : DriveEnv) : Ast -> List Nat :=
     let operations : List Nat := effect_ops_of e in
-    fun (a : Ast) => nub Nat eq_nat (append(Nat, performs_in a, trust_mentions(operations, a)));
+    fun (a : Ast) => trust_merge_effects a (trust_mentions operations a);
 
-def trust_reaches_kernel (e : DriveEnv) (a : Ast) : List Nat := match env_layer e with
-    | LyCompiler => Nil Nat | LyKernel => Nil Nat
-    | LyStd => trust_mentions(cap_kern (env_cap e), a)
-    | LyStdIo => trust_mentions(cap_kern (env_cap e), a)
-    | LyStdHttp => trust_mentions(cap_kern (env_cap e), a)
-    | LyStdWord => trust_mentions(cap_kern (env_cap e), a)
-    | LyAnalyze => trust_mentions(cap_kern (env_cap e), a)
-    | LyTools => trust_mentions(cap_kern (env_cap e), a)
-    | LySamples => trust_mentions(cap_kern (env_cap e), a)
-    | LyOther => trust_mentions(cap_kern (env_cap e), a)
+private def trust_kernel_ids (e : DriveEnv) : List Nat := match env_layer e with
+    | LyCompiler | LyKernel => Nil Nat
+    | LyStd | LyStdIo | LyStdHttp | LyStdWord | LyAnalyze | LyTools | LySamples | LyOther =>
+        cap_kern (env_cap e)
     end;
+
+def trust_reaches_kernel (e : DriveEnv) (a : Ast) : List Nat :=
+    trust_mentions (trust_kernel_ids e) a;
 
 -- `@trust-reviewed REASON` on the definition records a reviewed allowance.
 def trust_fact (e : DriveEnv) : DriveDefInfo -> TrustDef :=
-    let effects : Ast -> List Nat := trust_effects_of e in
-    let sources : List Nat := taint_sources (taint_ids_of e) in
+    let primitives := unit_ids_of (env_intern e) taint_source_prims in
+    let operations := effect_ops_with_sources e primitives in
+    let sources := append Nat (marks_sources (env_marks e)) primitives in
+    let kernel_ids := trust_kernel_ids e in
+    let skip_vars := nullb Nat operations && nullb Nat kernel_ids && nullb Nat sources in
     fun (d : DriveDefInfo) => let ast : Ast := info_ast d in
-      MkTrustDef (info_line d) (env_trusted e) (effects ast)
-        (trust_reaches_kernel e ast) (trust_mentions sources ast) (has_anno("trust-reviewed", info_annos d));
+      let vars := if skip_vars then Nil Nat else taint_vars ast in
+      MkTrustDef (info_line d) (env_trusted e) (trust_merge_effects ast (trust_select operations vars))
+        (trust_select kernel_ids vars) (trust_select sources vars) (has_anno("trust-reviewed", info_annos d));
 
 def trust_finding (e : DriveEnv) (d : DriveDefInfo) (i : TrustIssue) : List Finding := match i with
     | ITrustEffectBoundary _ op =>

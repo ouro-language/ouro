@@ -4,7 +4,8 @@
 -- core issue carries the index of the host record it was built from, so the
 -- diagnostic position, path, and witness come from that record.
 
-import "../../std/string.ouro", "../../std/stringx.ouro", "model_types.ouro", "model.ouro",
+import "../../std/string.ouro", "../../std/stringx.ouro", "../../std/collections.ouro",
+  "../../compiler/source_name_index.ouro", "model_types.ouro", "model.ouro",
   "extract.ouro", "architecture.ouro", "deadcode.ouro", "suppressions.ouro", "api_surface.ouro", "trust.ouro";
 
 def drop_after_prefix (p : String) : List String -> String :=
@@ -226,21 +227,47 @@ def api_checked (decls : List ADecl) : List (Pair Nat ADecl) :=
 def api_name_id (names : List String) (name : String) : Nat :=
   index_of String str_eq name names ?? length String names;
 
-def api_fact (files : List AFile) (base : List ABase) (names : List String)
-    (entry : Pair Nat ADecl) : ApiDecl :=
+private def api_fact_from_row (entry : Pair Nat ADecl) (name_id : Nat) (row : Maybe ABase) : ApiDecl :=
   let (MkPair i d) := entry in
-  let path : String := AFile_path (file_at(ADecl_file d, files)) in
-  match find_base path (ADecl_name d) base with
-  | Nothing => MkApiDecl i (api_name_id(names, ADecl_name d)) True False False False False
-  | Just b => MkApiDecl i (api_name_id(names, ADecl_name d)) True True
+  match row with
+  | Nothing => MkApiDecl i name_id True False False False False
+  | Just b => MkApiDecl i name_id True True
         (notb (w64_eq(ABase_sig_hash b, ADecl_sig_hash d))) (str_eq(ABase_use_intent b, "internal")) True
   end;
 
+def api_fact (files : List AFile) (base : List ABase) (names : List String)
+    (entry : Pair Nat ADecl) : ApiDecl :=
+  let d := snd Nat ADecl entry in
+  let name := ADecl_name d in
+  let path := AFile_path (file_at (ADecl_file d) files) in
+  api_fact_from_row entry (api_name_id names name) (find_base path name base);
+
+-- Keep row order within each path. The first match supplies the signature,
+-- but each missing row still produces its own diagnostic.
+private def api_baseline_rows (base : List ABase) : String -> List ABase :=
+  let groups := list_group_by ABase String str_eq ABase_path base in
+  fun (path : String) => fromMaybe (List ABase) [] (lookup String (List ABase) str_eq path groups);
+
+private def api_checked_facts (files : List AFile) (checked : List (Pair Nat ADecl))
+    (rows : String -> List ABase) : List ApiDecl :=
+  let for_file (file : Nat) := rows (AFile_path (file_at file files)) in
+  (fix go (xs : List (Pair Nat ADecl)) (ordinal : Nat) (names : SourceNameIndex)
+      (file : Nat) (prior : List ABase) : List ApiDecl := match xs with
+    | Nil => Nil ApiDecl
+    | Cons entry rest =>
+        let d := snd Nat ADecl entry in
+        let current := ADecl_file d in
+        let expected := if eq_nat file current then prior else for_file current in
+        let name := ADecl_name d in
+        let codes := str_codes name in
+        let id := source_name_index_lookup codes names ?? ordinal in
+        let row := find ABase (fun (b : ABase) => str_eq (ABase_name b) name) expected in
+        Cons ApiDecl (api_fact_from_row entry id row)
+          (go rest (S ordinal) (source_name_index_insert codes ordinal names) current expected)
+    end) checked Z SourceNameIndexEmpty Z (for_file Z);
+
 def api_facts (files : List AFile) (decls : List ADecl) (base : List ABase) : List ApiDecl :=
-  let checked : List (Pair Nat ADecl) := api_checked decls in
-  let names : List String := map (Pair Nat ADecl) String
-      (fun (entry : Pair Nat ADecl) => match entry with | MkPair _ d => ADecl_name d end) checked in
-  map(Pair Nat ADecl, ApiDecl, api_fact files base names, checked);
+  api_checked_facts files (api_checked decls) (api_baseline_rows base);
 
 def api_diag_at (d : ADecl) (code : String) (rule : String) (msg : String)
     (hint : String) (witness : String) : ADiag :=
@@ -288,16 +315,16 @@ def api_diag (files : List AFile) (decls : List ADecl) (base : List ABase)
   | Nothing => Nil ADiag | Just d => api_decl_diag files decls base base_path d issue
   end;
 
-private def api_missing_in_file (decls : List ADecl) (base : List ABase) (base_path : String)
-    (file : Pair Nat AFile) : List ADiag :=
+private def api_missing_in_file (decls : List (Pair Nat (List ADecl))) (rows : String -> List ABase)
+    (base_path : String) (file : Pair Nat AFile) : List ADiag :=
   let (MkPair index owner) := file in
   let path := AFile_path owner in
-  let expected := filter ABase (fun (b : ABase) => str_eq (ABase_path b) path) base in
+  let expected := rows path in
   match expected with
   | Nil => Nil ADiag
   | Cons _ _ =>
-      let names := map ADecl String ADecl_name (filter ADecl
-        (fun (d : ADecl) => andb (ADecl_is_api_checked d) (eq_nat (ADecl_file d) index)) decls) in
+      let actual := fromMaybe (List ADecl) [] (lookup Nat (List ADecl) eq_nat index decls) in
+      let names := map ADecl String ADecl_name actual in
       let missing (b : ABase) : Maybe ADiag :=
         let name := ABase_name b in
         if analyze_name_in name names then Nothing ADiag
@@ -310,10 +337,13 @@ private def api_missing_in_file (decls : List ADecl) (base : List ABase) (base_p
 
 def api_diags (files : List AFile) (decls : List ADecl)
     (base : List ABase) (base_path : String) : List ADiag :=
+  let checked := api_checked decls in
+  let rows := api_baseline_rows base in
+  let actual := list_group_by ADecl Nat eq_nat ADecl_file (map (Pair Nat ADecl) ADecl (snd Nat ADecl) checked) in
   append ADiag
     (concat_map ApiIssue ADiag (api_diag files decls base base_path)
-      (analyze_api_surface (api_facts files decls base)))
-    (concat_map (Pair Nat AFile) ADiag (api_missing_in_file decls base base_path) (indexed AFile files));
+      (analyze_api_surface (api_checked_facts files checked rows)))
+    (concat_map (Pair Nat AFile) ADiag (api_missing_in_file actual rows base_path) (indexed AFile files));
 
 -- Dead-code facts: a declaration is a node keyed by its index, a reference an
 -- edge between indices. Roots are entries and public API (std paths,
@@ -390,6 +420,7 @@ def supp_match (s : ASupp) (d : ADiag) : Bool :=
       orb(eq_nat(ADiag_line d, ASupp_line s), eq_nat(ADiag_line d, S (ASupp_line s))));
 
 def apply_supps (supps : List ASupp) (diags : List ADiag) : Pair (List ASupp) (List ADiag) :=
+  if nullb ASupp supps || nullb ADiag diags then MkPair (List ASupp) (List ADiag) supps diags else
   let marked : List ADiag := map ADiag ADiag (fun (d : ADiag) =>
         if any ASupp (fun (s : ASupp) => supp_match s d) supps then ADiag_mark_suppressed d else d) diags in
   let used : List ASupp := map ASupp ASupp (fun (s : ASupp) =>

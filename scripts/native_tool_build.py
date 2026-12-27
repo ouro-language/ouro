@@ -1204,10 +1204,11 @@ def _build_tool(args: argparse.Namespace, cfg: build.ResolvedConfig, *,
                         or any(logical.is_relative_to(cache_dir) or executable.is_relative_to(cache_dir)
                                for _entry, logical, executable in destinations)):
                     locks.enter_context(build.cache_access(cache_dir))
-            # A shared order prevents deadlocks between requests with common companions.
+            # Lock in the same order across builds. Prepared companions need only
+            # a read lock through publication because their recursive calls use check=True.
             lock_group: set[tuple[int, int]] | None = set() if os.name != "nt" and len(locked_outputs) > 1 else None
             for executable in sorted(locked_outputs, key=_output_lock_order):
-                locks.enter_context(build.cache_access(executable, exclusive=True,
+                locks.enter_context(build.cache_access(executable, exclusive=not isolated or executable == output,
                                                        lock_suffix=OUTPUT_LOCK_SUFFIX, resolve_target=False,
                                                        lock_group=lock_group))
         if locked_outputs is not None and output not in locked_outputs:

@@ -704,6 +704,7 @@ class ProducerTests(unittest.TestCase):
             scheduled = host.scheduled_tool_builds()
             ready = [task.name for task, _, _ in scheduled if not task.dependencies]
             barrier = Barrier(len(ready), timeout=10)
+            readers = Barrier(2, timeout=10)
             hosted_barrier = Barrier(2, timeout=10)
 
             def build(command, log, **kwargs):
@@ -721,7 +722,9 @@ class ProducerTests(unittest.TestCase):
                     return "injected companion failure" if name == "ouro-fix-check" else None
                 if log.parent.name == "parallel" and not task.dependencies:
                     barrier.wait()
-                if log.parent.name == "hosted" and task.name in ready[:2]:
+                if log.parent.name == "parallel" and name in {"ouro-fix", "ouro-fmt"}:
+                    readers.wait()
+                if log.parent.name == "hosted" and name in {"ouro-clippy-structural", "ouro-fix-check"}:
                     self.assertEqual((allocation.jobs, allocation.memory_mib), (1, 3072))
                     hosted_barrier.wait()
                 fixture.installed(name, target, task.name, companions=False)
@@ -753,6 +756,12 @@ class ProducerTests(unittest.TestCase):
                 self.assertEqual(len({work for _, log, work in calls if log.parent.name == phase}), len(scheduled))
                 if phase == "hosted":
                     self.assertEqual((report["peak_tasks"], report["peak_memory_mib"]), (2, 6144))
+                    entries = [target.stem for target, log, _ in calls if log.parent.name == phase]
+                    self.assertCountEqual(entries[:2], ["ouro-clippy-structural", "ouro-fix-check"])
+                    self.assertLess(entries.index("ouro-clippy-structural"), entries.index("ouro-clippy-grade-firewall"))
+                    self.assertLess(entries.index("ouro-clippy-grade-firewall"), entries.index("ouro-lint"))
+                    self.assertLess(entries.index("ouro-fix-check"), entries.index("ouro-fix"))
+                    self.assertLess(entries.index("ouro-fix-check"), entries.index("ouro-fmt"))
             blocked = {"tools/fmt.ouro", "tools/fix/main.ouro"}
             expected = [task.name for task, _, _ in scheduled if task.name not in blocked]
             for workers in (1, 20):

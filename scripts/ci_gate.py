@@ -1672,13 +1672,14 @@ def hosted_job_plan(selection: PathSelection, base: str, head: str, *, pr_head: 
         "policy_digest": policy_digest(ROOT, (
             ".github/workflows/ouro-pr.yml", ".github/actions/prepare-tools/action.yml", ".github/actions/pr-compiler-group/action.yml",
             ".github/actions/pr-compiler-cache/action.yml", "scripts/ci_pr_compiler_cache.py", "scripts/ci_historical_cache.py",
-            "scripts/ci_pr_tool_cache.py", "scripts/ci_pr_resources.py", "scripts/analyze_precision_suite.sh", "scripts/fix_suite.sh", "scripts/lint_suite.sh",
+            "scripts/ci_pr_tool_cache.py", "scripts/ci_pr_resources.py", "scripts/analyze_core_checks.py",
+            "scripts/analyze_precision_suite.sh", "scripts/fix_suite.sh", "scripts/lint_suite.sh",
             "scripts/ci_gate.py", "scripts/bootstrap_compiler.py", "scripts/frontend_regen.py", "scripts/native_tool_build.py",
             "scripts/ci_plan.py", "scripts/ci_results.py", "scripts/ci_sample_paths.py", "scripts/ci_prepared_tools.py",
             "scripts/docs_text_gate.py", "tools/repo_gate/policy.ouro", "scripts/parity_suite.sh",
             "scripts/ci_policy_receipt.py", "scripts/quality_shadow.py", "scripts/kernel_scale.py", *HOST_INVENTORIES,
             "scripts/ci_stage_evidence.py", "scripts/ourosmith/host.py", "scripts/anvil.py", "scripts/ouro_smith.py",
-            "scripts/ourosmith/surface/parity.py",
+            "scripts/ourosmith/surface/parity.py", "scripts/ourosmith/surface/run.py", "scripts/ourosmith/surface/recipe_pool.py",
             "scripts/compiler_shards.py", "scripts/repo_support.py", "scripts/selfhost_module_cache.py",
             "scripts/structural_quality_legacy.py", "tools/lint_worker.ouro", "tools/quality/source.ouro",
         )),
@@ -3357,6 +3358,7 @@ def run_self_tests(all_gates: Sequence[Gate]) -> int:
     failures.extend(summary_contract_failures())
     failures.extend(scheduler_contract_failures())
     failures.extend(smith_allocation_contract_failures(all_gates))
+    failures.extend(tool_build_allocation_contract_failures(all_gates))
     failures.extend(compiler_shard_allocation_contract_failures(all_gates))
     failures.extend(compiler_fixture_progress_contract_failures())
     failures.extend(compiler_preparation_memory_contract_failures())
@@ -4865,6 +4867,49 @@ def smith_allocation_contract_failures(all_gates: Sequence[Gate]) -> list[str]:
                     schedule_gates([by_name[name]], out=ROOT, profile=profile, group=group, jobs=jobs, fail_fast=False)
                 if run_smith.call_count != 1 or run_smith.call_args.kwargs["allocation"] != expected:
                     failures.append(f"incorrect Anvil allocation on {profile=}, {hosted=}, {event=}, {jobs=}, {memory=}")
+    overlap = "OURO_SMITH_RECIPE_OVERLAP"
+    for gate, hosted, event, platform, override, expected in (
+        ("ouro-smith", "true", "pull_request", "Linux", None, "1"),
+        ("ouro-smith", "true", "pull_request", "Linux", "0", "0"),
+        ("ouro-smith", "true", "pull_request", "Windows", None, None),
+        ("ouro-smith", "true", "push", "Linux", None, None),
+        ("ouro-smith", "false", "pull_request", "Linux", None, None),
+        ("ouro-smith-kernel", "true", "pull_request", "Linux", None, None),
+    ):
+        with patch.dict(os.environ, {"GITHUB_ACTIONS": hosted, "GITHUB_EVENT_NAME": event, "RUNNER_OS": platform}):
+            os.environ.pop(overlap, None)
+            if override is not None:
+                os.environ[overlap] = override
+            if env_for(by_name[gate], ROOT, ROOT, Allocation(4, 12288)).get(overlap) != expected:
+                failures.append(f"incorrect Anvil overlap on {gate=}, {hosted=}, {event=}, {platform=}, {override=}")
+    return failures
+
+
+def tool_build_allocation_contract_failures(all_gates: Sequence[Gate]) -> list[str]:
+    from unittest.mock import patch
+    from local_scheduler_test import scheduler_host
+
+    failures = []
+    by_name = {gate.name: gate for gate in all_gates}
+    for name, group in (("ouro-smith", "smith"), ("analyze-precision", "analyzer")):
+        for hosted, event, jobs, budget, expected in (
+            ("true", "pull_request", 4, 13604, Allocation(4, 12288)),
+            ("true", "pull_request", 4, 7168, Allocation(4, 7168)),
+            ("true", "pull_request", 4, 9216, Allocation(4, 9216)),
+            ("true", "pull_request", 3, 9216, Allocation(3, 9216)),
+            ("true", "pull_request", 4, 6143, Allocation(4, 4608)),
+            ("true", "pull_request", 2, 6144, Allocation(2, 6144)),
+            ("true", "pull_request", 1, 13604, Allocation(1, 3072)),
+            ("true", "pull_request", 4, None, Allocation(4, 4608)),
+            ("true", "push", 4, 13604, Allocation(4, 4608)),
+            ("false", "pull_request", 4, 13604, Allocation(4, 4608)),
+        ):
+            with (scheduler_host(jobs), patch.dict(os.environ, {"GITHUB_ACTIONS": hosted, "GITHUB_EVENT_NAME": event}),
+                  patch(__name__ + ".available_memory_mib", return_value=budget),
+                  patch(__name__ + ".run_gate", return_value={"name": name, "status": "pass", "blocking": True}) as run):
+                schedule_gates([by_name[name]], out=ROOT, profile="pr", group=group, jobs=jobs, fail_fast=False)
+                if run.call_count != 1 or run.call_args.kwargs["allocation"] != expected:
+                    failures.append(f"incorrect native build allocation for {name} on {hosted=}, {event=}, {jobs=}, {budget=}")
     return failures
 
 
@@ -5542,6 +5587,9 @@ def env_for(gate: Gate, out: Path, workspace: Path, allocation: Allocation) -> d
     env.pop("OURO_SMITH_TOOL_ARCHIVE_SHA256", None)
     if gate.name in {"ouro-smith", "ouro-smith-nightly"} and (digest := os.environ.get(ci_results.PREPARED_ENV["smith"])):
         env["OURO_SMITH_TOOL_ARCHIVE_SHA256"] = digest
+    if (gate.name == "ouro-smith" and env.get("GITHUB_ACTIONS") == "true"
+            and env.get("GITHUB_EVENT_NAME") == "pull_request" and env.get("RUNNER_OS") == "Linux"):
+        env.setdefault("OURO_SMITH_RECIPE_OVERLAP", "1")
     if not gate.name.startswith("compiler-checking-"):
         env.pop(ci_results.PLAN_ENV, None)
     env.pop(LINT_STAGE_ENV, None)
@@ -6111,8 +6159,16 @@ def schedule_gates(selected: Sequence[Gate], *, out: Path, profile: str, group: 
                         preferred_parallel_memory_mib=2 * BUILD_MEMORY_MB if gate.name == "ouro-smith" else 0)
         else:
             serial = not hosted and gate.name in LOCAL_SERIAL_BUILD_GATES
+            reserve = 0
+            if (hosted and profile == "pr" and event == "pull_request" and memory_mib is not None
+                    and (group, gate.name) in {("smith", "ouro-smith"), ("analyzer", "analyze-precision")}):
+                slots = bounded_jobs(jobs)
+                # Smith can use all slots for C compilation even with two simultaneous builds.
+                workers = slots if group == "smith" else 2
+                if memory_mib >= 2 * C_BUILD_BASE_MEMORY_MIB + workers * C_WORKER_MEMORY_MIB:
+                    reserve = min(slots * (C_BUILD_BASE_MEMORY_MIB + C_WORKER_MEMORY_MIB), memory_mib)
             task = Task(gate.name, dependencies, max_jobs=1 if serial else None,
-                        base_memory_mib=2560, memory_mib=512)
+                        base_memory_mib=2560, memory_mib=512, preferred_parallel_memory_mib=reserve)
         tasks.append(task)
         last_tasks_by_lane[lane] = (gate.name,)
 

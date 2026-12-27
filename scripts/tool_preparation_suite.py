@@ -428,6 +428,11 @@ class SourceContracts(unittest.TestCase):
         self.assertEqual(frontend.SMC.quoted_import_targets(source, "src/root.ouro"), ["src/real.ouro"])
         self.assertEqual(mismatches, [])
 
+    def test_import_word_boundaries_preserve_primes_and_projections(self):
+        source = ('_import "hidden"; x2import "name"; x\'import "prime"; import2 "suffix"; '
+                  'import\' "primed"; x.import "field"; 7import "digit"; éimport "utf8"; import "last";')
+        self.assertEqual(frontend.SMC.quoted_import_targets(source, "root.ouro"), ["digit", "utf8", "last"])
+
     def test_braced_unicode_imports_match_literal_paths(self):
         source = r'import "caf\u{e9}.ouro", "\u{1F600}.ouro";'
         self.assertEqual(frontend.SMC.quoted_import_targets(source, "root.ouro"),
@@ -941,6 +946,38 @@ class BuildContracts(unittest.TestCase):
         self.assertEqual(parent_locks, [directory / (name + suffix) for name in ("companion", "leaf", "tool")])
         self.assertNotEqual(original_companion["key"], rewritten_companion["key"])
         self.assertEqual(rewritten_companion["inputs"]["fuel"], peer.fuel)
+
+    def test_prepared_companion_allows_readers_but_excludes_publication(self):
+        self.enabled = False
+        self.args.prepared_companions = self.root / "proofs"
+        companion = argparse.Namespace(**{**vars(self.args), "entry": "tools/companion.ouro",
+                                          "output": self.args.output.parent / "companion"})
+        dependencies = {self.args.entry: ((companion.entry, companion.output.name),)}
+        companion_binary = _tool_output_paths(companion.output)[1]
+        receipt = Path(str(self.args.output) + ".build.json")
+        write_json = native.write_json_atomic
+        observed = []
+
+        def verify_locks(path, data):
+            if path == receipt:
+                options = dict(wait=False, lock_suffix=native.OUTPUT_LOCK_SUFFIX, resolve_target=False)
+                with native.build.cache_access(companion_binary, **options) as reader:
+                    self.assertTrue(reader)
+                for target, exclusive in ((companion_binary, True), (self.output(), False)):
+                    with native.build.cache_access(target, exclusive=exclusive, **options) as acquired:
+                        self.assertFalse(acquired)
+                observed.append(path)
+            write_json(path, data)
+
+        with (patch.object(native, "tool_companions", side_effect=lambda entry: dependencies.get(entry, ())),
+              patch.object(native, "write_json_atomic", side_effect=verify_locks)):
+            native.build_tool(companion)
+            self.run_build()
+            self.assertEqual(observed, [receipt])
+            self.mutate(companion_binary)
+            with self.assertRaisesRegex(ValueError, "prepared companion evidence differs"):
+                self.run_build()
+            self.assertEqual(observed, [receipt])
 
     def test_uncached_output_inside_cache_holds_the_shared_cache_lock(self):
         self.enabled = False

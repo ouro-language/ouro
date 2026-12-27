@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO, TextIOWrapper
 import os
 from pathlib import Path
 import subprocess
 import tempfile
+from threading import Barrier
 import unittest
 from unittest.mock import call, patch
 
+import analyze_core_checks as checks
 import ci_pr_resources
 import local_scheduler as scheduler
 import repo_support
+from quality_shadow import ANALYZER_CORES
 
 
 @contextmanager
@@ -446,6 +449,100 @@ class HostedPrResourceTests(unittest.TestCase):
                     self.assertEqual(ci_pr_resources.main([]), 1)
                 self.assertEqual(output.getvalue(), "")
                 self.assertIn(message, log.getvalue())
+
+
+class PrecisionScheduleTests(unittest.TestCase):
+    def setUp(self):
+        self.out = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="precision test ")))
+        self.log = BytesIO()
+        self.enterContext(redirect_stderr(TextIOWrapper(self.log, encoding="utf-8", write_through=True)))
+        self.enterContext(scheduler_host(4))
+        os.environ.update({scheduler.JOBS_ENV: "4", scheduler.MEMORY_ENV: "7168", "OURO_JOBS": "4", "OURO_CACHE": "0"})
+        self.run_tool = self.enterContext(patch.object(checks.subprocess, "run"))
+
+    def test_serial_fallback_never_starts_preparation(self):
+        for slots, memory in (("1", "7168"), ("4", "6143")):
+            with self.subTest(slots=slots, memory=memory):
+                os.environ.update({scheduler.JOBS_ENV: slots, scheduler.MEMORY_ENV: memory})
+                self.assertFalse(checks.prepare_precision_tools(self.out, "seed"))
+        self.run_tool.assert_not_called()
+
+    def test_overlapping_builds_share_one_checked_companion(self):
+        started = []
+        first = Barrier(2, timeout=5)
+        readers = Barrier(2, timeout=5)
+
+        def build(argv, *, env, stdout, **kwargs):
+            self.assertEqual(kwargs["cwd"], checks.ROOT)
+            entry, target = argv[3:5]
+            binary = Path(target)
+            self.assertEqual(self.out, binary.parent)
+            self.assertEqual(["--compiler", "seed test", "--fuel", "60000"], argv[5:9])
+            self.assertEqual(["--jobs", env[scheduler.JOBS_ENV], "--prepared-companions"], argv[9:12])
+            self.assertEqual(env[scheduler.JOBS_ENV], env["OURO_JOBS"])
+            self.assertTrue(Path(argv[12]).is_dir())
+            started.append(binary.name)
+            if binary.name in {"ouro-fix-check", "precision-host"}:
+                self.assertEqual(("2", "3584"), (env[scheduler.JOBS_ENV], env[scheduler.MEMORY_ENV]))
+                first.wait()
+            if binary.name.startswith("style-"):
+                self.assertTrue((self.out / "ouro-fix-check").is_file())
+                readers.wait()
+            binary.touch()
+            stdout.write((entry + "\r\n").encode())
+            return subprocess.CompletedProcess(argv, 0)
+
+        self.run_tool.side_effect = build
+        self.assertTrue(checks.prepare_precision_tools(self.out, "seed test"))
+        self.assertCountEqual(["ouro-fix-check", "precision-host"], started[:2])
+        self.assertCountEqual(["ouro-fix-check", "style-fix", "style-fmt",
+                               *("precision-" + core for core in ANALYZER_CORES)], started)
+        self.assertEqual(len(started), self.log.getvalue().count(b"QUALITY_TIMING suite=analyze-precision phase=prepare "))
+        for core in ANALYZER_CORES:
+            self.assertEqual(f"tests/analyze/precision/{core}.ouro\n".encode(),
+                             (self.out / f"precision_build_{core}.out").read_bytes())
+        self.assertFalse(list(self.out.glob("proofs-*")))
+
+    def test_four_slots_start_the_companion_and_expensive_cores_together(self):
+        os.environ[scheduler.MEMORY_ENV] = "12288"
+        started = []
+        expected = {"ouro-fix-check", "precision-host", "precision-frontend_helpers", "precision-deadcode_patterns"}
+        first = Barrier(4, timeout=5)
+
+        def build(argv, *, env, **_kwargs):
+            name = Path(argv[4]).name
+            started.append(name)
+            if name in expected:
+                self.assertEqual(("1", "3072"), (env[scheduler.JOBS_ENV], env[scheduler.MEMORY_ENV]))
+                first.wait()
+            return subprocess.CompletedProcess(argv, 0)
+
+        self.run_tool.side_effect = build
+        self.assertTrue(checks.prepare_precision_tools(self.out, "seed"))
+        self.assertCountEqual(expected, started[:4])
+
+    def test_failed_companion_blocks_both_style_tools_and_reports_the_error(self):
+        os.environ.update({scheduler.JOBS_ENV: "2", scheduler.MEMORY_ENV: "6144"})
+
+        def build(argv, *, env, stderr, **_kwargs):
+            self.assertEqual(("1", "3072"), (env[scheduler.JOBS_ENV], env[scheduler.MEMORY_ENV]))
+            self.assertFalse(Path(argv[4]).name.startswith("style-"))
+            if argv[3] == "tools/fix/check_main.ouro":
+                stderr.write(b"companion failed\n")
+                return subprocess.CompletedProcess(argv, 17)
+            return subprocess.CompletedProcess(argv, 0)
+
+        self.run_tool.side_effect = build
+        with self.assertRaisesRegex(RuntimeError, "style_build_ouro-fix-check native build failed, exit=17"):
+            checks.prepare_precision_tools(self.out, "seed")
+        self.assertIn(b"case=style_build_ouro-fix-check rc=17 ", self.log.getvalue())
+        self.assertIn(b"companion failed", self.log.getvalue())
+        self.assertFalse(list(self.out.glob("proofs-*")))
+
+    def test_partial_results_cannot_authorize_stale_binaries(self):
+        with patch.object(checks, "run_tasks", return_value=({}, {})):
+            with self.assertRaisesRegex(RuntimeError, "incomplete native preparation"):
+                checks.prepare_precision_tools(self.out, "seed")
 
 
 if __name__ == "__main__":

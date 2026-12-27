@@ -194,11 +194,13 @@ def test_planned_closures_keep_each_import_order(tmp: Path) -> None:
         first: [first],
         second: [second],
     }
-    with patch.object(module_cache, "make_module_plans", return_value=plans):
+    with patch.object(module_cache, "make_module_plans", return_value=plans), \
+         patch.object(module_cache, "Path", wraps=Path) as spelling:
         report = module_cache.materialize_module_artifacts(
             roots=[root, other], unit_graph={root: expected[root], other: expected[other]},
             work=tmp / "diamond", cache_root=tmp / "cache", cache_enabled=False,
         )
+    assert sorted(entry.args[0] for entry in spelling.call_args_list) == sorted([*imports, "mini\\first.ouro"])
     assert {row["path"]: row["closure"] for row in report["modules"]} == expected
 
 
@@ -219,6 +221,17 @@ def test_absolute_import_uses_regular_walk(tmp: Path) -> None:
     assert {row["path"]: row["closure"] for row in report["modules"]} == {
         root: [leaf, root], leaf: [leaf],
     }
+
+    link = tmp / "link.ouro"
+    with patch.object(module_cache, "ROOT", tmp), \
+         patch.object(module_cache, "make_module_plans", return_value=plans), \
+         patch.object(module_cache, "relative_path", side_effect=[root, leaf, leaf]) as resolve:
+        report = module_cache.materialize_module_artifacts(
+            roots=[str(link), str(link)], unit_graph={root: [leaf, root], leaf: [leaf]},
+            work=tmp / "links", cache_root=tmp / "cache", cache_enabled=False,
+        )
+    assert report["roots"] == [root, leaf]
+    assert resolve.call_args_list == [call(tmp, path, resolve=True) for path in (link, link, tmp / leaf)]
 
 
 def test_module_cache_precision(tmp: Path) -> None:

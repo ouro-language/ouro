@@ -18,6 +18,7 @@ import time
 from dataclasses import asdict, dataclass
 from itertools import chain
 from pathlib import Path
+from string import ascii_letters
 from typing import Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from repo_support import decode_source_text, read_required_text
@@ -31,7 +32,8 @@ ROOT = Path(__file__).resolve().parents[1]
 rel = bind_relative_path(ROOT, resolve=True)
 
 DECL_RE = re.compile(r"^\s*(def|inductive|record|axiom|theorem|lemma|effect|handler)\s+([A-Za-z_][A-Za-z0-9_']*)")
-_IMPORT_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_']*")
+_IMPORT_IDENTIFIER_START = ascii_letters + "_"
+_IMPORT_IDENTIFIER_TAIL = re.compile(r"[A-Za-z0-9_']*")
 
 
 @dataclass(frozen=True)
@@ -50,11 +52,18 @@ class ModulePlan:
     direct_key: str
 
 
-def normalize_path(path: str | Path) -> str:
+def _path_spelling(path: str | Path) -> str | Path:
+    """Keep absolute paths unresolved so each use sees current link targets."""
     p = Path(path)
-    if not p.is_absolute():
-        return str(p).replace("\\", "/")
-    return relative_path(ROOT, p, resolve=True)
+    return p if p.is_absolute() else str(p).replace("\\", "/")
+
+
+def _resolve_spelling(path: str | Path) -> str:
+    return path if isinstance(path, str) else relative_path(ROOT, path, resolve=True)
+
+
+def normalize_path(path: str | Path) -> str:
+    return _resolve_spelling(_path_spelling(path))
 
 
 def file_digest(path: Path) -> FileDigest:
@@ -216,16 +225,14 @@ def quoted_import_targets(source_text: str, source_path: str, *,
             if closed and value is not None:
                 path = "".join(value)
             index += int(closed)
+        elif char in _IMPORT_IDENTIFIER_START:
+            end = _IMPORT_IDENTIFIER_TAIL.match(source_text, index + 1).end()
+            if end - index == 6 and source_text.startswith("import", index):
+                word = "import"
+            index = end
         else:
-            ident = _IMPORT_IDENTIFIER_RE.match(source_text, index)
-            if ident:
-                end = ident.end()
-                if end - index == 6 and source_text.startswith("import", index):
-                    word = "import"
-                index = end
-            else:
-                word = char
-                index += 1
+            word = char
+            index += 1
 
         if wants_path:
             if path is not None:
@@ -338,7 +345,7 @@ def collect_units(root: str, *, imports=None, cycle_error=None, normalize=normal
 
 
 def _iter_planned_closures(
-    modules: Sequence[str], plans: Mapping[str, ModulePlan]
+    modules: Sequence[str], plans: Mapping[str, ModulePlan], spelling: Callable[[str], str | Path]
 ) -> Iterator[Tuple[str, List[str]]]:
     def planned_imports(path: str) -> Tuple[str, ...]:
         if path not in plans:
@@ -346,8 +353,8 @@ def _iter_planned_closures(
         return plans[path].imports
 
     # Absolute paths can resolve through links afresh on each walk.
-    if any(Path(path).is_absolute() or any(Path(imp).is_absolute() for imp in plan.imports)
-           for path, plan in plans.items()):
+    if any(not isinstance(spelling(name), str)
+           for path, plan in plans.items() for name in chain((path,), plan.imports)):
         for mod in modules:
             yield mod, collect_units(mod, imports=planned_imports)
         return
@@ -356,7 +363,7 @@ def _iter_planned_closures(
     visiting: set[str] = set()
 
     def walk(path: str, root: str) -> List[str]:
-        norm = normalize_path(path)
+        norm = _resolve_spelling(spelling(path))
         if norm in closures:
             return closures[norm]
         if norm in visiting:
@@ -375,15 +382,11 @@ def _iter_planned_closures(
 
 
 def ordered_union(seqs: Iterable[Sequence[str]]) -> List[str]:
-    out: List[str] = []
-    seen: set[str] = set()
-    for seq in seqs:
-        for item in seq:
-            norm = normalize_path(item)
-            if norm not in seen:
-                seen.add(norm)
-                out.append(norm)
-    return out
+    return _ordered_union(seqs, normalize_path)
+
+
+def _ordered_union(seqs: Iterable[Sequence[str]], normalize: Callable[[str], str]) -> List[str]:
+    return list(dict.fromkeys(normalize(item) for seq in seqs for item in seq))
 
 
 def tool_digest(tool_inputs: Sequence[Path], *, schema: str) -> Tuple[str, dict]:
@@ -529,17 +532,30 @@ def materialize_module_artifacts(
     parse_bytes: ImportBytesParser | None = None,
 ) -> dict:
     started = Timer()
-    roots_norm = [normalize_path(r) for r in roots]
+    spellings: dict[str, str | Path] = {}
+
+    def spelling(path: str) -> str | Path:
+        # Path keys would merge distinct case spellings on Windows.
+        if type(path) is not str:
+            return _path_spelling(path)
+        if path not in spellings:
+            spellings[path] = _path_spelling(path)
+        return spellings[path]
+
+    def normalize(path: str) -> str:
+        return _resolve_spelling(spelling(path))
+
+    roots_norm = [normalize(r) for r in roots]
     if not roots_norm:
         raise SystemExit("MODULE_CACHE: FAIL no roots")
     graph: Dict[str, List[str]] = {}
     if unit_graph is not None:
         for k, v in unit_graph.items():
-            graph[normalize_path(k)] = [normalize_path(x) for x in v]
+            graph[normalize(k)] = [normalize(x) for x in v]
     for root in roots_norm:
         if root not in graph:
-            graph[root] = collect_units(root)
-    modules = ordered_union(graph[root] for root in roots_norm)
+            graph[root] = collect_units(root, normalize=normalize)
+    modules = _ordered_union((graph[root] for root in roots_norm), normalize)
     work.mkdir(parents=True, exist_ok=True)
     schema = "v1"
     tool_hash, tool_meta = tool_digest(tool_inputs, schema=schema)
@@ -571,7 +587,7 @@ def materialize_module_artifacts(
 
     closure_keys: Dict[str, str] = {}
     closure_lists: Dict[str, List[str]] = {}
-    for mod, closure in _iter_planned_closures(modules, plans):
+    for mod, closure in _iter_planned_closures(modules, plans, spelling):
         if mod in graph and closure != graph[mod]:
             raise SystemExit(f"MODULE_CACHE: FAIL ordered import closure changed for {mod}")
         closure_lists[mod] = closure

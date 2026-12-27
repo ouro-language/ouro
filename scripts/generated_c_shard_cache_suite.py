@@ -686,6 +686,30 @@ def test_frontend_module_markers_require_lf_boundary() -> None:
     assert plans[1].content.endswith((last + "\n").encode("utf-8"))
 
 
+def test_frontend_body_item_boundaries() -> None:
+    import generated_c_shards as gcs
+
+    text = SPLIT_FRONTEND.replace("PAD", '(void)"{"')
+    start = text.index("/* ---- frontend TU module=sp")
+
+    def split(source):
+        return gcs.split_frontend_module(ROOT / "driver_u.c", source, (start, len(source)), "sp", 1,
+                                         ROOT / "shards", "split", "fixture", 512)
+
+    plans, reason = split(text)
+    assert plans and reason == "split"
+    assert any(b'(void)"{";' in plan.content for plan in plans)
+    for original, broken in (
+        ("ouro_sp_c1;", "ouro_sp_c1; "),
+        ("ouro_sp_g1(void){", "ouro_sp_g1(int i){"),
+        ("ouro_sp_f2_(", "ouro_sp_f2_(("),
+        ("return ouro_sp_c1;}", "return ouro_sp_c1;}}"),
+        ("return ouro_sp_c1;}", "return ouro_sp_c1;} "),
+    ):
+        line = text.count("\n", 0, text.index(original)) + 1
+        assert split(text.replace(original, broken, 1)) == ([], f"unrecognized line {line}")
+
+
 def test_frontend_compact_export_aliases() -> None:
     import generated_c_shards as gcs
 
@@ -876,6 +900,22 @@ def test_generated_c_source_snapshot() -> None:
         assert gcs.read_normalized_source_digest(path, chunk_bytes=3) == expected
     opened.assert_called_once_with(path, "rb")
 
+    for data in (b"", b"line\n", b"first\nnext\r\nlast\r", raw):
+        canonical = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        for size in (1, 3, 11, 64):
+            with patch.object(Path, "open", return_value=io.BytesIO(data)):
+                observed = gcs.read_normalized_source_digest(path, chunk_bytes=size,
+                                                             expected_raw_sha256=gcs.sha256_bytes(data))
+            assert observed["sha256"] == gcs.sha256_bytes(canonical) and observed["bytes"] == len(canonical)
+            wrong = canonical if canonical != data else data + b"\r"
+            with patch.object(Path, "open", return_value=io.BytesIO(data)):
+                try:
+                    gcs.read_source_text_digest(path, chunk_bytes=size, expected_raw_sha256=gcs.sha256_bytes(wrong))
+                except ValueError as error:
+                    assert "raw digest changed" in str(error)
+                else:
+                    raise AssertionError("accepted a different raw generated C digest")
+
     source = io.BytesIO(raw)
     failure = OSError("incomplete generated C read")
     with (patch.object(Path, "open", autospec=True, return_value=source),
@@ -936,6 +976,7 @@ def main() -> int:
         test_generated_c_reports_cleanup_failure(Path(d))
         test_shard_plan_reuses_payload_bytes(Path(d))
     test_frontend_module_markers_require_lf_boundary()
+    test_frontend_body_item_boundaries()
     test_frontend_compact_export_aliases()
     test_backend_cluster_memory_shape()
     test_generated_c_source_snapshot()

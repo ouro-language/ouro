@@ -478,7 +478,9 @@ class SurfaceRunner:
         if not overlap:
             serial.update(LARGE_RECIPES)
         independent = [item for item in items if item[1] not in serial]
-        independent.sort(key=lambda item: item[1] not in LARGE_RECIPES)
+        long_recipes = {"stdlib_crypto", "stdlib_protocols", "stdlib_workflow", "stdlib_application",
+                        "analyzer_ast", "runtime_io"}
+        independent.sort(key=lambda item: (item[1] not in LARGE_RECIPES, item[1] not in long_recipes))
         run_recipe = partial(self.recipe_report, import_parser=cached_import_parser())
         schedule = partial(self._parallel_reports, "recipes", independent, large_recipes=LARGE_RECIPES)
         reports = measure_recipe_pool(schedule, run_recipe, self.report.timing) if overlap else schedule(run_recipe)

@@ -260,6 +260,27 @@ def import_at (src : String) (row : ScannedImport) : ImportAt :=
   let (MkPair line col) := import_scan_place src quote_byte in
   MkImportAt path declaration_line line (sub(col, S Z));
 
+-- Literal offsets increase. Only the first operand crosses the import
+-- keyword, so the declaration line stays fixed across a group.
+private inductive ImportCursor : Type :=
+  | ImportCursorAt : Nat -> Nat -> Nat -> ImportCursor;
+
+private def extract_import_sites (src : String) (rows : List ScannedImport) : List ImportAt :=
+  (fix walk (pending : List ScannedImport) (start : Nat) (cursor : ImportCursor) : List ImportAt :=
+    if let Cons row rest := pending then
+      let (MkScannedImport path _ declaration quote _ _) := row in
+      let next : ImportCursor :=
+        for i in start..quote with state := cursor do
+          if eq_nat i declaration then let (ImportCursorAt line first _) := state in
+            ImportCursorAt line first line
+          else if eq_nat (prim_string_byte_at src i) ch_lf then let (ImportCursorAt line _ owner) := state in
+            ImportCursorAt (S line) (S i) owner
+          else state
+        end in
+      let (ImportCursorAt line first owner) := next in
+      Cons ImportAt (MkImportAt path owner line (sub quote first)) (walk rest quote next)
+    else Nil ImportAt) rows Z (ImportCursorAt 1 Z 1);
+
 -- Public API is the `-- public` marker, an API root, a std path, or an axiom;
 -- `@export` is recorded separately and is a promise, not a reachability root.
 def add_def (acc : FileAcc) (cs : List Nat) (line_no : Nat)
@@ -270,7 +291,7 @@ def add_def (acc : FileAcc) (cs : List Nat) (line_no : Nat)
   let public : Bool := orb is_ax pub in
   let api_checked : Bool := andb(notb is_ax, pub) in
   let sig_hash : List Nat :=
-    if api_checked then fnv1a64_codes (rtrim_cs (collapse_ws_cs (skip_ws_line cs))) else w64_zero in
+    if api_checked then fnv1a64_codes (normalize_header_cs cs) else w64_zero in
   let d : ADecl := MkADecl name Z line_no col kind_def
       (orb(analyze_name_in(name, FileAcc_entries acc), fe_seam name))
       public api_checked is_ax ex False (ns_of_path path) "" sig_hash in
@@ -330,7 +351,7 @@ def step_line (acc : FileAcc) (cs0 trimmed source_cs : List Nat) (line_no : Nat)
         (orb(has_supp, orb(has_entry,
           orb(has_analyze_entry, orb(has_export, notb (nullb ImportAt sites))))))) in
   if relevant then
-    let cs : List Nat := if codes_has ch_cr cs0 then drop_cr_cs cs0 else cs0 in
+    let cs : List Nat := if is_marker_line && codes_has ch_cr cs0 then drop_cr_cs cs0 else cs0 in
     let line : String :=
       if orb has_policy (orb(has_entry, orb has_analyze_entry has_export)) then
         str_of_codes cs else "" in
@@ -393,7 +414,9 @@ def extract_go (acc : FileAcc) (ls : List (Pair (List Nat) (List Nat))) (source 
       (a : FileAcc) (k : Nat) (raw : List Nat) (previous : AnalyzeDeclContext) : Either ExtractError FileAcc := match xs with
     | Nil => Right ExtractError FileAcc a
     | Cons row rest => let (MkPair ln source_ln) := row in
-        let (MkPair context trimmed) := analyze_line_head previous ln source_ln rest in
+        if nullb Nat ln && nullb Nat source_ln && nullb ImportAt pending then
+          go rest pending a (S k) (tail Nat raw) previous
+        else let (MkPair context trimmed) := analyze_line_head previous ln source_ln rest in
         let rule := if analyze_private_head context then Nothing LineRule else line_rule trimmed in
         let kind := line_rule_kind rule in
         let header : Maybe (List Nat) :=
@@ -415,7 +438,7 @@ def extract_go (acc : FileAcc) (ls : List (Pair (List Nat) (List Nat))) (source 
                 api_record_fields next raw ln k else Right ExtractError FileAcc next in
             match with_fields with
             | Left err => Left ExtractError FileAcc err
-            | Right result => go rest after result (S k) (drop Nat (S (length Nat source_ln)) raw)
+            | Right result => go rest after result (S k) (tail Nat (source_drop_prefix source_ln raw))
                 (analyze_context_after previous ln source_ln)
             end
         end
@@ -427,8 +450,10 @@ def extract_file (path src : String) : Either ExtractError FileAcc :=
   | Right imports => let source_codes : List Nat := str_codes src in
       let lines : List (List Nat) := split_on(ch_lf, source_codes) in
       let code_lines : List (List Nat) := split_on(ch_lf, source_mask_literals source_codes) in
-      let sites : List ImportAt := map ScannedImport ImportAt (import_at src) imports in
+      let sites := extract_import_sites src imports in
+      -- Only the record parser needs the raw suffix. Masking cannot create the keyword.
+      let record_source := if str_contains src (str_of_codes token_kw_chars_record) then source_codes else Nil Nat in
       extract_go (MkFileAcc (classify_file path) (Nil AEdge) (Nil ADecl) ""
             (Nil String) (Nil String) src lines (Nil (Pair(Nat, List Nat))))
-          (zip (List Nat) (List Nat) code_lines lines) source_codes sites (S Z)
+          (zip (List Nat) (List Nat) code_lines lines) record_source sites (S Z)
   end;

@@ -275,6 +275,26 @@ class PreludeArithmeticControls(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "^noncanonical installed canonical Nat/List fast value getter add$"):
             hook(installed + duplicate, installed=True)
 
+    def test_helper_references_and_fast_calls_keep_word_boundaries(self):
+        tail = ('/* ouro_t0_31_ */ // ouro_f0_41_\n'
+                '"escaped \\"ouro_f171_" \'ouro_t241_\'\n'
+                '\u03b1ouro_f31_ ouro_t0_41_\u03b2 ouro_f31_9001__d2 ouro_f031_ \u03b1ouro_fast("add")\n')
+        raw = arithmetic_source() + tail
+        installed = arithmetic_source(fast=True) + tail
+        self.assertEqual(hook(raw), installed)
+        self.assertEqual(hook(installed, installed=True), installed)
+        for symbol in ("ouro_f31_", "ouro_t31_0_41_", "ouro_f0_0_171__d2"):
+            with self.subTest(symbol=symbol), self.assertRaisesRegex(RuntimeError, "external reference"):
+                hook(installed + symbol, installed=True)
+        with self.assertRaisesRegex(RuntimeError, "unbound or duplicate"):
+            hook(installed + '// ouro_fast ("add")', installed=True)
+
+    def test_indexed_fast_getter_counts_embedded_duplicates(self):
+        installed = arithmetic_source(fast=True)
+        getter = next(line for line in installed.splitlines() if 'ouro_fast("add")' in line)
+        with self.assertRaisesRegex(RuntimeError, "^noncanonical installed canonical Nat/List fast value getter add$"):
+            hook(installed + "x" + getter, installed=True)
+
     def test_source_bodies_layouts_imports_and_opaque_literals(self):
         changes = (
             ("std/types.ouro", "| S : Nat -> Nat", "| S : Nat -> Nat -> Nat"),

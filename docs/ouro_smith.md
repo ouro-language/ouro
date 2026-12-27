@@ -288,7 +288,9 @@ count in separate pools. Each worker owns its files and report; results merge
 in seed or recipe order. Recipes that invoke wrappers with shared build
 outputs run serially after the independent recipes.
 
-The parser contract and analyzer line scanner also run serially by default.
+Independent recipes with long compilation times start first. Reports still
+merge in recipe order. The parser contract and analyzer line scanner run
+serially by default outside hosted Linux pull requests.
 The analyzer's typecheck and compilation
 phases, and those of the stdlib and IO integration recipes, use the same
 900-second preparation deadline as native law drivers for their complete
@@ -297,11 +299,14 @@ dependency graphs. Small generated checker cases still use `--timeout`.
 Generated programs retain the ordinary runtime deadline. Command logs record
 each phase's deadline, duration, and peak memory.
 
-For a Linux resource experiment, set `OURO_SMITH_RECIPE_OVERLAP=1`.
+The hosted Linux pull request gate sets `OURO_SMITH_RECIPE_OVERLAP=1`
+unless an explicit value is present. Use the same setting to measure
+resource use locally.
 With at least two CPU slots and three times the per-command memory limit
 (6144 MiB at the default 2048 MiB), the scheduler can run one of
 `parser_contract` and `analyzer_lines` alongside ordinary recipes. These two
-recipes take turns. The default is `0`.
+recipes take turns. Set the variable to `0` to keep them separate from
+all other recipes.
 
 ```sh
 OURO_SCHEDULER_JOBS=2 OURO_SCHEDULER_MEMORY_MIB=6144 OURO_SMITH_RECIPE_OVERLAP=1 \

@@ -129,36 +129,54 @@ def dup_heads_agree (loose : Bool) (a : Ast) (b : Ast) (env_a : List Nat) (env_b
       else if dup_loose_tag tag then eq_nat (ast_payload a) (ast_payload b) else True
     else False;
 
--- Children compared pairwise under their scopes; a child-count mismatch is a
--- mismatch (performs, do-blocks, and lists carry variable arity).
-def dup_zip_children (go : Ast -> Ast -> List Nat -> List Nat -> Bool)
-    : List Ast -> List Ast -> List (List Nat) -> List (List Nat) -> List Nat -> List Nat -> Bool :=
-  fix dup_zip_children (xs : List Ast) (ys : List Ast) (sx : List (List Nat))
-      (sy : List (List Nat)) (env_a : List Nat) (env_b : List Nat) : Bool :=
+private inductive DupMatch : Type :=
+  | DupExact : DupMatch
+  | DupLoose : DupMatch
+  | DupDifferent : DupMatch;
+
+-- A child can change the mode for later siblings. Its bindings stay local.
+private def dup_match_children (go : Ast -> Ast -> List Nat -> List Nat -> DupMatch -> DupMatch)
+    (env_a env_b : List Nat) : List Ast -> List Ast -> List (List Nat) -> List (List Nat) -> DupMatch -> DupMatch :=
+  fix walk (xs ys : List Ast) (sx sy : List (List Nat)) (state : DupMatch) : DupMatch :=
     if let Cons x xr := xs then
       if let Cons y yr := ys then
         if let Cons scope_x sxr := sx then
           if let Cons scope_y syr := sy then
-            go x y (append Nat scope_x env_a) (append Nat scope_y env_b) &&
-              dup_zip_children xr yr sxr syr env_a env_b
-          else False
-        else False
-      else False
-    else if let Nil := ys then True else False;
+            let next := go x y (append Nat scope_x env_a) (append Nat scope_y env_b) state in
+            if let DupDifferent := next then DupDifferent else walk xr yr sxr syr next
+          else DupDifferent
+        else DupDifferent
+      else DupDifferent
+    else if let Nil := ys then state else DupDifferent;
 
-private def dup_eq_with_fuel (loose : Bool) : Nat -> Ast -> Ast -> List Nat -> List Nat -> Bool :=
-  fix compare (fuel : Nat) (a : Ast) (b : Ast) (env_a : List Nat) (env_b : List Nat) : Bool :=
+def dup_zip_children (go : Ast -> Ast -> List Nat -> List Nat -> Bool)
+    : List Ast -> List Ast -> List (List Nat) -> List (List Nat) -> List Nat -> List Nat -> Bool :=
+  fun xs ys sx sy env_a env_b =>
+    let visit (x y : Ast) (left right : List Nat) (_state : DupMatch) : DupMatch :=
+      if go x y left right then DupExact else DupDifferent in
+    if let DupExact := dup_match_children visit env_a env_b xs ys sx sy DupExact then True else False;
+
+-- Exact agreement implies loose agreement. Only the pair classifier can
+-- switch modes at the first literal difference and keep the matched prefix.
+private def dup_match_with_fuel (allow_change : Bool)
+    : Nat -> Ast -> Ast -> List Nat -> List Nat -> DupMatch -> DupMatch :=
+  fix compare (fuel : Nat) (a b : Ast) (env_a env_b : List Nat) (state : DupMatch) : DupMatch :=
     if let S remaining := fuel then
-      if dup_heads_agree loose a b env_a env_b then
-        let descend (child : Ast) (next_b : Ast) (next_env_a : List Nat) (next_env_b : List Nat) : Bool :=
-          compare remaining child next_b next_env_a next_env_b in
-        dup_zip_children descend (ast_children a) (ast_children b) (dup_scopes a) (dup_scopes b) env_a env_b
-      else False
-    else False;
+      let loose := if let DupLoose := state then True else False in
+      let next := if dup_heads_agree loose a b env_a env_b then state
+        else if allow_change && notb loose && dup_heads_agree True a b env_a env_b then DupLoose
+        else DupDifferent in
+      if let DupDifferent := next then DupDifferent else
+        let descend (x y : Ast) (left right : List Nat) (mode : DupMatch) : DupMatch :=
+          compare remaining x y left right mode in
+        dup_match_children descend env_a env_b (ast_children a) (ast_children b) (dup_scopes a) (dup_scopes b) next
+    else DupDifferent;
 
 def dup_eq_go (loose : Bool) : Ast -> Ast -> List Nat -> List Nat -> Bool :=
   fun root other_root initial_env_a initial_env_b =>
-    dup_eq_with_fuel loose (ast_size root) root other_root initial_env_a initial_env_b;
+    let mode := if loose then DupLoose else DupExact in
+    if let DupDifferent := dup_match_with_fuel False (ast_size root) root other_root initial_env_a initial_env_b mode
+    then False else True;
 
 -- Exact alpha-equivalence.
 def alpha_eq (a : Ast) (b : Ast) : Bool := dup_eq_go False a b (Nil Nat) (Nil Nat);
@@ -175,14 +193,15 @@ def dup_sized (min_nodes : Nat) (defs : List DefAst) : List (Pair Nat DefAst) :=
 private def dup_pair_issue_with_size (size : Nat) (left : DefAst) (right : DefAst) : List DupIssue :=
     let left_body : Ast := def_ast_body left in
     let right_body : Ast := def_ast_body right in
-    if dup_eq_with_fuel False size left_body right_body [] [] then
-      dup_icons(ICloneExact(def_ast_line right, def_ast_id left, def_ast_id right), dup_inil)
-    else if dup_eq_with_fuel True size left_body right_body [] [] then
+    match dup_match_with_fuel True size left_body right_body [] [] DupExact with
+    | DupExact => dup_icons(ICloneExact(def_ast_line right, def_ast_id left, def_ast_id right), dup_inil)
+    | DupLoose =>
       -- Near clones require a fix node. Matching tags make checking the left body sufficient.
       if ast_exists_with_fuel (ast_is tag_fix) size left_body then
         dup_icons(ICloneNear(def_ast_line right, def_ast_id left, def_ast_id right), dup_inil)
       else dup_inil
-    else dup_inil;
+    | DupDifferent => dup_inil
+    end;
 
 private def dup_against_rest_with (compare : Pair Nat DefAst -> Pair Nat DefAst -> List DupIssue)
     (left : Pair Nat DefAst) : List (Pair Nat DefAst) -> List DupIssue :=

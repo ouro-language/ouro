@@ -261,18 +261,20 @@ class PreparedToolTests(unittest.TestCase):
         for module in (host, provenance, parity, anvil):
             self.enterContext(patch.object(module, "ROOT", self.root))
 
-        def produce(_out, compiler):
+        def produce(_out, compiler, *, parse_bytes):
             directory = self.root / "_build/smith-tools"
             directory.mkdir(exist_ok=True)
             for task, name, _ in host.scheduled_tool_builds():
                 self.build(prepared.tool_request(task.name, directory / name, compiler))
             tools = {"ouro1": compiler, **{"ouro-" + tool: host.binary("ouro-" + tool, directory=directory)
                                           for tool in host.TOOLS}}
-            return tools, host.toolchain_evidence(compiler, tools)
+            return tools, host.toolchain_evidence(compiler, tools, parse_bytes=parse_bytes)
 
-        with patch.object(host, "prepare_tools", side_effect=produce) as build:
+        with (patch.object(host, "prepare_tools", side_effect=produce) as build,
+              patch.object(prepared, "read_packet", wraps=prepared.read_packet) as read):
             digest = self.export()
             build.assert_called_once()
+            self.assertIs(build.call_args.kwargs["parse_bytes"], read.call_args.kwargs["parse_bytes"])
         fingerprints = json.loads((self.packet.parent / "smith-build/tool-fingerprints.json").read_bytes())
         self.assertEqual((fingerprints["kind"], fingerprints["repository_id"], fingerprints["run_id"],
                           fingerprints["attempt"], fingerprints["tested_sha"], fingerprints["pull_request"]),
@@ -306,8 +308,13 @@ class PreparedToolTests(unittest.TestCase):
             args = Namespace(profile=profile, compiler=self.compiler)
             return anvil.surface_tools(args, self.root / profile, report), report
 
-        ordinary, pr = consume("pr")
-        nightly, extended = consume("nightly")
+        with (patch.object(prepared, "read_packet", wraps=prepared.read_packet) as read,
+              patch.object(host, "toolchain_evidence", wraps=host.toolchain_evidence) as evidence):
+            ordinary, pr = consume("pr")
+            nightly, extended = consume("nightly")
+            first, second = [args.kwargs["parse_bytes"] for args in read.call_args_list]
+            self.assertIsNot(first, second)
+            self.assertEqual([args.kwargs["parse_bytes"] for args in evidence.call_args_list], [first, second])
         self.assertFalse(pr.skips or extended.skips, (pr.skips, extended.skips))
         self.assertEqual(set(ordinary), {"ouro1", *("ouro-" + tool for tool in host.TOOLS)})
         self.assertEqual(ordinary, nightly)
