@@ -172,6 +172,7 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
 
     def test_native_source_only_inventory(self):
         import native_selfhost as stages
+        from selfhost_module_cache import collect_units
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -190,7 +191,11 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
             (root / model).write_bytes("".join(f'NativeToolOf "{k}" "{v}"\n' for k, v in entries).encode())
             (root / "tools/native_tools.ouro").write_bytes(b'import "native_tools_model.ouro";\n')
             compiler = root / stages.evidence.NATIVE_ENTRY
-            compiler.write_bytes(b'import "native_source_catalog.ouro";\n')
+            coil = root / "tools/coil.ouro"
+            shared = b'import "native_source_catalog.ouro";\n'
+            compiler.write_bytes(shared)
+            coil.write_bytes(shared)
+            (root / "tools/worker0.ouro").write_bytes(b'import "coil.ouro";\n')
             catalog = root / stages.SOURCE_CATALOG
             catalog.write_bytes(stages.source_catalog(names))
             manifest = root / stages.SOURCE_MANIFEST
@@ -201,7 +206,31 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
 
             refresh()
             (root / "unrelated.c").write_bytes(b"not shipped")
-            self.assertEqual(list(stages.source_inventory(root)), names)
+            walks = {}
+
+            def trace(entry, **kwargs):
+                walks[entry] = collect_units(entry, **kwargs)
+                return walks[entry]
+
+            with patch("selfhost_module_cache.collect_units", trace):
+                self.assertEqual(list(stages.source_inventory(root)), names)
+            self.assertEqual(list(walks), [stages.evidence.NATIVE_ENTRY, *(path for _, path in entries),
+                                           "std/string.ouro", "std/user_only.ouro"])
+            self.assertEqual(walks["tools/coil.ouro"], [stages.SOURCE_CATALOG, "tools/coil.ouro"])
+            coil.write_bytes(shared + b'import "worker0.ouro";\n')
+            with self.assertRaisesRegex(SystemExit, r"^cyclic source: tools/coil\.ouro$"):
+                stages.source_inventory(root)
+            coil.write_bytes(shared)
+            string = root / "std/string.ouro"
+            target = (root / "std/user_only.ouro").as_posix()
+            string.write_bytes(f'import "{target}";\n'.encode())
+            refresh()
+            resolved = ["std/user_only.ouro", "tools/hosted/lint.ouro"]
+            with patch("selfhost_module_cache.relative_path", side_effect=resolved):
+                with self.assertRaisesRegex(ValueError, r"^non-native toolchain input: tools/hosted/lint\.ouro$"):
+                    stages.source_inventory(root)
+            string.write_bytes(b"fixture\n")
+            refresh()
             extra = root / "quality/api_surface/unlisted.tsv"
             extra.write_bytes(b"fixture\n")
             with self.assertRaisesRegex(ValueError, "unexpected API fragment inventory"):

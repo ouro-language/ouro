@@ -568,16 +568,28 @@ def source_inventory(root: Path) -> dict[str, str]:
         digests[name] = sha256_bytes(data)
         return data
 
+    has_absolute_import = False
+
     @functools.cache
-    def imports(name: str) -> list[str]:
+    def direct_imports(name: str) -> list[str]:
+        nonlocal has_absolute_import
         require(source_unit_allowed(name), f"non-native toolchain input: {name}")
-        return quoted_import_targets(read(name).decode("utf-8"), name)
+        targets = quoted_import_targets(read(name).decode("utf-8"), name)
+        has_absolute_import = has_absolute_import or any(Path(target).is_absolute() for target in targets)
+        return targets
+
+    units: set[str] = set()
+
+    def imports(name: str) -> list[str]:
+        # Absolute imports may follow different links on each walk.
+        if not has_absolute_import and name in units:
+            return []
+        return direct_imports(name)
 
     # The tools need only part of std/. Also include modules reached solely
     # from user programs, with the same import and path checks on every root.
     library = sorted(path.relative_to(root).as_posix() for path in (root / "std").rglob("*.ouro"))
     require(library, "missing native standard library")
-    units = set()
     for entry in [evidence.NATIVE_ENTRY, *(name for _, name in entries), *library]:
         units.update(collect_units(entry, imports=imports, cycle_error=lambda path: f"cyclic source: {path}"))
     require(SOURCE_CATALOG in units and set(digests) == units, "incomplete native import capture")

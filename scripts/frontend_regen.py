@@ -174,8 +174,8 @@ def _compact_lower_source(raw: bytes) -> str:
 @lru_cache(maxsize=len(LOWER_CTOR_LOOKUP_SOURCE_SHAPES))
 def _lower_source_matches(text: str, pattern: str, expected: str) -> bool:
     matches = re.findall(pattern, text)
-    token = r"[A-Za-z_][A-Za-z0-9_']*|:=|->|[^\s]"
-    return len(matches) == 1 and re.findall(token, matches[0]) == re.findall(token, expected)
+    lexeme_pattern = r"[A-Za-z_][A-Za-z0-9_']*|:=|->|[^\s]"
+    return len(matches) == 1 and re.findall(lexeme_pattern, matches[0]) == re.findall(lexeme_pattern, expected)
 
 
 def lower_ctor_lookup_contract(digests: Mapping[str, "FileDigest"]) -> dict:

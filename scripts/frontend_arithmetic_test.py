@@ -16,6 +16,7 @@ import frontend_regen as regen
 import frontend_lower_lookup_test as lookup_controls
 import native_tool_build as native
 import pack_frontend as packer
+from pack_frontend import _expected_tokens
 from scoped_host_exports_test import source as export_source
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -207,9 +208,11 @@ class PreludeArithmeticControls(unittest.TestCase):
         sources = dict(EQUALITY_SOURCES)
         owners = packer.prelude_arithmetic_source_paths(EQUALITY_UNITS)
         token_cache = {}
+        _expected_tokens.cache_clear()
         with patch.object(packer, "lex", wraps=packer.lex) as lex:
             packer.prelude_arithmetic_source_contract(sources, token_cache=token_cache)
             packer.prelude_arithmetic_source_contract(sources, token_cache=token_cache)
+        self.assertEqual(lex.call_count, len({call.args[0] for call in lex.call_args_list}))
         for owner in owners:
             with self.subTest(owner=owner):
                 self.assertEqual(sum(call.args[0] is sources[owner] for call in lex.call_args_list), 1)
@@ -224,6 +227,17 @@ class PreludeArithmeticControls(unittest.TestCase):
             packer.prelude_arithmetic_source_contract(sources, token_cache=token_cache)
         sources[owner] = original
         packer.prelude_arithmetic_source_contract(sources, token_cache=token_cache)
+
+    def test_source_contract_rechecks_changed_templates(self):
+        cache = {}
+        packer.prelude_arithmetic_source_contract(SOURCES, token_cache=cache)
+        owner, kind, name, expected = next(row for row in packer.PRELUDE_ARITHMETIC_SOURCE_SHAPES if row[2] == "add")
+        changed = (owner, kind, name, expected.replace("| Z => m", "| Z => Z"))
+        with self.assertRaisesRegex(RuntimeError, r"^prelude arithmetic source shape changed: std/prelude\.ouro:add$"):
+            packer.require_source_shapes(SOURCES, [changed], "prelude arithmetic", token_cache=cache)
+        with self.assertRaisesRegex(RuntimeError, "^unexpected import$"):
+            cache[owner].require_import('import "other.ouro";', "unexpected import")
+        packer.prelude_arithmetic_source_contract(SOURCES, token_cache=cache)
 
     def test_source_contract_keeps_cross_kind_ambiguity(self):
         owner = packer.PRELUDE_ARITHMETIC_OWNER

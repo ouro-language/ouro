@@ -125,13 +125,13 @@ class StructuralContracts(unittest.TestCase):
 
     def test_identifier_and_number_boundaries_preserve_language_and_offsets(self):
         for language, expected in (
-            ('ouro', ["α_9'x'"]), ('ml', ["α_9'x'"]), ('mli', ["α_9'x'"]),
-            ('c', ['α_9', "'x'"]), ('h', ['α_9', "'x'"]), ('sh', ['α', '_9', "'x'"]),
+            ('ouro', ["\u03b1_9'x'"]), ('ml', ["\u03b1_9'x'"]), ('mli', ["\u03b1_9'x'"]),
+            ('c', ['\u03b1_9', "'x'"]), ('h', ['\u03b1_9', "'x'"]), ('sh', ['\u03b1', '_9', "'x'"]),
         ):
             with self.subTest(language=language):
-                source = TrackedSource("α_9'x'\n١.2_β import")
+                source = TrackedSource("\u03b1_9'x'\n\u0661.2_β import")
                 tokens, _ = sq.lex(source, language)
-                self.assertEqual([t.value for t in tokens], [*expected, '١.2_β', 'import'])
+                self.assertEqual([t.value for t in tokens], [*expected, '\u0661.2_β', 'import'])
                 self.assertEqual([(t.start, t.end, t.line) for t in tokens[-2:]], [(7, 12, 2), (13, 19, 2)])
                 self.assertNotIn(10, source.accesses)
 
@@ -299,11 +299,11 @@ notify(config.path, 'external')
             self.assertEqual(roots.count(node), 1)
 
     def test_python_file_references_include_nested_class_without_an_extra_tree_walk(self):
-        import structural_quality_legacy as legacy
+        from structural_quality_legacy import _python_file_symbols
 
         source = 'class Outer:\n    class Inner:\n        def call(self): return service.send("topic")\n'
         with patch.object(ast, 'walk', wraps=ast.walk) as walks:
-            symbols, tree, strings, refs = legacy._python_file_symbols('worker.py', source)
+            symbols, tree, strings, refs = _python_file_symbols('worker.py', source)
         self.assertEqual([s.name for s in symbols], ['Inner.call', '<module>'])
         self.assertEqual(strings, ['topic'])
         self.assertEqual(refs, {'service', 'send'})

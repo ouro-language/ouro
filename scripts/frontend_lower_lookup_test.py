@@ -561,7 +561,7 @@ class ElemScopeControls(unittest.TestCase):
 
     def test_helper_reference_counts_and_unicode_boundaries(self):
         raw, units, sources = elem_scope_fixture()
-        extra = "/* αouro_f31_ ouro_f31_β _ouro_t1_0_0_0_31_ ouro_f31_7 */\n"
+        extra = "/* \u03b1ouro_f31_ ouro_f31_β _ouro_t1_0_0_0_31_ ouro_f31_7 */\n"
         bound = self.hook(raw + extra, units, sources)
         self.assertEqual(self.hook(bound, units, sources, installed=True), bound)
         for changed in (raw + "/* ouro_f31_ */\n",

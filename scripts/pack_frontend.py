@@ -23,7 +23,7 @@ import argparse
 import re
 import sys
 from collections import Counter
-from functools import cached_property
+from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -521,14 +521,20 @@ def prelude_arithmetic_source_paths(units):
             *((NAT_EQUALITY_OWNER,) if NAT_EQUALITY_OWNER in units else ()))
 
 
+@lru_cache(maxsize=64)
+def _expected_tokens(expected: str) -> tuple[str, ...]:
+    tokens, _comments = lex(expected, "ouro")
+    return tuple(token.value for token in tokens)
+
+
 class _SourceShapeTokens(NamedTuple):
     source: str
-    values: list[str]
+    values: tuple[str, ...]
     starts: dict[tuple[bool, str], int | None]
 
     def require_import(self, expected: str, message: str) -> None:
-        tokens, _comments = lex(expected, "ouro")
-        if self.values[:len(tokens)] != [token.value for token in tokens] or self.values.count("import") != 1:
+        tokens = _expected_tokens(expected)
+        if self.values[:len(tokens)] != tokens or self.values.count("import") != 1:
             raise RuntimeError(message)
 
     def require_unrepresented_ordering(self, label: str) -> None:
@@ -551,7 +557,7 @@ def require_source_shapes(sources, shapes, label, *, token_cache=None):
                 tokens, _comments = lex(source, "ouro")
             except ValueError as error:
                 raise RuntimeError("unsupported " + label + " source " + owner) from error
-            values = [token.value for token in tokens]
+            values = tuple(token.value for token in tokens)
             starts = {}
             for index in range(len(values) - 1):
                 head = values[index]
@@ -571,8 +577,7 @@ def require_source_shapes(sources, shapes, label, *, token_cache=None):
             stop = values.index(";", start) + 1
         except ValueError as error:
             raise RuntimeError("unterminated " + label + " source declaration " + name) from error
-        expected_tokens, _comments = lex(expected, "ouro")
-        if values[start:stop] != [token.value for token in expected_tokens]:
+        if values[start:stop] != _expected_tokens(expected):
             raise RuntimeError(label + " source shape changed: " + owner + ":" + name)
     return token_cache
 
