@@ -3046,8 +3046,10 @@ def release_workflow_contract_failures(content: str) -> list[str]:
     signer = workflow_step(attest, "Attest release archives")
     receipt = workflow_step(attest, "Require uploaded attestation")
     publish = workflow_job(content, "publish")
-    publish_if = "${{ (startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push') || (" + snapshot + ") }}"
-    if (workflow_needs(attest) != {"assemble-release-files"} or workflow_field(attest, "if", 4) != publish_if
+    admitted = "${{ !cancelled() && !failure() && needs.assemble-release-files.result == 'success' && "
+    publish_event = "((startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push') || (" + snapshot + ")) }}"
+    publish_if = admitted + "needs.candidate.result == 'success' && needs.attest.result == 'success' && " + publish_event
+    if (workflow_needs(attest) != {"assemble-release-files"} or workflow_field(attest, "if", 4) != admitted + publish_event
             or workflow_field(attest, "runs-on", 4) != "ubuntu-latest"
             or re.findall(r"^      - (.*)$", attest, re.MULTILINE) != [
                 "name: Verify attestation subjects", "name: Attest release archives", "name: Require uploaded attestation",
@@ -3302,6 +3304,8 @@ def hosted_workflow_selftest_failures() -> list[str]:
         ("toolchain", "      contents: read", "      contents: write"),
         ("assemble-release-files", "base64 --wrap=0 _build/gh_release/SHA256SUMS", "base64 --wrap=0 unchecked"),
         ("attest", "needs: assemble-release-files", "needs: candidate"),
+        ("attest", "!cancelled() && !failure() && ", ""),
+        ("attest", "needs.assemble-release-files.result == 'success' && ", ""),
         ("attest", " && !inputs.package_only", ""),
         ("attest", "      contents: read", "      contents: write"),
         ("attest", "sha256sum --strict --check", "true"),
@@ -3311,6 +3315,11 @@ def hosted_workflow_selftest_failures() -> list[str]:
         ("attest", "test -n \"$ATTESTATION_ID\"", "true"),
         ("attest", "    steps:\n", "    steps:\n      - uses: actions/checkout@v7\n"),
         ("publish", "needs: [candidate, assemble-release-files, attest]", "needs: [candidate, assemble-release-files]"),
+        ("publish", "!cancelled() && !failure() && ", ""),
+        ("publish", "needs.assemble-release-files.result == 'success' && ", ""),
+        ("publish", "needs.candidate.result == 'success' && ", ""),
+        ("publish", "needs.attest.result == 'success' && ", ""),
+        ("publish", " && !inputs.package_only", ""),
         ("publish", "needs.assemble-release-files.outputs.checksums_sha256", "github.sha"),
     )))
     for content, jobs in ((ci, ("windows-validation",)), (full, ("host-compiler", "validation")), (release, ("toolchain",))):

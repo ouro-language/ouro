@@ -170,6 +170,10 @@ The triggering repository, CI run and head repository must all name
 The run, its `Kernel` job and the step that verifies all selected jobs must
 have succeeded on the same attempt. Missing or incomplete evidence blocks
 publication. The release manifest records the workflow, run, attempt and job.
+The `Kernel` job checks the results of all selected jobs, including
+`Compiler kernel` when selected. Snapshots skip Full. Attestation and
+publication check their direct dependencies explicitly so this planned skip
+does not suppress either job. A failed or cancelled run cannot publish.
 
 Each toolchain job [verifies](../scripts/release_admission.py) its
 compact-source bootstrap receipt and the
