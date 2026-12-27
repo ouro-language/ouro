@@ -7,7 +7,7 @@
 import "../../std/string.ouro", "../../std/stringx.ouro", "../../std/collections.ouro",
   "../../compiler/source_name_index.ouro", "model_types.ouro", "model.ouro",
   "extract.ouro", "architecture.ouro", "deadcode.ouro", "suppressions.ouro", "api_surface.ouro", "trust.ouro";
-import "../../compiler/native/nat_index.ouro" exposing (nat_index_lookup_from);
+import "../../compiler/native/mir_lookup.ouro" exposing (mir_read_lookup);
 
 def drop_after_prefix (p : String) : List String -> String :=
   fix drop_after_prefix (prefixes : List String) : String := match prefixes with
@@ -144,15 +144,37 @@ def edge_diag (analyzer : String) (e : AEdge) (code : String) (rule : String)
 
 def layer_tag (f : AFile) : String := str_cat3 "(layer=" (str_of_nat (AFile_layer f)) ")";
 
-def arch_diag (files : List AFile) (edges : List AEdge) (issue : ArchIssue) : ADiag :=
-  let e : AEdge := edge_at(arch_issue_span issue, edges) in
-  let src : AFile := file_at(AEdge_src e, files) in
-  let dst : AFile := file_at(AEdge_dst e, files) in
+private def policy_file_lookup (files : List AFile) (many : Bool) : Nat -> AFile :=
+  if many then
+    let find_file := mir_read_lookup (Pair Nat AFile) (fst Nat AFile) (indexed AFile files) in
+    fun (i : Nat) => match find_file i with
+      | Just entry => snd Nat AFile entry
+      | Nothing => classify_file ""
+      end
+  else fun (i : Nat) => file_at i files;
+
+-- Each span is an index in the original edge list. Several issues can
+-- share a span, and skipped imports still count towards the next one.
+private def policy_edge_diags (A : Type) (span : A -> Nat) (render : AEdge -> A -> List ADiag)
+    (edges : List AEdge) (issues : List A) : List ADiag :=
+  (fix walk (pending : List A) (prior : Nat) (cursor : List AEdge) : List ADiag :=
+    match pending with
+    | Nil => Nil ADiag
+    | Cons issue rest =>
+        let current := span issue in
+        let remaining := if ltb_nat current prior then drop AEdge current edges
+          else drop AEdge (sub current prior) cursor in
+        append ADiag (render (edge_at Z remaining) issue) (walk rest current remaining)
+    end) issues Z edges;
+
+private def arch_diag_using (get_file : Nat -> AFile) (e : AEdge) (issue : ArchIssue) : ADiag :=
+  let src := get_file (AEdge_src e) in
+  let dst := get_file (AEdge_dst e) in
   match issue with
   | IArchCycle _ path => edge_diag "architecture" e "OURO-ARCH001" "import-cycle"
         "module/import graph contains a cycle"
         "Break the cycle by extracting the shared declarations into a lower-level module."
-        (str_join " -> " (map Nat String (fun (id : Nat) => AFile_path (file_at id files)) path))
+        (str_join " -> " (map Nat String (fun (id : Nat) => AFile_path (get_file id)) path))
   | IArchForbiddenDirection _ => edge_diag "architecture" e "OURO-ARCH002" "forbidden-dependency-direction"
         "import points from an inner layer to an outer layer"
         "Move the dependency behind an allowed lower-layer interface or add a versioned architecture-policy exception."
@@ -173,19 +195,19 @@ def arch_diag (files : List AFile) (edges : List AEdge) (issue : ArchIssue) : AD
         (str_cat4("untrusted ", AFile_path src, " -> trusted ", AFile_path dst))
   end;
 
+def arch_diag (files : List AFile) (edges : List AEdge) (issue : ArchIssue) : ADiag :=
+  arch_diag_using (fun (i : Nat) => file_at i files) (edge_at (arch_issue_span issue) edges) issue;
+
 -- Bound each cycle witness by the file count with room to revisit the start
 -- at the closing step.
 def arch_diags (files : List AFile) (edges : List AEdge) : List ADiag :=
-  map ArchIssue ADiag (arch_diag files edges)
-    (analyze_architecture (S (S (length AFile files))) (arch_nodes files) (arch_edges edges));
+  let issues := analyze_architecture (S (S (length AFile files))) (arch_nodes files) (arch_edges edges) in
+  let get_file := policy_file_lookup files (notb (nullb ArchIssue (tail ArchIssue issues))) in
+  policy_edge_diags ArchIssue arch_issue_span
+    (fun edge issue => [arch_diag_using get_file edge issue]) edges issues;
 
 private def trust_file_lookup (files : List AFile) (edges : List AEdge) : Nat -> AFile :=
-  if nullb AEdge (tail AEdge edges) then fun (i : Nat) => file_at i files
-  else let find_file := nat_index_lookup_from (Pair Nat AFile) (fst Nat AFile) (indexed AFile files) in
-    fun (i : Nat) => match find_file i with
-      | Just entry => snd Nat AFile entry
-      | Nothing => classify_file ""
-      end;
+  policy_file_lookup files (notb (nullb AEdge (tail AEdge edges)));
 
 -- A client import cannot construct a checked result. An outgoing checker
 -- dependency must stay in the pure closure even when its target was not scanned.
@@ -205,8 +227,7 @@ private def trust_edges_using (get_file : Nat -> AFile) (edges : List AEdge) : L
 def trust_edges (files : List AFile) (edges : List AEdge) : List TrustEdge :=
   trust_edges_using (trust_file_lookup files edges) edges;
 
-private def trust_diag_using (get_file : Nat -> AFile) (edges : List AEdge) (issue : TrustIssue) : List ADiag :=
-  let e : AEdge := edge_at(trust_issue_span issue, edges) in
+private def trust_diag_using (get_file : Nat -> AFile) (e : AEdge) (issue : TrustIssue) : List ADiag :=
   let src : String := AFile_path (get_file (AEdge_src e)) in
   let dst : String := AEdge_target e in
   match issue with
@@ -223,11 +244,11 @@ private def trust_diag_using (get_file : Nat -> AFile) (edges : List AEdge) (iss
   end;
 
 def trust_diag (files : List AFile) (edges : List AEdge) (issue : TrustIssue) : List ADiag :=
-  trust_diag_using (fun (i : Nat) => file_at i files) edges issue;
+  trust_diag_using (fun (i : Nat) => file_at i files) (edge_at (trust_issue_span issue) edges) issue;
 
 def trust_diags (files : List AFile) (edges : List AEdge) : List ADiag :=
   let get_file := trust_file_lookup files edges in
-  concat_map TrustIssue ADiag (trust_diag_using get_file edges)
+  policy_edge_diags TrustIssue trust_issue_span (trust_diag_using get_file) edges
     (analyze_trust (trust_edges_using get_file edges) (Nil TrustDef));
 
 -- API facts: only API-checked declarations are exported for the core. Names
@@ -265,9 +286,9 @@ private def api_baseline_rows (base : List ABase) : String -> List ABase :=
   let groups := list_group_by ABase String str_eq ABase_path base in
   fun (path : String) => fromMaybe (List ABase) [] (lookup String (List ABase) str_eq path groups);
 
-private def api_checked_facts (files : List AFile) (checked : List (Pair Nat ADecl))
+private def api_checked_facts (get_file : Nat -> AFile) (checked : List (Pair Nat ADecl))
     (rows : String -> List ABase) : List ApiDecl :=
-  let for_file (file : Nat) := rows (AFile_path (file_at file files)) in
+  let for_file (file : Nat) := rows (AFile_path (get_file file)) in
   (fix go (xs : List (Pair Nat ADecl)) (ordinal : Nat) (names : SourceNameIndex)
       (file : Nat) (prior : List ABase) : List ApiDecl := match xs with
     | Nil => Nil ApiDecl
@@ -277,46 +298,53 @@ private def api_checked_facts (files : List AFile) (checked : List (Pair Nat ADe
         let expected := if eq_nat file current then prior else for_file current in
         let name := ADecl_name d in
         let codes := str_codes name in
-        let id := source_name_index_lookup codes names ?? ordinal in
         let row := find ABase (fun (b : ABase) => str_eq (ABase_name b) name) expected in
-        Cons ApiDecl (api_fact_from_row entry id row)
-          (go rest (S ordinal) (source_name_index_insert codes ordinal names) current expected)
+        let next (id : Nat) (index : SourceNameIndex) := Cons ApiDecl (api_fact_from_row entry id row)
+          (go rest (S ordinal) index current expected) in
+        let updated := source_name_index_insert_fresh codes ordinal names in
+        match updated with
+        | SourceNameIndexEmpty => next (source_name_index_lookup codes names ?? ordinal) names
+        | SourceNameIndexNode _ _ _ _ _ => next ordinal updated
+        end
     end) checked Z SourceNameIndexEmpty Z (for_file Z);
 
 def api_facts (files : List AFile) (decls : List ADecl) (base : List ABase) : List ApiDecl :=
-  api_checked_facts files (api_checked decls) (api_baseline_rows base);
+  api_checked_facts (fun (i : Nat) => file_at i files) (api_checked decls) (api_baseline_rows base);
 
 def api_diag_at (d : ADecl) (code : String) (rule : String) (msg : String)
     (hint : String) (witness : String) : ADiag :=
   mk_diag code "error" "api_surface" rule (ADecl_file d) (ADecl_line d) (ADecl_col d) msg hint witness;
 
-def api_base_hash (files : List AFile) (base : List ABase) (d : ADecl) : String :=
-  match find_base(AFile_path (file_at(ADecl_file d, files)), ADecl_name d, base) with
+private def api_hash_at (path : String) (base : List ABase) (d : ADecl) : String :=
+  match find_base path (ADecl_name d) base with
   | Nothing => hex64_show w64_zero | Just b => hex64_show (ABase_sig_hash b)
   end;
 
-def api_decl_diag (files : List AFile) (decls : List ADecl) (base : List ABase)
+def api_base_hash (files : List AFile) (base : List ABase) (d : ADecl) : String :=
+  api_hash_at (AFile_path (file_at (ADecl_file d) files)) base d;
+
+private def api_render (get_file : Nat -> AFile) (get_decl : Nat -> Maybe ADecl) (base : List ABase)
     (base_path : String) (d : ADecl) (issue : ApiIssue) : List ADiag :=
-  let path : String := AFile_path (file_at(ADecl_file d, files)) in
+  let path : String := AFile_path (get_file (ADecl_file d)) in
   let place : String := str_cat3 path ":" (str_of_nat (ADecl_line d)) in
   match issue with
   | IApiNewExport _ => [api_diag_at d "OURO-API001" "unexpected-new-export"
           "public API grew without an explicit baseline entry"
           "Add the export to the API baseline with a documented reason, or keep it internal."
           (str_cat4 "public definition " place " " (str_cat3 (ADecl_name d) " is absent from " base_path))]
-  | IApiDuplicate _ other => match decl_at other decls with
+  | IApiDuplicate _ other => match get_decl other with
       | Nothing => Nil ADiag
       | Just o => [api_diag_at d "OURO-API002" "duplicate-public-api"
               "public API name is already exported by another public definition"
               "Rename the new definition or reuse the existing public API instead of exporting a second one."
               (str_cat4 "public name " (ADecl_name d) " is already exported at "
-                (str_cat3 (AFile_path (file_at(ADecl_file o, files))) ":" (str_of_nat (ADecl_line o))))]
+                (str_cat3 (AFile_path (get_file (ADecl_file o))) ":" (str_of_nat (ADecl_line o))))]
       end
   | IApiAbiChanged _ => [api_diag_at d "OURO-API003" "api-signature-drift"
           "public API signature differs from the baseline"
           "Review the API/ABI change and refresh the baseline only if the change is intentional."
           (str_cat4 place " " (ADecl_name d)
-            (str_cat4 " hash=" (hex64_show (ADecl_sig_hash d)) " baseline=" (api_base_hash files base d)))]
+            (str_cat4 " hash=" (hex64_show (ADecl_sig_hash d)) " baseline=" (api_hash_at path base d)))]
   | IApiPublicInternal _ => [api_diag_at d "OURO-API004" "internal-only-public"
           "public definition is marked internal-only in the API baseline"
           "Drop the public/export marker or change the baseline use-intent."
@@ -327,12 +355,16 @@ def api_decl_diag (files : List AFile) (decls : List ADecl) (base : List ABase)
           (str_cat4 "unplanned public surface " path ":" (str_cat3(ADecl_name d, " ns=", ADecl_ns d)))]
   end;
 
+def api_decl_diag (files : List AFile) (decls : List ADecl) (base : List ABase)
+    (base_path : String) (d : ADecl) (issue : ApiIssue) : List ADiag :=
+  api_render (fun (i : Nat) => file_at i files) (fun (i : Nat) => decl_at i decls) base base_path d issue;
+
 def api_diag (files : List AFile) (decls : List ADecl) (base : List ABase)
     (base_path : String) (issue : ApiIssue) : List ADiag := match decl_at(api_issue_span issue, decls) with
   | Nothing => Nil ADiag | Just d => api_decl_diag files decls base base_path d issue
   end;
 
-private def api_missing_in_file (decls : List (Pair Nat (List ADecl))) (rows : String -> List ABase)
+private def api_missing_in_file (actual_for : Nat -> Maybe (Pair Nat (List ADecl))) (rows : String -> List ABase)
     (base_path : String) (file : Pair Nat AFile) : List ADiag :=
   let (MkPair index owner) := file in
   let path := AFile_path owner in
@@ -340,7 +372,8 @@ private def api_missing_in_file (decls : List (Pair Nat (List ADecl))) (rows : S
   match expected with
   | Nil => Nil ADiag
   | Cons _ _ =>
-      let actual := fromMaybe (List ADecl) [] (lookup Nat (List ADecl) eq_nat index decls) in
+      let actual := match actual_for index with
+        | Nothing => Nil ADecl | Just entry => snd Nat (List ADecl) entry end in
       let names := map ADecl String ADecl_name actual in
       let missing (b : ABase) : Maybe ADiag :=
         let name := ABase_name b in
@@ -356,11 +389,25 @@ def api_diags (files : List AFile) (decls : List ADecl)
     (base : List ABase) (base_path : String) : List ADiag :=
   let checked := api_checked decls in
   let rows := api_baseline_rows base in
-  let actual := list_group_by ADecl Nat eq_nat ADecl_file (map (Pair Nat ADecl) ADecl (snd Nat ADecl) checked) in
-  append ADiag
-    (concat_map ApiIssue ADiag (api_diag files decls base base_path)
-      (analyze_api_surface (api_checked_facts files checked rows)))
-    (concat_map (Pair Nat AFile) ADiag (api_missing_in_file actual rows base_path) (indexed AFile files));
+  let get_file := policy_file_lookup files (notb (nullb (Pair Nat ADecl) (drop (Pair Nat ADecl) 8 checked))) in
+  let issues := analyze_api_surface (api_checked_facts get_file checked rows) in
+  let found := if nullb ApiIssue (drop ApiIssue 3 issues) then
+      concat_map ApiIssue ADiag (api_diag files decls base base_path) issues
+    else
+      let lookup_entry := mir_read_lookup (Pair Nat ADecl) (fst Nat ADecl) checked in
+      let get_decl (i : Nat) := match lookup_entry i with
+        | Nothing => Nothing ADecl | Just entry => Just ADecl (snd Nat ADecl entry) end in
+      let render (issue : ApiIssue) := match get_decl (api_issue_span issue) with
+        | Nothing => Nil ADiag | Just d => api_render get_file get_decl base base_path d issue end in
+      concat_map ApiIssue ADiag render issues in
+  match base with
+  | Nil => found
+  | Cons _ _ =>
+      let actual := list_group_by ADecl Nat eq_nat ADecl_file (map (Pair Nat ADecl) ADecl (snd Nat ADecl) checked) in
+      let actual_for := mir_read_lookup (Pair Nat (List ADecl)) (fst Nat (List ADecl)) actual in
+      append ADiag found
+        (concat_map (Pair Nat AFile) ADiag (api_missing_in_file actual_for rows base_path) (indexed AFile files))
+  end;
 
 -- Dead-code facts: a declaration is a node keyed by its index, a reference an
 -- edge between indices. Roots are entries and public API (std paths,

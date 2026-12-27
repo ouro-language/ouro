@@ -310,6 +310,7 @@ private def ref_lookup (docs : List RefDoc) (path : String) : Maybe RefDoc :=
 -- A plain import inherits public names until another declaration hides them.
 -- Only a direct edge can supply an alias or the members of a local open.
 private def ref_edges (docs : List RefDoc) (imports : List RefImport) (name : String) : List RefImport :=
+    if nullb RefImport imports then imports else
     (fix reach (remaining : List RefDoc) (seen : List String) (edges : List RefImport) : List RefImport :=
       match remaining with | Nil => edges
       | Cons _ rest =>
@@ -434,16 +435,16 @@ private def ref_query (st : Lsp) (params fallback : Json)
 
 private def ref_imports_path (docs : List RefDoc) (doc : RefDoc) (owner : String) : Bool :=
     let (RefDocOf _ _ _ imports _ _ _) := doc in
-    any RefImport (fun (item : RefImport) => let (RefImportOf dependency _ _) := item in
-      str_eq owner dependency) (ref_edges docs imports "");
+    let matches (item : RefImport) := let (RefImportOf dependency _ _) := item in str_eq owner dependency in
+    any RefImport matches imports || any RefImport matches (ref_edges docs imports "");
 
-private def ref_relevant (docs : List RefDoc) (target : RefTarget) (doc : RefDoc) : Bool :=
+private def ref_relevant (docs : List RefDoc) (target : RefTarget) : RefDoc -> Bool :=
     let (RefTargetOf owner _ name global) := target in
-    if str_eq owner (ref_path doc) then True
-    else if global && ref_imports_path docs doc owner then match ref_lookup docs owner with
+    let exported := if global && notb (nullb RefDoc (tail RefDoc docs)) then match ref_lookup docs owner with
       | Nothing => False
       | Just source => any RefTarget (ref_same target) (ref_heads source name True) end
-    else False;
+      else False in
+    fun (doc : RefDoc) => str_eq owner (ref_path doc) || (exported && ref_imports_path docs doc owner);
 
 private def ref_conflict (docs : List RefDoc) (target : RefTarget) (replacement : String)
     (doc : RefDoc) (site : RefSite) : Bool :=
@@ -464,7 +465,8 @@ private def ref_conflict (docs : List RefDoc) (target : RefTarget) (replacement 
       end
     else False;
 
-private def ref_can_edit (docs : List RefDoc) (target : RefTarget) (replacement : String) : Bool :=
+private def ref_can_edit (docs : List RefDoc) (target : RefTarget) (relevant : RefDoc -> Bool)
+    (replacement : String) : Bool :=
     let (RefTargetOf owner _ old global) := target in
     let collision (item : RefImport) : Bool :=
       let (RefImportOf _ _ selectors) := item in
@@ -473,7 +475,7 @@ private def ref_can_edit (docs : List RefDoc) (target : RefTarget) (replacement 
         fx_is_word local replacement || (fx_is_word original old && fx_is_word local old &&
           notb (eq_nat (ref_key original) (ref_key local)))) (selectors ?? Nil (Pair FxTok FxTok)) in
       named || any RefTarget ref_known (ref_visible docs replacement "" False item) in
-    let valid (doc : RefDoc) : Bool := if ref_relevant docs target doc then
+    let valid (doc : RefDoc) : Bool := if relevant doc then
       let (RefDocOf _ path _ imports _ sites _) := doc in
       notb (global && any RefImport collision (ref_edges docs imports replacement)) &&
         (if let Just _ := ref_lookup docs path then True else False) &&
@@ -511,8 +513,8 @@ private def ref_collect (docs : List RefDoc) (target : RefTarget) (declarations 
     let ids := RefLists.filter_map RefSite Nat matching_id (ref_sites doc) in
     map Nat FxTok token (RefLists.dedup_adjacent Nat eq_nat (stable_sort Nat leb_nat ids));
 
-private def ref_results (docs : List RefDoc) (target : RefTarget) (declarations : Bool)
-    (replacement : String) : Json :=
+private def ref_results (docs : List RefDoc) (target : RefTarget) (relevant : RefDoc -> Bool)
+    (declarations : Bool) (replacement : String) : Json :=
     let editing := notb (str_null replacement) in
     let render (doc : RefDoc) : Maybe (Pair String (List Json)) :=
       let (RefDocOf uri _ text _ _ _ _) := doc in
@@ -524,7 +526,7 @@ private def ref_results (docs : List RefDoc) (target : RefTarget) (declarations 
         MkPair String (List Json) uri (map Json Json item ranges))
           (RefLists.list_traverse_maybe FxTok Json (ref_range text) selected) in
     match RefLists.list_traverse_maybe RefDoc (Pair String (List Json)) render
-        (filter RefDoc (ref_relevant docs target) docs) with
+        (filter RefDoc relevant docs) with
     | Nothing => if editing then JNull else JArr []
     | Just groups =>
         if editing then
@@ -537,7 +539,7 @@ private def ref_results (docs : List RefDoc) (target : RefTarget) (declarations 
 def lsp_references (st : Lsp) (params : Json) : Json :=
     ref_query st params (JArr []) (fun docs _doc _token target =>
       let include := json_field (json_field params "context") "includeDeclaration" in
-      ref_results docs target (if let JBool value := include then value else False) "");
+      ref_results docs target (ref_relevant docs target) (if let JBool value := include then value else False) "");
 
 private def ref_rename (st : Lsp) (params : Json) (replacement : Maybe String) : Json :=
     ref_query st params JNull (fun docs doc token target =>
@@ -545,7 +547,8 @@ private def ref_rename (st : Lsp) (params : Json) (replacement : Maybe String) :
       if notb (str_eq name (ref_member token) && ref_ident name) then JNull
       else match replacement with
       | Nothing => let (RefDocOf _ _ text _ _ _ _) := doc in ref_range text token ?? JNull
-      | Just fresh => if ref_can_edit docs target fresh then ref_results docs target True fresh else JNull end);
+      | Just fresh => let relevant := ref_relevant docs target in
+          if ref_can_edit docs target relevant fresh then ref_results docs target relevant True fresh else JNull end);
 
 def lsp_prepare_rename (st : Lsp) (params : Json) : Json := ref_rename st params (Nothing String);
 

@@ -45,7 +45,11 @@ _COVERAGE_WALK = """def infer_check_branches
     (fuel : Nat) (sig : CheckEnvironment) (ctx : List CoreTerm) (ind : Nat) (nparams : Nat) (nindices : Nat)
     (args : List CoreTerm) (predicate : CoreTerm)
     : List Ctor -> List Nat -> List CoreTerm -> Nat -> CheckResult Unit :=
-  fix branches (ctors : List Ctor) (arities : List Nat)
+  fun (all_ctors : List Ctor) (all_arities : List Nat) (all_bodies : List CoreTerm) (first_index : Nat) =>
+  let params : List CoreTerm :=
+    if let Nil := all_ctors then [] else if let Nil := all_arities then []
+    else if let Nil := all_bodies then [] else take CoreTerm nparams args in
+  (fix branches (ctors : List Ctor) (arities : List Nat)
       (bodies : List CoreTerm) (index : Nat) : CheckResult Unit :=
     match ctors with
     | Nil => match arities, bodies with
@@ -56,7 +60,7 @@ _COVERAGE_WALK = """def infer_check_branches
         end
     | Cons ctor rest => match arities, bodies with
         | Cons arity arities', Cons body bodies' => check_bind CoreTerm Unit
-              (infer_branch_expected_checked fuel sig ind nparams nindices args predicate index arity ctor)
+              (infer_branch_with_params fuel sig ind nparams nindices params predicate index arity ctor)
               (fun (expected : CoreTerm) =>
                 check_bind Unit Unit (check_term_using infer sig fuel ctx body expected)
                   (fun (_branch : Unit) => branches rest arities' bodies' (S index)))
@@ -64,7 +68,7 @@ _COVERAGE_WALK = """def infer_check_branches
         | Nil, Cons _ _ => CheckErr(Unit, CheckMalformedCore CheckCaseMetadata)
         | Cons _ _, Nil => CheckErr(Unit, CheckMalformedCore CheckCaseMetadata)
         end
-    end;
+    end) all_ctors all_arities all_bodies first_index;
 
 """
 

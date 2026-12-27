@@ -81,41 +81,59 @@ def spw_literal_proof : String :=
     str_concat "Closed exact list displays of immutable literal constants; one fresh result, "
       "same element identities and order, no observable intermediate references.";
 
+-- Both coordinates refer to the last verified edit start in this file.
+private record STWorkCursor : Type where
+    byte_pos : Nat;
+    scalar_pos : Nat;
+end;
+
 -- The optional edit uses absolute Unicode scalar offsets, distinct from
 -- the byte columns in the expression. Its proof remains AST-owned.
-private def spw_edit (source snippet : String) (start : Nat) (work : Json) : Bool :=
+private def spw_edit (source snippet : String) (start : Nat) (work : Json) (cursor : STWorkCursor)
+    : Maybe STWorkCursor :=
     let proven := str_eq (qr_str_or work "confidence" "") "PROVEN" in
     let literal := str_eq (qr_str_or work "rule_id" "") "STRUCT_PY_LITERAL_CONCAT" in
+    let fail := Nothing STWorkCursor in
     match qr_get work "safe_fix" with
-    | Nothing => (literal && proven) || str_eq (qr_str_or work "confidence" "") "HIGH CONFIDENCE"
-    | Just edit => if notb (literal && proven) then False else
-      let first := spw_scalar_count (str_take source start) in
+    | Nothing => if (literal && proven) || str_eq (qr_str_or work "confidence" "") "HIGH CONFIDENCE"
+        then Just STWorkCursor cursor else fail
+    | Just edit => if notb (literal && proven) then fail else
+      let (MkSTWorkCursor byte_pos scalar_pos) := cursor in
+      let first := if start < byte_pos then scalar_pos - spw_scalar_count (str_slice source start (byte_pos - start))
+        else scalar_pos + spw_scalar_count (str_slice source byte_pos (start - byte_pos)) in
       let replacement := qr_str_or edit "replacement" "" in
       let offset (key : String) (n : Nat) := if let Just at := jsonx_get_nat edit key then eq_nat at n else False in
-      all Bool (fun (ok : Bool) => ok)
+      let valid := all Bool (fun (ok : Bool) => ok)
         [ offset "start" first, offset "end" (first + spw_scalar_count snippet)
         , prim_string_eq (qr_str_or edit "expected" "") snippet
         , str_starts replacement "[", str_ends replacement "]", notb (prim_string_eq snippet replacement)
         , eq_nat (length String (jsonx_object_keys edit)) 5
         , str_eq (qr_str_or edit "proof" "") spw_literal_proof
-        ]
+        ] in
+      if valid then Just STWorkCursor (MkSTWorkCursor start first) else fail
     end;
 
-private def spw_location (source : String) (lines : List (Pair Nat Nat)) (row work : Json) : Bool :=
+private def spw_location (source : String) (lines : List (Pair Nat Nat)) (row work : Json) (cursor : STWorkCursor)
+    : Maybe STWorkCursor :=
+    let fail := Nothing STWorkCursor in
     let num (key : String) := jsonx_get_nat work key ?? 0 in
     let line := num "line" in
     let column := num "column" in
-    if notb (eq_nat line (jsonx_get_nat row "line" ?? 0)) then False else
+    if notb (eq_nat line (jsonx_get_nat row "line" ?? 0)) then fail else
     if let Just start := spw_offset source lines line column then
       if let Just stop := spw_offset source lines (num "end_line") (num "end_column") then
         let segment := str_slice source start (stop - start) in
-        if notb (ltb_nat start stop && prim_string_eq segment (qr_str_or work "snippet" "")) then False else
+        if notb (ltb_nat start stop && prim_string_eq segment (qr_str_or work "snippet" "")) then fail else
         let key := str_join ":" [spw_path row, str_of_nat line, str_of_nat column, qr_str_or row "rule_id" ""] in
-        spw_edit source segment start work && prim_string_eq (qr_str_or row "id" "") (str_take (sha256 key) 20)
-      else False
-    else False;
+        let next := spw_edit source segment start work cursor in
+        if let Just _ := next then
+          if prim_string_eq (qr_str_or row "id" "") (str_take (sha256 key) 20) then next else fail
+        else fail
+      else fail
+    else fail;
 
-private def spw_finding (source : String) (lines : List (Pair Nat Nat)) (row : Json) : Bool :=
+private def spw_finding (source : String) (lines : List (Pair Nat Nat)) (cursor : STWorkCursor) (row : Json)
+    : Maybe STWorkCursor :=
     let field (name : String) := qr_str_or row name "" in
     let evidence := qr_obj row "evidence" in
     let work := qr_obj evidence "redundant_work" in
@@ -139,20 +157,34 @@ private def spw_finding (source : String) (lines : List (Pair Nat Nat)) (row : J
       , if let Cons _ rest := jsonx_object_keys evidence then nullb String rest else False
       , if let Just _ := qr_get row "safe_fix" then False else True
       ] in
-    if valid then spw_location source lines row work else False;
+    if valid then spw_location source lines row work cursor else Nothing STWorkCursor;
+
+private def spw_file_rows (path : String) (check_row : STWorkCursor -> Json -> Maybe STWorkCursor)
+    : List (Pair String Json) -> STWorkCursor -> Maybe (List (Pair String Json)) :=
+    fix check (rows : List (Pair String Json)) (cursor : STWorkCursor) : Maybe (List (Pair String Json)) :=
+      match rows with
+      | Nil => Just (List (Pair String Json)) rows
+      | Cons entry rest =>
+        let (MkPair owner row) := entry in
+        if notb (prim_string_eq owner path) then Just (List (Pair String Json)) rows
+        else if let Just next := check_row cursor row then check rest next else Nothing (List (Pair String Json))
+      end;
 
 def st_replay_python_work (paths sources : List String) (findings : List Json) : Either STError Unit :=
-    let rows := spw_rows findings in
+    let keyed (row : Json) := MkPair String Json (spw_path row) row in
+    let rows := quality_sort_runs (Pair String Json) qr_pair_le (map Json (Pair String Json) keyed (spw_rows findings)) in
+    let owners := dedup_adjacent String prim_string_eq (map (Pair String Json) String (fst String Json) rows) in
     let mismatch := Left STError Unit STWorkInventoryMismatch in
-    if notb (list_eq String prim_string_eq paths (spw_paths rows)) then mismatch else
-    (fix scan (names texts : List String) : Either STError Unit :=
+    if notb (list_eq String prim_string_eq paths owners) then mismatch else
+    (fix scan (names texts : List String) (pending : List (Pair String Json)) : Either STError Unit :=
       match names, texts with
       | Nil, Nil => Right STError Unit MkUnit
       | Cons path rest, Cons source tail =>
         let bytes := str_codes source in
         let bad := Left STError Unit (STWorkMismatch path) in
         if notb (path_ends_py path && process_directory_utf8_valid bytes) || elem Nat eq_nat 0 bytes then bad else
-        let owned := filter Json (fun (row : Json) => prim_string_eq (spw_path row) path) rows in
-        if all Json (spw_finding source (spw_lines bytes)) owned then scan rest tail else bad
+        let check_row := spw_finding source (spw_lines bytes) in
+        if let Just remaining := spw_file_rows path check_row pending (MkSTWorkCursor 0 0) then
+          scan rest tail remaining else bad
       | Nil, Cons _ _ => mismatch | Cons _ _, Nil => mismatch
-      end) paths sources;
+      end) paths sources rows;

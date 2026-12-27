@@ -25,33 +25,38 @@ def managed_validate_parts (limits : MirLimits) (parts : ManagedProgramParts)
           (fun (_ : Unit) => NativeLoweredOf checked contracts annotated)
           (managed_parallel_u32_validate limits checked annotated) end end;
 
+private def managed_raw_index (ids : List Nat) : EntryIndex :=
+    (fix collect (remaining : List Nat) (tree : EntryIndex) : EntryIndex :=
+      match remaining with | Nil => tree
+      | Cons id rest => collect(rest, entry_index_insert id EntryIndexReserved tree)
+      end) ids EntryIndexEmpty;
+
+-- Reachability retains the ordered IDs. Contract selection keeps only the updated index.
+private def managed_raw_visit (A : Type) (remember : A -> Nat -> EntryIndex -> A)
+    (environment : CheckEnvironment) (body_fuel : Nat)
+    : Nat -> List Nat -> A -> EntryIndex -> Either NativeLowerError A :=
+  fix visit (remaining : Nat) (work : List Nat) (known : A) (index : EntryIndex)
+      : Either NativeLowerError A :=
+    match work with | Nil => Right NativeLowerError A known
+    | Cons id rest => match remaining with | Z => Left NativeLowerError A LowerResourceExhausted
+      | S next => match entry_index_try_reserve id index with | Nothing => visit next rest known index
+        | Just updated => match check_environment_lookup id environment with
+          -- Constructor reservations and local binders are not globals.
+          | Nothing => visit next rest known index
+          | Just entry => let extended : A := remember known id updated in
+            match entry with
+            | MkEntry _ _ body => match body with | Nothing => visit next rest extended updated
+              | Just term => lower_bind (List Nat) A (managed_core_globals_onto rest body_fuel term)
+                  (fun (worklist : List Nat) => visit next worklist extended updated) end
+            | MkBoundEntry _ _ _ | MkIndEntry _ _ | MkRoleEntry _ =>
+                visit next rest extended updated end end end end end;
+
 def managed_raw_reachable_indexed (environment : CheckEnvironment) (body_fuel : Nat)
     (fuel : Nat) (pending : List Nat) (seen : List Nat) : Either NativeLowerError (List Nat) :=
     match pending with | Nil => Right NativeLowerError (List Nat) seen
     | Cons _ _ => match fuel with | Z => Left NativeLowerError (List Nat) LowerResourceExhausted
-      | S _ =>
-        -- Membership is derived from seen; its complete ordered payload survives.
-        let initial : EntryIndex := (fix collect (remaining : List Nat) (index : EntryIndex) : EntryIndex :=
-            match remaining with | Nil => index
-            | Cons id rest => collect(rest, entry_index_insert id EntryIndexReserved index) end)
-            seen EntryIndexEmpty in
-        (fix visit (remaining : Nat) (work : List Nat) (known : List Nat) (index : EntryIndex)
-            : Either NativeLowerError (List Nat) :=
-          match work with | Nil => Right NativeLowerError (List Nat) known
-          | Cons id rest => match remaining with | Z => Left NativeLowerError (List Nat) LowerResourceExhausted
-            | S next => match entry_index_lookup id index with | Just _ => visit next rest known index
-              | Nothing => match check_environment_lookup id environment with
-                -- Constructor reservations and local binders are not globals.
-                | Nothing => visit next rest known index
-                | Just entry => let extended : List Nat := Cons Nat id known in
-                  let updated : EntryIndex := entry_index_insert id EntryIndexReserved index in
-                  match entry with
-                  | MkEntry _ _ body => match body with | Nothing => visit next rest extended updated
-                    | Just term => lower_bind (List Nat) (List Nat) (managed_core_globals_onto rest body_fuel term)
-                        (fun (worklist : List Nat) => visit next worklist extended updated) end
-                  | MkBoundEntry _ _ _ | MkIndEntry _ _ | MkRoleEntry _ =>
-                      visit next rest extended updated end end end end end)
-          fuel pending seen initial end end;
+      | S _ => managed_raw_visit (List Nat) (fun (known : List Nat) (id : Nat) (_ : EntryIndex) => Cons Nat id known)
+          environment body_fuel fuel pending seen (managed_raw_index seen) end end;
 
 def managed_raw_reachable (entries : List Entry) (body_fuel : Nat)
     : Nat -> List Nat -> List Nat -> Either NativeLowerError (List Nat) :=
@@ -66,13 +71,12 @@ def managed_extern_ids (entries : List Entry) : List Nat :=
         | PrimitiveIntrinsicBinding _ _ _ _ => ([] : List Nat) end
       | MkEntry _ _ _ | MkIndEntry _ _ | MkRoleEntry _ => ([] : List Nat) end) entries;
 
-def managed_raw_entries (entries : List Entry) (ids : List Nat) : List Entry :=
-    let index : EntryIndex := (fix collect (remaining : List Nat) (tree : EntryIndex) : EntryIndex :=
-        match remaining with | Nil => tree
-        | Cons id rest => collect(rest, entry_index_insert id EntryIndexReserved tree)
-        end) ids EntryIndexEmpty in
+private def managed_raw_entries_indexed (entries : List Entry) (index : EntryIndex) : List Entry :=
     filter Entry (fun (entry : Entry) => match entry_index_lookup (lower_entry_id entry) index with
       | Nothing => False | Just _ => True end) entries;
+
+def managed_raw_entries (entries : List Entry) (ids : List Nat) : List Entry :=
+    managed_raw_entries_indexed entries (managed_raw_index ids);
 
 def managed_raw_contracts (compiler : ManagedCompiler) (fuel : Nat) : Either NativeLowerError (List LowerContract) :=
     match compiler with | ManagedCompilerUsing program _ allocator collector release _ exit _ _ _ _ _ =>
@@ -93,12 +97,13 @@ def managed_raw_contracts (compiler : ManagedCompiler) (fuel : Nat) : Either Nat
         lower_bind (List Nat) (List LowerContract) (managed_http_roots compiler fuel) (fun (http : List Nat) =>
         lower_bind (List Nat) (List LowerContract) (managed_heap_observer_roots compiler fuel) (fun (heap_observer : List Nat) =>
         lower_bind (List Nat) (List LowerContract) (managed_parallel_u32_roots compiler fuel) (fun (parallel : List Nat) =>
-        lower_bind (List Nat) (List LowerContract)
-          (managed_raw_reachable_indexed (managed_compiler_environment compiler) fuel fuel
+        lower_bind EntryIndex (List LowerContract)
+          (managed_raw_visit EntryIndex (fun (_known : EntryIndex) (_id : Nat) (index : EntryIndex) => index)
+            (managed_compiler_environment compiler) fuel fuel
             (append Nat (append Nat parallel http) (append Nat processes (append Nat temporary
-              (append(Nat, append Nat realpaths directories, append(Nat, append Nat copies renames, append Nat mutations (append Nat kinds (append Nat files (append Nat stdin (append Nat startup (append Nat clock (append Nat stdio (append(Nat, [allocator, collector, release, exit] : List Nat, append Nat (managed_extern_ids entries) heap_observer)))))))))))))) ([] : List Nat))
-          (fun (ids : List Nat) => lower_collect_contracts_indexed (managed_compiler_environment compiler) fuel
-            (managed_raw_entries (reverse_lin Entry entries) ids)))))))))))))))))) end;
+              (append(Nat, append Nat realpaths directories, append(Nat, append Nat copies renames, append Nat mutations (append Nat kinds (append Nat files (append Nat stdin (append Nat startup (append Nat clock (append Nat stdio (append(Nat, [allocator, collector, release, exit] : List Nat, append Nat (managed_extern_ids entries) heap_observer)))))))))))))) EntryIndexEmpty EntryIndexEmpty)
+          (fun (index : EntryIndex) => lower_collect_contracts_indexed (managed_compiler_environment compiler) fuel
+            (managed_raw_entries_indexed (reverse_lin Entry entries) index)))))))))))))))))) end;
 
 -- Runtime Unit is the ordinary effectful program entry. It exits with zero
 -- after the action and heap cleanup; the existing U32 entries retain their code.
