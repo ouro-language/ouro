@@ -369,25 +369,25 @@ Regenerate it from the repository root after reviewing any law changes.
 PYTHONPATH=scripts python -c "from test_native_selfhost import ROOT, cli_oracle; (ROOT / 'tests/native_stage/cli-check.golden').write_bytes(cli_oracle())"
 ```
 
-The [Windows x64 run](https://github.com/ouro-language/ouro/actions/runs/51720829219)
-at [`173ee08b`](https://github.com/ouro-language/ouro/commit/173ee08b479839a1d87a61e24818b2f0f0e8bde8)
-used 370 ordered source files. Each unsigned image had 42,118,144 bytes.
+The [Windows x64 run](https://github.com/ouro-language/ouro/actions/runs/51991303028)
+at [`a5b6b515`](https://github.com/ouro-language/ouro/commit/a5b6b515f41b24db5cbab5840185a2453f05240e)
+used 373 ordered source files. Each unsigned image had 42,805,248 bytes.
 N1, N2 and N3 matched byte for byte. The six separate behavior suites
 compiled 20 programs and ran 28 checks across N2 and N3.
 
 | Image | Built by | Elapsed seconds | Peak committed bytes |
 | --- | --- | ---: | ---: |
-| N1 | C-hosted P | 1809.187 | 3,604,602,880 |
-| N2 | N1 | 9104.843 | 6,420,406,272 |
-| N3 | N2 | 9096.610 | 6,420,398,080 |
+| N1 | C-hosted P | 1158.453 | 3,657,908,224 |
+| N2 | N1 | 9559.672 | 6,562,779,136 |
+| N3 | N2 | 9265.828 | 6,562,775,040 |
 
 | Input or artifact | SHA-256 |
 | --- | --- |
-| Ordered compiler inputs | `59853cf108a3e2804bcc7dea06663369cbd30f2b1763924d4e7477575eb38561` |
-| Verified C bootstrap compiler | `6f0414bbb32a3f185e8c669b2924b08d5a3884b9ad427f9f6741d9ac01f8f6c4` |
-| Hosted producer P | `757bd324c074c1c7399116b12046341260b763b75dc7cc13cdba1042478bb1fb` |
-| N1, N2 and N3 | `717be72f44c7d0aa71a8915191aa8a68ce30bcaf1891e4e2b05e88460878ffbd` |
-| `evidence.json` | `e4079605bc59ab1ea0408985764cd4bae5d70b43079f8d6269e9ab7f5216f392` |
+| Ordered compiler inputs | `4369091acc38aaed712c799abde25cc84605ebb597c19053c7917da7bba8fbf7` |
+| Verified C bootstrap compiler | `0e3a34d67b114304cfd5c2f24c2bcdfd5892a2a99b60924642415ce0b7b22745` |
+| Hosted producer P | `9e65b7b5ce954460164e128c687f4c230209b699ab4e540ccd70c2f45277b471` |
+| N1, N2 and N3 | `7e9ac2fde7a0f89ad365bc2a4f448ba89cd0b18ac15cf6effa3fd526e020a395` |
+| `evidence.json` | `f107a7aa3017477a848a45a8397af9fbec134a792d35211570cedca4a02fedc5` |
 
 The [Windows tool workflow](ci.md#native-tool-acceptance) uses N3 from
 this run. To recover after the artifacts expire, check out the recorded
