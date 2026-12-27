@@ -378,7 +378,7 @@ private def record_keyword_suffix : List Nat := source_drop_prefix [source_ch_ra
 private def record_keyword_at (c : Nat) (rest : List Nat) : Bool :=
   if eqNat c source_ch_raw_r then source_word_at record_keyword_suffix rest else False;
 
--- Each probe spends one source list node per step, even when it skips a whole token.
+-- The keyword probe spends one source list node per step, even when it skips a whole token.
 -- Preserve matches after a digit to keep preprocessing and lexing error order.
 def src_has_record_keyword (src : List Nat) : Bool :=
   (fix go (budget xs : List Nat) (literal_prior : Bool) : Bool := match budget with
@@ -393,14 +393,27 @@ def src_has_record_keyword (src : List Nat) : Bool :=
       end
     end) src src False;
 
+private def record_skip_indentation : Nat -> List Nat -> List Nat :=
+  fix skip (limit : Nat) (xs : List Nat) : List Nat := match limit with
+    | Z => xs
+    | S remaining => match xs with | Nil => []
+      | Cons c rest => if compiler_le_nat c source_ch_space then skip remaining rest else xs end
+    end;
+
+private inductive RecordProbe : Type :=
+  | RecordProbeDone : Bool -> RecordProbe
+  | RecordProbeMore : List Nat -> Bool -> Bool -> RecordProbe;
+
+-- Resume after 256 steps to bound native stack use. Both flags can change inside a chunk.
 private def record_source_probe (include_keyword : Bool) (src : List Nat) : Bool :=
-  (fix go (budget xs : List Nat) (previous_ident : Bool) (check_keyword : Bool) : Bool :=
-    match budget with
-    | Nil => False
-    | Cons _ remaining => match xs with | Nil => False
-      | Cons c rest =>
-          if compiler_le_nat c source_ch_space then go remaining rest False check_keyword
-          else if source_is_comment_after_head c rest then
+  let chunk := fix go (steps : Nat) (xs : List Nat) (previous_ident : Bool) (check_keyword : Bool) : RecordProbe :=
+    match steps with
+    | Z => RecordProbeMore xs previous_ident check_keyword
+    | S remaining => match xs with | Nil => RecordProbeDone False
+      | Cons c rest => match compareNat c source_ch_space with
+        | EQ => go remaining rest False check_keyword
+        | LT => go remaining (record_skip_indentation 32 rest) False check_keyword
+        | GT => if source_is_comment_after_head c rest then
             go remaining (source_skip_line rest) False check_keyword
           else if source_is_literal_start_after_head previous_ident c rest then
             go remaining (source_skip_literal xs) False check_keyword
@@ -408,27 +421,35 @@ private def record_source_probe (include_keyword : Bool) (src : List Nat) : Bool
             match source_is_ident_start c with
             | False => go remaining rest (source_is_ident_char c) check_keyword
             | True => let found : Bool := if check_keyword then record_keyword_at c rest else False in
-                if found then True
+                if found then RecordProbeDone True
                 else if andb(previous_ident, notb check_keyword) then go remaining rest True False
                 else
                   let after : List Nat := source_skip_ident rest in
-                  match after with | Nil => False
+                  match after with | Nil => RecordProbeDone False
                   | Cons delimiter member => if previous_ident then
                       -- After a digit, only an embedded raw opener can split the two scans.
                       if eqNat delimiter source_ch_hash then
-                        if src_has_record_keyword xs then True else go remaining rest True False
+                        if src_has_record_keyword xs then RecordProbeDone True else go remaining rest True False
                       else go remaining after True check_keyword
+                    else if eqNat delimiter source_ch_space then go remaining member False check_keyword
                     else match eqNat delimiter ch_dot_p with
                     | False => go remaining after True check_keyword
-                    | True => match member with | Nil => False
-                      | Cons first _ => if source_is_ident_start first then True
+                    | True => match member with | Nil => RecordProbeDone False
+                      | Cons first _ => if source_is_ident_start first then RecordProbeDone True
                         else go remaining after True check_keyword
                       end
                     end
                   end
             end
+        end
       end
-    end) src src False include_keyword;
+    end in
+  (fix resume (budget : List Nat) (progress : RecordProbe) : Bool := match progress with
+    | RecordProbeDone found => found
+    | RecordProbeMore xs prior keyword => match budget with
+      | Nil => False
+      | Cons _ remaining => resume remaining (chunk 256 xs prior keyword) end
+    end) src (RecordProbeMore src False include_keyword);
 
 def src_has_record_projection (src : List Nat) : Bool := record_source_probe False src;
 
