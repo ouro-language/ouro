@@ -2111,6 +2111,36 @@ static ouro_v *test_u32_literal(unsigned long value)
 		ouro_ctor(0, 2, (ouro_v *[]){cgn_word32(value), cgn_word32(0)})});
 }
 
+static int test_u32_immediate_dispatch(void)
+{
+	ouro_v *literal = test_u32_literal(0x80000000UL);
+	ouro_v *backedge = ouro_ctor(0, 1, (ouro_v *[]){ouro_nat(1)});
+	ouro_v *update = ouro_ctor(1, 4, (ouro_v *[]){ouro_nat(1), cgn_unit(0), test_use(1), literal});
+	ouro_v *instructions[] = {
+		ouro_ctor(2, 4, (ouro_v *[]){ouro_nat(2), cgn_unit(2), test_use(0), literal}),
+		ouro_ctor(1, 4, (ouro_v *[]){ouro_nat(1), cgn_unit(0), test_use(0), literal})
+	};
+	ouro_v *slots[] = {test_slot(0, CGN_U32, 32), test_slot(1, CGN_U32, 36), test_slot(2, CGN_U8, 40)};
+	ouro_v *args[] = {test_nil(), cgasm_list(slots, 3), ouro_nat(7), ouro_nat(0), 0};
+	ouro_v *wrapped = FIND(lo, "codegen_instruction");
+	size_t i;
+
+	if (g_raw_cgi == 0)
+		return test_fail("instruction hook missing");
+	if (!cgb_may_select(&update, 1, backedge) || cgb_may_select(&instructions[1], 1, backedge))
+		return test_fail("single counter update dispatch");
+	for (i = 0; i < sizeof instructions / sizeof instructions[0]; i++) {
+		unsigned long fast_count = g_cgi_count;
+		ouro_v *selected;
+
+		args[4] = instructions[i];
+		selected = test_apply(wrapped, args, 5);
+		if (g_cgi_count != fast_count + 1 || !test_bytes_equal(selected, test_apply(g_raw_cgi, args, 5)))
+			return test_fail(i == 0 ? "fast U32 immediate comparison" : "fast U32 immediate addition");
+	}
+	return 0;
+}
+
 static int test_scalar_body(void)
 {
 	ouro_v *slots = test_cons(test_slot(4, 2, 32),
@@ -3176,6 +3206,8 @@ int main(int argc, char **argv)
 			result = test_numeric_slot_dispatch();
 		if (result == 0)
 			result = test_literal_shift_dispatch();
+		if (result == 0)
+			result = test_u32_immediate_dispatch();
 	}
 	else if (strcmp(argv[1], "root-clear-context") == 0) {
 		result = test_root_clear_context();

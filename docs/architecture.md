@@ -361,7 +361,8 @@ After validating the entire program, the Windows backend can inline a direct
 `MirNoGc` call with up to four integer arguments and an integer result.
 The callee must have one block and at most one local besides its parameters.
 It can return a literal, a parameter or the result of one move, conversion,
-comparison or supported integer operation. Division and remainder keep their
+comparison or supported integer operation. A final copy of that result
+into the returned slot can be omitted. Division and remainder keep their
 calls. Each replacement writes the original call destination with one
 instruction. [MIR inlining](../compiler/native/mir_inline.ouro)
 
@@ -375,7 +376,9 @@ stay in place because raw code can use offsets from a base symbol.
 
 The backend can also reuse a dominating comparison when the same operands
 reach a repeated branch without modification and replace a checked scalar
-self-tail call with a loop backedge. The
+self-tail call with a loop backedge. If reversing the parameter assignments
+avoids all temporary copies, the loop can use that order. Cyclic assignments
+still save values before overwriting them. The
 [Windows code generator](../compiler/native/codegen.ouro) validates each
 changed program. If an optional rewrite or its validation exhausts the
 budget, it keeps the last validated version. Other errors stop emission.
@@ -398,6 +401,8 @@ Register reuse normally stays within a block. In a two-block scalar loop
 with a comparison header, the generator can keep one or two `U32` or `U64`
 values in R8 and R9 across the backedge. The body must update these values
 with addition, subtraction, multiplication or bitwise AND, OR or XOR.
+A single update can write the counter directly or through a temporary
+read only by the copy back to the counter.
 External entries load the values from their stack slots. Loop exit writes
 them back. [Register selection](../compiler/native/codegen_registers.ouro)
 
@@ -405,6 +410,8 @@ A spill writes only the slot width. Reloads clear the high bits. Signed
 operations extend the sign as needed.
 When a 64-bit literal fits in 32 unsigned bits, a 32-bit register write
 sets the upper half to zero.
+For a literal right operand, Win64 can encode a `U32` comparison, addition,
+subtraction, AND, OR or XOR directly with a 32-bit immediate.
 
 For a recognized loop over consecutive `U32` words in managed storage, the
 Win64 backend can reduce four lanes at a time with SSE2 wrapping addition,
@@ -511,6 +518,12 @@ values while retaining the position of each slot. The decoder counts
 the same live captures and preserves the positions of erased binders.
 An incomplete scan keeps the entire incoming environment.
 
+The [managed lowerer](../compiler/native/managed_closures.ouro) can evaluate
+a fully applied, closed lambda in the caller. Its bounded scan accepts a
+match on a type with no parameters and two constructors without fields.
+It checks both branches, the scrutinee and the motive for captures.
+Partial applications and captured outer values still require closures.
+
 The [managed call selector](../compiler/native/managed_arity.ouro) recognizes
 one to eight literal data parameters with up to two leading type parameters.
 For a callback it can inspect one transparent function-type alias ending
@@ -518,7 +531,8 @@ in a data type. The Win64 ABI puts the first four values in registers and
 the remaining values on the stack.
 It preserves each erased slot in the callee and checks both type arguments
 at a saturated call. For a concrete inductive result it can select a
-constructor or a global call with an application as an argument. An
+constructor or a global call when an argument is an application, a
+`match` expression or a `let` binding. An
 immediately applied local fixpoint must have exactly its declared number
 of arguments. The selector inspects at most eight arguments in these
 bodies. It can also select a three-way case returning one of its two

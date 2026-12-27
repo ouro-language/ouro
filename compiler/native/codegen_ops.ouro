@@ -53,20 +53,41 @@ private def codegen_right_shift (ty : MirType) : X64Shift :=
 private def codegen_shift_operand (ty : MirType) (direction : X64Shift) : List CodegenAtom :=
     if let X64ShiftArithmeticRight := direction then codegen_signed_operand ty X64Rax else [];
 
+private def codegen_u32_immediate (value : MirValue) : Maybe X64Word32 :=
+    match value with | MirUse _ => Nothing X64Word32
+    | MirBits ty word => if mir_type_equal ty MirU32 then
+        let (X64Words64 low _) := word in Just X64Word32 low
+      else Nothing X64Word32 end;
+
 -- All MIR operand widths divide 256, so only the low byte contributes to the count.
 -- Validate the encoded word so the ordinary path still reports invalid bytes.
 private def codegen_literal_shift (ty : MirType) (direction : X64Shift) (count : MirValue)
-    : Maybe (List CodegenAtom) := match count with | MirUse _ => Nothing (List CodegenAtom)
-    | MirBits count_type word => match mir_type_equal count_type MirU32 with
-      | False => Nothing (List CodegenAtom)
-      | True => let (X64Words64 low _) := word in
+    : Maybe (List CodegenAtom) := match codegen_u32_immediate count with
+    | Nothing => Nothing (List CodegenAtom)
+    | Just low =>
         match x64_word32_bytes low with | Left _ => Nothing (List CodegenAtom)
         | Right bytes => match bytes with | Nil => Nothing (List CodegenAtom)
           | Cons byte _ => let masked : Nat := mod_nat byte (mir_type_bits ty) in
               Just (List CodegenAtom) (match masked with | Z => ([] : List CodegenAtom)
                 | S _ => append CodegenAtom (codegen_shift_operand ty direction)
                     (codegen_raw [X64ShiftImm (codegen_width ty) direction X64Rax masked]) end)
-          end end end end;
+          end end end;
+
+private def codegen_u32_rhs (ty : MirType) (right : MirValue) : Maybe X64Word32 :=
+    if mir_type_equal ty MirU32 then codegen_u32_immediate right else Nothing X64Word32;
+
+private def codegen_literal_arithmetic (ty : MirType) (target : X64Register) (operation : MirBinary) (right : MirValue)
+    : Maybe (List CodegenAtom) :=
+    let ordinary : Maybe (List CodegenAtom) := Nothing (List CodegenAtom) in
+    match codegen_u32_rhs ty right with
+    | Nothing => ordinary
+    | Just low =>
+      let emit (op : X64Arithmetic) : Maybe (List CodegenAtom) :=
+        Just (List CodegenAtom) (codegen_raw [X64ArithmeticImm32 X64Bits32 op target low]) in
+      match operation with
+      | MirAdd => emit X64Add | MirSub => emit X64Subtract | MirAnd => emit X64And
+      | MirOr => emit X64Or | MirXor => emit X64Xor
+      | MirMul | MirDiv | MirRem | MirShl | MirShr => ordinary end end;
 
 private def codegen_float_binary (width : X64Width) (operation : X64FloatOperation)
     (target source : X64Register) : List CodegenAtom :=
@@ -111,22 +132,27 @@ private def codegen_binary_with (lookup_slot : CodegenSlotLookup) (block : Nat) 
         codegen_parts ([load_left, codegen_load_value_with lookup_slot right_register right,
           codegen_ready (codegen_binary_atoms ty operation block site), save]
             : List (Either(NativeCodegenError, List CodegenAtom))) in
-      match direction with | Nothing => ordinary X64R10
-      | Just shift => match codegen_literal_shift ty shift right with | Nothing => ordinary X64Rcx
+      let literal : Maybe (List CodegenAtom) := match direction with
+        | Nothing => codegen_literal_arithmetic ty X64Rax operation right
+        | Just shift => codegen_literal_shift ty shift right end in
+      match literal with | Nothing => ordinary (if let Just _ := direction then X64Rcx else X64R10)
         | Just atoms => codegen_parts ([load_left, codegen_ready atoms, save]
-            : List (Either(NativeCodegenError, List CodegenAtom))) end end end end;
+            : List (Either(NativeCodegenError, List CodegenAtom))) end end end;
 
 private def codegen_compare_flags (lookup_slot : CodegenSlotLookup) (ty : MirType)
     (left : MirValue) (right : MirValue) : Either NativeCodegenError (List CodegenAtom) :=
-    let width : X64Width := codegen_width ty in
-    let flags : List CodegenAtom := if mir_type_float ty then
-      codegen_raw [X64MovToXmm width X64Xmm0 X64Rax, X64MovToXmm width X64Xmm1 X64R10,
-        X64FloatCompare width X64Xmm0 X64Xmm1]
-      else codegen_join [codegen_signed_operand ty X64Rax, codegen_signed_operand ty X64R10,
-        codegen_raw [X64ArithmeticReg width X64Compare X64Rax X64R10]] in
-    codegen_parts ([codegen_load_value_with lookup_slot X64Rax left, codegen_load_value_with lookup_slot X64R10 right,
-      codegen_ready flags]
-        : List (Either(NativeCodegenError, List CodegenAtom)));
+    let load_left : Either NativeCodegenError (List CodegenAtom) := codegen_load_value_with lookup_slot X64Rax left in
+    match codegen_u32_rhs ty right with
+    | Just low => codegen_parts [load_left, codegen_ready (codegen_raw [X64ArithmeticImm32 X64Bits32 X64Compare X64Rax low])]
+    | Nothing =>
+      let width : X64Width := codegen_width ty in
+      let flags : List CodegenAtom := if mir_type_float ty then
+        codegen_raw [X64MovToXmm width X64Xmm0 X64Rax, X64MovToXmm width X64Xmm1 X64R10,
+          X64FloatCompare width X64Xmm0 X64Xmm1]
+        else codegen_join [codegen_signed_operand ty X64Rax, codegen_signed_operand ty X64R10,
+          codegen_raw [X64ArithmeticReg width X64Compare X64Rax X64R10]] in
+      codegen_parts [load_left, codegen_load_value_with lookup_slot X64R10 right, codegen_ready flags]
+    end;
 
 -- An unordered SSE comparison sets parity, carry and zero together.
 private def codegen_compare_jumps (ty : MirType) (operation : MirComparison)
@@ -139,12 +165,16 @@ private def codegen_compare_jumps (ty : MirType) (operation : MirComparison)
 private def codegen_comparison_with (lookup_slot : CodegenSlotLookup) (block : Nat) (site : Nat) (id : Nat)
     (operation : MirComparison) (left : MirValue) (right : MirValue) : Either NativeCodegenError (List CodegenAtom) :=
     match codegen_value_type_with lookup_slot left with | Left err => Left NativeCodegenError (List CodegenAtom) err | Right ty =>
-      let yes : CodegenLabel := CodegenSiteLabel block site 0 in
       let finish : CodegenLabel := CodegenSiteLabel block site 1 in
-      codegen_parts ([codegen_compare_flags lookup_slot ty left right,
-        codegen_ready (Cons CodegenAtom (CodegenInstruction (X64MovImm32 X64Rax codegen_zero))
-          (append CodegenAtom (codegen_compare_jumps ty operation yes finish)
-            [CodegenMark yes, CodegenInstruction (X64MovImm32(X64Rax, pe_word32 1)), CodegenMark finish])),
+      let zero : CodegenAtom := CodegenInstruction (X64MovImm32 X64Rax codegen_zero) in
+      let one : CodegenAtom := CodegenInstruction (X64MovImm32 X64Rax (pe_word32 1)) in
+      -- MOV preserves the comparison flags until the conditional jump.
+      let result : List CodegenAtom := if mir_type_float ty then
+        let yes : CodegenLabel := CodegenSiteLabel block site 0 in
+        Cons CodegenAtom zero (append CodegenAtom (codegen_compare_jumps ty operation yes finish)
+          [CodegenMark yes, one, CodegenMark finish])
+        else [one, CodegenJumpIf (codegen_condition ty operation) finish, zero, CodegenMark finish] in
+      codegen_parts ([codegen_compare_flags lookup_slot ty left right, codegen_ready result,
         codegen_save_with lookup_slot id X64Rax] : List (Either(NativeCodegenError, List CodegenAtom))) end;
 
 def codegen_argument_register (index : Nat) : X64Register :=
@@ -477,11 +507,15 @@ private def codegen_selected_binary (lookup_slot : CodegenSlotLookup) (block : N
         match codegen_register_same output reg with | False => output | True =>
           match codegen_register_value bindings left with | Nothing => X64Rax | Just lhs =>
             match codegen_register_same lhs reg with | True => output | False => X64Rax end end end end in
-      codegen_parts [codegen_register_load_with lookup_slot bindings target left,
-        match rhs with | Nothing => codegen_load_value_with lookup_slot X64R10 right | Just _ => codegen_ready [] end,
-        codegen_ready (codegen_binary_atoms_at ty operation block site target
-          (match rhs with | Nothing => X64R10 | Just reg => reg end)),
-        codegen_ready (codegen_register_result slot (leb_nat 32 (mir_type_bits ty)) target assigned)] end;
+      let load := codegen_register_load_with lookup_slot bindings target left in
+      let finish := codegen_ready (codegen_register_result slot (leb_nat 32 (mir_type_bits ty)) target assigned) in
+      match codegen_literal_arithmetic ty target operation right with
+      | Just atoms => codegen_parts [load, codegen_ready atoms, finish]
+      | Nothing => codegen_parts [load,
+          match rhs with | Nothing => codegen_load_value_with lookup_slot X64R10 right | Just _ => codegen_ready [] end,
+          codegen_ready (codegen_binary_atoms_at ty operation block site target
+            (match rhs with | Nothing => X64R10 | Just reg => reg end)), finish]
+      end end;
 
 private def CodegenInstructionEmitter : Type := Nat -> Nat -> MirInstruction -> Either NativeCodegenError (List CodegenAtom);
 
@@ -545,12 +579,15 @@ private def codegen_register_loop_atoms (lookup_slot : CodegenSlotLookup) (block
       | Left err => Left NativeCodegenError (List CodegenAtom) err
       | Right counter_type =>
         let source : X64Register := if eq_nat counter i then X64R8 else X64R9 in
-        let bound : X64Register := match second with | Nothing => X64R9
-          | Just _ => fromMaybe X64Register X64R10 (codegen_register_value bindings limit) end in
-        codegen_parts [enter, match second with | Nothing => codegen_ready [] | Just _ =>
-          codegen_register_load_with lookup_slot bindings bound limit end,
-          codegen_ready (codegen_join [codegen_raw [X64ArithmeticReg (codegen_width counter_type) X64Compare source bound],
-            [CodegenJumpIf (codegen_condition counter_type comparison) (inner body)],
+        let compare (reg : X64Register) := codegen_ready (codegen_raw
+          [X64ArithmeticReg (codegen_width counter_type) X64Compare source reg]) in
+        let flags := match second with | Nothing => compare X64R9
+          | Just _ => match codegen_u32_rhs counter_type limit with
+            | Just low => codegen_ready (codegen_raw [X64ArithmeticImm32 X64Bits32 X64Compare source low])
+            | Nothing => let bound := fromMaybe X64Register X64R10 (codegen_register_value bindings limit) in
+              codegen_parts [codegen_register_load_with lookup_slot bindings bound limit, compare bound] end end in
+        codegen_parts [enter, flags,
+          codegen_ready (codegen_join [[CodegenJumpIf (codegen_condition counter_type comparison) (inner body)],
             codegen_save_slot a X64R8, match second with | Nothing => [] | Just update =>
               let (CodegenLoopUpdateOf b _ _) := update in codegen_save_slot b X64R9 end,
             [CodegenJump (CodegenBlockLabel finish)]])]
