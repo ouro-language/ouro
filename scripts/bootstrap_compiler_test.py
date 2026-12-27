@@ -721,7 +721,8 @@ class BootstrapCompilerTests(unittest.TestCase):
                     packet.write_bytes(damaged)
                     candidate = self.root / mutation
                     candidate.mkdir()
-                    self.assertIsNone(bootstrap_historical.restore(packet, candidate, seed, bootstrap.historical_key))
+                    with patch.object(Path, "rename", side_effect=AssertionError("moved unverified output")):
+                        self.assertIsNone(bootstrap_historical.restore(packet, candidate, seed, bootstrap.historical_key))
                     self.assertFalse((candidate / "out").exists())
             damaged = packet.read_bytes()
             snapshot = self.historical_fixture("rebuild")
@@ -733,6 +734,96 @@ class BootstrapCompilerTests(unittest.TestCase):
             self.assertTrue(all(row["commands"] and row["pass"] for row in report["phases"][:2]))
             if packet.exists():
                 self.assertEqual(packet.read_bytes(), damaged)
+
+    def historical_restore_fixture(self):
+        cache = self.root / "shared"
+        snapshot = self.historical_fixture("source", bridge2=True)
+        with patch.object(bootstrap, "run_limited", side_effect=self.fake_run):
+            bootstrap.chain(self.work, snapshot, build, historical_cache=cache)
+        return cache / (bootstrap.historical_key(snapshot["selected"], 1) + ".zip"), snapshot
+
+    def test_historical_restore_retries_only_the_verified_rename(self):
+        packet, snapshot = self.historical_restore_fixture()
+        reader = self.root / "reader"
+        reader.mkdir()
+        digest = sha256_file(packet)
+        timing = {}
+        attempts = []
+        rename = Path.rename
+
+        def locked_once(source, target):
+            attempts.append((source, target))
+            if len(attempts) == 1:
+                error = PermissionError("locked producer")
+                error.winerror = 32
+                raise error
+            return rename(source, target)
+
+        with (patch.object(Path, "rename", locked_once),
+              patch.object(bootstrap_historical.time, "sleep") as pause,
+              patch.object(bootstrap_historical, "verified_origin", wraps=bootstrap_historical.verified_origin) as verify,
+              patch.object(bootstrap_historical, "copy_hash", wraps=bootstrap_historical.copy_hash) as copy_hash):
+            restored = bootstrap_historical.restore(packet, reader, snapshot, bootstrap.historical_key,
+                                                    expected_sha256=digest, timing=timing)
+        self.assertEqual(restored["sha256"], digest)
+        self.assertEqual((timing["cache"], timing["reason"]), ("hit", "verified"))
+        self.assertEqual(attempts, [attempts[0]] * 2)
+        pause.assert_called_once_with(0.025)
+        verify.assert_called_once()
+        payloads = bootstrap_historical.payload_names(snapshot)
+        self.assertEqual(copy_hash.call_count, 1 + len(payloads))
+        for name in payloads:
+            self.assertEqual(sha256_file(reader / name), sha256_file(self.work / name))
+
+    def test_historical_restore_limits_rename_retries_to_windows_locks(self):
+        packet, snapshot = self.historical_restore_fixture()
+        for code, count in ((5, 4), (32, 4), (33, 4), (87, 1), (None, 1)):
+            with self.subTest(winerror=code):
+                reader = self.root / str(code)
+                reader.mkdir()
+                timing = {}
+                error = PermissionError("rename denied")
+                if code is not None:
+                    error.winerror = code
+                with (patch.object(Path, "rename", side_effect=error) as move,
+                      patch.object(bootstrap_historical.time, "sleep") as pause):
+                    self.assertIsNone(bootstrap_historical.restore(packet, reader, snapshot, bootstrap.historical_key,
+                                                                  timing=timing))
+                self.assertEqual(move.call_count, count)
+                self.assertEqual([call.args[0] for call in pause.call_args_list], [0.025 * n for n in range(1, count)])
+                self.assertEqual((timing["cache"], timing["reason"]), ("miss", "restore_failed"))
+                self.assertEqual(list(reader.iterdir()), [])
+
+    def test_historical_restore_stops_when_another_output_appears(self):
+        packet, snapshot = self.historical_restore_fixture()
+        error = PermissionError("locked producer")
+        error.winerror = 5
+        for kind in ("directory", "dangling"):
+            with self.subTest(kind=kind):
+                reader = self.root / kind
+                reader.mkdir()
+                output = reader / "out"
+                timing = {}
+
+                def claim_output(_delay, kind=kind, output=output):
+                    if kind == "directory":
+                        output.mkdir()
+                    else:
+                        try:
+                            output.symlink_to(output.parent / "absent", target_is_directory=True)
+                        except OSError as exc:
+                            if getattr(exc, "winerror", None) == 1314:
+                                self.skipTest("directory symlinks require Windows privileges")
+                            raise
+
+                with (patch.object(Path, "rename", side_effect=error) as move,
+                      patch.object(bootstrap_historical.time, "sleep", side_effect=claim_output)):
+                    self.assertIsNone(bootstrap_historical.restore(packet, reader, snapshot, bootstrap.historical_key,
+                                                                  timing=timing))
+                move.assert_called_once()
+                self.assertEqual(timing["reason"], "existing_output")
+                self.assertEqual(list(reader.iterdir()), [output])
+                self.assertTrue(output.is_symlink() if kind == "dangling" else output.is_dir())
 
     def test_concurrent_historical_publishers_expose_a_complete_entry(self):
         from concurrent.futures import ThreadPoolExecutor
