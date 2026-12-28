@@ -34,6 +34,23 @@ private def capture_emission (kind : Nat) (recursive : Bool) (values : List MirV
         else False
       else False);
 
+private def capture_partial_order (program : CheckedProgram) : Bool :=
+    let compiler := checked_word_compiler program in
+    let slot (value : MirValue) : Nat := match value with | MirUse id => id | MirBits _ _ => 99 end in
+    let check (compact : Bool) (captures : List MirValue) (expected : List Nat) (size : Nat) : Bool :=
+      let body (inputs : List MirValue) (entered : ManagedState) : Either NativeLowerError ManagedResult :=
+        if pe_bytes_equal (map MirValue Nat slot inputs) expected then
+          Right NativeLowerError ManagedResult (ManagedResultOf (MirUse 1) entered)
+        else Left NativeLowerError ManagedResult (LowerInvalidCall 0) in
+      let result := managed_partial_callable compiler compact b"partial" captures body (checked_word_state 2) in
+      if let Right caller := checked_word_fragment_result MirManagedPtr result then
+        let code := mir_program_instructions (MirProgramDef [caller] [] [] 1) in
+        eqNat (length MirInstruction code) size
+      else False in
+    check True [] [1] 4 && check True [MirUse 1] [0,1] 4 &&
+      check True [MirUse 1, MirUse 0] [2,3,1] 8 &&
+      check False [] [1] 6 && check False [MirUse 1] [2,1] 7;
+
 private def capture_bindings (two : Bool) : Bool :=
     let erased : Maybe MirValue := Nothing MirValue in
     let present (id : Nat) : Maybe MirValue := Just MirValue (MirUse id) in
@@ -237,6 +254,38 @@ private def table_test_fields (_ : Unit) : List StartupTest :=
        (notb (choose [0,0,1] selectors) && notb (choose [0,0,0] [CRel 1, computed, CRel 0]) &&
         notb (choose [0,0] [CRel 1, CRel 0]))];
 
+private def table_test_nat_literal (_ : Unit) : List StartupTest :=
+    let zero := CConstruct 7 0 0 in
+    let succ (term : CoreTerm) := CApp (CConstruct 7 1 0) term in
+    let two := succ (succ zero) in
+    let literal (fuel expected : Nat) (term : CoreTerm) : Bool :=
+      if let Right result := managed_nat_literal 7 fuel term then
+        if let Just actual := (result : Maybe Nat) then eqNat actual expected else False
+      else False in
+    let exhausted (fuel : Nat) (term : CoreTerm) : Bool :=
+      if let Left error := managed_nat_literal 7 fuel term then
+        if let LowerResourceExhausted := (error : NativeLowerError) then True else False
+      else False in
+    let invalid (term : CoreTerm) : Bool :=
+      if let Left error := managed_nat_literal 7 2 (succ term) then
+        if let LowerInvalidCall id := (error : NativeLowerError) then eqNat id 7 else False
+      else False in
+    let miss (term : CoreTerm) : Bool :=
+      if let Right result := managed_nat_literal 7 2 (succ term) then
+        if let Nothing := (result : Maybe Nat) then True else False
+      else False in
+    let other : List CoreTerm := [CRel 0, CSort 0, CPi zero zero, CLam zero zero, CLetIn zero zero zero,
+      CConst 0, CInd 7, CCase (MkCaseInfo 7 0 [0,1]) zero zero [], CFix 0 0 1 zero zero,
+      CStrLit 0 0, CStrBytes [] 0, CApp (CRel 0) zero] in
+    [startup_test_assert "Nat literals need one fuel unit per successor and one for zero"
+       (literal 1 0 zero && literal 3 2 two && exhausted 2 two && exhausted 0 zero),
+     startup_test_assert "Malformed Nat constructors retain their family error beneath a successor"
+       (invalid (CConstruct 7 1 0) && invalid (CConstruct 7 0 1) &&
+        invalid (CApp zero zero) && invalid (CApp (CConstruct 7 1 1) zero)),
+     startup_test_assert "Nat literals reject foreign families before checking constructor shape"
+       (miss (CConstruct 8 2 3) && miss (CApp (CConstruct 8 2 3) zero)),
+     startup_test_assert "Nonliteral tails discard the accumulated successors" (all CoreTerm miss other)];
+
 private def table_test_calls (_ : Unit) : List StartupTest :=
     let number : CoreTerm := CInd 42 in
     let flag : CoreTerm := CInd 43 in
@@ -301,7 +350,7 @@ def main : IO Unit :=
     let pair (law : Pair String Bool) : StartupTest :=
       let (MkPair label passed) := law in startup_test_assert label passed in
     let combine : List StartupTest -> List StartupTest -> List StartupTest := append StartupTest in
-    let scalar := combine (native_byte_list_laws MkUnit)
+    let scalar := combine (combine (native_byte_list_laws MkUnit) (table_test_nat_literal MkUnit))
       (combine (table_test_fields MkUnit) (table_test_choice MkUnit)) in
     let indexed := combine (combine scalar (table_test_roles MkUnit))
       (combine (table_test_symbols MkUnit) (table_test_laws compiler_test_wide_nat_base)) in
@@ -314,6 +363,8 @@ def main : IO Unit :=
          (capture_emission 5 False [MirUse 1] 1),
        startup_test_assert "A recursive singleton traces the closure itself"
          (capture_emission 3 True [managed_bits MirManagedPtr 0] 2),
+       startup_test_assert "Partial calls append the argument without capturing it in either environment layout"
+         (checked_word_with capture_partial_order),
        startup_test_assert "Erased slots survive direct capture binding" (capture_bindings False),
        startup_test_assert "Two captures keep separate field loads in scope order" (capture_bindings True)]
       (combine (map (Pair String Bool) StartupTest pair (native_direct_tests MkUnit))

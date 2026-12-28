@@ -402,6 +402,9 @@ def managed_unbox_boolean (compiler : ManagedCompiler) (value : MirValue) (state
                                 (fun bits after =>
                                   managed_convert MirU8 MirNarrow bits after))))))))));
 
+private def managed_load_capture (index : Nat) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    managed_load MirManagedPtr (MirUse 0) (40 + 8 * index) state;
+
 private def managed_capture_fields : ManagedScope -> Nat -> ManagedState
     -> Either NativeLowerError (Pair ManagedScope ManagedState) :=
   fix capture (scope : ManagedScope) (index : Nat) (state : ManagedState)
@@ -415,19 +418,27 @@ private def managed_capture_fields : ManagedScope -> Nat -> ManagedState
             MkPair ManagedScope ManagedState (Cons(Maybe MirValue, Nothing MirValue, values)) after end)
           (capture rest index state)
       | Just _ => lower_bind ManagedResult (Pair ManagedScope ManagedState)
-          (managed_load(MirManagedPtr, MirUse 0, 40 + 8 * index, state))
+          (managed_load_capture index state)
           (fun (loaded : ManagedResult) => match loaded with | ManagedResultOf value next =>
             lower_map (Pair ManagedScope ManagedState) (Pair ManagedScope ManagedState)
               (fun (tail : Pair ManagedScope ManagedState) => match tail with | MkPair values after =>
                 MkPair ManagedScope ManagedState (Cons(Maybe MirValue, Just MirValue value, values)) after end)
               (capture rest (S index) next) end) end end;
 
+private def managed_at_most_one_capture : ManagedScope -> Bool -> Bool :=
+    fix scan (scope : ManagedScope) (seen : Bool) : Bool :=
+      match scope with
+      | Nil => True
+      | Cons slot rest => match slot with
+        | Nothing => scan rest seen
+        | Just _ => if seen then False else scan rest True end end;
+
 -- The environment argument is already a traced pointer. Zero captures use
 -- null. A single capture uses that pointer directly, retaining erased slots
 -- in the lexical scope. Two or more use the ordinary kind-2 environment.
 def managed_capture_scope (scope : ManagedScope) (index : Nat) (state : ManagedState)
     : Either NativeLowerError (Pair ManagedScope ManagedState) :=
-    if eqNat index 0 && nullb MirValue (drop MirValue 1 (managed_values scope)) then
+    if eqNat index 0 && managed_at_most_one_capture scope False then
       let bind (slot : Maybe MirValue) : Maybe MirValue := match slot with
         | Nothing => Nothing MirValue | Just _ => Just MirValue (MirUse 0) end in
       Right NativeLowerError (Pair ManagedScope ManagedState)
@@ -488,20 +499,50 @@ def managed_invoke (compiler : ManagedCompiler) (kind : Nat) (closure : MirValue
 
 def ManagedActionBody : Type := List MirValue -> ManagedState -> Either NativeLowerError ManagedResult;
 
-def managed_callable (compiler : ManagedCompiler) (kind : Nat) (name : List Nat) (captures : List MirValue)
+-- These captures have no erased slots. The suffix belongs to the callee and never enters the environment.
+private def managed_load_values (suffix : List MirValue)
+    : List MirValue -> Nat -> ManagedState -> Either NativeLowerError ManagedFields :=
+  fix load (captures : List MirValue) (index : Nat) (state : ManagedState) : Either NativeLowerError ManagedFields :=
+    match captures with
+    | Nil => Right NativeLowerError ManagedFields (ManagedFieldsOf suffix state)
+    | Cons _ rest => match managed_load_capture index state with
+      | Left err => Left NativeLowerError ManagedFields err
+      | Right result => let (ManagedResultOf value next) := result in
+        match load rest (S index) next with
+        | Left err => Left NativeLowerError ManagedFields err
+        | Right fields => let (ManagedFieldsOf values after) := fields in
+            Right NativeLowerError ManagedFields (ManagedFieldsOf (Cons MirValue value values) after)
+        end end end;
+
+private def managed_callable_using (compiler : ManagedCompiler) (compact : Bool) (kind : Nat) (name : List Nat)
+    (captures suffix : List MirValue)
     (body : ManagedActionBody) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     let caller : LowerState := managed_flow state in
     lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_symbol state)
       (fun (fresh : Pair Nat ManagedState) => match fresh with | MkPair symbol reserved =>
-        lower_bind (Pair ManagedScope ManagedState) ManagedResult
-          (managed_capture_scope (map(MirValue, Maybe MirValue, Just MirValue, captures)) 0
-            (managed_with_flow(reserved, lower_empty_state 2)))
-          (fun (captured : Pair ManagedScope ManagedState) => match captured with | MkPair environment entered =>
-            managed_then (body(managed_values environment, entered)) (fun value after =>
-              let function : MirFunction := managed_finish_function symbol name
-                ([MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirManagedPtr] : List MirLocal) value after in
-              managed_emit_callable compiler kind symbol False captures
-                (managed_with_flow(managed_add_function function after, caller))) end) end);
+        let entered := managed_with_flow reserved (lower_empty_state 2) in
+        let lowered := match captures with
+          | Nil => body suffix entered
+          | Cons _ rest => if compact && nullb MirValue rest then body (Cons MirValue (MirUse 0) suffix) entered
+            else match managed_load_values suffix captures 0 entered with
+              | Left err => Left NativeLowerError ManagedResult err
+              | Right fields => let (ManagedFieldsOf values ready) := fields in body values ready end
+          end in
+        managed_then lowered (fun value after =>
+          let function := managed_finish_function symbol name
+            [MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirManagedPtr] value after in
+          let resumed := managed_with_flow (managed_add_function function after) caller in
+          if compact then managed_emit_callable compiler kind symbol False captures resumed
+          else managed_emit_environment compiler kind symbol False captures resumed) end);
+
+def managed_callable (compiler : ManagedCompiler) (kind : Nat) (name : List Nat) (captures : List MirValue)
+    (body : ManagedActionBody) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    managed_callable_using compiler True kind name captures [] body state;
+
+def managed_partial_callable (compiler : ManagedCompiler) (compact : Bool) (name : List Nat)
+    (captures : List MirValue) (body : ManagedActionBody) (state : ManagedState)
+    : Either NativeLowerError ManagedResult :=
+    managed_callable_using compiler compact 3 name captures [MirUse 1] body state;
 
 def managed_action (compiler : ManagedCompiler) (captures : List MirValue)
     (body : ManagedActionBody) (state : ManagedState) : Either NativeLowerError ManagedResult :=
