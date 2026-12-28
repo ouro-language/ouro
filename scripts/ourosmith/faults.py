@@ -127,8 +127,8 @@ FAULTS: tuple[Fault, ...] = (
     ),
     Fault(
         'ouro-iota-keep-params', "checker", 'compiler/file_elab_core.ouro',
-        'reduce (mk_app(branch, drop CoreTerm nparams arguments))',
-        'reduce (mk_app branch arguments)',
+        '| S next => consume rest next fields body',
+        '| S next => consume rest next fields (CApp body argument)',
         'Iota applies constructor fields to the branch after dropping uniform parameters.', ('CHK.iota-parameters',),
         legacy=('ml-iota-keep-params',),
     ),
