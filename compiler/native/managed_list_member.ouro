@@ -1,7 +1,7 @@
 -- Exact checked Nat membership. The sole referenced constant must itself be
 -- checked Nat equality over the same registered Nat and Bool families.
 import "managed_model.ouro", "managed_terms_common.ouro", "managed_nat_mul_shapes.ouro",
-  "managed_nat_binary.ouro", "managed_string_lists.ouro", "lower_model.ouro", "lower_loop.ouro",
+  "managed_nat.ouro", "managed_nat_binary.ouro", "managed_string_lists.ouro", "lower_model.ouro", "lower_loop.ouro",
   "lower_types.ouro", "lower_ops.ouro", "mir_model.ouro", "../file_check_environment.ouro",
   "../file_elab_core.ouro", "../file_elab_lookup.ouro", "../primitive_model.ouro";
 
@@ -37,7 +37,7 @@ private def member_candidate (compiler : ManagedCompiler) (fuel natural family b
     if let Right ids := managed_core_globals fuel body then
     if let Right target := lower_single Nat ids then
       if eqTerm fuel body (member_template natural family boolean target) then
-        let entries := managed_compiler_entries compiler in
+        let entries := managed_compiler_roles compiler in
         if lower_is_role entries (CInd natural) PrimitiveNatRole &&
            lower_is_role entries (CInd family) PrimitiveListRole &&
            lower_is_role entries (CInd boolean) PrimitiveBoolRole &&
@@ -47,7 +47,7 @@ private def member_candidate (compiler : ManagedCompiler) (fuel natural family b
     else miss else miss;
 
 -- A missed or exhausted probe leaves both globals to the ordinary path.
--- Compare the type and body before walking the full checked entry list.
+-- Compare the type and body before checking the registered families.
 def managed_list_member_recognize (compiler : ManagedCompiler) (fuel : Nat)
     (annotation body : CoreTerm) : Maybe (Pair Nat Nat) :=
     let miss : Maybe (Pair Nat Nat) := Nothing (Pair Nat Nat) in
@@ -73,21 +73,43 @@ private def member_advance (compiler : ManagedCompiler) (cursor header finish : 
           (fun tail next => managed_boolean compiler tag
             (managed_switch_block finish (MirJump header) (managed_emit (MirMove cursor tail) next))));
 
+-- Nil never inspects the needle. Its immutable limb count can be zero, so
+-- keep a separate flag and fill the cache on the first Cons only.
+private def member_compare (compiler : ManagedCompiler) (needle head : MirValue) (first cached : Nat)
+    (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    let remember (entered : ManagedState) : Either NativeLowerError ManagedState :=
+      lower_map ManagedResult ManagedState (fun (checked : ManagedResult) =>
+        let (ManagedResultOf size next) := checked in
+        managed_emit_all [MirMove cached size, MirMove first (managed_bits MirU8 0)] next)
+        (managed_nat_count compiler needle entered) in
+    lower_bind ManagedState ManagedResult (managed_nat_when (MirUse first) remember state)
+      (fun (ready : ManagedState) => managed_then (managed_nat_count compiler head ready)
+        (fun size next => managed_nat_compare_loop needle head (MirUse cached) size next));
+
+private def member_search (compiler : ManagedCompiler) (family : Nat) (needle : MirValue)
+    (cursor first cached : Nat) (start : ManagedState) : Either NativeLowerError ManagedResult :=
+    lower_bind LowerLoopBlocks ManagedResult (lower_loop_blocks (managed_flow start))
+      (fun (labels : LowerLoopBlocks) => let (LowerLoopAt header body finish flow) := labels in
+        managed_then (managed_string_list_tag compiler family (MirUse cursor)
+          (managed_with_flow start (lower_switch_block header (MirJump header) flow)))
+          (fun tag checked =>
+            managed_then (managed_load MirManagedPtr (MirUse cursor) 56
+              (managed_switch_block body (MirBranch tag body finish) checked))
+              (fun head ready => managed_then (member_compare compiler needle head first cached ready)
+                (fun order after => managed_then (managed_compare MirEqual order (managed_bits MirUSize 1) after)
+                  (member_advance compiler cursor header finish tag)))));
+
 private def member_loop (compiler : ManagedCompiler) (family : Nat) (needle items : MirValue)
     (state : ManagedState) : Either NativeLowerError ManagedResult :=
     lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirManagedPtr state)
       (fun (cell : Pair Nat ManagedState) => let (MkPair cursor next) := cell in
-        let start := managed_emit (MirMove cursor items) next in
-        lower_bind LowerLoopBlocks ManagedResult (lower_loop_blocks (managed_flow start))
-          (fun (labels : LowerLoopBlocks) => let (LowerLoopAt header body finish flow) := labels in
-            managed_then (managed_string_list_tag compiler family (MirUse cursor)
-              (managed_with_flow start (lower_switch_block header (MirJump header) flow)))
-              (fun tag checked =>
-                managed_then (managed_load MirManagedPtr (MirUse cursor) 56
-                  (managed_switch_block body (MirBranch tag body finish) checked))
-                  (fun head ready => managed_then (managed_nat_compare_body compiler needle head ready)
-                    (fun order after => managed_then (managed_compare MirEqual order (managed_bits MirUSize 1) after)
-                      (member_advance compiler cursor header finish tag))))));
+        lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirU8 next)
+          (fun (flag : Pair Nat ManagedState) => let (MkPair first ready) := flag in
+            lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirUSize ready)
+              (fun (slot : Pair Nat ManagedState) => let (MkPair cached allocated) := slot in
+                member_search compiler family needle cursor first cached
+                  (managed_emit_all [MirMove cursor items, MirMove first (managed_bits MirU8 1),
+                    MirMove cached (managed_bits MirUSize 0)] allocated))));
 
 -- Retain dependency scheduling, including normal checked-body preparation
 -- of the equality global even when its generated code becomes unreachable.

@@ -441,10 +441,33 @@ private def codegen_count_read (counts : Pair EntryIndex EntryIndex) (value : Mi
     : Pair EntryIndex EntryIndex :=
     match value with | MirBits _ _ => counts | MirUse id =>
       match counts with | MkPair read repeated => match entry_index_lookup id repeated with | Just _ => counts
-        | Nothing => match entry_index_lookup id read with
-          | Nothing => MkPair EntryIndex EntryIndex (entry_index_insert id EntryIndexReserved read) repeated
-          | Just _ => MkPair EntryIndex EntryIndex read (entry_index_insert id EntryIndexReserved repeated)
+        | Nothing => let updated := entry_index_insert_fresh id EntryIndexReserved read in
+          match updated with
+          | EntryIndexEmpty => MkPair EntryIndex EntryIndex read (entry_index_insert id EntryIndexReserved repeated)
+          | EntryIndexNode _ _ _ _ _ => MkPair EntryIndex EntryIndex updated repeated
           end end end end;
+
+-- Follow mir_reads in operand order without building a list for each instruction.
+private def codegen_count_instruction (counts : Pair EntryIndex EntryIndex) (instruction : MirInstruction)
+    : Pair EntryIndex EntryIndex :=
+    match instruction with
+    | MirMove _ value => codegen_count_read counts value
+    | MirBinaryOp _ _ a b => codegen_count_read (codegen_count_read counts a) b
+    | MirCompare _ _ a b => codegen_count_read (codegen_count_read counts a) b
+    | MirConvert _ _ value => codegen_count_read counts value
+    | MirLoad _ address _ => codegen_count_read counts address
+    | MirStore address _ value => codegen_count_read (codegen_count_read counts address) value
+    | MirLoadAt _ address offset => codegen_count_read (codegen_count_read counts address) offset
+    | MirStoreAt address offset value =>
+        codegen_count_read (codegen_count_read (codegen_count_read counts address) offset) value
+    | MirPointerAdd _ address offset => codegen_count_read (codegen_count_read counts address) offset
+    | MirManagedAlloc _ _ _ _ bytes => codegen_count_read counts bytes
+    | MirAddress _ _ => counts
+    | MirManagedContext _ => counts
+    | MirCall _ _ target args =>
+        let prior := match target with
+          | MirDirect _ => counts | MirIndirect _ address => codegen_count_read counts address end in
+        foldl MirValue (Pair EntryIndex EntryIndex) codegen_count_read prior args end;
 
 -- Each selected pair consumes the only read before leaving the block. Count
 -- every operand, including both operands of one instruction and edge uses.
@@ -453,10 +476,13 @@ private def codegen_read_once (blocks : List MirBlock) : Nat -> Bool :=
       (fun (incoming : Pair EntryIndex EntryIndex) (block : MirBlock) =>
         match block with | MirBlockDef _ instructions term =>
           let prior : Pair EntryIndex EntryIndex := foldl MirInstruction (Pair EntryIndex EntryIndex)
-            (fun (known : Pair EntryIndex EntryIndex) (instruction : MirInstruction) =>
-              foldl MirValue (Pair EntryIndex EntryIndex) codegen_count_read known (mir_reads instruction))
-            incoming instructions in
-          foldl MirValue (Pair EntryIndex EntryIndex) codegen_count_read prior (mir_terminator_reads term) end)
+            codegen_count_instruction incoming instructions in
+          match term with
+          | MirBranch value _ _ => codegen_count_read prior value
+          | MirReturn result => match result with
+            | Nothing => prior | Just value => codegen_count_read prior value end
+          | MirJump _ => prior
+          | MirTrap => prior end end)
       (MkPair EntryIndex EntryIndex EntryIndexEmpty EntryIndexEmpty) blocks in
     match counts with | MkPair read repeated => fun (id : Nat) =>
       match entry_index_lookup id repeated with | Just _ => False
