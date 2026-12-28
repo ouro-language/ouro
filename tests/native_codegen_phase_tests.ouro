@@ -187,6 +187,16 @@ private def phase_root_plan (name : String) (block : MirBlock) (facts : List Mir
           if mir_live_safepoint instruction then [clear] else []) annotated in
       assert_true name (live_test_set_lists actual expected) end;
 
+private def phase_same_atoms (selected expected : List CodegenAtom) : Bool :=
+    match codegen_assemble selected 0 0 with
+    | Left _ => False | Right actual =>
+      match codegen_assemble expected 0 0 with
+      | Left _ => False | Right reference =>
+        let (CodegenEncodedParts bytes fixups sites) := actual in
+        let (CodegenEncodedParts wanted _ _) := reference in
+        andb (pe_bytes_equal bytes wanted) (andb (nullb PeFixup fixups) (nullb NativeCallSite sites))
+      end end;
+
 private def phase_successor_facts : List Test :=
     let wide : Nat := S (pow_nat 2 64) in
     let facts : List MirBlockFact := append MirBlockFact
@@ -199,6 +209,7 @@ private def phase_successor_facts : List Test :=
       | Nil => False | Cons item rest => let (MkPair _ actual) := item in
         andb (nullb (Pair MirInstruction (List Nat)) rest) (pe_bytes_equal actual expected) end end in
     let missing : MirBlock := block (MirBranch (MirUse 1) (S wide) 99) in
+    let emit (item : MirBlock) := codegen_block_selector (MirProgramDef [] [] [] 0) live_test_slots 72 facts [item] item in
     [assert_true "Win64 reuses the first fact for each ID and preserves branch order"
        (andb (exact (annotate (block (MirJump wide))) [2,0])
          (exact (annotate (block (MirBranch (MirUse 1) wide 1))) [2,3,0])),
@@ -209,6 +220,21 @@ private def phase_successor_facts : List Test :=
         | Left problem => if let NativeMirError error := (problem : NativeCodegenError) then
             if let MirUnknownBlock id := (error : MirError) then eq_nat id (S wide) else False
           else False end),
+     assert_true "Win64 reports the first missing successor before emission without a safepoint"
+       (match emit missing with | Right _ => False
+        | Left problem => if let NativeMirError error := (problem : NativeCodegenError) then
+            if let MirUnknownBlock id := (error : MirError) then eq_nat id (S wide) else False
+          else False end),
+     assert_true "Win64 emits a managed move without a safepoint when its successor is known"
+       (match emit (MirBlockDef 0 [MirMove 2 (MirUse 0)] (MirJump 1)) with
+        | Left _ => False | Right atoms =>
+          let finish := CodegenMark (CodegenBlockLabel 1) in
+          let enter := CodegenJump (CodegenBlockLabel 0) in
+          phase_same_atoms (Cons CodegenAtom enter (append CodegenAtom atoms [finish]))
+            [enter, CodegenMark (CodegenBlockLabel 0),
+             CodegenInstruction (X64Load X64Bits64 X64Rax (X64Base X64Rsp (codegen_disp 32))),
+             CodegenInstruction (X64Store X64Bits64 (X64Base X64Rsp (codegen_disp 48)) X64Rax),
+             CodegenJump (CodegenBlockLabel 1), finish] end),
      assert_true "Win64 scalar frames require no successor facts"
        (exact (codegen_block_instructions [] facts missing) [])];
 
@@ -235,17 +261,8 @@ private def phase_clear_parity (slots : List CodegenSlot) (clear : List Nat) : B
     let expected : List NativeRootSlot := filter NativeRootSlot
       (fun (root : NativeRootSlot) => let (NativeRootAt id _) := root in mir_has id clear)
       (codegen_root_slots slots) in
-    let same (selected expected_atoms : List CodegenAtom) : Bool :=
-      match codegen_assemble selected 0 0 with
-      | Left _ => False | Right actual =>
-        match codegen_assemble expected_atoms 0 0 with
-        | Left _ => False | Right reference =>
-          let (CodegenEncodedParts bytes fixups sites) := actual in
-          let (CodegenEncodedParts wanted _ _) := reference in
-          andb (pe_bytes_equal bytes wanted) (andb (nullb PeFixup fixups) (nullb NativeCallSite sites))
-        end end in
-    andb (same (codegen_clear_planned_roots slots clear) (codegen_clear_root_slots expected))
-      (same (codegen_clear_entry_roots slots clear) (codegen_clear_dead_roots slots clear));
+    andb (phase_same_atoms (codegen_clear_planned_roots slots clear) (codegen_clear_root_slots expected))
+      (phase_same_atoms (codegen_clear_entry_roots slots clear) (codegen_clear_dead_roots slots clear));
 
 private def phase_clear_sequences : Test :=
     let wide : Nat := S (pow_nat 2 64) in
@@ -278,11 +295,14 @@ private def phase_register_lookahead : Test :=
     let agrees (instruction : MirInstruction) : Bool :=
       let actual : Bool := starts [first, instruction, other] in
       if any MirValue (codegen_uses_local wide) (mir_reads instruction) then actual else notb actual in
-    let terminal := Just MirTerminator (MirReturn (Just MirValue use)) in
+    let ends (term : MirTerminator) : Bool :=
+      codegen_register_starts_with lookup (Just MirTerminator term) [first, other, other] in
     assert_true "Win64 checks both operands before a write and requires three instructions for register reuse"
       (all MirInstruction agrees cases && notb (starts [first, read]) &&
        starts [first, other, read] && notb (starts [first, first, read]) &&
-       codegen_register_starts_with lookup terminal [first, other, other]);
+       ends (MirReturn (Just MirValue use)) && ends (MirBranch use 2 3) &&
+       notb (ends (MirBranch (MirUse 1) wide 3)) && notb (ends (MirJump wide)) &&
+       notb (ends (MirReturn mir_fixture_no_value)) && notb (ends MirTrap));
 
 private def phase_register_read_counts : Test :=
     let wide : Nat := S (pow_nat 2 64) in
@@ -317,6 +337,21 @@ private def phase_register_read_counts : Test :=
       (all MirInstruction (fun (op : MirInstruction) => agrees [op] MirTrap) cases &&
        all MirTerminator (agrees []) [MirJump 2, MirBranch use 2 0, MirReturn (Just MirValue use),
          MirReturn mir_fixture_no_value, MirTrap]);
+
+private def phase_runtime_ids : Test :=
+    let wide := S (pow_nat 2 64) in
+    let signature := MirSignatureOf [] mir_fixture_void in
+    let programs : List MirProgram := [
+      MirProgramDef [] [] [] wide,
+      MirProgramDef [gc_test_body wide [], gc_test_body 5 []] [MirDataDef 4 False [0]] [] 5,
+      MirProgramDef [gc_test_body 5 []] [MirDataDef wide True [0], MirDataDef 6 False [1]] [] 5,
+      MirProgramDef [] [] [MirLibraryDef [1] [MirExternDef MirNoGc wide [2] signature], MirLibraryDef [3] []] 0,
+      MirProgramDef [] [] [MirLibraryDef [1] [], MirLibraryDef [2]
+        [MirExternBinary64Def MirNoGc wide [3] signature, MirExternDef MirNoGc 7 [4] signature]] 0] in
+    assert_true "Win64 reserves consecutive probe and runtime IDs above every symbol"
+      (all MirProgram (fun (program : MirProgram) =>
+        let largest := foldr Nat Nat maxNat 0 (mir_global_ids program) in
+        eqNat (codegen_probe_id program) (S largest) && eqNat (codegen_runtime_id program) (S (S largest))) programs);
 
 private def phase_shadow_symbols : Test :=
     let wide : Nat := S (pow_nat 2 64) in
@@ -357,7 +392,7 @@ private def phase_shadow_symbols : Test :=
 
 def native_codegen_phase_tests : List Test :=
     append Test (append Test phase_root_plans phase_successor_facts)
-    [phase_clear_sequences, phase_register_lookahead, phase_register_read_counts, phase_shadow_symbols,
+    [phase_clear_sequences, phase_register_lookahead, phase_register_read_counts, phase_runtime_ids, phase_shadow_symbols,
       phase_same_image "Incremental control code retains every image byte" mir_fixture_control,
       phase_same_image "Incremental arithmetic retains every image byte" mir_fixture_arithmetic,
       phase_same_image "Incremental memory code retains every image byte" mir_fixture_memory,

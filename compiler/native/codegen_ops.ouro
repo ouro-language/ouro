@@ -314,22 +314,28 @@ private def codegen_root_ids (slots : List CodegenSlot) : List Nat :=
     map NativeRootSlot Nat (fun (root : NativeRootSlot) => let (NativeRootAt id _) := root in id)
       (codegen_root_slots slots);
 
+private def codegen_without_live (instructions : List MirInstruction)
+    : Either NativeCodegenError (List (Pair MirInstruction (List Nat))) :=
+    Right NativeCodegenError (List (Pair MirInstruction (List Nat)))
+      (map MirInstruction (Pair MirInstruction (List Nat)) (fun (instruction : MirInstruction) =>
+        MkPair MirInstruction (List Nat) instruction []) instructions);
+
 private def codegen_live_from_roots (roots : List Nat) (is_root : Nat -> Bool) (facts : List MirBlockFact)
-    : MirBlock -> Either NativeCodegenError (List (Pair MirInstruction (List Nat))) :=
+    : Bool -> MirBlock -> Either NativeCodegenError (List (Pair MirInstruction (List Nat))) :=
     let after_block : MirBlock -> Either MirError (List Nat) := mir_live_after_indexed is_root facts in
-    fun block => match block with | MirBlockDef _ instructions _ => match roots with
-      | Nil => Right NativeCodegenError (List (Pair(MirInstruction, List Nat)))
-          (map MirInstruction (Pair(MirInstruction, List Nat)) (fun (instruction : MirInstruction) =>
-            MkPair(MirInstruction, List Nat, instruction, [] : List Nat)) instructions)
+    fun (need_live : Bool) (block : MirBlock) => match block with | MirBlockDef _ instructions _ => match roots with
+      | Nil => codegen_without_live instructions
       | Cons _ _ => match after_block block with
         | Left err => Left(NativeCodegenError, List (Pair(MirInstruction, List Nat)), NativeMirError err)
-        | Right after => match mir_live_instructions_with is_root instructions after with | MkPair _ annotated =>
-          Right NativeCodegenError (List (Pair(MirInstruction, List Nat))) annotated end end end end;
+        | Right after => if need_live then
+            match mir_live_instructions_with is_root instructions after with | MkPair _ annotated =>
+              Right NativeCodegenError (List (Pair(MirInstruction, List Nat))) annotated end
+          else codegen_without_live instructions end end end;
 
 def codegen_live_instructions (slots : List CodegenSlot) (facts : List MirBlockFact)
     : MirBlock -> Either NativeCodegenError (List (Pair MirInstruction (List Nat))) :=
     let roots : List Nat := codegen_root_ids slots in
-    codegen_live_from_roots roots (mir_id_membership roots) facts;
+    codegen_live_from_roots roots (mir_id_membership roots) facts True;
 
 private def codegen_written_roots (is_root : Nat -> Bool) (dirty : List Nat) (instruction : MirInstruction)
     : List Nat :=
@@ -361,7 +367,7 @@ def codegen_block_instructions (slots : List CodegenSlot) (facts : List MirBlock
     let roots : List Nat := codegen_root_ids slots in
     let is_root : Nat -> Bool := mir_id_membership roots in
     let annotate : MirBlock -> Either NativeCodegenError (List (Pair MirInstruction (List Nat))) :=
-      codegen_live_from_roots roots is_root facts in
+      codegen_live_from_roots roots is_root facts True in
     match roots with | Nil => annotate
     | Cons _ _ => let plan : List (Pair MirInstruction (List Nat)) -> List (Pair MirInstruction (List Nat)) :=
         codegen_plan_clears is_root roots in
@@ -642,10 +648,16 @@ private def codegen_register_loop_atoms (lookup_slot : CodegenSlotLookup) (block
         codegen_selected_binary lookup_slot body 1 bindings b (Just X64Register X64R9) second_op (MirUse j) second_rhs end,
       codegen_ready [CodegenJump (inner header)]];
 
-private def codegen_multiple_safepoints : List MirInstruction -> Bool -> Bool :=
-  fix more (items : List MirInstruction) (seen : Bool) : Bool :=
-    match items with | Nil => False | Cons instruction rest =>
-      if mir_live_safepoint instruction then if seen then True else more rest True
+private inductive CodegenSafepoints : Type :=
+  | CodegenNoSites : CodegenSafepoints
+  | CodegenOneSite : CodegenSafepoints
+  | CodegenManySites : CodegenSafepoints;
+
+private def codegen_safepoints : List MirInstruction -> Bool -> CodegenSafepoints :=
+  fix more (items : List MirInstruction) (seen : Bool) : CodegenSafepoints :=
+    match items with | Nil => if seen then CodegenOneSite else CodegenNoSites
+    | Cons instruction rest =>
+      if mir_live_safepoint instruction then if seen then CodegenManySites else more rest True
       else more rest seen end;
 
 private def codegen_block_with_reads (emit_instruction : CodegenInstructionEmitter) (lookup_slot : CodegenSlotLookup)
@@ -661,11 +673,15 @@ private def codegen_block_with_reads (emit_instruction : CodegenInstructionEmitt
     let clear_planned := codegen_clear_planned_roots slots in
     let loop_at : Nat -> Maybe CodegenRegisterLoop := codegen_register_loops lookup_slot read_once blocks in
     fun (block : MirBlock) => match block with | MirBlockDef id operations term =>
-      match annotate block with | Left err => Left NativeCodegenError (List CodegenAtom) err
+      -- Only safepoints consume live sets here. Frames with roots must
+      -- still check successor facts before selecting a loop or instruction.
+      let sites := if nullb Nat roots then CodegenNoSites else codegen_safepoints operations False in
+      let need_live := if let CodegenNoSites := sites then False else True in
+      match annotate need_live block with | Left err => Left NativeCodegenError (List CodegenAtom) err
       | Right live => match loop_at id with
       | Just loop => codegen_register_loop_atoms lookup_slot id loop
       | Nothing =>
-      let multiple : Bool := if nullb Nat roots then False else codegen_multiple_safepoints operations False in
+      let multiple := if let CodegenManySites := sites then True else False in
       let instructions := if multiple then plan live else live in
       let clear_roots := if multiple then clear_planned else clear_entry in
       -- One step consumes at least one instruction, including a selected span.
