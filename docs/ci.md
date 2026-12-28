@@ -916,7 +916,7 @@ and observed exit codes. The Windows job requires the current commit,
 
 The [Windows precision runner](../tests/native_precision_cores.ouro) launches
 each of the eleven core executables with its original entry point. The
-[ordered inventory](../tests/native_precision_core_model.ouro) binds 647
+[ordered inventory](../tests/native_precision_core_model.ouro) binds 653
 assertions to their positions and suite names. It includes both occurrences
 of the trailing-comma formatting check. Keep these lists in sync when a
 suite changes. Each Windows job verifies all twelve images against the
@@ -1763,7 +1763,7 @@ byte for byte with the hosted report from the same commit. The hosted
 repository gate stays in place.
 
 The [structural report suite](../tests/native_structural_report_tests.ouro)
-checks 673 ordered results. These include 25 groups covering 146 distinct
+checks 676 ordered results. These include 25 groups covering 146 distinct
 scanner inputs and 15 additional token and ownership checks.
 The [Python projection](../tools/structural/python_projection.ouro) preserves
 isolated surrogate escapes in string literals and distinguishes them from
