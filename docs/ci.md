@@ -3415,8 +3415,9 @@ receipt, source inputs, compiler and host ABI. A change to a Linux runner's
 image build can still use a linked tool for the same OS, architecture and libc.
 The artifact records the image and linker used to build it. Selected consumers
 run their own gates with these tools. CI requests 30 days of retention for
-compiler archives and tools built in dedicated jobs. The tool cache markers
-expire after seven days, which limits reuse even if the archives remain.
+compiler archives, tools built in dedicated jobs and their cache markers.
+Tools built inside a suite and their markers have a seven-day lifetime.
+Repository policy can shorten these periods.
 
 To trace reuse across pushes, look for `PR_CACHE: downloaded a verified archive`
 and the earlier run and attempt in the compiler job. Confirm that the

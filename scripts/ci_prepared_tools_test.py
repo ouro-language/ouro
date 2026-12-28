@@ -190,6 +190,7 @@ class PreparedToolTests(unittest.TestCase):
         self.assertEqual(field(marker, "if", 6), "${{ steps.staged.outputs.path != '' }}")
         self.assertEqual(field(marker, "name", 8), "${{ steps.inputs.outputs.marker }}")
         self.assertEqual(field(marker, "path", 8), "${{ steps.staged.outputs.path }}")
+        self.assertEqual(field(marker, "retention-days", 8), field(upload, "retention-days", 8))
         workflow = source.parents[2] / "workflows/ouro-pr.yml"
         producer = ci_gate.workflow_job(workflow.read_text(encoding="utf-8"), "prepare-smith")
         self.assertEqual(ci_gate.workflow_needs(producer), {"paths", "host-compiler"})
