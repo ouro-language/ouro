@@ -128,32 +128,49 @@ def _same_policy_tree(base, tree_id, local, ignored):
     return True
 
 
-def _policy_matches(base, tested, pull, local, ignored):
-    head, target = pull["head"]["sha"], pull["base"]["sha"]
-    if not all(isinstance(sha, str) and COMMIT.fullmatch(sha) for sha in (head, target, tested)):
-        return False
+def _policy_tree(base: str, tested: str, head: str, target: str) -> str | None:
     commit = _read(f"{base}/git/commits/{tested}")
     if commit.get("sha") != tested:
-        return False
+        return None
     tree_id = commit["tree"]["sha"]
     if tested != head:
-        return [row["sha"] for row in commit["parents"]] == [target, head] and _same_policy_tree(base, tree_id, local, ignored)
+        return tree_id if [row["sha"] for row in commit["parents"]] == [target, head] else None
     # Pull-request run metadata can identify the source head instead of GitHub's test merge.
     # The second compare page omits file patches, even for large pull requests.
     comparison = _read(f"{base}/compare/{target}...{head}?per_page=1&page=2")
     target_commit, ancestor = comparison["base_commit"], comparison["merge_base_commit"]
     if target_commit["sha"] != target:
-        return False
+        return None
     if ancestor["sha"] == target:
-        return _same_policy_tree(base, tree_id, local, ignored)
+        return tree_id
     if ancestor["sha"] == head:
-        return _same_policy_tree(base, target_commit["commit"]["tree"]["sha"], local, ignored)
+        return target_commit["commit"]["tree"]["sha"]
     # A cross-directory rename can change a merged policy file even when its subtree changed on only one side.
-    return False
+    return None
 
 
-def _rerun_policy_matches(source: str) -> bool:
+def _policy_matches(base, tested, pull, local, ignored, merge):
+    head, target = pull["head"]["sha"], pull["base"]["sha"]
+    if not all(isinstance(sha, str) and COMMIT.fullmatch(sha) for sha in (head, target, tested)):
+        return False
+    if merge and merge != tested:
+        # GitHub updates pull_requests[].head.sha on old runs after a push.
+        # Bind the sealed test merge to the run's immutable source SHA. Its
+        # whole tree must also be derivable independently from those parents.
+        tree = _policy_tree(base, merge, tested, target)
+        if not tree or tree != _policy_tree(base, tested, tested, target):
+            return False
+    else:
+        if merge and tested == head:
+            return False
+        tree = _policy_tree(base, tested, head, target)
+    return bool(tree) and _same_policy_tree(base, tree, local, ignored)
+
+
+def _rerun_policy_matches(source: str, merge: str) -> bool:
     tested = _checked_revision()
+    if merge and merge != tested:
+        return False
     commit = subprocess.check_output(["git", "--no-replace-objects", "cat-file", "commit", tested])
     headers = commit.split(b"\n\n", 1)[0].splitlines()
     parents = [line.removeprefix(b"parent ").decode("ascii") for line in headers if line.startswith(b"parent ")]
@@ -171,7 +188,7 @@ def _marker_in_seal(artifact, job, attempt, seal):
             and uploaded < finished)
 
 
-def _seal(base, run, attempt, job_names, prefix, *, rerun_marker=None):
+def _seal(base, run, attempt, job_names, prefix, *, pr_head=None, rerun_marker=None):
     for page in range(1, 7):
         result = _read(f"{base}/actions/runs/{run}/attempts/{attempt}/jobs?per_page={JOB_PAGE_SIZE}&page={page}")
         jobs = result.get("jobs")
@@ -183,10 +200,16 @@ def _seal(base, run, attempt, job_names, prefix, *, rerun_marker=None):
                 continue
             seals = [step for step in job["steps"] if step.get("status") == "completed"
                      and step.get("conclusion") == "success" and step["name"].startswith(prefix)]
-            if len(seals) == 1:
-                digest = seals[0]["name"][len(prefix):]
-                if DIGEST.fullmatch(digest) and (rerun_marker is None or _marker_in_seal(rerun_marker, job, attempt, seals[0])):
-                    return digest
+            if len(seals) != 1:
+                continue
+            digest, separator, merge = seals[0]["name"][len(prefix):].partition(" ")
+            if not DIGEST.fullmatch(digest):
+                continue
+            if separator and (not pr_head or not COMMIT.fullmatch(merge) or job.get("head_sha") != pr_head
+                              or job.get("run_attempt") != attempt):
+                continue
+            if rerun_marker is None or _marker_in_seal(rerun_marker, job, attempt, seals[0]):
+                return digest, merge
         if len(jobs) < JOB_PAGE_SIZE:
             break
     return None
@@ -236,15 +259,19 @@ def _find_producer(marker: str, job_name: str | tuple[str, ...], step_prefix: st
             rerun = bool(compiler) and run_id == ctx.run_id
             if rerun and origin.get("head_sha") != run["head_sha"]:
                 continue
-            producer_digest = _seal(base, run_id, attempt, job_names, step_prefix, rerun_marker=artifact if rerun else None)
-            if not producer_digest:
+            seal = _seal(base, run_id, attempt, job_names, step_prefix, pr_head=run["head_sha"],
+                         rerun_marker=artifact if rerun else None)
+            if not seal:
+                continue
+            producer_digest, merge = seal
+            if merge and origin.get("head_sha") != run["head_sha"]:
                 continue
             if rerun:
-                matches = _rerun_policy_matches(run["head_sha"])
+                matches = _rerun_policy_matches(run["head_sha"], merge)
             else:
                 if local_policy is None:
                     local_policy = _local_tree(ignored)
-                matches = _policy_matches(base, run["head_sha"], pulls[0], local_policy, ignored)
+                matches = _policy_matches(base, run["head_sha"], pulls[0], local_policy, ignored, merge)
             if matches:
                 return ctx, run_id, attempt, producer_digest, artifact
             print(f"PR_CACHE: run {run_id}, attempt {attempt}: producer revision or build policy differs", file=sys.stderr)
@@ -386,8 +413,8 @@ def main_compiler_producer(ctx: Context, key: str, history: str) -> tuple[dict, 
         workflow = _read(f"{base}/contents/{WORKFLOW}?ref={commit}")
         if workflow.get("type") != "file" or workflow.get("sha") != local_workflow:
             continue
-        digest = _seal(base, run_id, 1, (JOBS["Linux"],), f"Seal main compiler {key} {history} ")
-        if not digest:
+        seal = _seal(base, run_id, 1, (JOBS["Linux"],), f"Seal main compiler {key} {history} ")
+        if not seal:
             continue
         name = f"host-compiler-{run_id}-1"
         artifacts = _read(f"{base}/actions/runs/{run_id}/artifacts?name={name}&per_page=10").get("artifacts", [])
@@ -396,7 +423,7 @@ def main_compiler_producer(ctx: Context, key: str, history: str) -> tuple[dict, 
                        ("id", run_id), ("repository_id", ctx.repository_id), ("head_repository_id", ctx.repository_id),
                        ("head_branch", branch), ("head_sha", commit)))]
         if len(matches) == 1:
-            return matches[0], digest
+            return matches[0], seal[0]
     return None
 
 
@@ -446,6 +473,7 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("invalid compiler archive SHA-256")
         archive = packet()
         if action == "stage":
+            _checked_revision()
             source = Path(os.environ["GITHUB_WORKSPACE"]) / "_build/ci/host-compiler.tar.gz"
             if not source.is_file() or source.resolve() != source:
                 raise ValueError("compiler export is missing or indirect")

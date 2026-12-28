@@ -111,10 +111,10 @@ class SuiteCacheTests(unittest.TestCase):
                 demand = prepared.prepared_families({producer: ci_gate.HOSTED_PR_GROUPS[producer], "checks-parity": ["parity"]})
                 self.assertFalse(demand[family])
                 dedicated = ci_gate.workflow_job(workflow, "prepare-" + family)
-                self.assertIn("Prepared tool cache ${{ steps.tools.outputs.input-key }} ${{ steps.tools.outputs.sha256 }}", dedicated)
+                self.assertIn("Prepared tool cache ${{ steps.tools.outputs.input-key }} ${{ steps.tools.outputs.sha256 }} ${{ github.sha }}", dedicated)
                 for job_id in sorted({"quick-firewall", compiler_workflow_job(producer, demand)}):
                     job = ci_gate.workflow_job(workflow, job_id)
-                    seal = "Prepared tool cache ${{ steps.compiler.outputs." + key + "-key }} ${{ steps.compiler.outputs." + key + "-sha256 }}"
+                    seal = "Prepared tool cache ${{ steps.compiler.outputs." + key + "-key }} ${{ steps.compiler.outputs." + key + "-sha256 }} ${{ github.sha }}"
                     self.assertIn("actions: read", job)
                     self.assertLess(job.index("      - name: Run compiler validation"), job.index(seal))
                     self.assertIn("steps.compiler.outputs." + key + "-key != '' && steps.compiler.outputs." + key + "-sha256 != ''", job)

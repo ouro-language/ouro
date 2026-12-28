@@ -152,6 +152,10 @@ class PullRequestToolCacheTests(unittest.TestCase):
                 packet.write_bytes(b"current exported packet " + family.encode())
                 digest = sha256_file(packet)
                 key = cache.input_key(family, self.compiler, self.identity, None)
+                with patch.object(prepared, "workflow_origin", side_effect=ValueError("checkout changed")), \
+                        self.assertRaisesRegex(ValueError, "checkout changed"):
+                    cache.stage_marker(family, key, digest)
+                self.assertFalse((self.runner / f"ouro-pr-tool-{family}/marker.txt").exists())
                 marker = cache.stage_marker(family, key, digest)
                 self.assertEqual(marker, self.runner / f"ouro-pr-tool-{family}/marker.txt")
                 self.assertEqual(marker.read_text(), f"{family} {key} {digest}\n")

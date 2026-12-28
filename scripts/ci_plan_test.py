@@ -97,6 +97,8 @@ def hosted_pr_cache_contract_failures(ci) -> list[str]:
              " && steps.compiler-cache.outputs.cache-hit != 'true' }}")
     miss = "${{ steps.pr-compiler-cache.outcome == 'success' && steps.pr-compiler-cache.outputs.verified != 'true' }}"
 
+    tested = "${{ github.sha }}"
+
     def check_callers(content):
         issues = []
         if content.count("\n        uses: " + uses + "\n") != 6:
@@ -106,7 +108,7 @@ def hosted_pr_cache_contract_failures(ci) -> list[str]:
             job = ci.workflow_job(content, job_name)
             restore = ci.workflow_step(job, "Restore exact PR compiler")
             digest = "${{ steps." + bundle + ".outputs.sha256 }}"
-            seal = ci.workflow_step(job, f"Seal PR compiler {key} {history} {digest}")
+            seal = ci.workflow_step(job, f"Seal PR compiler {key} {history} {digest} {tested}")
             if (set(field(job, "permissions", 4).splitlines()) != {"contents: read", "actions: read"}
                     or field(restore, "if", 8) != scope or field(restore, "id", 8) != "pr-compiler-cache"
                     or field(seal, "if", 8) != (miss if bundle == "bundle" else "${{ steps.pr-bundle.outcome == 'success' }}")
@@ -121,7 +123,7 @@ def hosted_pr_cache_contract_failures(ci) -> list[str]:
         for family in ("test", "collector", "repo-gate"):
             job = ci.workflow_job(content, "prepare-" + family)
             prepare = ci.workflow_action_step(job, "./.github/actions/prepare-tools")
-            seal = ci.workflow_step(job, "Prepared tool cache ${{ steps.tools.outputs.input-key }} ${{ steps.tools.outputs.sha256 }}")
+            seal = ci.workflow_step(job, "Prepared tool cache ${{ steps.tools.outputs.input-key }} ${{ steps.tools.outputs.sha256 }} " + tested)
             if (field(job, "name", 4) != "Prepare " + family or field(prepare, "id", 8) != "tools"
                     or field(seal, "if", 8) != "${{ steps.tools.outputs.cache-published == 'true' }}"):
                 issues.append(f"{family}: the producer must seal its tool input key and digest only after cache publication")
@@ -184,9 +186,11 @@ def hosted_pr_cache_contract_failures(ci) -> list[str]:
 
     issues = ci.workflow_regression_failures(check_callers, workflow, (
         ("host-compiler", "github.event.pull_request.head.repo.id == github.event.repository.id && ", ""),
+        ("host-compiler", "steps.bundle.outputs.sha256 }} ${{ github.sha }}", "steps.bundle.outputs.sha256 }} ${{ github.event.pull_request.head.sha }}"),
         ("portable-kernel-smoke", "compiler-sha256: ${{ steps.pr-bundle.outputs.sha256 }}", "compiler-sha256: ${{ github.sha }}"),
         ("windows-validation", "steps.pr-bundle.outcome == 'success'", "always()"),
         ("prepare-collector", "steps.tools.outputs.cache-published == 'true'", "steps.tools.outcome == 'success'"),
+        ("prepare-test", "steps.tools.outputs.sha256 }} ${{ github.sha }}", "steps.tools.outputs.sha256 }}"),
         ("prepare-repo-gate", "Prepared tool cache ${{ steps.tools.outputs.input-key }}", "Prepared tool cache ${{ inputs.family }}"),
     ))
     issues.extend(ci.workflow_regression_failures(check_action, action, (

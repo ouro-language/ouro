@@ -3387,6 +3387,14 @@ compiler inputs and historical key must match. CI reads
 the artifact by its GitHub ID, verifies the archive and payload digests, and
 checks the compiler receipt and P1/P2 evidence against the current checkout.
 
+After a new push, GitHub can show the latest PR head even in an older
+run's pull request metadata. Compiler and prepared tool jobs record the
+tested merge SHA alongside the input keys and artifact digest. When GitHub
+identifies the run by its source commit, the job and artifact must identify
+that same commit. CI checks the merge parents in base and source order
+and independently derives the expected tree from their ancestry. A missing
+commit, divergent history or tree mismatch results in a cold build.
+
 For a rerun of the same PR workflow, CI can use the merge commit retained
 by GitHub for that run. It verifies the local checkout, the producer job and
 the marker upload from the previous attempt.
