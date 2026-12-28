@@ -45,6 +45,17 @@ try {
         [void]$snapshot.Append("$($files[$name])  $name`n")
         $previous = $name
     }
+    # Check the full selection even when the hosted digest is unavailable.
+    # Apply the analyzer's directory and fixture exclusions to the locked files.
+    $expected = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($name in $files.Keys) {
+        if (!$name.EndsWith('.ouro', [StringComparison]::Ordinal) -or
+            $name -cmatch '(^|/)(\.{1,2}|\.git|_build|_cache|_opam|_tools|node_modules)/' -or
+            $name -cmatch '(^|/)(tests?|quality/fixtures)/' -or
+            $name -cmatch '^samples/(bench/synthesis/|examples/(future/|bad_)|tutorial/04_holes\.ouro$)') { continue }
+        [void]$expected.Add($name)
+    }
+    if (!$expected.SetEquals([string[]]$paths)) { throw 'Production inputs differ from the expected selection' }
     $bytes = [Text.Encoding]::UTF8.GetBytes($snapshot.ToString())
     [IO.File]::WriteAllBytes("$log.sha256", $bytes)
     $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
