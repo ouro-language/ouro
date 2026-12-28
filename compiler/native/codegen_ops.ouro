@@ -1,7 +1,8 @@
 -- Instruction selection. Stack slots carry live values across calls.
 import "codegen_roots.ouro", "codegen_registers.ouro", "codegen_memory.ouro", "codegen_u32_sum.ouro",
   "codegen_win64_binary64.ouro", "image_types.ouro", "mir_model.ouro", "x64.ouro", "codegen_model.ouro",
-  "pe_model.ouro", "mir_flow.ouro", "mir_live.ouro", "mir_tail_loop.ouro", "../file_check_environment.ouro";
+  "pe_model.ouro", "mir_flow.ouro", "mir_live.ouro", "mir_lookup.ouro", "mir_tail_loop.ouro",
+  "../file_check_environment.ouro";
 
 def codegen_condition (ty : MirType) (comparison : MirComparison) : X64Condition :=
     let signed : Bool := mir_type_signed ty in
@@ -364,12 +365,6 @@ def codegen_block_instructions (slots : List CodegenSlot) (facts : List MirBlock
       fun (block : MirBlock) => mapRight NativeCodegenError (List (Pair MirInstruction (List Nat)))
         (List (Pair MirInstruction (List Nat))) plan (annotate block) end;
 
-private def codegen_ordered_roots : List NativeRootSlot -> Nat -> Bool :=
-  fix ordered (roots : List NativeRootSlot) (minimum : Nat) : Bool :=
-    match roots with | Nil => True | Cons root rest =>
-      let (NativeRootAt id _) := root in
-      if id < minimum then False else ordered rest (S id) end;
-
 -- Strictly increasing frame IDs make a complete subsequence match equivalent
 -- to filtering the frame. Fall back if any request is missing or out of order.
 private def codegen_root_subsequence : List NativeRootSlot -> List Nat -> Maybe (List NativeRootSlot) :=
@@ -385,18 +380,29 @@ private def codegen_root_subsequence : List NativeRootSlot -> List Nat -> Maybe 
 
 def codegen_clear_planned_roots (slots : List CodegenSlot) : List Nat -> List CodegenAtom :=
     let roots : List NativeRootSlot := codegen_root_slots slots in
+    let root_id (root : NativeRootSlot) : Nat := let (NativeRootAt id _) := root in id in
     let scan (clear : List Nat) : List NativeRootSlot :=
       let selected : Nat -> Bool := mir_id_membership clear in
-      filter NativeRootSlot (fun (root : NativeRootSlot) => let (NativeRootAt id _) := root in selected id) roots in
+      filter NativeRootSlot (fun (root : NativeRootSlot) => selected (root_id root)) roots in
     let choose : List Nat -> List NativeRootSlot :=
-      if codegen_ordered_roots roots 0 then
-        fun (clear : List Nat) => match codegen_root_subsequence roots clear with
-          | Just matched => matched | Nothing => scan clear end
-      else scan in
+      if notb (mir_strict_keys NativeRootSlot root_id roots) then scan else
+      let ordered (clear : List Nat) : List NativeRootSlot := match codegen_root_subsequence roots clear with
+        | Just matched => matched | Nothing => scan clear end in
+      -- From eight roots, share the index across safepoints. Strict IDs give the frame order.
+      if nullb NativeRootSlot (drop NativeRootSlot 7 roots) then ordered else
+      let lookup := mir_read_lookup NativeRootSlot root_id roots in
+      let prepend (id : Nat) (tail : List NativeRootSlot) : List NativeRootSlot :=
+        match lookup id with | Nothing => tail | Just root => Cons NativeRootSlot root tail end in
+      fun (clear : List Nat) => match clear with | Nil => []
+        | Cons first rest => match rest with
+          | Nil => prepend first []
+          | Cons second tail => if nullb Nat tail then match compareNat first second with
+            | LT => prepend first (prepend second [])
+            | EQ => prepend first []
+            | GT => prepend second (prepend first [])
+            end else ordered clear end end in
     fun (clear : List Nat) => match clear with | Nil => []
-      | Cons _ rest => codegen_clear_root_slots (match rest with
-        | Nil => scan clear
-        | Cons _ tail => if nullb Nat tail then scan clear else choose clear end) end;
+      | Cons _ _ => codegen_clear_root_slots (choose clear) end;
 
 def codegen_tail_move : Nat -> MirInstruction -> Maybe Nat := mir_tail_move;
 def codegen_tail_return : List MirBlock -> Nat -> Nat -> MirTerminator -> Bool := mir_tail_return;

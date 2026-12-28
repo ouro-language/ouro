@@ -126,27 +126,37 @@ def mir_predecessor_values (target : Nat) (facts : List MirBlockFact)
         | Right incoming => mir_predecessor_values(rest, mir_intersection(common, mir_union(mir_generated block, incoming)))
         end end end;
 
+-- Destinations are fixed across rounds. The union keeps their last occurrences,
+-- so a separate duplicate check here would repeat the same work.
+private def mir_block_outputs (block : MirBlock) : MirBlockFact :=
+    let (MirBlockDef id instructions _) := block in
+    MirFact id (foldr MirInstruction (List Nat)
+      (fun (instruction : MirInstruction) (values : List Nat) => match mir_destination instruction with
+        | Nothing => values | Just dest => Cons Nat dest values end) [] instructions);
+
 -- Block types are checked before flow, so incoming and generated IDs are
 -- subsets of declared locals. The first predecessor therefore supplies the
 -- intersection seed directly; only later predecessors require an intersection.
 -- Empty intersections cannot grow. Later predecessor lookups must still report
 -- missing facts in the original order.
-private def mir_declared_inputs (target : Nat) (lookup : Nat -> Either MirError (List Nat))
-    (blocks : List MirBlock) (locals : List Nat) : Either MirError (List Nat) :=
-    (fix scan (pending : List MirBlock) (common : Maybe (List Nat)) : Either MirError (List Nat) :=
+private def mir_declared_inputs (A : Type) (precedes : A -> Bool) (source : A -> Nat)
+    (outputs : A -> List Nat) (lookup : Nat -> Either MirError (List Nat))
+    (blocks : List A) (locals : List Nat) : Either MirError (List Nat) :=
+    (fix scan (pending : List A) (common : Maybe (List Nat)) : Either MirError (List Nat) :=
       match pending with | Nil => Right MirError (List Nat)
         (match common with | Nothing => locals | Just values => values end)
-      | Cons block rest => match mir_precedes target block with | False => scan rest common
-        | True => match lookup (mir_block_id block) with | Left err => Left MirError (List Nat) err
+      | Cons block rest => match precedes block with | False => scan rest common
+        | True => match lookup (source block) with | Left err => Left MirError (List Nat) err
           | Right incoming => scan rest (Just (List Nat) (match common with
-              | Nothing => mir_union(mir_generated block, incoming)
+              | Nothing => mir_union (outputs block) incoming
               | Just values => match values with | Nil => values
-                  | Cons _ _ => mir_intersection values (mir_union(mir_generated block, incoming)) end end))
+                  | Cons _ _ => mir_intersection values (mir_union (outputs block) incoming) end end))
           end end end) blocks (Nothing (List Nat));
 
 def mir_predecessor_declared (target : Nat) (facts : List MirBlockFact)
     : List MirBlock -> List Nat -> Either MirError (List Nat) :=
-    mir_declared_inputs target (fun (id : Nat) => mir_fact_at id facts);
+    mir_declared_inputs MirBlock (mir_precedes target) mir_block_id mir_generated
+      (fun (id : Nat) => mir_fact_at id facts);
 
 -- Publish each descending fact before visiting the next block. Forward paths
 -- then propagate in one pass instead of moving facts one edge per pass.
@@ -214,23 +224,24 @@ def mir_flow_facts (fuel : Nat) (entry : Nat) (args : List Nat) (locals : List N
     mir_flow_facts_with (fun (work : Unit -> Either MirError (List MirBlockFact)) => work MkUnit)
       mir_predecessor_values fuel entry args locals blocks;
 
-private def mir_index_predecessor (block : MirBlock) (target : Nat) (index : NatIndex (List MirBlock))
-    : NatIndex (List MirBlock) :=
-    let tail : List MirBlock := match nat_index_lookup (List MirBlock) index target with
+private def mir_index_predecessor (fact : MirBlockFact) (target : Nat) (index : NatIndex (List MirBlockFact))
+    : NatIndex (List MirBlockFact) :=
+    let tail : List MirBlockFact := match nat_index_lookup (List MirBlockFact) index target with
       | Nothing => [] | Just prior => prior end in
-    nat_index_set (List MirBlock) target (Cons MirBlock block tail) index;
+    nat_index_set (List MirBlockFact) target (Cons MirBlockFact fact tail) index;
 
 -- The first predecessor sets the order of the incoming IDs. Keep declaration
 -- order and include a branch with two identical targets only once.
-private def mir_predecessor_index (blocks : List MirBlock) : NatIndex (List MirBlock) :=
-    foldr MirBlock (NatIndex (List MirBlock)) (fun (block : MirBlock) (index : NatIndex (List MirBlock)) =>
+private def mir_predecessor_index (blocks : List MirBlock) : NatIndex (List MirBlockFact) :=
+    foldr MirBlock (NatIndex (List MirBlockFact)) (fun (block : MirBlock) (index : NatIndex (List MirBlockFact)) =>
       match block with | MirBlockDef _ _ term => match term with
-        | MirJump id => mir_index_predecessor block id index
+        | MirJump id => mir_index_predecessor (mir_block_outputs block) id index
         | MirBranch _ yes no =>
-            let added : NatIndex (List MirBlock) := mir_index_predecessor block yes index in
-            match eqNat yes no with | True => added | False => mir_index_predecessor block no added end
+            let fact := mir_block_outputs block in
+            let added := mir_index_predecessor fact yes index in
+            match eqNat yes no with | True => added | False => mir_index_predecessor fact no added end
         | MirReturn _ | MirTrap => index end end)
-      (NatIndexEmpty (List MirBlock)) blocks;
+      (NatIndexEmpty (List MirBlockFact)) blocks;
 
 private def mir_indexed_fact (index : NatIndex (List Nat)) (id : Nat) : Either MirError (List Nat) :=
     match nat_index_lookup (List Nat) index id with | Nothing => Left MirError (List Nat) (MirUnknownBlock id)
@@ -250,12 +261,15 @@ private def mir_fact_index (facts : List MirBlockFact) : NatIndex (List Nat) :=
 
 private def mir_indexed_flow_step
     (run_values : (Unit -> Either MirError (List Nat)) -> Either MirError (List Nat))
-    (edges : NatIndex (List MirBlock)) (entry : Nat) (args : List Nat) (locals : List Nat)
+    (edges : NatIndex (List MirBlockFact)) (entry : Nat) (args : List Nat) (locals : List Nat)
     (blocks : List MirBlock) (facts : List MirBlockFact) : Either MirError (List MirBlockFact) :=
+    let inputs := mir_declared_inputs MirBlockFact (fun (_ : MirBlockFact) => True)
+      (fun (fact : MirBlockFact) => let (MirFact id _) := fact in id)
+      (fun (fact : MirBlockFact) => let (MirFact _ values) := fact in values) in
     mir_flow_step_by (NatIndex (List Nat))
       (fun (id : Nat) (known : NatIndex (List Nat)) => run_values (fun (_ : Unit) =>
-        match nat_index_lookup (List MirBlock) edges id with | Nothing => Right MirError (List Nat) locals
-        | Just incoming => mir_declared_inputs id (mir_indexed_fact known) incoming locals end))
+        match nat_index_lookup (List MirBlockFact) edges id with | Nothing => Right MirError (List Nat) locals
+        | Just incoming => inputs (mir_indexed_fact known) incoming locals end))
       mir_publish_fact entry args (mir_fact_index facts) blocks;
 
 def mir_check_initialized (block : Nat) (initialized : List Nat) (value : MirValue) : Either MirError Unit :=

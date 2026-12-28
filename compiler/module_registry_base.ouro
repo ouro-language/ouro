@@ -30,13 +30,17 @@ inductive ModuleExports : Type :=
 
 def module_path_id : InternState -> List Nat -> Maybe Nat := lexer_intern_literal_id;
 
-def module_alias_bindings (st : InternState) (base : List Nat)
+private def module_alias_bindings_using (path_id : List Nat -> Maybe Nat) (base : List Nat)
     (bindings : List (Pair (List Nat) (List Nat))) : ResolveResult (List (Pair (List Nat) Nat)) :=
   module_result_list (Pair (List Nat) (List Nat)) (Pair (List Nat) Nat)
     (fun (item : Pair (List Nat) (List Nat)) => let (MkPair alias spelling) := item in
-      match module_path_id st (canon_path base spelling) with
+      match path_id (canon_path base spelling) with
       | Nothing => RErr (Pair (List Nat) Nat) 8 Z
       | Just target => ROk (Pair (List Nat) Nat) (MkPair (List Nat) Nat alias target) end) bindings;
+
+def module_alias_bindings (st : InternState) (base : List Nat)
+    (bindings : List (Pair (List Nat) (List Nat))) : ResolveResult (List (Pair (List Nat) Nat)) :=
+  module_alias_bindings_using (module_path_id st) base bindings;
 
 def module_find_alias_target (alias : List Nat) : List (Pair (List Nat) Nat) -> Maybe Nat :=
   lookup (List Nat) Nat source_bytes_equal alias;
@@ -91,9 +95,10 @@ def module_add_rule (rule : ModuleRule) (existing : List ModuleRule) : ResolveRe
         end) existing
   end;
 
-def module_resolve_rule (st : InternState) (base : List Nat) (rule : ImpRule) : ResolveResult ModuleRule :=
+private def module_resolve_rule_using (path_id : List Nat -> Maybe Nat)
+    (base : List Nat) (rule : ImpRule) : ResolveResult ModuleRule :=
   let resolve (relative_to spelling : List Nat) (make : Nat -> ModuleRule) : ResolveResult ModuleRule :=
-    if let Just target := module_path_id st (canon_path relative_to spelling) then
+    if let Just target := path_id (canon_path relative_to spelling) then
       ROk ModuleRule (make target)
     else RErr ModuleRule 8 0 in
   match rule with
@@ -103,11 +108,14 @@ def module_resolve_rule (st : InternState) (base : List Nat) (rule : ImpRule) : 
   | ImpFieldTypeGrant marker owner atom => resolve [] owner (fun (target : Nat) => ModuleFieldGrant marker target atom)
   end;
 
-def module_resolve_rules (st : InternState) (base : List Nat)
+def module_resolve_rule (st : InternState) (base : List Nat) (rule : ImpRule) : ResolveResult ModuleRule :=
+  module_resolve_rule_using (module_path_id st) base rule;
+
+private def module_resolve_rules_using (resolve_rule : ImpRule -> ResolveResult ModuleRule)
     (rules : List ImpRule) : ResolveResult (List ModuleRule) :=
   (fix go (items : List ImpRule) (resolved : List ModuleRule) : ResolveResult (List ModuleRule) :=
     match items with | Nil => ROk (List ModuleRule) resolved
-    | Cons rule rest => match module_resolve_rule st base rule with
+    | Cons rule rest => match resolve_rule rule with
       | RErr code detail => RErr (List ModuleRule) code detail
       | ROk converted => match module_add_rule converted resolved with
         | RErr code detail => RErr (List ModuleRule) code detail
@@ -115,18 +123,35 @@ def module_resolve_rules (st : InternState) (base : List Nat)
       end
     end) rules (Nil ModuleRule);
 
-def module_alias_units (st : InternState) (files : List (Pair (List Nat) ImpReg))
+def module_resolve_rules (st : InternState) (base : List Nat)
+    (rules : List ImpRule) : ResolveResult (List ModuleRule) :=
+  module_resolve_rules_using (module_resolve_rule st base) rules;
+
+private def module_alias_units_using (path_id : List Nat -> Maybe Nat)
+    (bind : List Nat -> List (Pair (List Nat) (List Nat)) -> ResolveResult (List (Pair (List Nat) Nat)))
+    (resolve : List Nat -> List ImpRule -> ResolveResult (List ModuleRule)) (files : List (Pair (List Nat) ImpReg))
     : ResolveResult (List ModuleAliasUnit) :=
   module_result_list (Pair (List Nat) ImpReg) ModuleAliasUnit (fun (item : Pair (List Nat) ImpReg) =>
     let (MkPair path reg) := item in
     let canonical : List Nat := canon_path (Nil Nat) path in
-    match module_path_id st canonical with | Nothing => RErr ModuleAliasUnit 8 Z
+    match path_id canonical with | Nothing => RErr ModuleAliasUnit 8 Z
     | Just owner => let (MkImpReg _ rules) := reg in
       module_result_bind (List (Pair (List Nat) Nat)) ModuleAliasUnit
-        (module_alias_bindings st canonical (imp_reg_bindings reg))
+        (bind canonical (imp_reg_bindings reg))
         (fun (aliases : List (Pair (List Nat) Nat)) => module_result_map (List ModuleRule) ModuleAliasUnit
-          (MkModuleAliasUnit owner aliases) (module_resolve_rules st canonical rules))
+          (MkModuleAliasUnit owner aliases) (resolve canonical rules))
     end) files;
+
+def module_alias_units (st : InternState) (files : List (Pair (List Nat) ImpReg))
+    : ResolveResult (List ModuleAliasUnit) :=
+  if nullb (Pair (List Nat) ImpReg) (tail (Pair (List Nat) ImpReg) files) then
+    module_alias_units_using (module_path_id st) (module_alias_bindings st) (module_resolve_rules st) files
+  else
+    let (MkIntern _ _ strings _) := st in
+    let index := source_name_index_from strings in
+    let path_id (path : List Nat) : Maybe Nat := source_name_index_lookup path index in
+    module_alias_units_using path_id (module_alias_bindings_using path_id)
+      (fun (base : List Nat) => module_resolve_rules_using (module_resolve_rule_using path_id base)) files;
 
 private def module_prepend_field_names (fields : List (Pair Nat Expr)) (tail : List Nat) : List Nat :=
   foldr (Pair Nat Expr) (List Nat)
@@ -786,11 +811,10 @@ private inductive ModuleExportRun : Type :=
 -- old parent height can change that height or require a rotation.
 private def module_export_insert_fresh (short symbol : Nat) (previous following : List (Pair Nat Nat))
     : NatIndex ModuleExportRun -> NatIndex ModuleExportRun :=
-  let compare_short : Nat -> Ordering := compareNat short in
   fix insert (tree : NatIndex ModuleExportRun) : NatIndex ModuleExportRun := match tree with
     | NatIndexEmpty => NatIndexNode ModuleExportRun (S Z) short (MkModuleExportRun symbol previous following) tree tree
     | NatIndexNode height current stored left right =>
-        let order : Ordering := match compare_short current with
+        let order : Ordering := match compareNat short current with
           | EQ => let (MkModuleExportRun prior _ _) := stored in compareNat symbol prior
           | LT => LT | GT => GT end in
         match order with

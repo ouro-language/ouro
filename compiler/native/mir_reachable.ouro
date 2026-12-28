@@ -2,35 +2,60 @@ import "mir_flow.ouro", "mir_model.ouro", "nat_index.ouro", "../file_check_envir
 
 -- A local indirect target enters the program through MirAddress. Allocations
 -- also call two runtime functions without an explicit MirCall.
-private def mir_follow_symbol (state : Pair EntryIndex (List Nat)) (instruction : MirInstruction)
+private def mir_follow_symbol (descriptors : Bool) (state : Pair EntryIndex (List Nat)) (instruction : MirInstruction)
     : Pair EntryIndex (List Nat) :=
     match instruction with
     | MirAddress _ symbol => mir_discover_target state symbol
     | MirCall _ _ target _ => match target with
       | MirDirect id => mir_discover_target state id
       | MirIndirect _ _ => state end
-    | MirManagedAlloc _ allocator collector _ _ =>
-        mir_discover_target (mir_discover_target state allocator) collector
+    | MirManagedAlloc _ allocator collector descriptor _ =>
+        let calls := mir_discover_target (mir_discover_target state allocator) collector in
+        if descriptors then mir_discover_target calls descriptor else calls
     | MirMove _ _ | MirBinaryOp _ _ _ _ | MirCompare _ _ _ _ | MirConvert _ _ _ => state
     | MirLoad _ _ _ | MirStore _ _ _ | MirLoadAt _ _ _ | MirStoreAt _ _ _ => state
     | MirPointerAdd _ _ _ | MirManagedContext _ => state end;
 
-private def mir_follow_function (state : Pair EntryIndex (List Nat)) (function : MirFunction)
+private def mir_follow_instructions : List MirInstruction -> Bool ->
+    Pair EntryIndex (List Nat) -> Pair EntryIndex (List Nat) :=
+  fix walk (rows : List MirInstruction) (descriptors : Bool) (state : Pair EntryIndex (List Nat))
+      : Pair EntryIndex (List Nat) :=
+    match rows with | Nil => state
+    | Cons instruction rest => walk rest descriptors (mir_follow_symbol descriptors state instruction) end;
+
+private def mir_follow_function (descriptors : Bool) (state : Pair EntryIndex (List Nat)) (function : MirFunction)
     : Pair EntryIndex (List Nat) :=
     let (MirFunctionDef _ _ _ _ _ _ blocks) := function in
     foldl MirBlock (Pair EntryIndex (List Nat))
       (fun (current : Pair EntryIndex (List Nat)) (block : MirBlock) =>
         let (MirBlockDef _ instructions _) := block in
-        foldl MirInstruction (Pair EntryIndex (List Nat)) mir_follow_symbol current instructions)
+        mir_follow_instructions instructions descriptors current)
       state blocks;
 
+private def mir_referenced_rows (A : Type) (key : A -> Nat) (rows : List A) : List Nat -> List A :=
+    let lookup := nat_index_lookup_from A key rows in
+    foldl Nat (List A) (fun (items : List A) (id : Nat) =>
+      match lookup id with | Nothing => items | Just item => Cons A item items end) [];
+
 def mir_referenced_functions (functions : List MirFunction) : MirFunction -> List MirFunction :=
-    let lookup : Nat -> Maybe MirFunction := nat_index_lookup_from MirFunction mir_function_id functions in
-    let select (items : List MirFunction) (id : Nat) : List MirFunction :=
-      match lookup id with | Nothing => items | Just item => Cons MirFunction item items end in
+    let select := mir_referenced_rows MirFunction mir_function_id functions in
     fun (function : MirFunction) =>
-      let (MkPair _ ids) := mir_follow_function (MkPair EntryIndex (List Nat) EntryIndexEmpty []) function in
-      foldl Nat (List MirFunction) select [] ids;
+      let (MkPair _ ids) := mir_follow_function False (MkPair EntryIndex (List Nat) EntryIndexEmpty []) function in
+      select ids;
+
+-- Validation needs the descriptor even when no MirAddress names it. Reachability
+-- retains all data and must not charge an extra node for each descriptor.
+def mir_referenced_program (program : MirProgram) : MirFunction -> MirProgram :=
+    let (MirProgramDef functions objects libraries entry) := program in
+    if nullb MirData (drop MirData 32 objects) then
+      let select := mir_referenced_functions functions in
+      fun (function : MirFunction) => MirProgramDef (select function) objects libraries entry
+    else
+      let calls := mir_referenced_rows MirFunction mir_function_id functions in
+      let data := mir_referenced_rows MirData mir_data_id objects in
+      fun (function : MirFunction) =>
+        let (MkPair _ ids) := mir_follow_function True (MkPair EntryIndex (List Nat) EntryIndexEmpty []) function in
+        MirProgramDef (calls ids) (data ids) libraries entry;
 
 -- Reserve each ID before queueing it. Validation charges at least one node
 -- per function, data object and import, so the node budget covers the walk.
@@ -45,7 +70,7 @@ private def mir_reachable_symbols (nodes entry : Nat) (required : List Nat)
         | S next => match lookup id with
           | Nothing => visit next seen rest
           | Just function =>
-            let (MkPair reached work) := mir_follow_function (MkPair EntryIndex (List Nat) seen rest) function in
+            let (MkPair reached work) := mir_follow_function False (MkPair EntryIndex (List Nat) seen rest) function in
             visit next reached work end end end)
       nodes initial roots;
 
