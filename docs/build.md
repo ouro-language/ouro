@@ -331,15 +331,17 @@ compares the two complete generated C files at p1 and p2 and builds
 `tools/native_build.ouro` with hosted fuel 60000. It retains the installed
 seed, C comparison inputs, P and their receipts.
 
-Four Windows workers share the same verified seed. Each builds a batch of
+Four Windows jobs share the same verified seed. Each builds a batch of
 four or five regression suites and runs each executable separately.
 The suites cover syntax, module names, the compiler driver, incremental
 compilation, constructor lookup, compiler indexes, the primitive registry,
 lowering, runtime helper identities, managed phase boundaries and
 calls, arithmetic, string intrinsics, GC, MIR, liveness, code generation
 and PE emission.
-The four groups run in parallel with N1. The final job requires these
-checks and the six native behavior runs. An additional Windows worker runs
+Up to two groups run at a time alongside the compiler stages. This limits
+competition for Windows runners when P finishes and N1 becomes ready.
+The final job requires all four groups and the six native behavior runs.
+An additional Windows worker runs
 the runtime suite with N1 alongside the N2 build. Its separate
 `pilot-N1-runtime` artifact records the bounded-file probe and GC fixtures.
 Only N2 and N3 supply behavior observations to the verifier.

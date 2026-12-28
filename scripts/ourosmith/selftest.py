@@ -479,7 +479,8 @@ class HarnessTests(unittest.TestCase):
         import analyze_core_checks as checks
         from local_scheduler import MEMORY_ENV
 
-        files = ["warm.ouro", "small.ouro", "drive.ouro", "imports.ouro", "last.ouro"]
+        files = ["warm.ouro", "small.ouro", "drive.ouro", "imports.ouro", "last.ouro",
+                 "unit.ouro", "architecture.ouro"]
         for memory, cache, jobs in (("6144", "1", 2), ("6143", "1", 1), ("12288", "0", 1), ("12288", "off", 1)):
             started = []
             barrier = threading.Barrier(jobs, timeout=5)
@@ -497,7 +498,7 @@ class HarnessTests(unittest.TestCase):
                     if jobs > 1:
                         self.assertEqual(env[MEMORY_ENV], "3072")
                 started.append(path)
-                if path in files[2:4]:
+                if path in files[2:4] or path in files[5:]:
                     barrier.wait()
                 return RunResult("ok", int(path == files[3]), "", "", 1, 2)
 
@@ -512,11 +513,12 @@ class HarnessTests(unittest.TestCase):
                 report = checks.run_checks(files, Path(directory), 4)
                 self.assertEqual(report["jobs"], jobs)
                 self.assertEqual([row["file"] for row in report["checks"]], files)
-                self.assertEqual([row["exit_code"] for row in report["checks"]], [0, 0, 0, 1, 0])
+                self.assertEqual([row["exit_code"] for row in report["checks"]], [0, 0, 0, 1, 0, 0, 0])
                 self.assertFalse(report["pass"])
                 self.assertCountEqual(started, files)
                 if jobs > 1:
                     self.assertCountEqual(started[1:3], files[2:4])
+                    self.assertCountEqual(started[3:5], files[5:])
                 else:
                     self.assertEqual(started, files)
 

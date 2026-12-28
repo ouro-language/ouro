@@ -160,7 +160,8 @@ def run_checks(files: list[str], out: Path, jobs: int) -> dict:
                 pooled.append(item)
         if jobs > 1 and len(pooled) > 1:
             if os.name != "nt":
-                long_checks = EXPENSIVE_CORES | {"drive_main", "drive", "drive_smells", "drive_env"}
+                long_checks = EXPENSIVE_CORES | {"drive_main", "drive", "drive_smells", "drive_env",
+                                                 "unit", "architecture"}
                 pooled.sort(key=lambda item: Path(item[1]).stem not in long_checks)
             with ThreadPoolExecutor(max_workers=jobs) as pool:
                 results = list(pool.map(check, pooled))

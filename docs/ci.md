@@ -534,7 +534,9 @@ case, exit status and elapsed milliseconds.
 On Linux, precision runs the first core check alone to warm the collector.
 With caching enabled and explicit scheduler limits, further checks can run
 in parallel. Each worker reserves 3072 MiB and retains the 2944 MiB process
-limit and 300 second timeout. The report follows input order.
+limit and 300 second timeout. The pool gives the expensive core checks,
+the drive modules, `unit` and `architecture` priority. The report follows
+input order.
 
 With at least two allocated slots and 6144 MiB, extended precision can
 build the native cases and style tools in parallel. Both style tools
@@ -585,8 +587,9 @@ eligible miss, the supervisor compares the runner's `--list` output with
 the planned shard before starting workers. It schedules any of
 `native_source_debug`, `native_codegen_phase`, `compiler_abi`,
 `source_origin`, `compiler_nat_literals`, `enum_list`,
-`native_analyze_skeleton`, `lsp_synthesis`, `native_sibling_process` and
-`native_linux_source` first, preserving their relative order within the shard.
+`native_analyze_skeleton`, `lsp_synthesis`, `native_sibling_process`,
+`native_linux_source`, `compiler_file_copy_helpers`, `compiler_directory_helpers`
+and `native_parallel_worker_replay` first, preserving their relative order within the shard.
 This priority applies even when only one of them is present. The native
 runner still checks, builds and runs the fixtures in inventory order if
 preparation succeeds or falls back. The dedicated `source_spans` shard
@@ -722,6 +725,9 @@ checkout and verify the source manifest, compiler and every input before
 and after compilation. The snapshot observers and two formatter fixtures
 arrive in a separate archive with a digest from the seed job.
 Twenty client groups use a checkout to build tests with `ouro-tools --only`.
+All eight tool groups can run concurrently. Up to eight client groups
+can run at once. The matrices list long builds first to reduce the wait
+for the last image before assembly. Runner availability determines start times.
 Each [group](../.github/scripts/native-snapshots.ps1) launches up to four drivers
 with an empty PATH, distinct processor masks and fresh destinations. Each
 driver passes its mask to its bounded compiler child. The formatter smoke
@@ -742,7 +748,8 @@ computed SHA-256 digests and rejects a mutated manifest before placing
 the clients beside the verified tools.
 
 In parallel with tool provisioning, N3 [compiles 27 more test programs](../.github/scripts/native-companions.ps1)
-in seven groups. Each group uses the compiler's built-in source collector,
+in seven groups, with up to four groups running at once.
+Each group uses the compiler's built-in source collector,
 clears PATH and checks the exact output path, final LF and empty stderr.
 The transfer check verifies the revision, compiler, entry point and
 image digest against the expected assignment. The reader rejects duplicate

@@ -148,6 +148,7 @@ class PlanTests(unittest.TestCase):
     def test_hosted_regressions_cover_each_suite_once(self):
         workflow = (ROOT / ".github/workflows/ouro-native-selfhost.yml").read_text(encoding="utf-8")
         job = workflow.split("\n  regressions:\n", 1)[1].split("\n  observer:\n", 1)[0]
+        self.assertEqual(re.findall(r"^      max-parallel: (\d+)$", job, re.MULTILINE), ["2"])
         groups = re.findall(r"^          - group: (\d+)\n            suites: (.+)$", job, re.MULTILINE)
         self.assertEqual([group for group, _ in groups], ["1", "2", "3", "4"])
         expected = (

@@ -602,11 +602,48 @@ def suite_cache_files_failures(ci) -> list[str]:
     return failures
 
 
+def native_matrix_failures(ci, workflow: str) -> list[str]:
+    failures = []
+    for name, count, limit in (("tools", 8, 8), ("clients", 20, 8), ("companions", 7, 4)):
+        strategy = ci.workflow_field(ci.workflow_job(workflow, name), "strategy", 4)
+        if (ci.workflow_field(strategy, "max-parallel", 0) != str(limit)
+                or ci.workflow_field(strategy, "fail-fast", 0) != "false"):
+            failures.append(f"Windows {name} must allow {limit} concurrent groups and collect all failures")
+        groups = ci.workflow_field(strategy, "group", 2)
+        if name == "tools":
+            prefix = """${{ fromJSON(contains(github.event.head_commit.message, '[p8-smoke]') && '["fmt"]' || '"""
+            suffix = "') }}"
+            if not groups.startswith(prefix) or not groups.endswith(suffix):
+                failures.append("Windows tools must select the formatter alone for the smoke run")
+                continue
+            groups = groups.removeprefix(prefix).removesuffix(suffix)
+        if (not re.fullmatch(r"\[[1-9]\d*(?:, *[1-9]\d*)*\]", groups)
+                or sorted(map(int, groups[1:-1].split(","))) != list(range(1, count + 1))):
+            failures.append(f"Windows {name} must schedule each group once")
+    acceptance = ci.workflow_job(workflow, "acceptance")
+    suites = ci.workflow_field(acceptance, "suite", 8).splitlines()
+    expected = set(re.findall(r"matrix\.suite == '([\w-]+)'", acceptance))
+    expected.update(f"production-lint-{i}" for i in range(1, 9))
+    if "structural-checkout" not in expected or sorted(suites) != sorted(f"- {name}" for name in expected):
+        failures.append("Windows acceptance must schedule each suite and all eight lint groups once")
+    return failures
+
+
 def native_image_group_failures(ci) -> list[str]:
     from native_selfhost import verify_seed_description
 
     github = ci.ROOT / ".github"
     workflow = (github / "workflows/ouro-native-tools.yml").read_text(encoding="utf-8")
+    failures = ci.workflow_regression_failures(lambda text: native_matrix_failures(ci, text), workflow, (
+        ("tools", '["fmt"]', '[1]'),
+        ("tools", "max-parallel: 8", "max-parallel: 4"),
+        ("clients", "group: [", "group: [20, "),
+        ("companions", "group: [", "group: [7, "),
+        ("acceptance", "          - structural-checkout\n", ""),
+        ("acceptance", "          - production-lint-8\n", "          - production-lint-7\n"),
+    ))
+    if failures:
+        return failures
     environment = ci.workflow_field(workflow, "env", 0)
     pins = {key: ci.workflow_field(environment, key, 0).strip("'\"")
             for key in ("P7_RUN_ID", "P7_REVISION", "P7_REPORT_SHA256", "P7_COMPILER_SHA256")}

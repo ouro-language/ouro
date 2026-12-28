@@ -743,6 +743,7 @@ def prewarm_fixture_order(names: list[str]) -> list[str]:
         "native_source_debug", "native_codegen_phase", "compiler_abi", "source_origin",
         "compiler_nat_literals", "enum_list", "native_analyze_skeleton", "lsp_synthesis",
         "native_sibling_process", "native_linux_source",
+        "compiler_file_copy_helpers", "compiler_directory_helpers", "native_parallel_worker_replay",
     }
     return sorted(names, key=lambda name: name not in long_builds)
 
