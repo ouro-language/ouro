@@ -18,7 +18,7 @@ def cm_parameter (unit : ClippySemanticUnit) (ctx : CmContext) (name : Nat)
 def cm_visit (unit : ClippySemanticUnit) (apis : CmApiIndex) : Nat -> CmContext -> Bool
     -> Bool -> Expr -> CmState -> Either QualityInputError (Pair CmValue CmState) :=
   fun (initial_fuel : Nat) =>
-  (fix walk (fuel : Nat) (guard : CmGuard) (ctx : CmContext) (type_only : Bool) (terminal : Bool)
+  (fix walk (fuel : Nat) (guard : CmGuard) (in_block : Bool) (ctx : CmContext) (type_only : Bool) (terminal : Bool)
       (term : Expr) (state : CmState) : Either QualityInputError (Pair CmValue CmState) :=
     match fuel with
     | Z => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "semantic expression traversal exhausted")
@@ -28,10 +28,16 @@ def cm_visit (unit : ClippySemanticUnit) (apis : CmApiIndex) : Nat -> CmContext 
         let s : CmState := cm_next state in
         let visit : CmContext -> Bool -> Expr -> CmState -> Either QualityInputError (Pair CmValue CmState) :=
           fun (scope : CmContext) => fun (tail : Bool) => fun (child : Expr) => fun (next : CmState) =>
-            walk remaining guard scope type_only tail child next in
+            walk remaining guard False scope type_only tail child next in
         let types : CmContext -> Expr -> CmState -> Either QualityInputError (Pair CmValue CmState) :=
           fun (scope : CmContext) => fun (child : Expr) => fun (next : CmState) =>
-            walk remaining CmNoGuard scope True False child next in
+            walk remaining CmNoGuard False scope True False child next in
+        let block_body (active : CmGuard) (scope : CmContext) (tail : Bool) (child : Expr) (next : CmState)
+            : Either QualityInputError (Pair CmValue CmState) :=
+          let follow (block : Bool) (inner : CmContext) (as_type last : Bool) (expr : Expr) (after : CmState)
+              : Either QualityInputError (Pair CmValue CmState) :=
+            walk remaining active block inner as_type last expr after in
+          cm_visit_fallible_body follow scope type_only tail child next in
         match term with
         | EVar name => cm_variable unit apis ctx name s
         | EHole _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "unresolved expression hole in semantic input")
@@ -72,7 +78,8 @@ def cm_visit (unit : ClippySemanticUnit) (apis : CmApiIndex) : Nat -> CmContext 
                 | Left error => Left QualityInputError (Pair CmValue CmState) error
                 | Right arg_step => let (MkPair values s3) := arg_step in
                     if type_only then cm_return(cm_unknown node, s3)
-                    else cm_apply_call unit apis ctx node callee values s3
+                    else cm_apply_evaluated_call (eq_nat (cm_epoch state) (cm_epoch s3))
+                        unit apis ctx node callee values s3
                 end
             end
           end
@@ -126,11 +133,20 @@ def cm_visit (unit : ClippySemanticUnit) (apis : CmApiIndex) : Nat -> CmContext 
             match annotated with
             | Left error => Left QualityInputError (Pair CmValue CmState) error
             | Right a => let (MkPair _ s2) := a in
-              match visit ctx False value s2 with
+              let operand : Maybe Expr := if in_block then fallible_postfix value else Nothing Expr in
+              match visit ctx False (fromMaybe Expr value operand) s2 with
               | Left error => Left QualityInputError (Pair CmValue CmState) error
               | Right step => let (MkPair produced s3) := step in
-                let (MkPair bound s4) := cm_bind name produced ctx s3 in
-                visit bound terminal body (cm_event(CmFlowEvent (CmFlow node 2 (cm_value_id produced)), s4))
+                match operand with
+                | Nothing =>
+                    let (MkPair bound s4) := cm_bind name produced ctx s3 in
+                    let linked : CmState := cm_event (CmFlowEvent (CmFlow node 2 (cm_value_id produced))) s4 in
+                    if in_block then block_body guard bound terminal body linked
+                    else visit bound terminal body linked
+                | Just _ =>
+                    cm_follow_propagation (fun (bound : CmContext) => fun (next : CmState) =>
+                      block_body CmNoGuard bound terminal body next) ctx type_only node name produced s3
+                end
               end
             end
         | EAscribe value ty => match types ctx ty (cm_tag 110 s) with
@@ -153,7 +169,7 @@ def cm_visit (unit : ClippySemanticUnit) (apis : CmApiIndex) : Nat -> CmContext 
               let test := if type_only then CmNoPredicate else cm_predicate apis condition value s2 in
               let arm (truth : Bool) (expr : Expr) (next : CmState) : Either QualityInputError (Pair CmValue CmState) :=
                 let entered := cm_barrier next in
-                walk remaining (CmGuardOf test truth (cm_branch arm_ctx) (cm_epoch entered))
+                walk remaining (CmGuardOf test truth (cm_branch arm_ctx) (cm_epoch entered)) False
                   arm_ctx type_only terminal expr entered in
               match arm True yes (cm_observe 3 node value s2) with
               | Left error => Left QualityInputError (Pair CmValue CmState) error
@@ -255,7 +271,7 @@ def cm_visit (unit : ClippySemanticUnit) (apis : CmApiIndex) : Nat -> CmContext 
             match cm_visit_args visit ctx args s2 [] with
             | Left error => Left QualityInputError (Pair CmValue CmState) error
             | Right step => match step with
-              | MkPair values s3 => cm_apply_call unit apis ctx node callee values (cm_barrier s3) end
+              | MkPair values s3 => cm_apply_evaluated_call False unit apis ctx node callee values (cm_barrier s3) end
             end
           end
         | EDo statements =>
@@ -321,26 +337,26 @@ def cm_visit (unit : ClippySemanticUnit) (apis : CmApiIndex) : Nat -> CmContext 
               (andb(leb_nat(length CmValue values, 8), all CmValue cm_value_constant values)))
               (foldl CmValue CmState (fun (next : CmState) (value : CmValue) => cm_observe 4 node value next) s2 values)
           end
-        | EFallible container _ _ body => match types ctx container (cm_event CmTemplateBarrier s) with
+        | EFallible container failure success body => match types ctx container
+              (cm_tag success (cm_tag failure (cm_tag 128 (cm_event CmTemplateBarrier s)))) with
             | Left error => Left QualityInputError (Pair CmValue CmState) error
             | Right typed => let (MkPair _ after_type) := typed in
-              match visit ctx terminal (fallible_analysis_body remaining body) after_type with
-              | Left error => Left QualityInputError (Pair CmValue CmState) error
-              | Right walked => let (MkPair _ after_body) := walked in
-                cm_return(cm_unknown node, after_body)
-              end
+                block_body guard ctx terminal body after_type
             end
         -- A span wrapper is not a node: keep the unwrapped tree's ordinals.
         -- Nested wrappers share one visit so fuel stays the unwrapped tree's.
         | ESpan first past inner => let (MkPair span core) :=
               span_peel remaining (Just(Pair Nat Nat, MkPair Nat Nat first past)) inner in
-            match walk remaining guard ctx type_only terminal core (cm_with_span span state) with
+            let scoped : CmState := cm_with_span span state in
+            let result : Either QualityInputError (Pair CmValue CmState) :=
+              if in_block then block_body guard ctx terminal core scoped else visit ctx terminal core scoped in
+            match result with
             | Left error => Left QualityInputError (Pair CmValue CmState) error
             | Right stepped => let (MkPair value next) := stepped in
               Right QualityInputError (Pair CmValue CmState)
                 (MkPair CmValue CmState value (cm_with_span(cm_span state, next)))
             end
-        | EOpen _ inner => walk remaining guard ctx type_only terminal inner state
+        | EOpen _ inner => visit ctx terminal inner state
         end
       end
-    end) initial_fuel CmNoGuard;
+    end) initial_fuel CmNoGuard False;

@@ -2,51 +2,40 @@
 
 import "lexlike.ouro", "../quality/import_scan.ouro", "../quality/import_aliases.ouro", "../../std/listx.ouro";
 
-def st_nlines_sentinel : Nat := mul 64 64;
-
 def st_add (xs : List QrFinding) (f : QrFinding) : List QrFinding := Cons QrFinding f xs;
 
-def st_scan_old_do (mp : List (Pair String QrDiag)) (profile : String)
-    (path : String) (line_no : Nat) (raw : String) (code : String) (acc : List QrFinding) : List QrFinding :=
-    match st_old_do_col code with
-    | Nothing => acc
-    | Just col => st_add acc (qr_mk_finding mp profile "OURO-LINT030" (st_place path line_no (add col 1))
-          "legacy do-bind should use let! notation" (qt_strip raw))
-    end;
+private def st_token_finding (mp : List (Pair String QrDiag)) (profile path code message : String)
+    (token : FxTok) (rows : List String) : QrFinding :=
+    qr_mk_finding mp profile code (st_place path (fx_tok_line token) (S (fx_tok_col token)))
+      message (qt_strip (head String "" rows));
 
-def st_scan_lines (mp : List (Pair String QrDiag)) (profile : String)
-    (path : String) (lines : List String) (code_lines : List String)
-    (acc : List QrFinding) : List QrFinding :=
-    (fix go (xs : List String) (codes : List String) (n : Nat) (out : List QrFinding) : List QrFinding :=
+private def st_emit_sites (mp : List (Pair String QrDiag)) (profile path code message : String)
+    (lines : List String) (sites : List FxTok) (acc : List QrFinding) : List QrFinding :=
+    (fix go (xs : List FxTok) (first : Nat) (rows : List String) (out : List QrFinding) : List QrFinding :=
       match xs with
       | Nil => out
-      | Cons raw rest => match codes with
-        | Nil => out
-        | Cons code remaining => go rest remaining (n + 1) (st_scan_old_do mp profile path n raw code out)
-        end
-      end) lines code_lines 1 acc;
+      | Cons token rest =>
+          let line := fx_tok_line token in
+          let current := drop String (line - first) rows in
+          go rest line current (st_add out (st_token_finding mp profile path code message token current))
+      end) sites 1 lines acc;
+
+def st_scan_legacy_do (mp : List (Pair String QrDiag)) (profile path : String)
+    (lines : List String) (tokens : List FxTok) (acc : List QrFinding) : List QrFinding :=
+    st_emit_sites mp profile path "OURO-LINT030" "legacy do-bind should use let! notation"
+      lines (st_legacy_sites tokens) acc;
 
 def st_seen_get (xs : List (Pair String Nat)) (k : String) : Maybe Nat :=
     lookup String Nat prim_string_eq k xs;
 
-def st_scan_opens (mp : List (Pair String QrDiag)) (profile : String)
-    (path : String) (lines : List String) (code_lines : List String)
-    (acc : List QrFinding) : List QrFinding :=
-    (fix go (xs : List String) (codes : List String) (n : Nat) (out : List QrFinding) : List QrFinding :=
-      match xs with
-      | Nil => out
-      | Cons raw rest => match codes with
-        | Nil => out
-        | Cons code_line remaining => match st_open_alias code_line with
-          | Nothing => go rest remaining (n + 1) out
-          | Just name =>
-              let col : Nat := match qt_find raw "open" with | Nothing => 1 | Just i => add i 1 end in
-              go rest remaining (n + 1)
-                (st_add out (qr_mk_finding mp profile "OURO-LINT044" (st_place path n col)
-                  (qt_cat3 "top-level open of alias '" name "' leaks names across the file") (qt_strip raw)))
-          end
-        end
-      end) lines code_lines 1 acc;
+private def st_scan_opens (mp : List (Pair String QrDiag)) (profile path : String)
+    (lines : List String) (tokens : List FxTok) (acc : List QrFinding) : List QrFinding :=
+    let sites := (fix go (xs : List FxTok) (out : List FxTok) : List FxTok := match xs with
+      | Nil => reverse_lin FxTok out
+      | Cons t rest => go rest (if st_file_open t rest then Cons FxTok t out else out)
+      end) tokens [] in
+    st_emit_sites mp profile path "OURO-LINT044" "Legacy file-level open. Use a qualified name or a local open."
+      lines sites acc;
 
 def st_import_failure (path : String) (line col : Nat) : String :=
     prim_string_concat (qt_cat4 path ":" (prim_string_of_nat line) ":")
@@ -58,7 +47,7 @@ def st_import_error_message (path text : String) (error : ImportScanError) : Str
 
 def st_scan_imports (mp : List (Pair String QrDiag)) (profile : String)
     (path : String) (text : String) (lines : List String)
-    (code_lines : List String) (acc : List QrFinding) : Either ImportScanError (List QrFinding) :=
+    (open_tokens : List FxTok) (acc : List QrFinding) : Either ImportScanError (List QrFinding) :=
     match scan_source_imports text with
     | Left error => Left ImportScanError (List QrFinding) error
     | Right imports =>
@@ -67,7 +56,7 @@ def st_scan_imports (mp : List (Pair String QrDiag)) (profile : String)
             (aliases : List (Pair String Nat)) (out : List QrFinding)
             : Either ImportScanError (List QrFinding) :=
           match xs with
-          | Nil => Right ImportScanError (List QrFinding) (st_scan_opens mp profile path lines code_lines out)
+          | Nil => Right ImportScanError (List QrFinding) (st_scan_opens mp profile path lines open_tokens out)
           | Cons item rest => let (MkScannedImport target alias _ start _ alias_start) := item in
             let first_import : Maybe Nat := st_seen_get imps target in
             let out2 : List QrFinding := match first_import with
@@ -138,13 +127,6 @@ def st_def_spans (lines : List String) : List (Pair Nat Nat) :=
         end
       end) lines 0 (Nothing Nat) [];
 
-def st_starts_binding (before : String) : Bool :=
-    st_top_definition before || (match st_word_search before "let" with
-       | Nothing => False
-       | Just i => match qt_ident_at(before, qt_skip_ws(before, add i 3)) with
-         | Nothing => False | Just _ => True end
-       end);
-
 def st_public_near (lines : List String) (start : Nat) : Bool :=
     (fix go (fuel stop : Nat) : Bool := match fuel with
       | Z => False
@@ -178,19 +160,6 @@ inductive StDefScan : Type :=
   | StDefScanOf : List (Pair String QrDiag) -> String -> String -> List String
       -> List String -> Nat -> Nat -> Nat -> StDefScan;
 
-def st_next_list_line : Nat -> Nat -> List String -> Nat :=
-  fix look (fuel : Nat) (ix : Nat) (rows : List String) : Nat := match fuel with
-    | Z => st_nlines_sentinel
-    | S remaining => match rows with
-      | Nil => st_nlines_sentinel
-      | Cons row rest =>
-          let code := qt_code_before_comment row in
-          let first := qt_skip_ws code 0 in
-          if first == prim_string_length code then look remaining (S ix) rest
-          else if prim_string_byte_at code first == ch_lbrack then ix else st_nlines_sentinel
-      end
-    end;
-
 def st_scan_def_lines (mp : List (Pair String QrDiag)) (profile : String)
     (path : String) (lines : List String) (code_lines : List String)
     (start : Nat) (count : Nat) (public_def : Bool) (acc : List QrFinding) : List QrFinding :=
@@ -209,37 +178,17 @@ def st_scan_def_lines (mp : List (Pair String QrDiag)) (profile : String)
                     "redundant separator `;;` is rejected; one declaration separator is canonical"
                     (qt_strip raw))
               end in
-            let out3 : List QrFinding := match qt_find code ":=" with
-              | Nothing => out2
-              | Just assignment =>
-                let first := qt_skip_ws code (add assignment 2) in
-                let inline := first < prim_string_length code in
-                if inline && notb (prim_string_byte_at code first == ch_lbrack) then out2 else
-                let before := prim_string_slice code 0 assignment in
-                let lit_ix := if inline then
-                    if st_starts_binding before then ix else st_nlines_sentinel
-                  else if st_top_definition before then st_next_list_line remaining (S ix) next_codes
-                  else st_nlines_sentinel in
-                if lit_ix == st_nlines_sentinel || st_has_list_type before then out2 else
-                let lit_raw := nth String "" (lit_ix - ix) raw_rows in
-                let col := match qt_find lit_raw "[" with
-                  | Nothing => 1 | Just i => add i 1 end in
-                st_add out2 (qr_mk_finding mp profile "OURO-LINT041"
-                  (st_place path (lit_ix + 1) col)
-                  "list literal has no explicit expected `List` type at the binding boundary"
-                  (qt_strip lit_raw))
-              end in
-            let out4 : List QrFinding := match public_def with
-              | False => out3
+            let findings : List QrFinding := match public_def with
+              | False => out2
               | True => match st_wildcard_col code with
-                | Nothing => out3
-                | Just col => st_add out3
+                | Nothing => out2
+                | Just col => st_add out2
                     (qr_mk_finding mp profile "OURO-LINT040" (st_place(path, add ix 1, add col 1))
                       "public definition discards constructor payloads with `_` in a branch"
                       (qt_strip raw))
                 end
               end in
-            go remaining (S ix) (tail String raw_rows) next_codes out4
+            go remaining (S ix) (tail String raw_rows) next_codes findings
         end
       end) count start lines code_lines acc;
 
@@ -248,7 +197,7 @@ def st_scan_def_span (request : StDefScan) (acc : List QrFinding) : List QrFindi
     st_scan_def_lines mp profile path (drop String offset lines) (drop String offset code_lines)
       start count (st_public_near code_lines offset) acc;
 
-def st_scan_definition_spans (check_public : Bool) (mp : List (Pair String QrDiag)) (profile : String)
+private def st_scan_definition_rows (check_public : Bool) (mp : List (Pair String QrDiag)) (profile : String)
     (path : String) (lines : List String) (code_lines : List String)
     (acc : List QrFinding) : List QrFinding :=
     (fix go (xs : List (Pair Nat Nat)) (base : Nat) (raw_rows : List String) (code_rows : List String)
@@ -269,6 +218,42 @@ def st_scan_definition_spans (check_public : Bool) (mp : List (Pair String QrDia
             end in
           go rest next_base raws codes findings
       end) (st_def_spans code_lines) 0 lines code_lines acc;
+
+private def st_before_binding (assignment : Nat) : List QrFinding -> List QrFinding
+    -> Pair (List QrFinding) (List QrFinding) :=
+  fix go (events out : List QrFinding) : Pair (List QrFinding) (List QrFinding) := match events with
+    | Nil => MkPair (List QrFinding) (List QrFinding) events out
+    | Cons event rest => let line := qr_find_line event in
+        if orb (ltb_nat line assignment) (andb (eq_nat line assignment) (str_eq (qr_find_code event) "OURO-LINT042"))
+        then go rest (st_add out event) else MkPair (List QrFinding) (List QrFinding) events out
+    end;
+
+private def st_merge_binding_sites (mp : List (Pair String QrDiag)) (profile path : String)
+    (lines : List String) (sites : List (Pair Nat FxTok)) (others acc : List QrFinding) : List QrFinding :=
+    (fix go (xs : List (Pair Nat FxTok)) (events : List QrFinding) (first : Nat)
+        (rows : List String) (out : List QrFinding) : List QrFinding := match xs with
+      | Nil => rev_append QrFinding events out
+      | Cons site rest => let (MkPair assignment bracket) := site in
+          let (MkPair later previous) := st_before_binding assignment events out in
+          let line := fx_tok_line bracket in
+          let current := drop String (line - first) rows in
+          let finding := st_token_finding mp profile path "OURO-LINT041"
+            "list literal has no explicit expected `List` type at the binding boundary" bracket current in
+          go rest later line current (st_add previous finding)
+      end) sites others 1 lines acc;
+
+def st_scan_def_tokens (check_public : Bool) (mp : List (Pair String QrDiag)) (profile path : String)
+    (lines code_lines : List String) (tokens : List FxTok) (acc : List QrFinding) : List QrFinding :=
+    let sites := st_binding_list_sites tokens in
+    match sites with
+    | Nil => st_scan_definition_rows check_public mp profile path lines code_lines acc
+    | Cons _ _ => let others := st_scan_definition_rows check_public mp profile path lines code_lines [] in
+        st_merge_binding_sites mp profile path lines sites (reverse_lin QrFinding others) acc
+    end;
+
+def st_scan_definition_spans (check_public : Bool) (mp : List (Pair String QrDiag)) (profile path : String)
+    (lines code_lines : List String) (acc : List QrFinding) : List QrFinding :=
+    st_scan_def_tokens check_public mp profile path lines code_lines (fx_lex (str_join "\n" lines)) acc;
 
 def st_scan_defs (mp : List (Pair String QrDiag)) (profile : String)
     (path : String) (lines : List String) (code_lines : List String)

@@ -503,6 +503,164 @@ def precision_error_dropped (body : Ast) : Bool :=
       end
     end;
 
+private def precision_flow_codes (families : List String) (source : String) (expected : List String) : Bool :=
+    match drive_findings families "flow.ouro" source with
+    | DriveRejected _ => False
+    | DriveFindings issues => precision_strings (map Finding String finding_code issues) expected
+    end;
+
+private def precision_flow_nat : String := "inductive Nat : Type := | Z : Nat | S : Nat -> Nat;\n";
+
+private def precision_marked_taint (body : String) (expected : List String) : Bool :=
+    let marks := "-- ouro-analyze:source=user_input\n-- ouro-analyze:sink=eval\n" in
+    let defs := "def user_input : Nat := Z;\ndef eval (n : Nat) : Nat := n;\ndef T (n : Nat) : Type := Nat;\neffect Read where | read : Nat -> Nat\n" in
+    let src := concat marks (concat precision_flow_nat (concat defs (concat "def probe : Nat := " body))) in
+    precision_flow_codes [fam_taint] src expected;
+
+private def precision_empty_cfg (defs : String) (expected : List String) : Bool :=
+    precision_flow_codes [fam_cfg] (concat "inductive Empty : Type := ;\n" (concat precision_flow_nat defs)) expected;
+
+private def precision_either_payload (defs : String) (expected : List String) : Bool :=
+    let either := "inductive Either (E : Type) (A : Type) : Type := | Left : E -> Either E A | Right : A -> Either E A;\n" in
+    precision_flow_codes [fam_errors, fam_naming] (concat precision_flow_nat (concat either defs)) expected;
+
+private def precision_multiple_error_fields (arm : String) (expected : List String) : Bool :=
+    let prefix := "def f (x : Either Nat Nat) (y : Either Nat Nat) : Either Nat Nat := match x, y with | " in
+    let rest := " | Left e, Right _ => Left Nat Nat e | Right _, Left e => Left Nat Nat e | Right v, Right _ => Right Nat Nat v end;" in
+    precision_either_payload (concat prefix (concat arm rest)) expected;
+
+private def precision_trust_drive (path source : String) (codes : List String) (lines : List Nat) : Bool :=
+    match drive_findings [fam_trust] path source with
+    | DriveRejected _ => False
+    | DriveFindings rows => precision_strings (map Finding String finding_code rows) codes &&
+        eq_nat_list (map Finding Nat finding_line rows) lines
+    end;
+
+private def precision_trust_attached_review : Bool :=
+    let check (note : String) (reviewed : Bool) :=
+      let run (before after code : String) (line : Nat) :=
+        precision_trust_drive "input.ouro" (finding_cat3 before note after)
+          (if reviewed then [] else [code]) (if reviewed then [] else [line]) in
+      run "-- ouro-analyze:trusted=true\n-- " "\ndef check : Nat := prim_fs_write_file;" "OURO-TRUST002" 3 &&
+      run "-- " "\ndef check : Nat := typecheck;" "OURO-TRUST003" 2 &&
+      run "-- ouro-analyze:trusted=true\n-- ouro-analyze:source=raw_value\ndef raw_value : Nat := Z;\n-- "
+        "\ndef check : Nat := raw_value;" "OURO-TRUST004" 5 in
+    all String (fun note => check note False) ["none", "@trust-reviewed", "@trust-reviewed\t ",
+      "@trust-reviewed()", "@trust-reviewed() checked()", "@trust-reviewed(@pure)",
+      "@trust-reviewed =", "@trust-reviewed \"\"", "@trust-reviewed ' '",
+      "@trust-reviewed \u{A0}", "@trust-reviewed \u{3000}", "@trust-reviewed \u{A0}@pure",
+      "@trust-reviewed one\u{A0}@trust-reviewed two",
+      "prose @trust-reviewed checked by caller", "@trust-reviewed @pure", "@trust-reviewed @requires checked",
+      "@trust-reviewed one @trust-reviewed two"] && check "@trust-reviewed checked by caller" True &&
+      check "@trust-reviewed(checked by caller)" True && check "@trust-reviewed проверено" True;
+
+private def precision_trust_drive_owners : Bool :=
+    let read := "\ndef check : Nat := typecheck;" in
+    let run (note : String) (codes : List String) (lines : List Nat) :=
+      precision_trust_drive "input.ouro" (prim_string_concat note read) codes lines in
+    run "-- Do not use ouro-analyze:trusted=true here" ["OURO-TRUST003"] [2] &&
+    run "-- ouro-analyze:layer=3 trusted=false" ["OURO-TRUST003"] [2] &&
+    run "-- ouro-analyze:trusted=true trusted=false" ["OURO-TRUST003"] [2] &&
+    run "-- ouro-analyze:trusted=true\n-- ouro-analyze:trusted=false" ["OURO-TRUST003"] [3] &&
+    run "-- ouro-analyze:layer=3 trusted=true" [] [] &&
+    run "-- @trust-reviewed caller checks input\n" ["OURO-TRUST003"] [3] &&
+    run "def text : String := r#\"open\nclose\"# -- @trust-reviewed checked by caller" ["OURO-TRUST003"] [3] &&
+    run "def text : String := r#\"open\nclose\"#\n-- @trust-reviewed checked by caller" [] [] &&
+    precision_trust_drive "input.ouro"
+      "def shadowed : Bool := let kernel := True in kernel;\ndef param (kernel : Bool) : Bool := kernel;"
+      [] [] &&
+    precision_trust_drive "input.ouro"
+      "def use : Nat := let typecheck := typecheck in typecheck;\ndef escaped : Nat := if let Just kernel := Nothing Nat then kernel else kernel;"
+      ["OURO-TRUST003", "OURO-TRUST003"] [1, 2] &&
+    precision_trust_drive "input.ouro"
+      "-- @trust-reviewed first occurrence\ndef duplicate : Nat := Z;\ndef duplicate : Nat := typecheck;"
+      ["OURO-TRUST003"] [2] &&
+    precision_trust_drive "compiler/core.ouro"
+      "-- ouro-analyze:layer=io trusted=false\ndef check : Nat := prim_fs_write_file;" ["OURO-TRUST002"] [2];
+
+private def precision_flow_scopes : List (Pair String Bool) :=
+    let taint : List String := ["OURO-TAINT001"] in
+    let empty : List String := ["OURO-CFG001"] in
+    let dropped : List String := ["OURO-ERR002"] in
+    [ MkPair String Bool "trust/drive/attached-review" precision_trust_attached_review
+    , MkPair String Bool "trust/drive/file-and-ambiguous-owner" precision_trust_drive_owners
+    , MkPair String Bool "TAINT001/good/clean-let-shadows-taint"
+        (precision_marked_taint "let x := user_input in let x := Z in eval x;" [])
+    , MkPair String Bool "TAINT001/bad/rebinding-reads-outer-value"
+        (precision_marked_taint "let x := user_input in let x := x in eval x;" taint)
+    , MkPair String Bool "TAINT001/bad/rebinding-another-source"
+        (precision_marked_taint "let x := user_input in let x := user_input in eval x;" taint)
+    , MkPair String Bool "TAINT001/bad/file-wide-source-and-sink-names"
+        (precision_marked_taint "let user_input := Z in let eval := fun (n : Nat) => n in eval user_input;" taint)
+    , MkPair String Bool "TAINT001/good/lambda-parameter-shadows-taint"
+        (precision_marked_taint "let x := user_input in (fun (x : Nat) => eval x) Z;" [])
+    , MkPair String Bool "TAINT001/bad/lambda-annotation-sees-outer-binding"
+        (precision_marked_taint "let x := user_input in (fun (x : T (eval x)) => Z) Z;" taint)
+    , MkPair String Bool "TAINT001/good/telescope-shadows-later-annotation-and-body"
+        (precision_marked_taint "let x := user_input in (fix f (x : Nat) (k : T (eval x)) : Nat := eval x) Z Z;" [])
+    , MkPair String Bool "TAINT001/bad/telescope-first-annotation-sees-outer-binding"
+        (precision_marked_taint "let x := user_input in (fix f (x : T (eval x)) : Nat := Z) Z;" taint)
+    , MkPair String Bool "TAINT001/good/arm-shadows-outer-taint"
+        (precision_marked_taint "let x := user_input in match Z with | Z => Z | S x => eval x end;" [])
+    , MkPair String Bool "TAINT001/bad/sibling-arm-sees-outer-binding"
+        (precision_marked_taint "let x := user_input in match Z with | S x => Z | Z => eval x end;" taint)
+    , MkPair String Bool "TAINT001/good/if-let-shadows-success-arm"
+        (precision_marked_taint "let x := user_input in if let S x := Z then eval x else Z;" [])
+    , MkPair String Bool "TAINT001/bad/if-let-else-sees-outer-binding"
+        (precision_marked_taint "let x := user_input in if let S x := Z then Z else eval x;" taint)
+    , MkPair String Bool "TAINT001/good/handler-argument-shadows-taint"
+        (precision_marked_taint "let x := user_input in handle perform read(Z) with | read (x) k => eval x | pure v => v end;" [])
+    , MkPair String Bool "TAINT001/bad/sibling-handler-sees-outer-binding"
+        (precision_marked_taint "let x := user_input in handle perform read(Z) with | read (x) k => Z | pure v => eval x end;" taint)
+    , MkPair String Bool "TAINT002/bad/direct-hole-keeps-paired-finding"
+        (precision_marked_taint "eval ?unfilled;" ["OURO-TAINT001", "OURO-TAINT002"])
+    , MkPair String Bool "ERR002/good/read-named-discard-keeps-naming-only"
+        (precision_either_payload
+          "def f (x : Either Nat Nat) : Either Nat Nat := match x with | Left _err => Right Nat Nat _err | Right v => Right Nat Nat v end;"
+          ["OURO-NAME001"])
+    , MkPair String Bool "ERR002/bad/unused-named-discard-drops-payload"
+        (precision_either_payload
+          "def f (x : Either Nat Nat) : Either Nat Nat := match x with | Left _err => Right Nat Nat Z | Right v => Right Nat Nat v end;"
+          dropped)
+    , MkPair String Bool "ERR002/bad/other-column-use-does-not-read-payload"
+        (precision_multiple_error_fields "Left _, Left v => Right Nat Nat v" dropped)
+    , MkPair String Bool "ERR002/good/first-column-payload-used"
+        (precision_multiple_error_fields "Left e, Left _ => Right Nat Nat e" [])
+    , MkPair String Bool "ERR002/good/all-failure-fields-count"
+        (precision_flow_codes [fam_errors]
+          (concat precision_flow_nat
+            "inductive Result : Type := | Fail : Nat -> Nat -> Result | Ok : Nat -> Result;\ndef f (x : Result) (n : Nat) : Result := match x, n with | Fail _ reason, Z => Ok reason | Fail a b, S _ => Fail a b | Ok v, Z => Ok v | Ok v, S _ => Ok v end;")
+          [])
+    , MkPair String Bool "CFG001/good/local-empty-parameter"
+        (precision_empty_cfg "def f (e : Empty) : Nat := match e with end;" [])
+    , MkPair String Bool "CFG001/bad/inhabited-parameter"
+        (precision_empty_cfg "def f (e : Nat) : Nat := match e with end;" empty)
+    , MkPair String Bool "CFG001/bad/let-shadows-empty-parameter"
+        (precision_empty_cfg "def f (e : Empty) : Nat := let e : Nat := Z in match e with end;" empty &&
+         precision_empty_cfg "def f (e : Empty) : Nat := let e := Z in match e with end;" empty &&
+         precision_empty_cfg "def f (e : Empty) : Nat := let e := e in match e with end;" [] &&
+         precision_empty_cfg "def f (e : Empty) : Nat := let v := e in match v with end;" [])
+    , MkPair String Bool "CFG001/good/let-annotation-establishes-empty-type"
+        (precision_empty_cfg "def f (v : Empty) (e : Nat) : Nat := let e : Empty := v in match e with end;" [])
+    , MkPair String Bool "CFG001/good/let-initializer-sees-empty-parameter"
+        (precision_empty_cfg "def f (e : Empty) : Nat := let e : Nat := match e with end in e;" [])
+    , MkPair String Bool "CFG001/bad/lambda-shadows-empty-parameter"
+        (precision_empty_cfg "def f (e : Empty) : Nat -> Nat := fun (e : Nat) => match e with end;" empty)
+    , MkPair String Bool "CFG001/good/fix-telescope-establishes-empty-parameter"
+        (precision_empty_cfg "def f : Empty -> Nat := fix f (e : Empty) : Nat := match e with end;" [])
+    , MkPair String Bool "CFG001/bad/pattern-field-shadows-empty-parameter"
+        (precision_empty_cfg "def f (e : Empty) (n : Nat) : Nat := match n with | S e => match e with end | Z => Z end;" empty)
+    , MkPair String Bool "CFG001/good/sibling-arm-restores-empty-parameter"
+        (precision_empty_cfg "def f (e : Empty) (n : Nat) : Nat := match n with | S e => e | Z => match e with end end;" [])
+    , MkPair String Bool "CFG001/bad/shadowed-empty-type-name"
+        (precision_empty_cfg "def f (Empty : Type) (e : Empty) : Nat := match e with end;" empty)
+    , MkPair String Bool "CFG001/bad/imported-type-has-no-local-empty-fact"
+        (precision_flow_codes [fam_cfg]
+          "import \"tests/analyze/cfg_good/ok.ouro\";\ndef f (e : Empty) : Nat := match e with end;" empty)
+    , MkPair String Bool "CFG001/bad/call-result-has-no-variable-fact"
+        (precision_empty_cfg "def id (e : Empty) : Empty := e;\ndef f (e : Empty) : Nat := match id e with end;" empty)
+    ];
+
 def precision_error_scopes : List (Pair String Bool) :=
     [ MkPair String Bool "ERR003/bad/unshadowed-positional-call"
         (precision_named_ignored precision_positional_bind)
@@ -556,8 +714,8 @@ def precision_error_scopes : List (Pair String Bool) :=
         (precision_error_dropped (precision_error_success
           (AHandle (ANatLit 0) (AClause 103 [120] (AVar 120) ANoClause))))
     , MkPair String Bool "ERR002/good/own-annotation-still-reads-payload"
-        (precision_named_clean (precision_error_failure
-          (precision_error_success (ALam 120 (AVar 120) (AVar 120)))))
+        (nullb ErrIssue (analyze_errors precision_named_error_ids [120] (precision_error_failure
+          (precision_error_success (ALam 120 (AVar 120) (AVar 120))))))
     ];
 
 def precision_host_cases : List (Pair String Bool) :=
@@ -892,4 +1050,5 @@ def precision_host_cases : List (Pair String Bool) :=
     ];
 
 def main : IO Unit :=
-    precision_run "host" (append (Pair String Bool) precision_host_cases precision_error_scopes);
+    precision_run "host" (append (Pair String Bool) precision_host_cases
+      (append (Pair String Bool) precision_error_scopes precision_flow_scopes));

@@ -5936,16 +5936,31 @@ static ouro_v *cgn_division(int ty, int rem, unsigned long block,
 	return a;
 }
 
-static ouro_v *cgn_u32_immediate(int ty, ouro_v *value)
+static ouro_v *cgn_immediate_rhs(int ty, ouro_v *value)
 {
 	int actual;
-	ouro_v *word;
+	ouro_v *word, *low;
 
-	if (ty != CGN_U32 || value == 0 || value->tag != 1 || value->n < 2
-	    || x64enc_dec_unit(OURO_F(value, 0), CGN_F64, &actual) != 0 || actual != CGN_U32)
+	if (value == 0 || value->tag != 1 || value->n < 2
+	    || (ty != CGN_U32 && ty != CGN_I32 && ty != CGN_U64 && ty != CGN_USIZE)
+	    || x64enc_dec_unit(OURO_F(value, 0), CGN_F64, &actual) != 0 || actual != ty)
 		return 0;
 	word = OURO_F(value, 1);
-	return word != 0 && word->tag == 0 && word->n == 2 ? OURO_F(word, 0) : 0;
+	if (word == 0 || word->tag != 0 || word->n != 2)
+		return 0;
+	low = OURO_F(word, 0);
+	if (cgn_bits64(ty)) {
+		unsigned long sign, fill, high[4];
+
+		if (low == 0 || low->tag != 0 || low->n != 4
+		    || x64enc_dec_nat(OURO_F(low, 3), &sign) != 0 || sign > 255
+		    || x64enc_dec_word32(OURO_F(word, 1), high) != 0)
+			return 0;
+		fill = sign < 128 ? 0 : 255;
+		if (high[0] != fill || high[1] != fill || high[2] != fill || high[3] != fill)
+			return 0;
+	}
+	return low;
 }
 
 static ouro_v *cgi_try(ouro_v *program, cgn_frame_slots *slots, ouro_v *blockv,
@@ -5994,9 +6009,9 @@ static ouro_v *cgi_try(ouro_v *program, cgn_frame_slots *slots, ouro_v *blockv,
 			a = cgn_load_value(slots, 0, OURO_F(ins, 2));
 			if (a == 0)
 				return 0;
-			low = cgn_u32_immediate(ty, right);
-			if (low != 0 && op <= 5 && op != 2) {
-				atoms = cgn_cat(a, cgn_one(cgn_arith_word32(0, arith[op], 0, low)));
+			low = op <= 5 && op != 2 ? cgn_immediate_rhs(ty, right) : 0;
+			if (low != 0) {
+				atoms = cgn_cat(a, cgn_one(cgn_arith_word32(cgn_bits64(ty), arith[op], 0, low)));
 				return cgn_right(cgn_cat(atoms, cgn_save_off(ty, off, 0)));
 			}
 			b = cgn_load_value(slots, rreg, right);
@@ -6042,7 +6057,7 @@ static ouro_v *cgi_try(ouro_v *program, cgn_frame_slots *slots, ouro_v *blockv,
 		{
 			int cond = cgn_cond(ty, OURO_F(ins, 1)->tag);
 			ouro_v *fin = cgn_site_label(block, site, 1);
-			ouro_v *low = cgn_u32_immediate(ty, OURO_F(ins, 3));
+			ouro_v *low = cgn_immediate_rhs(ty, OURO_F(ins, 3));
 			ouro_v *parts[5];
 			ouro_v *imm[2];
 
@@ -6052,7 +6067,7 @@ static ouro_v *cgi_try(ouro_v *program, cgn_frame_slots *slots, ouro_v *blockv,
 			if (a == 0)
 				return 0;
 			if (low != 0) {
-				parts[0] = cgn_arith_word32(0, 5, 0, low);
+				parts[0] = cgn_arith_word32(cgn_bits64(ty), 5, 0, low);
 			} else {
 				b = cgn_load_value(slots, 10, OURO_F(ins, 3));
 				if (b == 0)

@@ -2,6 +2,9 @@
 
 import "../../../tools/analyze/policy.ouro", "../../../tools/analyze/families.ouro",
   "../../../tools/analyze/suppressions.ouro", "assertions.ouro", "../../../compiler/base.ouro";
+import "../../../tools/analyze/hash.ouro", "../../../tools/analyze/model.ouro",
+  "../../../tools/analyze/api_surface.ouro", "../../../tools/analyze/trust.ouro";
+import "../../../tools/analyze/shared/import_scan.ouro", "../../../std/string.ouro";
 
 def precision_import_paths (rows : List ScannedImport) : List String :=
   map ScannedImport String
@@ -253,8 +256,8 @@ private def precision_import_nul_search : Bool :=
   let nul : String := prim_string_of_char_codes ([0] : List Nat) in
   let after : String := str_concat nul "\nimport \"after.ouro\";" in
   let comment : String := str_concat "-- before" after in
-  let raw : String := qt_cat3 "import r#\"a" nul "b\"#;" in
-  let quoted : String := qt_cat4 "import \"a" nul "\\n.ouro\", \"a"
+  let raw : String := str_cat3 "import r#\"a" nul "b\"#;" in
+  let quoted : String := str_cat4 "import \"a" nul "\\n.ouro\", \"a"
     (str_concat nul ".ouro\";") in
   let expected : List (List Nat) :=
     [[97, 0, 10, 46, 111, 117, 114, 111], [97, 0, 46, 111, 117, 114, 111]] in
@@ -266,7 +269,7 @@ private def precision_import_nul_search : Bool :=
   let paths : List String := ["after.ouro"] in
   andb(decoded, andb(precision_import_paths_are after paths,
     andb(precision_import_paths_are comment paths,
-      precision_import_paths_are raw ([qt_cat3 "a" nul "b"] : List String))));
+      precision_import_paths_are raw ([str_cat3 "a" nul "b"] : List String))));
 
 def precision_later_missing_path : Bool :=
   match extract_file "fixtures/inner.ouro"
@@ -535,6 +538,60 @@ def precision_checker_import (source : AFile) (target : AFile) (dst : Nat) (revi
   let edges : List AEdge := [MkAEdge Z dst (AFile_path target) 1 1 False reviewed] in
   map ADiag String ADiag_code (append ADiag (arch_diags files edges) (trust_diags files edges));
 
+private def precision_trust_imports (marker : String) (expected : List Nat) : Bool :=
+  let source := str_join "\n" ["-- ouro-analyze:layer=3 trusted=false", marker,
+      "import \"kernel.ouro\";", "import \"kernel.ouro\";"] in
+  match extract_file "fixtures/user.ouro" source with
+  | Left _ => False
+  | Right acc =>
+      let files : List AFile := [FileAcc_file acc, MkAFile "fixtures/kernel.ouro" 3 True False False] in
+      let edges := resolve_edges files (reverse_lin AEdge (FileAcc_edges acc)) in
+      let matches (code : String) (rows : List ADiag) :=
+        eq_nat_list (map ADiag Nat ADiag_line rows) expected &&
+          all ADiag (fun d => str_eq (ADiag_code d) code && eq_nat (ADiag_col d) 7) rows in
+      matches "OURO-ARCH005" (arch_diags files edges) && matches "OURO-TRUST001" (trust_diags files edges)
+  end;
+
+private def precision_trust_commands : Bool :=
+  all String (fun marker => precision_trust_imports marker [3, 4])
+    ["-- comment", "-- Do not use ouro-analyze:allow-trust-import here",
+     "-- Do not use ouro-analyze:trusted=true here", "-- \"ouro-analyze:allow-trust-import\"",
+     "-- xouro-analyze:allow-trust-import", "-- ouro-analyze:allow-trust-import-extra",
+     "-- ouro-analyze:allow-layer-import note trusted=true", "-- ouro-analyze:layer=3 untrusted=true",
+     "-- ouro-analyze:trusted=trueish", "-- ouro-analyze:trusted=false trusted=true",
+     "-- ouro-analyze:trusted=true trusted=false"] &&
+  precision_trust_imports "-- ouro-analyze:allow-trust-import" [4] &&
+  precision_trust_imports "\t-- ouro-analyze:allow-trust-import\thelper is reviewed" [4];
+
+private def precision_allowance_fences : Bool :=
+  let check (before : String) (layer trust : Bool) :=
+    match extract_file "fixtures/inner.ouro" (str_concat before "import \"target.ouro\";") with
+    | Left _ => False
+    | Right acc => if let Cons edge rest := FileAcc_edges acc then
+        nullb AEdge rest && compiler_bool_equal (AEdge_allow_layer edge) layer &&
+          compiler_bool_equal (AEdge_allow_trust edge) trust
+      else False
+    end in
+  let both := "-- ouro-analyze:allow-trust-import\n-- ouro-analyze:allow-layer-import reason=bridge\n" in
+  check both True True && check (str_concat both "def intervening : Nat := Z;\n") False False &&
+    check (str_concat both "private def intervening : Nat := Z; ") False False &&
+    check "-- mention ouro-analyze:allow-layer-import\n" False False &&
+    check "-- ouro-analyze:allow-layer-imported\n" False False &&
+    check (str_concat both "\n") False False;
+
+private def precision_file_policy_fields : Bool :=
+  let original := MkAFile "fixtures/user.ouro" 3 False False False in
+  let marked := apply_policy original "-- ouro-analyze:std-runtime=true\tlayer=1 compiler-internal=true trusted=true" in
+  let unchanged (text : String) := let file := apply_policy original text in
+    eq_nat (AFile_layer file) 3 && notb (AFile_trusted file) &&
+      notb (AFile_std_runtime file) && notb (AFile_compiler_internal file) in
+  let checker := apply_policy (classify_file "compiler/core.ouro") "-- ouro-analyze:layer=3 trusted=false" in
+  eq_nat (AFile_layer marked) 1 && AFile_trusted marked && AFile_std_runtime marked &&
+    AFile_compiler_internal marked && AFile_trusted checker && eq_nat (AFile_layer checker) Z &&
+    all String unchanged ["-- note ouro-analyze:trusted=true", "-- ouro-analyze:layer=10 trusted=true",
+      "-- ouro-analyze:xlayer=1 trusted=true", "-- ouro-analyze:trusted=true layer=0 layer=3",
+      "-- ouro-analyze:compiler-internal=true std-runtime=falseoops", "-- ouro-analyze:note trusted=true"];
+
 private def precision_trust_edge_positions : Bool :=
   let files : List AFile := [classify_file "tools/client.ouro", classify_file "compiler/core.ouro",
     MkAFile "tools/trusted.ouro" 2 True False False] in
@@ -589,6 +646,9 @@ def precision_public_checker_client : Bool :=
 def precision_import_tests : List (Pair String Bool) :=
   [ MkPair String Bool "imports/grouped/ordered-edges-and-markers"
       (precision_grouped_edges && precision_import_positions)
+  , MkPair String Bool "trust/import/command-and-operand" precision_trust_commands
+  , MkPair String Bool "trust/import/intervening-declaration" precision_allowance_fences
+  , MkPair String Bool "trust/file/exact-fields-and-checker" precision_file_policy_fields
   , MkPair String Bool "trust/checker/classifies-all-pure-modules"
       (all String (fun (p : String) => AFile_trusted (classify_file p)) compiler_boundary_modules)
   , MkPair String Bool "trust/checker/excludes-mirror-and-path-lookalike"

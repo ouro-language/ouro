@@ -51,8 +51,10 @@ output files.
 
 ## Native input boundary and host adapter retirement
 
-`tools/quality/source.ouro` provides checked source selection and reads for
-native lint and analyzer runners. Canonical paths deduplicate lexical aliases,
+[Source inventory](../tools/analyze/shared/source_inventory.ouro) defines the
+selection, traversal and read checks for the native lint and analyzer runners.
+The [lint adapter](../tools/quality/source.ouro) and analyzer entry points
+supply the filesystem operations. Canonical paths deduplicate lexical aliases,
 while diagnostics retain the first supplied spelling. An unreadable, unsafe,
 truncated, or empty inventory is an error; explicit source files remain
 selectable beneath directories skipped by recursive discovery. A cache hit
@@ -84,6 +86,23 @@ unknown. This is intraprocedural value propagation, not whole-program range or
 resource analysis. Lint separately tracks telescope shadowing when accounting
 for unused binders and recursion, and follows type ascriptions without reporting
 an over-applied constructor more than once per maximal application spine.
+
+Language lint checks parameter domains in declaration order. A grouped
+domain is checked once. Inductive constructors and effect operations see
+the preceding parameters. A local binding can shadow a constructor, so
+an application of that binding does not use the constructor's arity.
+For an `if let` pattern, `OURO-LINT005` counts every field, including
+`_`, when the constructor signature is known. `OURO-LINT009` reports
+repeated named binders, including names that start with an underscore.
+Only the success arm sees these bindings. A string literal cannot
+introduce a declaration into the local or imported name inventory.
+
+Style lint checks each legacy bind in a `do` block. `OURO-LINT030`
+points to the opening `do` for a legacy first statement and to the binder
+for later statements. `OURO-LINT044` flags a file-level `open Alias;`.
+A local `open Alias in expr` is valid. `OURO-LINT041` uses the annotation
+of the binding that introduces the list literal. A result type on the
+enclosing definition does not annotate an inner `let`.
 
 Formatter normalization distinguishes an arm bar from the `|>` token, treats
 apostrophes as identifier characters, and preserves tabs inside quoted strings.
@@ -488,19 +507,23 @@ Name one diagnostic, include a reason and keep the scope narrow. The
 forbidden and reasonless suppressions. It forbids suppressing
 `OURO-ARCH005` and `OURO-TRUST*` in source.
 
-Shed suppressions use this form and apply only to the comment line and
-the following line:
+Start the comment with the directive. Put the exact rule ID in the
+command and give one nonempty `reason=` field. A reason may contain several
+words. Quoting it keeps text such as `scope=file` inside the explanation.
+A later mention of a command in the explanation cannot change the target.
+Empty quotes, whitespace and duplicate fields cannot authorize suppression.
+Omit `scope` or use `scope=line`. The base analyzer and Shed match a valid
+directive on the comment line and the following line.
+
+This example suppresses one Shed finding.
 
 ```ouro
 -- ouro-clippy:disable=OURO-CLIPPY-REDUNDANT-001 reason=explicit local identity example
 def retain (x : Nat) : Nat := let y := x in y;
 ```
 
-The identifier must name an active rule in `quality/clippy_grade_rules.json`;
-a retired identifier is reported as `OURO-CLIPPY-SUPPRESS-003`.
-
-Suppressions are exceptions for a specific finding, not an alternative policy
-system.
+The identifier must name an active rule in `quality/clippy_grade_rules.json`.
+A retired identifier produces `OURO-CLIPPY-SUPPRESS-003`.
 
 Architecture layer exceptions use a separate edge marker immediately before
 the reviewed import. The marker applies to that import only:

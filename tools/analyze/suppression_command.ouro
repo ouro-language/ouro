@@ -1,0 +1,126 @@
+import "annotation_text.ouro", "../../std/string_prims.ouro", "../../std/char.ouro";
+
+private def supp_ascii_space (c : Nat) : Bool :=
+    c <= ch_space && annotation_unicode_space c;
+
+def supp_starts_at (line : String) (pos : Nat) (word : String) : Bool :=
+    prim_string_eq (prim_string_slice line pos (prim_string_length word)) word;
+
+def supp_ascii_boundary (line : String) (spaces : Bool) (start : Nat) : Nat :=
+    let size := prim_string_length line in
+    (fix scan (fuel pos : Nat) : Nat := match fuel with
+      | Z => pos
+      | S rest => if size <= pos then pos else
+          let space := supp_ascii_space (prim_string_byte_at line pos) in
+          if (if spaces then space else notb space) then scan rest (S pos) else pos
+      end) (size - start) start;
+
+private inductive QtSuppReason : Type :=
+  | QtReasonAbsent : QtSuppReason
+  | QtReasonEmpty : QtSuppReason
+  | QtReasonPresent : QtSuppReason
+  | QtReasonInvalid : QtSuppReason;
+
+private def qt_supp_space_width (line : String) (pos : Nat) : Nat :=
+    let c := prim_string_byte_at line pos in
+    if c < 128 then if supp_ascii_space c then 1 else 0
+    else let bytes := prim_string_to_char_codes (prim_string_slice line pos (minNat 4 (prim_string_length line - pos))) in
+      match source_take_scalar bytes with
+      | Nothing => 0
+      | Just decoded => let (MkPair value tail) := decoded in
+          if annotation_unicode_space value then length Nat bytes - length Nat tail else 0
+      end;
+
+private def qt_supp_field_boundary (line : String) (spaces : Bool) (start : Nat) : Nat :=
+    let size := prim_string_length line in
+    (fix scan (fuel pos : Nat) : Nat := match fuel with
+      | Z => pos
+      | S rest => if size <= pos then pos else
+          match qt_supp_space_width line pos with
+          | Z => if spaces then pos else scan rest (S pos)
+          | S additional => if spaces then scan rest (S (pos + additional)) else pos
+          end
+      end) (size - start) start;
+
+private def qt_supp_scope_field (line : String) (start : Nat) : Maybe Nat :=
+    if supp_starts_at line start "scope" then
+      let eq := qt_supp_field_boundary line True (start + 5) in
+      if supp_starts_at line eq "=" then Just Nat (qt_supp_field_boundary line True (S eq)) else Nothing Nat
+    else Nothing Nat;
+
+private def qt_supp_reason_end (line : String) (start : Nat) : Maybe Nat :=
+    let quote := prim_string_byte_at line start in
+    if eq_nat quote ch_quote || eq_nat quote ch_squote then
+      let size := prim_string_length line in
+      (fix quoted (fuel pos : Nat) (escaped : Bool) : Maybe Nat := match fuel with
+        | Z => Nothing Nat
+        | S rest => if size <= pos then Nothing Nat else
+            let c := prim_string_byte_at line pos in
+            if notb escaped && eq_nat c quote then
+              let after := S pos in
+              let stop := qt_supp_field_boundary line False after in
+              if eq_nat after stop then Just Nat stop else
+                let suffix := prim_string_to_char_codes (prim_string_slice line after (stop - after)) in
+                if annotation_reason_has_text suffix then Nothing Nat else Just Nat stop
+            else quoted rest (S pos) (notb escaped && eq_nat c ch_bslash)
+        end) (size - start) (S start) False
+    else Just Nat (qt_supp_field_boundary line False start);
+
+private def qt_supp_fields (line : String) (start : Nat) : Pair Bool Bool :=
+    let size := prim_string_length line in
+    let finish (reason : QtSuppReason) (wide : Bool) :=
+      MkPair Bool Bool (if let QtReasonPresent := reason then True else False) wide in
+    (fix scan (fuel pos : Nat) (reason : QtSuppReason) (reading seen_scope wide : Bool) : Pair Bool Bool :=
+      match fuel with
+      | Z => MkPair Bool Bool False wide
+      | S rest =>
+          let word := qt_supp_field_boundary line True pos in
+          if size <= word then finish reason wide
+          else if supp_starts_at line word "reason=" then
+            let delimited := match word with
+              | Z => False | S previous => supp_ascii_space (prim_string_byte_at line previous) end in
+            let next := if let QtReasonAbsent := reason then
+              if delimited then QtReasonEmpty else QtReasonInvalid
+              else QtReasonInvalid in
+            scan rest (word + 7) next True seen_scope wide
+          else match qt_supp_scope_field line word with
+            | Just value =>
+                let stop := qt_supp_field_boundary line False value in
+                let scope := prim_string_slice line value (stop - value) in
+                let narrow := prim_string_eq scope "line" in
+                scan rest stop reason False True (wide || seen_scope || notb narrow)
+            | Nothing => match qt_supp_reason_end line word with
+                | Nothing => scan rest (qt_supp_field_boundary line False word) QtReasonInvalid False seen_scope wide
+                | Just stop =>
+                    let next := if notb reading then QtReasonInvalid
+                      else if let QtReasonEmpty := reason then
+                        let bytes := prim_string_to_char_codes (prim_string_slice line word (stop - word)) in
+                        if annotation_reason_has_text bytes then QtReasonPresent else QtReasonEmpty
+                      else reason in
+                    scan rest stop next reading seen_scope wide
+                end
+            end
+      end) (size + 1) start QtReasonAbsent False False False;
+
+record QtSuppCommand : Type where
+    code : String;
+    code_at : Nat;
+    disable_all : Bool;
+    has_reason : Bool;
+    wide : Bool;
+end;
+
+private def qt_supp_drop_suffix (s suffix : String) : String :=
+    if prim_string_ends s suffix then prim_string_slice s 0 (prim_string_length s - 1) else s;
+
+def qt_supp_command (line : String) (start : Nat) (allow_alias : Bool) : QtSuppCommand :=
+    let stop := supp_ascii_boundary line False start in
+    let cmd := prim_string_slice line start (stop - start) in
+    let blanket := prim_string_eq cmd "disable-all" in
+    let at := if prim_string_starts cmd "disable=" then start + 8
+      else if allow_alias && prim_string_starts cmd "suppress=" then start + 9 else stop in
+    let target := prim_string_slice line at (stop - at) in
+    let code := if blanket then "*" else
+      qt_supp_drop_suffix (qt_supp_drop_suffix (qt_supp_drop_suffix target ",") ")") ";" in
+    let (MkPair reason wide) := qt_supp_fields line stop in
+    MkQtSuppCommand code at blanket reason wide;

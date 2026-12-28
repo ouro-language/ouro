@@ -1,7 +1,7 @@
 -- Line-oriented extraction is deliberate: analyzer fixtures use source markers that the parser discards.
 
-import "../../std/pathx.ouro", "model.ouro", "extract_tokens.ouro", "../../std/fs.ouro",
-  "../quality/import_scan.ouro", "../../compiler/preprocess_record_decls.ouro", "../../compiler/token.ouro";
+import "../../std/pathx.ouro", "model.ouro", "extract_tokens.ouro", "directives.ouro", "../../std/fs.ouro",
+  "shared/import_scan.ouro", "../../compiler/preprocess_record_decls.ouro", "../../compiler/token.ouro";
 
 inductive DeclStep : Type :=
   | DsNamed : Bool -> DeclStep
@@ -137,7 +137,7 @@ def parse_ctor_cs (line : List Nat) : Maybe (Pair String Nat) :=
   end;
 
 private def pat_ouro_analyze_text : String := "ouro-analyze:";
-def pat_ouro_analyze_cs : List Nat := str_codes pat_ouro_analyze_text;
+def pat_ouro_analyze_cs : List Nat := analyze_policy_prefix;
 private def pat_entry_text : String := "@entry";
 def pat_entry_cs : List Nat := str_codes pat_entry_text;
 private def pat_analyze_entry_text : String := str_concat pat_ouro_analyze_text "entry";
@@ -146,8 +146,6 @@ private def pat_export_text : String := "@export";
 def pat_export_cs : List Nat := str_codes pat_export_text;
 def pat_public_cs : List Nat := b"-- public";
 def pat_api_root_cs : List Nat := append Nat pat_ouro_analyze_cs b"api-root";
-def pat_allow_layer_cs : List Nat := append Nat pat_ouro_analyze_cs b"allow-layer-import";
-def pat_allow_trust_cs : List Nat := append Nat pat_ouro_analyze_cs b"allow-trust-import";
 def pat_ouro_lint_cs : List Nat := b"ouro-lint:";
 
 def take_code (s : String) : Pair String String :=
@@ -186,35 +184,31 @@ def tagged_names (line tag : String) : List String :=
         end
     end) (mul n8 n8) line (Nil String);
 
-def policy_layer_rows : List (Pair String Nat) :=
-  [ MkPair String Nat "layer=0" Z
-  , MkPair String Nat "layer=1" (S Z)
-  , MkPair String Nat "layer=2" 2
-  , MkPair String Nat "layer=3" 3
-  , MkPair String Nat "layer=4" 4
+private def policy_layer_rows : List (Pair String Nat) :=
+  [ MkPair String Nat "0" Z
+  , MkPair String Nat "1" (S Z)
+  , MkPair String Nat "2" 2
+  , MkPair String Nat "3" 3
+  , MkPair String Nat "4" 4
   ];
 
-def policy_layer_of (line : String) (cur : Nat) : Nat :=
-  match find (Pair String Nat)
-    (fun (row : Pair String Nat) => let (MkPair mark _) := row in
-      str_contains line mark) policy_layer_rows with
-  | Nothing => cur
-  | Just row => let (MkPair _ n) := row in n
-  end;
-
-def policy_flag (line yes no : String) (cur : Bool) : Bool :=
-  if str_contains line yes then True else if str_contains line no then False else cur;
-
-def apply_policy (f : AFile) (line : String) : AFile :=
-  if str_contains line pat_ouro_analyze_text then
+private def apply_file_directive (f : AFile) (directive : AnalyzeDirective) : AFile :=
+  if let AnalyzeFilePolicy fields := directive then
     let checker : Bool := checker_boundary_member (AFile_path f) in
-    let layer : Nat := if checker then Z else policy_layer_of(line, AFile_layer f) in
-    let trusted : Bool := checker || policy_flag line "trusted=true" "trusted=false" (AFile_trusted f) in
+    let layer : Nat := if checker then Z
+      else if let Just value := lookup String String str_eq "layer" fields then
+        lookup String Nat str_eq value policy_layer_rows ?? AFile_layer f
+      else AFile_layer f in
+    let trusted : Bool := checker || analyze_policy_bool fields "trusted" (AFile_trusted f) in
     let ci : Bool :=
-      policy_flag line "compiler-internal=true" "compiler-internal=false" (AFile_compiler_internal f) in
-    let sr : Bool := policy_flag line "std-runtime=true" "std-runtime=false" (AFile_std_runtime f) in
+      analyze_policy_bool fields "compiler-internal" (AFile_compiler_internal f) in
+    let sr : Bool := analyze_policy_bool fields "std-runtime" (AFile_std_runtime f) in
     MkAFile (AFile_path f) layer trusted ci sr
   else f;
+
+def apply_policy (f : AFile) (line : String) : AFile :=
+  let text := skip_ws_line (str_codes line) in
+  apply_file_directive f (analyze_note_directive (if source_is_comment text then drop Nat 2 text else text));
 
 record FileAcc : Type where
   file : AFile;
@@ -226,6 +220,8 @@ record FileAcc : Type where
   src : String;
   lines : List (List Nat);
   supp_lines : List (Pair Nat (List Nat));
+  allow_layer : Bool;
+  allow_trust : Bool;
 end;
 
 def FileAcc_put_decl (acc : FileAcc) (d : ADecl) (last_ind : String) : FileAcc :=
@@ -236,16 +232,6 @@ def stamp_acc (i : Nat) (acc : FileAcc) : FileAcc :=
              decls := map ADecl ADecl (ADecl_with_file i) (FileAcc_decls acc) };
 
 def path_is_std (path : String) : Bool := str_starts path "std/";
-
-def allow_layer_entry : String := "@allow-layer-import";
-def allow_trust_entry : String := "@allow-trust-import";
-
-def FileAcc_allow_layer (a : FileAcc) : Bool := analyze_name_in(allow_layer_entry, FileAcc_entries a);
-def FileAcc_allow_trust (a : FileAcc) : Bool := analyze_name_in(allow_trust_entry, FileAcc_entries a);
-
-def clear_allow_entries (entries : List String) : List String :=
-  filter String (fun (name : String) =>
-      andb (notb (str_eq name allow_layer_entry)) (notb (str_eq name allow_trust_entry))) entries;
 
 record ImportAt : Type where
   path : String;
@@ -317,7 +303,7 @@ def step_import (acc : FileAcc) (site : ImportAt) : FileAcc :=
   let e : AEdge := MkAEdge Z no_idx
       (path_resolve_from_file(AFile_path (FileAcc_file acc), ImportAt_path site))
       (ImportAt_line site) (ImportAt_col site) (FileAcc_allow_layer acc) (FileAcc_allow_trust acc) in
-  { acc with edges := Cons AEdge e (FileAcc_edges acc), entries := clear_allow_entries (FileAcc_entries acc) };
+  { acc with edges := Cons AEdge e (FileAcc_edges acc), allow_layer := False, allow_trust := False };
 
 def step_decl (acc : FileAcc) (cs trimmed source_cs : List Nat) (line_no : Nat)
     (rule : Maybe LineRule) : FileAcc := match rule with
@@ -339,7 +325,7 @@ def step_decl (acc : FileAcc) (cs trimmed source_cs : List Nat) (line_no : Nat)
   end;
 
 def step_line (acc : FileAcc) (cs0 trimmed source_cs : List Nat) (line_no : Nat)
-    (sites : List ImportAt) (kind : Nat) (rule : Maybe LineRule) : FileAcc :=
+    (sites : List ImportAt) (kind : Nat) (rule : Maybe LineRule) (in_group : Bool) (raw_line : List Nat) : FileAcc :=
   let is_marker_line : Bool := source_is_comment (skip_ws_line cs0) in
   let has_policy : Bool := is_marker_line && codes_contains pat_ouro_analyze_cs cs0 in
   let has_supp : Bool := is_marker_line && codes_contains pat_ouro_lint_cs cs0 in
@@ -353,31 +339,30 @@ def step_line (acc : FileAcc) (cs0 trimmed source_cs : List Nat) (line_no : Nat)
   if relevant then
     let cs : List Nat := if is_marker_line && codes_has ch_cr cs0 then drop_cr_cs cs0 else cs0 in
     let line : String :=
-      if orb has_policy (orb(has_entry, orb has_analyze_entry has_export)) then
+      if has_entry || has_analyze_entry || has_export then
         str_of_codes cs else "" in
-    let f2 : AFile := if has_policy then apply_policy(FileAcc_file acc, line) else FileAcc_file acc in
-    let ents0 : List String := if orb has_entry has_analyze_entry then
+    let directive := if has_policy then analyze_comment_directive raw_line cs0 else NoAnalyzeDirective in
+    let f2 : AFile := apply_file_directive (FileAcc_file acc) directive in
+    let ents : List String := if orb has_entry has_analyze_entry then
         append String (FileAcc_entries acc)
           (append String (if has_entry then tagged_names line pat_entry_text else Nil String)
             (if has_analyze_entry then tagged_names line pat_analyze_entry_text else Nil String))
       else FileAcc_entries acc in
-    let ents1 : List String := if has_policy then
-        if codes_contains pat_allow_layer_cs cs then Cons String allow_layer_entry ents0 else ents0
-      else ents0 in
-    let ents2 : List String := if has_policy then
-        if codes_contains pat_allow_trust_cs cs then Cons String allow_trust_entry ents1 else ents1
-      else ents1 in
-    let ents : List String :=
-      if orb(has_policy, orb(eq_nat(kind, S Z), notb (nullb ImportAt sites))) then ents2
-      else clear_allow_entries ents2 in
+    let layer_note := if let AnalyzeAllowLayerImport := directive then True else False in
+    let trust_note := if let AnalyzeAllowTrustImport := directive then True else False in
+    let keep := eq_nat kind 1 || in_group || layer_note || trust_note in
     let exps : List String :=
       if has_export then append(String, FileAcc_exports acc, tagged_names line pat_export_text)
       else FileAcc_exports acc in
     let supps : List (Pair Nat (List Nat)) := if has_supp then
-        Cons (Pair(Nat, List Nat)) (MkPair Nat (List Nat) line_no cs) (FileAcc_supp_lines acc)
+        Cons (Pair(Nat, List Nat)) (MkPair Nat (List Nat) line_no cs0) (FileAcc_supp_lines acc)
       else FileAcc_supp_lines acc in
-    let acc0 := ({ acc with file := f2, entries := ents, exports := exps, supp_lines := supps } : FileAcc) in
+    let acc0 := ({ acc with file := f2, entries := ents, exports := exps, supp_lines := supps,
+      allow_layer := layer_note || (keep && FileAcc_allow_layer acc),
+      allow_trust := trust_note || (keep && FileAcc_allow_trust acc) } : FileAcc) in
     foldl ImportAt FileAcc step_import (step_decl acc0 cs0 trimmed source_cs line_no rule) sites
+  else if notb in_group && (FileAcc_allow_layer acc || FileAcc_allow_trust acc) then
+    ({ acc with allow_layer := False, allow_trust := False } : FileAcc)
   else acc;
 
 private def api_record_header (header : List Nat) : Maybe (List Nat) :=
@@ -433,7 +418,9 @@ def extract_go (acc : FileAcc) (ls : List (Pair (List Nat) (List Nat))) (source 
               else kind in
             let header_bytes := if analyze_static_head context then
                 append Nat token_kw_chars_static (Cons Nat ch_space signature) else signature in
-            let next := step_line a ln trimmed header_bytes k on_line effective_kind rule in
+            let in_group := (FileAcc_allow_layer a || FileAcc_allow_trust a) &&
+              (if let Cons site _ := pending then ltb_nat (ImportAt_decl_line site) k else False) in
+            let next := step_line a ln trimmed header_bytes k on_line effective_kind rule in_group source_ln in
             let with_fields : Either ExtractError FileAcc := if eq_nat kind 5 then
                 api_record_fields next raw ln k else Right ExtractError FileAcc next in
             match with_fields with
@@ -460,6 +447,6 @@ def extract_file (path src : String) : Either ExtractError FileAcc :=
       -- Only the record parser needs the raw suffix. Masking cannot create the keyword.
       let record_source := if has_record then source_codes else Nil Nat in
       extract_go (MkFileAcc (classify_file path) (Nil AEdge) (Nil ADecl) ""
-            (Nil String) (Nil String) src lines (Nil (Pair(Nat, List Nat))))
+            (Nil String) (Nil String) src lines (Nil (Pair(Nat, List Nat))) False False)
           (zip (List Nat) (List Nat) code_lines lines) record_source sites (S Z)
   end;

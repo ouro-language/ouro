@@ -163,7 +163,7 @@ storage separately before using this nonlinear path on large inputs.
 
 ### Pure dependency closure
 
-The [checker module list](../tools/repo_gate/checker_boundary_paths.ouro) defines the
+The [checker module list](../tools/analyze/shared/checker_boundary_paths.ouro) defines the
 pure dependency closure for the repository gate and analyzer. Clients may call
 the public checker. The [boundary gate](../tools/repo_gate/compiler_boundary.ouro)
 also checks which compiler modules may construct a checked result.

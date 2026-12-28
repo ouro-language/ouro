@@ -1,6 +1,6 @@
--- Line-local recognizers that match the Python strict firewall regexes.
+-- Source boundaries used by the Strict scanners.
 
-import "../quality/registry_model.ouro";
+import "../quality/registry_model.ouro", "../fix/lex.ouro";
 
 def st_skip_indent (s : String) : Nat := qt_skip_ws s 0;
 
@@ -58,46 +58,158 @@ def st_word_search (s word : String) : Maybe Nat :=
         end
       end) (S (prim_string_length s)) 0;
 
-def st_old_do_col (line : String) : Maybe Nat :=
-    if notb (prim_string_contains line "<-") then Nothing Nat else
-    match st_word_search line "do" with | Nothing => Nothing Nat | Just dpos =>
-        (fix go (fuel : Nat) (i : Nat) : Maybe Nat := match fuel with
-          | Z => Nothing Nat
-          | S fuel2 => if i < prim_string_length line then
-              let c : Nat := prim_string_byte_at line i in
-              if c == 59 then Nothing Nat
-              else if qt_is_ident_start c then
-                let stop : Nat := qt_ident_end(line, i + 1) in
-                let j : Nat := qt_skip_ws line stop in
-                if qt_starts_at line j "<-" then Just Nat dpos else go fuel2 stop
-              else go(fuel2, i + 1)
-            else Nothing Nat
-          end) (add(prim_string_length line, 1)) (add dpos 2)
+def st_style_lex (src : String) (shared : Maybe (List Nat)) : List FxTok :=
+    let bytes := match shared with | Nothing => str_codes src | Just ready => ready end in
+    if prim_string_contains src "\r" then
+      let normalized := (fix go (xs : List Nat) (acc : List Nat) : List Nat := match xs with
+        | Nil => reverse_lin Nat acc
+        | Cons c rest =>
+            let byte := if c == ch_cr && notb (head Nat Z rest == ch_lf) then ch_lf else c in
+            go rest (Cons Nat byte acc)
+        end) bytes [] in
+      fx_lex_bytes src normalized
+    else fx_lex_bytes src bytes;
+
+private def st_other_decl_words : List String :=
+    ["axiom", "inductive", "record", "effect", "extern", "intrinsic", "representation"];
+
+private def st_other_decl (token : FxTok) : Bool :=
+    fx_has_code token fx_c_import || (fx_is_ident token &&
+      elem String str_eq (fx_tok_text token) st_other_decl_words);
+
+private def st_legacy_binder (xs : List FxTok) : Maybe FxTok := match xs with
+    | Nil => Nothing FxTok
+    | Cons binder rest => match rest with
+      | Nil => Nothing FxTok
+      | Cons arrow _ => if fx_has_code arrow fx_c_bind && fx_is_ident binder &&
+          notb (str_contains (fx_tok_text binder) ".") then Just FxTok binder else Nothing FxTok
+      end
     end;
+
+private inductive StDoFrame : Type :=
+  | StDoGroup : Bool -> StDoFrame
+  | StDoBlock : Bool -> StDoFrame
+  | StDoIf : Bool -> StDoFrame
+  | StDoLet : Bool -> Bool -> StDoFrame;
+
+def st_legacy_sites (tokens : List FxTok) : List FxTok :=
+    (fix scan (xs : List FxTok) (active statement : Bool) (frames : List StDoFrame)
+        (sites : List FxTok) : List FxTok := match xs with
+      | Nil => reverse_lin FxTok sites
+      | Cons t rest =>
+          if fx_is_word t "do" then
+            let next := match st_legacy_binder rest with
+              | Nothing => sites | Just _ => Cons FxTok t sites end in
+            scan rest True True frames next
+          else if fx_has_code t fx_c_semi then
+            let pure_let := match frames with
+              | Nil => False | Cons frame _ => match frame with
+                | StDoLet _ from_statement => from_statement && notb active
+                | StDoGroup _ => False | StDoBlock _ => False | StDoIf _ => False end end in
+            let continues := active || pure_let in
+            let next := if continues then match st_legacy_binder rest with
+              | Nothing => sites | Just binder => Cons FxTok binder sites end else sites in
+            scan rest continues continues (if pure_let then tail StDoFrame frames else frames) next
+          else if fx_has_code t fx_c_def || st_other_decl t then scan rest False False [] sites
+          else if fx_has_code t fx_c_open then
+            scan rest False False (Cons StDoFrame (StDoGroup active) frames) sites
+          else if fx_has_code t fx_c_block then
+            scan rest False False (Cons StDoFrame (StDoBlock active) frames) sites
+          else if fx_is_word t "if" then
+            let nested := Cons StDoFrame (StDoIf active) frames in
+            match rest with
+            | Cons next after => if fx_is_word next "let" then scan after False False nested sites
+                else scan rest False False nested sites
+            | Nil => reverse_lin FxTok sites
+            end
+          else if fx_has_code t fx_c_let then
+            scan rest False False (Cons StDoFrame (StDoLet active (statement && fx_is_word t "let")) frames) sites
+          else if fx_has_code t fx_c_close || fx_has_code t fx_c_end ||
+              fx_is_word t "else" || fx_has_code t fx_c_in then
+            match frames with
+            | Cons frame more => match frame with
+              | StDoGroup outer => if fx_has_code t fx_c_close then scan rest outer False more sites
+                  else scan rest False False frames sites
+              | StDoBlock outer => if fx_has_code t fx_c_end then scan rest outer False more sites
+                  else scan rest False False frames sites
+              | StDoIf outer => if fx_is_word t "else" then scan rest outer False more sites
+                  else scan rest False False frames sites
+              | StDoLet outer _ => if fx_has_code t fx_c_in then scan rest outer False more sites
+                  else scan rest False False frames sites
+              end
+            | Nil => scan rest False False [] sites
+            end
+          else if fx_has_code t fx_c_bar || fx_has_code t fx_c_comma || fx_is_word t "then" ||
+              fx_is_word t "with" then scan rest False False frames sites
+          else scan rest active False frames sites
+      end) tokens False False [] [];
+
+def st_file_open (t : FxTok) (rest : List FxTok) : Bool :=
+    fx_is_word t "open" && match rest with
+      | Nil => False
+      | Cons name after => match after with
+        | Nil => False
+        | Cons terminator _ => fx_is_ident name && fx_has_code terminator fx_c_semi
+        end
+      end;
 
 def st_pascal_ident (name : String) : Bool := match prim_string_length name with
     | Z => False
     | S _ => andb (qr_is_az (prim_string_byte_at name 0)) (qt_chars_all qt_is_ident_cont name)
     end;
 
--- Binding-boundary ascription is the last `:` before `:=`, not the first
--- telescope annotation (`def f (x : Nat) : List Nat`).
-def st_last_colon (s : String) : Maybe Nat :=
-    (fix go (stop : Nat) : Maybe Nat := match stop with
-      | Z => Nothing Nat
-      | S i => if prim_string_byte_at s i == ch_colon then Just Nat i else go i
-      end) (prim_string_length s);
+private inductive StBindingType : Type :=
+  | StNoListType : StBindingType
+  | StTypeHead : StBindingType
+  | StListType : Nat -> StBindingType;
 
-def st_has_list_type (prefix : String) : Bool := match st_last_colon prefix with
-    | Nothing => False
-    | Just i => let j : Nat := qt_skip_ws(prefix, add i 1) in
-        qt_at_word prefix j "List"
+private def st_binding_list_site (tokens : List FxTok) : Maybe (Pair Nat FxTok) :=
+    match tokens with
+    | Nil => Nothing (Pair Nat FxTok)
+    | Cons name header => if notb (fx_is_ident name) then Nothing (Pair Nat FxTok) else
+        (fix go (xs : List FxTok) (depth : Nat) (annotation : StBindingType) : Maybe (Pair Nat FxTok) :=
+          match xs with
+          | Nil => Nothing (Pair Nat FxTok)
+          | Cons t rest =>
+              if fx_has_code t fx_c_def || st_other_decl t || fx_has_code t fx_c_let ||
+                  fx_has_code t fx_c_semi || fx_has_code t fx_c_in then Nothing (Pair Nat FxTok)
+              else if depth == Z && fx_is_word t ":=" then match rest with
+                | Cons bracket _ => let typed := match annotation with
+                    | StListType _ => True | StTypeHead => False | StNoListType => False end in
+                    if notb typed && fx_is_word bracket "[" then
+                    Just (Pair Nat FxTok) (MkPair Nat FxTok (fx_tok_line t) bracket)
+                    else Nothing (Pair Nat FxTok)
+                | Nil => Nothing (Pair Nat FxTok)
+                end
+              else if depth == Z && fx_is_word t ":" then go rest depth StTypeHead
+              else if fx_has_code t fx_c_close then match depth with
+                | Z => Nothing (Pair Nat FxTok) | S outer => go rest outer annotation end
+              else
+                let next := match annotation with
+                  | StTypeHead => if fx_is_word t "(" then StTypeHead
+                      else if fx_is_word t "List" then StListType depth else StNoListType
+                  | StListType root => if depth < root || (depth == root && fx_is_word t "->") then
+                      StNoListType else annotation
+                  | StNoListType => annotation
+                  end in
+                go rest (if fx_has_code t fx_c_open then S depth else depth) next
+          end) header Z StNoListType
     end;
 
-def st_open_alias (code : String) : Maybe String :=
-    if st_at_top code "open" then
-      let i : Nat := add(st_skip_indent code, 4) in
-      qt_ident_at(code, qt_skip_ws code i)
-    else Nothing String;
+def st_binding_list_sites (tokens : List FxTok) : List (Pair Nat FxTok) :=
+    (fix go (xs : List FxTok) (in_def : Bool) (sites : List (Pair Nat FxTok)) : List (Pair Nat FxTok) :=
+      match xs with
+      | Nil => reverse_lin (Pair Nat FxTok) sites
+      | Cons t rest => let starts := fx_has_code t fx_c_def in
+          if starts || (in_def && fx_is_word t "let") then
+            let next := match st_binding_list_site rest with
+              | Nothing => sites | Just site => Cons (Pair Nat FxTok) site sites end in
+            go rest True next
+          else if in_def && fx_is_word t "if" then match rest with
+            | Cons keyword after => if fx_is_word keyword "let" then go after True sites else go rest True sites
+            | Nil => reverse_lin (Pair Nat FxTok) sites
+            end
+          else go rest (in_def && notb (st_other_decl t)) sites
+      end) tokens False [];
 
 def st_place (path : String) (line col : Nat) : QrPlace := MkQrPlace(path, qt_min1 line, qt_min1 col);

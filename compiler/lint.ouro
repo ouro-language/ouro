@@ -50,6 +50,7 @@ inductive Ast : Type :=
   | ARange    : Nat -> Nat -> Bool -> Ast
   | AIf       : Ast -> Ast -> Ast -> Ast
   | AIfLet    : Nat -> List Nat -> Ast -> Ast -> Ast -> Ast
+  | ASource   : Nat -> Ast -> Ast
   | ACoalesce : Ast -> Ast -> Ast;
 
 inductive Warning : Type :=
@@ -62,6 +63,8 @@ inductive Warning : Type :=
   | WPartialMatch : Nat -> Warning
   | WUnreachableArm : Nat -> Warning
   | WDupBinder : Nat -> Warning
+  | WIfLetArityAt : Nat -> Nat -> Warning
+  | WIfLetDupAt : Nat -> Nat -> Nat -> Warning
   | WNonRecFix : Nat -> Warning
   | WUnknownCtor : Nat -> Warning
   | WMixedCtors : Nat -> Warning
@@ -124,6 +127,7 @@ def binderTails : Ast -> List (Pair Nat Ast) :=
     | APi _ _ _ => Nil (Pair Nat Ast) | ALet _ _ _ _ => Nil (Pair Nat Ast)
     | AAscribe _ _ => Nil (Pair Nat Ast)
     | AFix _ binders _ _ => binderTails binders
+    | ASource _ inner => binderTails inner
     | ABranch _ _ _ _ => Nil (Pair Nat Ast) | ANoBranch => Nil (Pair Nat Ast)
     | AMatch _ _ => Nil (Pair Nat Ast) | AIf _ _ _ => Nil (Pair Nat Ast)
     | AIfLet _ _ _ _ _ => Nil (Pair Nat Ast) | ACoalesce _ _ => Nil (Pair Nat Ast)
@@ -143,6 +147,7 @@ private def telescopeBinds (target : Nat) : Ast -> Bool :=
 def occurs (target : Nat) : Ast -> Bool :=
     fix occurs (a : Ast) : Bool := match a with
       | AVar id => eqNat id target
+      | ASource _ inner => occurs inner
       | AHole _ => False | ASort _ => False | ANatLit _ => False
       | ARange _ _ _ => False
       | AApp f x => if occurs f then True else occurs x
@@ -243,6 +248,7 @@ def checkShadowCtors (scope : Scope) (binders : List Nat) : List Warning :=
 -- the number of arguments applied to it. Ascriptions preserve the spine.
 def appSpine : Ast -> Pair (Maybe Nat) Nat :=
   fix appSpine (a : Ast) : Pair (Maybe Nat) Nat := match a with
+    | ASource _ inner => appSpine inner
     | AApp f _ => match appSpine f with | MkPair h n => MkPair(Maybe Nat, Nat, h, S n) end
     | AVar id => MkPair(Maybe Nat, Nat, Just Nat id, Z)
     | AHole _ => MkPair(Maybe Nat, Nat, Nothing Nat, Z)
@@ -276,7 +282,9 @@ def checkCtorAppArity (a : Ast) (sigs : List Sig) (underApp : Bool) : List Warni
         match spineHead with | Nothing => wnil | Just id => checkCtorHead sigs id nArgs wnil end;
 
 -- A match whose scrutinee can never be a constructor value.
-def checkSillyScrut (scrut : Ast) : List Warning := match scrut with
+def checkSillyScrut : Ast -> List Warning :=
+  fix checkSillyScrut (scrut : Ast) : List Warning := match scrut with
+    | ASource _ inner => checkSillyScrut inner
     | AHole id => wcons(WMatchOnHole id, wnil) | ANatLit n => wcons(WMatchOnLit n, wnil)
     | ARange _ _ _ => wnil
     | ASort n => wcons(WMatchOnSort n, wnil)
@@ -291,6 +299,7 @@ def checkSillyScrut (scrut : Ast) : List Warning := match scrut with
 -- its columns.
 def flattenRows : Ast -> List (List (Pair Nat (List Nat))) :=
   fix flattenRows (b : Ast) : List (List (Pair Nat (List Nat))) := match b with
+    | ASource _ inner => flattenRows inner
     | ABranch ctor ids _ rest => Cons (List (Pair(Nat, List Nat)))
           (Cons (Pair(Nat, List Nat)) (MkPair Nat (List Nat) ctor ids) (Nil (Pair(Nat, List Nat))))
           (flattenRows rest)
@@ -462,12 +471,12 @@ def lintMatch (branches : Ast) (scope : Scope) : List Warning :=
               rows)))
     end;
 
-private def lintBinderShadows (scope : Scope) (id : Nat) (ctx : List Nat) (rest : List Warning) : List Warning :=
+def lintBinderShadows (scope : Scope) (id : Nat) (shadowed : Bool) (rest : List Warning) : List Warning :=
     let captures := if isCtor scope id then wcons (WShadowCtor id) rest else rest in
-    if memIds ctx id then wcons (WShadow id) captures else captures;
+    if shadowed then wcons (WShadow id) captures else captures;
 
 def lintBinder (scope : Scope) (id : Nat) (ctx : List Nat) (body : Ast) : List Warning :=
-    lintBinderShadows scope id ctx (if occurs id body then wnil else wcons (WUnused id) wnil);
+    lintBinderShadows scope id (memIds ctx id) (if occurs id body then wnil else wcons (WUnused id) wnil);
 
 -- WEmptyTelescope: `fix f := ...` with no binders that still uses f.
 def emptyTelescope (r : Nat) (bIds : List Nat) (ret : Ast) (body : Ast) : List Warning := match bIds with
@@ -480,76 +489,102 @@ def emptyTelescope (r : Nat) (bIds : List Nat) (ret : Ast) (body : Ast) : List W
 
 -- Z suppresses the current spine. S n counts n arguments for its head.
 -- Arguments and type annotations start independent spines.
-def lintCtx : Ast -> Scope -> List Nat -> Bool -> List Warning :=
-  fun root scope initial underApp =>
+private def lintIfLetShape (sigs : List Sig) (ctor : Nat) (names : List Nat) (site : Maybe Nat) : List Warning :=
+  let head := fromMaybe Nat Z site in
+  let repeated := (fix scan (pending : List Nat) (position : Nat) (seen : List (Pair Nat Nat)) : List Warning :=
+    match pending with
+    | Nil => wnil
+    | Cons name rest => if eqNat name Z then scan rest (S position) seen else
+        match lookup Nat Nat eqNat name seen with
+        | Just first => let warning := if let Just _ := site then WIfLetDupAt name first position else WDupBinder name in
+            wcons warning (scan rest (S position) seen)
+        | Nothing => scan rest (S position) (Cons (Pair Nat Nat) (MkPair Nat Nat name position) seen)
+        end
+    end) names (S head) [] in
+  match lookupCtorArity sigs ctor with
+  | Nothing => repeated
+  | Just fields => if eqNat fields (length Nat names) then repeated
+      else wcons (if let Just _ := site then WIfLetArityAt ctor head else WCtorArity ctor) repeated
+  end;
+
+def lintCtxUnder (root : Ast) (scope : Scope) (globals initial : List Nat) (underApp : Bool) : List Warning :=
   let sigs := scopeSigs scope in
   let fresh : Nat := if hasSigs sigs then 1 else Z in
-  (fix visit (a : Ast) (ctx : List Nat) (spine : Nat) : List Warning := match a with
+  let none := Nothing Nat in
+  let bound (ctx : List Nat) (id : Nat) : Bool := if memIds ctx id then True else memIds globals id in
+  let shadow (ctx binders : List Nat) : List Warning := warnEach WShadow (bound ctx) binders in
+  (fix visit (a : Ast) (ctx : List Nat) (spine : Nat) (site : Maybe Nat) : List Warning := match a with
     | AVar id =>
-        let warnings := if memIds ctx id then wnil else wcons(WUnbound id, wnil) in
+        if memIds ctx id then wnil else
+        let warnings := if memIds globals id then wnil else wcons(WUnbound id, wnil) in
         match spine with | Z => warnings | S count => match count with
           | Z => warnings | S _ => checkCtorHead sigs id count warnings end end
+    | ASource first inner => visit inner ctx spine (Just Nat first)
     | AHole id => wcons (WHole id) wnil
     | ASort _ => wnil | ANatLit _ => wnil | ARange _ _ _ => wnil
     | AApp f x =>
         let next := if let S _ := spine then S spine else Z in
-        append Warning (visit f ctx next) (visit x ctx fresh)
-    | ALam id ann body => append Warning (visit ann ctx fresh)
-          (append Warning (lintBinder scope id ctx body) (visit body (ncons id ctx) fresh))
+        append Warning (visit f ctx next none) (visit x ctx fresh none)
+    | ALam id ann body => append Warning (visit ann ctx fresh none)
+          (append Warning (lintBinder scope id (append Nat ctx globals) body) (visit body (ncons id ctx) fresh none))
     | APi id dom cod =>
         -- A function type may name a non-dependent argument. Its matching
         -- value lambda, when present, owns the unused-parameter check.
-        append Warning (visit dom ctx fresh)
-          (lintBinderShadows scope id ctx (visit cod (ncons id ctx) fresh))
-    | ALet id ann v body => append Warning (visit ann ctx fresh)
-          (append Warning (visit v ctx fresh)
-            (append Warning (lintBinder scope id ctx body) (visit body (ncons id ctx) fresh)))
-    | AAscribe e t => append Warning (visit e ctx spine) (visit t ctx fresh)
+        append Warning (visit dom ctx fresh none)
+          (lintBinderShadows scope id (bound ctx id) (visit cod (ncons id ctx) fresh none))
+    | ALet id ann v body => append Warning (visit ann ctx fresh none)
+          (append Warning (visit v ctx fresh none)
+            (append Warning (lintBinder scope id (append Nat ctx globals) body) (visit body (ncons id ctx) fresh none)))
+    | AAscribe e t => append Warning (visit e ctx spine none) (visit t ctx fresh none)
     -- Sequential telescope (later binders see earlier).
     | ABinder id ty rest =>
-        append Warning (visit ty ctx fresh) (visit rest (ncons id ctx) fresh)
+        append Warning (visit ty ctx fresh none) (visit rest (ncons id ctx) fresh none)
     | ANoBinder => wnil
     | AFix r binders ret body =>
         -- Telescope under rec-name; unusedBinders sequential.
         let bIds : List Nat := binderIds binders in
           let fullCtx : List Nat := ncons(r, append Nat bIds ctx) in
-            append Warning (visit binders (ncons r ctx) fresh)
-              (append Warning (visit ret fullCtx fresh)
-                (append Warning (shadows(ncons r bIds, ctx))
+            append Warning (visit binders (ncons r ctx) fresh none)
+              (append Warning (visit ret fullCtx fresh none)
+                (append Warning (shadow ctx (ncons r bIds))
                   (append Warning (checkShadowCtors(scope, ncons r bIds))
                     (append Warning (dupBinders (ncons r bIds))
                       (append Warning (nonRecFix r binders ret body)
                         (append Warning (emptyTelescope r bIds ret body)
                           (append Warning (unusedBinders binders ret body)
-                            (visit body fullCtx fresh))))))))
+                            (visit body fullCtx fresh none))))))))
     -- Slots that name a constructor refine the arm; the rest bind.
     | ABranch _ ids body rest =>
         let binders : List Nat := patBinders scope ids in
-          append Warning (shadows binders ctx)
+          append Warning (shadow ctx binders)
             (append Warning (unused binders body)
-              (append Warning (visit body (append Nat binders ctx) fresh)
-                (visit rest ctx fresh)))
+              (append Warning (visit body (append Nat binders ctx) fresh none)
+                (visit rest ctx fresh none)))
     | ANoBranch => wnil
-    | AMatch scrut branches => append Warning (visit scrut ctx fresh)
-          (append Warning (visit branches ctx fresh)
+    | AMatch scrut branches => append Warning (visit scrut ctx fresh none)
+          (append Warning (visit branches ctx fresh none)
             (append Warning (lintMatch branches scope) (checkSillyScrut scrut)))
-    | AIf condition yes no => append Warning (visit condition ctx fresh)
-          (append Warning (visit yes ctx fresh) (visit no ctx fresh))
-    | AIfLet _ names subject yes no => let binders : List Nat := patBinders scope names in
-        append Warning (visit subject ctx fresh)
-          (append Warning (shadows binders ctx)
-            (append Warning (unused binders yes)
-              (append Warning
-                (visit yes (append Nat binders ctx) fresh) (visit no ctx fresh))))
+    | AIf condition yes no => append Warning (visit condition ctx fresh none)
+          (append Warning (visit yes ctx fresh none) (visit no ctx fresh none))
+    | AIfLet ctor names subject yes no =>
+        let binders := filter Nat (fun (id : Nat) => notb (eqNat id Z)) names in
+        append Warning (visit subject ctx fresh none)
+          (append Warning (lintIfLetShape sigs ctor names site)
+            (append Warning (shadow ctx binders)
+              (append Warning (unused binders yes)
+                (append Warning (visit yes (append Nat binders ctx) fresh none) (visit no ctx fresh none)))))
     | ACoalesce operand fallback =>
-        append Warning (visit operand ctx fresh) (visit fallback ctx fresh)
+        append Warning (visit operand ctx fresh none) (visit fallback ctx fresh none)
     | ARow cols body rest =>
         let binders : List Nat := patBinders(scope, rowSlots cols) in
-          append Warning (shadows binders ctx)
+          append Warning (shadow ctx binders)
             (append Warning (unused binders body)
-              (append Warning (visit body (append Nat binders ctx) fresh)
-                (visit rest ctx fresh)))
-    end) root initial (if underApp then Z else fresh);
+              (append Warning (visit body (append Nat binders ctx) fresh none)
+                (visit rest ctx fresh none)))
+    end) root initial (if underApp then Z else fresh) none;
+
+def lintCtx (root : Ast) (scope : Scope) (globals : List Nat) (underApp : Bool) : List Warning :=
+    lintCtxUnder root scope globals [] underApp;
 
 -- Free references of a term (arm heads included); bound names are dropped.
 -- @bound(nodes <= 15) @bound(depth <= 6) @bound(allocs <= 6) @bound(stack <= 3) @bound(steps <= 6) @bound(cyclo <= 3) @minimal

@@ -112,7 +112,7 @@ allocation-changing optimizations.
 | M10 Loops | Scalar loops support named callbacks and eligible self-tail calls. Mixed loop-carried representations remain open. |
 | M11 Specialization | The first worker uses a bounded exact body classification. Representation-directed cross-module specialization is pending. |
 | M12 Byte pipelines | Immutable views offer a dense read interface. SHA-256 reads complete blocks directly from the input String. ASCII trim scans byte boundaries, and import scanning bounds the Unicode escape slice passed to the decoder. |
-| M13 SSA and registers | Win64 keeps scalar values in R8 and R9 over bounded spans and across the backedge of a recognized two-block `U32` or `U64` loop. A call ends a span. Loop exit writes back the carried values. [Register selection](../../compiler/native/codegen_registers.ouro) |
+| M13 SSA and registers | Win64 keeps scalar values in R8 and R9 over bounded spans and across the backedge of a recognized two-block `U32`, `U64` or `USize` loop. A call ends a span. Loop exit writes back the carried values. [Register selection](../../compiler/native/codegen_registers.ouro) |
 | M14 Alias and escape | Existing raw contracts remain in use. No new alias or escape fact is inferred from a raw address. |
 | M15 Compile-time evaluation | `static def` requires bounded normalization and checking before emission. Closed constructor trees include lists with materializable elements. [Static evaluation tests](../../tests/compiler_static_eval_tests.ouro) |
 | M16 SIMD | The C runtime uses SSE2 for dense wrapping sums. Win64 selects packed addition, XOR, OR and AND for four consecutive U32 values and runs the scalar tail. |

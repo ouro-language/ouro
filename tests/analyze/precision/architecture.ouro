@@ -1,9 +1,10 @@
 -- Architecture reachability must preserve depth budgets and ordered witnesses.
 -- @entry main
 
-import "../../../tools/analyze/architecture.ouro",
+import "../../../tools/analyze/families.ouro",
   "../../../std/collections.ouro",
   "assertions.ouro";
+import "../../../tools/analyze/architecture.ouro";
 
 def precision_arch_edge (span : Nat) (source : Nat) (target : Nat) : ArchEdge :=
     MkArchEdge span source target False False;
@@ -129,8 +130,88 @@ private def precision_arch_indexed_cycles : Bool :=
       | Nil => False | Cons first _ => precision_arch_issue_eq (IArchCycle 10 [0, 1, 3, 0]) first end in
     ordered && same 0 && same 2 && same 3 && same 8;
 
+private def precision_supp_case (command : String) (reason wide used : Bool) (issues : List String) : Bool :=
+    let text := str_cat3 "-- ouro-lint:" command "\ndef bad : Nat :=\tZ;\n" in
+    match extract_file "suppress.ouro" text with
+    | Left _ => False
+    | Right acc =>
+        let parsed := collect_supps 0 (FileAcc_supp_lines acc) in
+        let (MkPair directives findings) := apply_supps parsed (fmt_enable_scan 0 (FileAcc_lines acc)) in
+        let policy := supp_diags [FileAcc_file acc] directives in
+        if let Cons s rest := directives then
+          if let Cons tab more := findings then
+            nullb ASupp rest && nullb ADiag more && compiler_bool_equal (ASupp_has_reason s) reason &&
+            compiler_bool_equal (ASupp_scope_file s) wide && compiler_bool_equal (ASupp_used s) used &&
+            eq_nat (ASupp_line s) 1 && eq_nat (ASupp_col s) 4 &&
+            eq_nat (ADiag_line tab) 2 && eq_nat (ADiag_col tab) 17 &&
+            str_eq (ADiag_code tab) "OURO-FMT004" && compiler_bool_equal (ADiag_suppressed tab) used &&
+            list_eq String str_eq (map ADiag String ADiag_code policy) issues &&
+            all ADiag (fun (d : ADiag) => eq_nat (ADiag_line d) 1 && eq_nat (ADiag_col d) 4 &&
+              str_eq (ADiag_severity d) "error") policy
+          else False
+        else False
+    end;
+
+private def precision_supp_scopes : Bool :=
+    let marker := "ouro-lint:disable=OURO-FMT004 reason=example" in
+    let text := str_join "\r\n" [
+      str_cat3 "def quoted : String := \"-- " marker "\";",
+      "def raw : String := r#\"first", str_concat "-- " marker, "\"#;",
+      str_concat "-- example " marker, " \r -- ouro-lint:suppress=OURO-FMT004; reason=keep\tlayout",
+      "-- ouro-lint:disable=OURO-FMT004 noreason=x", "def bad : Nat :=\tZ;"] in
+    match extract_file "scope.ouro" text with
+    | Left _ => False
+    | Right acc =>
+        let candidates := reverse (Pair Nat (List Nat)) (FileAcc_supp_lines acc) in
+        let tabs := filter ADiag (fun (d : ADiag) => str_eq (ADiag_code d) "OURO-FMT004")
+          (fmt_enable_scan 0 (FileAcc_lines acc)) in
+        let (MkPair directives findings) := apply_supps (collect_supps 0 candidates) tabs in
+        if let Cons first remaining := directives then
+          if let Cons second rest := remaining then
+            nullb ASupp rest && eq_nat (ASupp_col first) 7 && eq_nat (ASupp_line first) 6 &&
+            ASupp_used first && eq_nat (ASupp_col second) 4 && eq_nat (ASupp_line second) 7 &&
+            notb (ASupp_used second) && eq_nat (length ADiag findings) 2 &&
+            all ADiag (fun (d : ADiag) => if eq_nat (ADiag_line d) 6 then ADiag_suppressed d
+              else eq_nat (ADiag_line d) 8 && notb (ADiag_suppressed d)) findings
+          else False
+        else False
+    end;
+
 def precision_arch_tests : List (Pair String Bool) :=
-    [ MkPair String Bool "ARCH001/good/empty-graph"
+    let target := "disable=OURO-FMT004" in
+    let no_reason : List String := ["OURO-SUP002", "OURO-SUP004"] in
+    let spaces := str_of_codes [194, 160, 226, 128, 137, 227, 128, 128] in
+    [ MkPair String Bool "SUP002/SUP004/empty-fake-and-duplicate-reasons-keep-tab"
+        (all String (fun (suffix : String) => precision_supp_case (str_concat target suffix)
+          False False False no_reason) ["", " reason=", " noreason=x", " reason=\" \"",
+            " reason=()?!", " reason=one reason=two", str_concat " reason=" spaces,
+            str_cat3 " reason=\"" spaces "\"", " reason=\"\"scope=file"])
+    , MkPair String Bool "SUP006/scopes-and-forbidden-targets"
+        (precision_supp_case (str_concat target " reason= scope=file") False True False
+          ["OURO-SUP002", "OURO-SUP004", "OURO-SUP006"] &&
+         precision_supp_case (str_concat target " reason=layout example scope=file") True True False
+          ["OURO-SUP004", "OURO-SUP006"] &&
+         precision_supp_case (str_cat4 target " reason=" spaces "scope=file") False True False
+           ["OURO-SUP002", "OURO-SUP004", "OURO-SUP006"] &&
+         precision_supp_case (str_concat target " scope=line scope=line reason=layout") True True False
+          ["OURO-SUP004", "OURO-SUP006"] &&
+         all String (fun (id : String) => precision_supp_case (str_cat3 "disable=" id " reason=review")
+           True False False ["OURO-SUP004", "OURO-SUP005"]) ["OURO-ARCH005", "OURO-TRUST001"])
+    , MkPair String Bool "SUP003/target-must-come-from-command"
+        (precision_supp_case "disable typo reason=disable=OURO-FMT004" False False False
+          ["OURO-SUP002", "OURO-SUP003", "OURO-SUP004"] &&
+         precision_supp_case "disable=OURO-NOPE reason=reviewed" True False False
+          ["OURO-SUP003", "OURO-SUP004"])
+    , MkPair String Bool "SUP001/only-command-can-be-blanket"
+        (all String (fun (cmd : String) => precision_supp_case cmd True False False
+          ["OURO-SUP001", "OURO-SUP004"])
+          ["disable-all reason=example", "disable=* reason=example", "suppress=* reason=example"] &&
+         precision_supp_case (str_concat target " reason=avoid disable-all in generated examples")
+           True False True [] &&
+         precision_supp_case (str_concat target " reason=\"пример scope=file в документации\"")
+           True False True [])
+    , MkPair String Bool "SUP004/raw-prose-adjacent-comments-and-same-line-tab" precision_supp_scopes
+    , MkPair String Bool "ARCH001/good/empty-graph"
         (precision_arch_absent (arch_cycle_path(8, Nil ArchEdge, precision_arch_edge 0 0 1)))
     , MkPair String Bool "ARCH001/bad/self-loop"
         (precision_arch_path ([7, 7] : List Nat)

@@ -279,6 +279,14 @@ complete, pure contract that proves the same result. This includes resolved
 aliases. A captured outer value, a local function named `map`, an unknown
 callback or a partial application supplies no such proof.
 
+For a Result map with an unchanged payload type, an inline unary lambda
+returning its own parameter preserves the original checked result.
+Discarding that alias can still trigger `OURO-CLIPPY-CHECKED-006`.
+Removing a map also requires evidence that evaluating its callback has
+no effects. Inside a fallible block, `?` propagates a failure. The operand
+is visited, but the propagation step cannot prove an identity binding or
+a discarded parse result.
+
 ## Active rules
 
 The [rule inventory](../quality/clippy_grade_rules.json) gives every active

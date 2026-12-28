@@ -261,6 +261,10 @@ KERNEL_PREFIXES = (
     "compiler/", "runtime/", "std/", "tests/compiler_", "tests/compiler/", "tests/string_nf_",
     "tests/constructor_", "quality/smith/", "scripts/ourosmith/",
 )
+CHECKER_POLICY_PATHS = (
+    "tools/repo_gate/checker_boundary_paths.ouro",
+    "tools/analyze/shared/checker_boundary_paths.ouro",
+)
 KERNEL_PATHS = {
     "Ouro.seal",
     "docs/tcb.md",
@@ -276,7 +280,7 @@ KERNEL_PATHS = {
     "scripts/test_suite.sh",
     "tools/test/suites.ouro",
     "tools/repo_gate/compiler_boundary.ouro",
-    "tools/repo_gate/checker_boundary_paths.ouro",
+    *CHECKER_POLICY_PATHS,
     KERNEL_BOUNDARY_ENTRY,
 }
 DEPENDENCY_PATHS = {
@@ -436,6 +440,7 @@ CONTROL_BASE_GATES = (
     "python-syntax", "python-lint", "shell-lint", "ci-runner-selftest",
     "github-workflow-gate", "github-project-gate", "docs-examples", "structural-quality",
 )
+REPO_GATE_CHECKS = (*CONTROL_BASE_GATES, "host-bound-inventory", "compiler-boundary", "test")
 CONTROL_PATH_GATES = {
     ".github/workflows/ouro-nightly-full.yml": ("config-show", "build-cache-config", "api-baseline-drift", "doc"),
     ".github/workflows/ouro-release.yml": ("release-package-check",),
@@ -722,7 +727,7 @@ def file_gates(path: str, samples: dict[str, set[str]], compiler_fixtures: dict[
                    or path in {"scripts/github_project_gate.py", "scripts/docs_examples_gate.py", "scripts/local_scheduler_test.py"}):
         return set(CONTROL_BASE_GATES)
     if hosted and (path.startswith(("tools/ci_gate/", "tools/repo_gate/")) and is_regular_repo_file(path)):
-        return {*CONTROL_BASE_GATES, "host-bound-inventory", "compiler-boundary", "test"}
+        return set(REPO_GATE_CHECKS)
     if path == WORKFLOW_STDLIB_GOLDEN and path in compiler_fixtures:
         return None
     if path in samples:
@@ -747,6 +752,8 @@ def file_gates(path: str, samples: dict[str, set[str]], compiler_fixtures: dict[
         if path.startswith("std/") and path.endswith(".ouro"):
             return {*PR_BASE_GATES, "test", "api-baseline-drift"}
     if hosted and hosted_quality_source(path):
+        if path in CHECKER_POLICY_PATHS:
+            return {*PR_BASE_GATES, *TOOL_SMITH_GATES, *REPO_GATE_CHECKS}
         if path == "tools/fmt.ouro" or path.startswith((*HOSTED_FORMATTER_PREFIXES, "tools/fix/", "tools/analyze/")):
             return {*PR_BASE_GATES, *TOOL_SMITH_GATES, *HOSTED_TOOL_ENTRY_GATES.get(path, ())}
         return set(PR_BASE_GATES)
@@ -1083,10 +1090,13 @@ def clippy_fixture_gates(path: str, *, parse_imports: ImportBytesParser | None =
         return None
 
 
+QUALITY_INVENTORY_SOURCE = "tools/analyze/shared/source_inventory.ouro"
+
+
 def lint_changed_sources(paths: Sequence[str], root: Path = ROOT) -> list[str]:
     """Changed files that the complete production lint would select."""
     worker = (root / "tools/lint_worker.ouro").read_text(encoding="utf-8")
-    source = (root / "tools/quality/source.ouro").read_text(encoding="utf-8")
+    source = (root / QUALITY_INVENTORY_SOURCE).read_text(encoding="utf-8")
     roots = ouro_string_list(worker, "defaults")
     skipped = {*ouro_string_list(source, "quality_skip_names"), *ouro_string_list(worker, "lint_fixture_dirs")}
     fixture_names = set(ouro_string_list(worker, "lint_fixture_names"))
@@ -1159,7 +1169,8 @@ def hosted_code_checks(paths: Sequence[str]) -> tuple[set[str], tuple[str, ...],
     sources = {path for path in changed if path.endswith(".ouro")}
     code = any(path.startswith(("compiler/", "runtime/", "std/", "tools/", "samples/"))
                and Path(path).suffix in {".ouro", ".c", ".h"} for path in changed)
-    lint_inputs = {path for path in changed if path.startswith(("tools/lint", "tools/clippy/", "tools/quality/", "tests/clippy_",
+    lint_inputs = {path for path in changed if path.startswith(("tools/lint", "tools/clippy/", "tools/quality/",
+                                                                 "tools/analyze/shared/", "tests/clippy_",
                                                                  "tests/lint", "tests/quality_", "quality/clippy_", "quality/fixtures/clippy_",
                                                                  "scripts/clippy_"))
                    or path in {"scripts/lint_suite.sh", "scripts/ouro1.sh"}
@@ -1170,7 +1181,9 @@ def hosted_code_checks(paths: Sequence[str]) -> tuple[set[str], tuple[str, ...],
     lint = bool(lint_inputs or changed.intersection({"tools/doc/model.ouro", "tools/lsp.ouro", "scripts/quality_shadow.py",
                                                      "scripts/quality_timing.sh"}))
     families = analyzer_contract_families(paths)
-    common_analyzer = bool(changed.intersection({"scripts/ouro1.sh", "scripts/quality_shadow.py", "scripts/quality_timing.sh"}))
+    common_analyzer = bool(changed.intersection({
+        "scripts/ouro1.sh", "scripts/quality_shadow.py", "scripts/quality_timing.sh", *CHECKER_POLICY_PATHS,
+    }))
     tool_checks: set[str] = set()
     analyzer_cores: tuple[str, ...] = ()
     stress = set()
@@ -1682,6 +1695,7 @@ def hosted_job_plan(selection: PathSelection, base: str, head: str, *, pr_head: 
             "scripts/ourosmith/surface/parity.py", "scripts/ourosmith/surface/run.py", "scripts/ourosmith/surface/recipe_pool.py",
             "scripts/compiler_shards.py", "scripts/repo_support.py", "scripts/selfhost_module_cache.py",
             "scripts/structural_quality_legacy.py", "tools/lint_worker.ouro", "tools/quality/source.ouro",
+            QUALITY_INVENTORY_SOURCE,
         )),
         "inventory_digest": hash_json({"groups": gate_inventory, "compiler_fixtures": fixtures}),
         "selected_gate_ids": sorted(selected_gates), "selected_fixture_ids": sorted(selected_fixtures),
@@ -3492,6 +3506,7 @@ def run_self_tests(all_gates: Sequence[Gate]) -> int:
         (("scripts/kernel_scale.py",), (True, True, False, False)),
         (("tools/repo_gate/compiler_boundary.ouro",), (True, True, False, True)),
         (("tools/repo_gate/checker_boundary_paths.ouro",), (True, True, False, True)),
+        (("tools/analyze/shared/checker_boundary_paths.ouro",), (True, True, False, True)),
         (("quality/smith/strategies.json",), (True, True, False, False)),
         (("tools/fmt.ouro",), (True, False, False, False)),
         (("tests/analyze/architecture_bad/a.ouro",), (True, False, False, False)),
@@ -4245,10 +4260,11 @@ def area_selection_contract_failures() -> list[str]:
     if not boundary_entry.portable or not boundary_entry.kernel or "kernel-hardening" not in boundary_entry.gates:
         failures.append("compiler boundary entry must retain Linux and macOS hardening")
     boundary_policy = hosted_pr_selection(["tools/repo_gate/compiler_boundary.ouro"])
-    checker_paths = hosted_pr_selection(["tools/repo_gate/checker_boundary_paths.ouro"])
     checker_gates = set(boundary_policy.gates) | {"analyze-precision-affected"}
-    if not checker_paths.kernel or not checker_gates.issubset(checker_paths.gates):
-        failures.append("pure checker module list must select compiler boundary and analyzer checks")
+    for path in CHECKER_POLICY_PATHS:
+        checker_paths = hosted_pr_selection([path])
+        if not checker_paths.kernel or not checker_gates.issubset(checker_paths.gates):
+            failures.append(f"{path} must select compiler boundary and analyzer checks")
     with patch(__name__ + ".affected_compiler_gates", return_value={"compiler-checking-3"}):
         shared = plan_paths(["quality/kernel_budgets.json", "tools/lsp.ouro"])
         if "compiler-checking-3" not in shared.gates or not shared.portable:
@@ -4517,7 +4533,7 @@ def lint_changed_contract_failures() -> list[str]:
     failures: list[str] = []
     with tempfile.TemporaryDirectory(prefix="ouro-ci-lint-changed-") as temporary:
         root = Path(temporary)
-        for policy in ("tools/lint_worker.ouro", "tools/quality/source.ouro"):
+        for policy in ("tools/lint_worker.ouro", "tools/quality/source.ouro", QUALITY_INVENTORY_SOURCE):
             (root / policy).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / policy, root / policy)
         production = ("samples/bench/core_suite.ouro", "samples/examples/demo.ouro", "std/io.ouro", "tools/lsp.ouro")

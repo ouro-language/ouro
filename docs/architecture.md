@@ -376,9 +376,10 @@ stay in place because raw code can use offsets from a base symbol.
 
 The backend can also reuse a dominating comparison when the same operands
 reach a repeated branch without modification and replace a checked scalar
-self-tail call with a loop backedge. If reversing the parameter assignments
-avoids all temporary copies, the loop can use that order. Cyclic assignments
-still save values before overwriting them. The
+self-tail call with a loop backedge. The loop reverses parameter assignments
+when this removes at least one temporary copy and introduces no new temporary
+IDs. Blocks share these temporary slots. Cyclic assignments still save
+values before overwriting them. The
 [Windows code generator](../compiler/native/codegen.ouro) validates each
 changed program. If an optional rewrite or its validation exhausts the
 budget, it keeps the last validated version. Other errors stop emission.
@@ -398,7 +399,7 @@ call boundaries keep the eight-byte ABI stride.
 Win64 and System V round the complete frame to align the stack before calls.
 
 Register reuse normally stays within a block. In a two-block scalar loop
-with a comparison header, the generator can keep one or two `U32` or `U64`
+with a comparison header, the generator can keep one or two `U32`, `U64` or `USize`
 values in R8 and R9 across the backedge. The body must update these values
 with addition, subtraction, multiplication or bitwise AND, OR or XOR.
 A single update can write the counter directly or through a temporary
@@ -410,8 +411,10 @@ A spill writes only the slot width. Reloads clear the high bits. Signed
 operations extend the sign as needed.
 When a 64-bit literal fits in 32 unsigned bits, a 32-bit register write
 sets the upper half to zero.
-For a literal right operand, Win64 can encode a `U32` comparison, addition,
-subtraction, AND, OR or XOR directly with a 32-bit immediate.
+Win64 can encode a literal right operand of a comparison, addition,
+subtraction, AND, OR or XOR as a 32-bit immediate. This works for every
+`U32` and `I32` value. For `U64`, `USize` and `I64`, sign extension of the
+low 32 bits must reproduce the full 64-bit value.
 
 For a recognized loop over consecutive `U32` words in managed storage, the
 Win64 backend can reduce four lanes at a time with SSE2 wrapping addition,
@@ -520,8 +523,8 @@ An incomplete scan keeps the entire incoming environment.
 
 The [managed lowerer](../compiler/native/managed_closures.ouro) can evaluate
 a fully applied, closed lambda in the caller. Its bounded scan accepts a
-match on a type with no parameters and two constructors without fields.
-It checks both branches, the scrutinee and the motive for captures.
+match on a type with no parameters and two or three constructors without
+fields. It checks every branch, the scrutinee and the motive for captures.
 Partial applications and captured outer values still require closures.
 
 The [managed call selector](../compiler/native/managed_arity.ouro) recognizes
