@@ -7,8 +7,10 @@ import "managed_raw.ouro", "managed_model.ouro", "../primitive_model.ouro", "low
 
 def managed_word_argument (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
     (word : PrimitiveWord) (term : CoreTerm) (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    managed_then (step scope term state) (fun unboxed after_box =>
-      managed_unbox_word compiler word unboxed after_box);
+    match step scope term state with
+    | Left err => Left NativeLowerError ManagedResult err
+    | Right result => let (ManagedResultOf boxed next) := result in
+        managed_unbox_word compiler word boxed next end;
 
 def managed_word_optional_with (compiler : ManagedCompiler) (optional : Nat) (word : PrimitiveWord)
     (fits : MirValue) (payload : ManagedState -> Either NativeLowerError ManagedResult)
@@ -158,57 +160,65 @@ def managed_usize_to_u32_checked (compiler : ManagedCompiler) (value : MirValue)
           managed_then (managed_convert MirU32 MirNarrow value next) (fun bits after =>
             managed_nat_optional compiler optional PrimitiveWordU32 fits bits after)));
 
-private def managed_word_compare (operation : PrimitiveWordOp)
-    : MirValue -> MirValue -> ManagedState -> Either NativeLowerError ManagedResult :=
-    managed_compare (if let PrimitiveWordEqual := operation then MirEqual else MirLess);
+private def managed_word_compare (operation : PrimitiveWordOp) (left right : MirValue) (state : ManagedState)
+    : Either NativeLowerError ManagedResult :=
+    managed_compare (if let PrimitiveWordEqual := operation then MirEqual else MirLess) left right state;
+
+private def managed_word_ordinary (compiler : ManagedCompiler) (word : PrimitiveWord) (operation : PrimitiveWordOp)
+    (left right : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    if primitive_word_comparison operation then
+      match managed_word_compare operation left right state with
+      | Left err => Left NativeLowerError ManagedResult err
+      | Right result => let (ManagedResultOf condition next) := result in
+          managed_boolean compiler condition next end
+    else match lower_binary_operation word operation with
+      | Left err => Left NativeLowerError ManagedResult err
+      | Right binary => match managed_binary (lower_word word) binary left right state with
+        | Left err => Left NativeLowerError ManagedResult err
+        | Right result => let (ManagedResultOf value next) := result in
+            managed_box_word compiler word value next end end;
 
 def managed_word_result (compiler : ManagedCompiler) (word : PrimitiveWord) (operation : PrimitiveWordOp)
     (left : MirValue) (right : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     if notb (primitive_word_op_valid word operation) then
       Left NativeLowerError ManagedResult (LowerUnsupportedPrimitive (PrimitiveWordOperation word operation))
-    else
-    let ordinary (_ : Unit) : Either NativeLowerError ManagedResult := match primitive_word_comparison operation with
-      | True => managed_then (managed_word_compare operation left right state) (fun condition after =>
-            managed_boolean compiler condition after)
-      | False => lower_bind MirBinary ManagedResult (lower_binary_operation word operation)
-          (fun (binary : MirBinary) => managed_then (managed_binary (lower_word word) binary left right state)
-            (fun value after =>
-              managed_box_word compiler word value after)) end in
-    match operation with
+    else match operation with
     | PrimitiveAddChecked => managed_word_add_sub_checked compiler word False left right state
     | PrimitiveSubChecked => managed_word_add_sub_checked compiler word True left right state
     | PrimitiveMulChecked => managed_word_mul_checked compiler word left right state
     | PrimitiveDivChecked => managed_word_div_rem_checked compiler word MirDiv left right state
     | PrimitiveRemChecked => managed_word_div_rem_checked compiler word MirRem left right state
-    | PrimitiveAddWrap | PrimitiveSubWrap | PrimitiveMulWrap | PrimitiveFloatDiv => ordinary MkUnit
-    | PrimitiveBitAnd | PrimitiveBitOr | PrimitiveBitXor => ordinary MkUnit
-    | PrimitiveShiftLeft | PrimitiveShiftRight => ordinary MkUnit
-    | PrimitiveWordEqual | PrimitiveWordLess => ordinary MkUnit end;
+    | PrimitiveAddWrap | PrimitiveSubWrap | PrimitiveMulWrap | PrimitiveFloatDiv
+    | PrimitiveBitAnd | PrimitiveBitOr | PrimitiveBitXor | PrimitiveShiftLeft | PrimitiveShiftRight
+    | PrimitiveWordEqual | PrimitiveWordLess => managed_word_ordinary compiler word operation left right state end;
 
 private def managed_word_operands (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
-    (word : PrimitiveWord) (right_word : PrimitiveWord)
-    (consume : MirValue -> MirValue -> ManagedState -> Either NativeLowerError ManagedResult)
+    (word : PrimitiveWord) (operation : PrimitiveWordOp) (as_condition : Bool)
     (arguments : List CoreTerm) (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind (Pair CoreTerm CoreTerm) ManagedResult (lower_pair CoreTerm arguments)
-      (fun (pair : Pair CoreTerm CoreTerm) => match pair with | MkPair a b =>
-        managed_then (managed_word_argument compiler step scope word a state) (fun first next =>
-          managed_then (managed_word_argument compiler step scope right_word b next) (fun second after =>
-            consume first second after)) end);
+    match lower_pair CoreTerm arguments with
+    | Left err => Left NativeLowerError ManagedResult err
+    | Right pair => let (MkPair a b) := pair in
+      match managed_word_argument compiler step scope word a state with
+      | Left err => Left NativeLowerError ManagedResult err
+      | Right first => let (ManagedResultOf left next) := first in
+        let right_word := if primitive_word_shift operation then PrimitiveWordU32 else word in
+        match managed_word_argument compiler step scope right_word b next with
+        | Left err => Left NativeLowerError ManagedResult err
+        | Right second => let (ManagedResultOf right after) := second in
+          if as_condition then managed_word_compare operation left right after
+          else managed_word_result compiler word operation left right after end end end;
 
 def managed_word_condition (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
     (word : PrimitiveWord) (operation : PrimitiveWordOp) (arguments : List CoreTerm) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
     if primitive_word_comparison operation then
-      managed_word_operands compiler step scope word word (managed_word_compare operation) arguments state
+      managed_word_operands compiler step scope word operation True arguments state
     else Left NativeLowerError ManagedResult (LowerUnsupportedPrimitive (PrimitiveWordOperation word operation));
 
 def managed_word_operation (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
     (word : PrimitiveWord) (operation : PrimitiveWordOp) (arguments : List CoreTerm) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    let shift : Bool := orb (primitive_id_equal(PrimitiveWordOperation word operation, PrimitiveWordOperation word PrimitiveShiftLeft))
-      (primitive_id_equal(PrimitiveWordOperation word operation, PrimitiveWordOperation word PrimitiveShiftRight)) in
-    managed_word_operands compiler step scope word (if shift then PrimitiveWordU32 else word)
-      (managed_word_result compiler word operation) arguments state;
+    managed_word_operands compiler step scope word operation False arguments state;
 
 def managed_word_conversion (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
     (from : PrimitiveWord) (into : PrimitiveWord) (conversion : PrimitiveConversion)
