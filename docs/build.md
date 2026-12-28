@@ -412,13 +412,47 @@ Acceptance of this chain does not promote a seed or certify an isolated
 release host. The bootstrap and external validation jobs still use host
 tools.
 
+### Save and reuse the verified Windows compiler
+
+Download `N3.zip` and `evidence.zip` from the GitHub Actions run named
+in the [seed description](native_seed.json) before its artifacts expire.
+Keep both archives outside the source tree. The stage records in `N3.zip`
+are required even if you have already saved the executable.
+
+In a hosted checkout with the same compiler inputs, set `cache` to the
+directory containing both archives. Run the following in a shell with
+Python 3 from the repository root. Start with a fresh `_build/p7`.
+The check reads both expected hashes from the checkout and rechecks the
+ordered inputs, N3 stage records and executable without running the image.
+
+```sh
+set -eu
+test ! -e _build/p7
+python3 -m zipfile -e "$cache/N3.zip" _build/p7/N3
+python3 -m zipfile -e "$cache/evidence.zip" _build/p7
+PYTHONPATH=scripts python3 -B - <<'PY'
+from pathlib import Path
+import native_selfhost as p7
+
+pin = p7.evidence.native_json(Path("docs/native_seed.json"))
+p7.require(p7.sha256_file(p7.DIR / "evidence.json") == pin["evidence_sha256"], "wrong P7 report")
+p7.require(p7.sha256_file(p7.DIR / "N3/N3.exe") == pin["sha256"], "wrong N3 image")
+p7.verify_downloaded_seed(str(pin["run"]), pin["revision"])
+PY
+```
+
+Stop on any error. A verified copy supplies the starting compiler for
+the [native source tree](#native-source-tree). The rebuild still produces
+both successors from source and compares their full images.
+
 ## Native source tree
 
 On Windows x86-64, keep an accepted unsigned compiler and its evidence
 together. The [seed description](native_seed.json) names the GitHub run,
 source revision, evidence hash and N3 image hash. Retrieve the `N3` and
 `evidence` artifacts from that run and verify the [P7 observations](#verify-native-self-hosting-on-windows-x64)
-before using the compiler. Place the verified N3 executable at
+before using the compiler. You can also [restore a saved copy](#save-and-reuse-the-verified-windows-compiler).
+Place the verified N3 executable at
 `seed/ouro-native-build.exe` in the checkout. The seed directory must
 contain only that image. No command below downloads or promotes a seed.
 
@@ -552,11 +586,11 @@ checking may still be required by release validation.
 | Current owner and callers | Role today | Replacement and removal condition |
 | --- | --- | --- |
 | Compiler checker and typed semantic suites | Program acceptance, retained laws, generated cases, scale and depth checks | OCaml/Dune/opam and independent Python Core replay are retired. Host supervision of these Ouro tests remains until the native control plane implements its required contracts. |
-| `compiler/backend.ouro`, `compiler/print_c.ouro`, `compiler/stage0/`; build/tool/stage drivers invoke a C compiler | Program builds, compiler bootstrap, and CI | Direct native code generation and executable writing for the retained slice, plus reproducible native successor stages, before C emission and generated C seed are removed in P9. |
-| Generated programs and the split frontend use [runtime](../runtime/) files `ouro_rt.c`, `ouro_rt.h`, `ouro_io.c`, `ouro_io.h`, `bootstrap.c` and `frontend_link.c` | Values, closures, primitive fast paths, allocation, process entry, IO, and frontend result lifetimes | Ouro runtime, working GC, platform/startup APIs, primitive implementations, and lifecycle tests before P5–P9 retirement. |
-| `scripts/ouro_build.py`, frontend regeneration and packing, [stage loop driver](../scripts/stage_loop.py), [stage loop launcher](../scripts/stage_loop.sh) and build and CLI launchers | Daily build orchestration, cache handling, regeneration, bootstrap comparison | Native module/build driver and rebuild-and-compare command, with matching errors, determinism, and cache-independent behavior in P7–P9. C sharding need not survive when C output disappears. |
-| Python/shell CI, quality, memory, and release scripts; native gate launchers still use host build machinery | Required repository and release validation | Implement the useful checks in Ouro, migrate every active caller, and preserve strict failures before P8–P9 removal. Existing native policy subsets do not establish full parity. |
-| `ccache`; C build/cache driver | Optional compilation accelerator | Remove C-specific discovery, flags, and configuration after the native cache owns retained cache behavior and there are no C consumers. |
+| `compiler/backend.ouro`, `compiler/print_c.ouro` and `compiler/stage0/` | C bootstrap, hosted builds and comparisons | The [Windows source tree](#native-source-tree) excludes the C emitter and generated seed. Its compiler writes PE images directly. Keep the [recovery path](#recover-the-historical-host) available. |
+| C-generated programs and the split frontend use [runtime](../runtime/) files `ouro_rt.c`, `ouro_rt.h`, `ouro_io.c`, `ouro_io.h`, `bootstrap.c` and `frontend_link.c` | Values, closures, primitive fast paths, allocation, process entry, IO and frontend result lifetimes | The native compiler uses the Ouro runtime and Windows platform APIs. Retain the C runtime for hosted consumers and compare [runtime behavior](ci.md#native-tool-acceptance) independently of compiler image equality. |
+| `scripts/ouro_build.py`, frontend regeneration and packing, [stage loop driver](../scripts/stage_loop.py), [stage loop launcher](../scripts/stage_loop.sh) and hosted launchers | Hosted build orchestration, caches, regeneration and bootstrap comparison | Native `coil toolchain rebuild` builds both successors from the exported tree with caching disabled. The hosted stage loop still checks generated C and bootstrap drift. |
+| Python and shell CI, quality, memory and release scripts | Repository validation, process supervision and evidence collection | Keep each hosted check until its callers have migrated and the replacement preserves strict failures. See the [gate inventory](native_repo_gates.md#compatibility-and-host-reference-boundaries) for the remaining boundaries. |
+| `ccache` and the C build driver | Optional accelerator for hosted builds | The Windows source export omits the C cache, its configuration and tool discovery. The [CI compiler cache](ci.md#caches) is for hosted jobs. |
 | WinHTTP from `std/http.ouro` | The native Windows backend supports experimental HTTP POST. The C host has no HTTP transport. | The [Windows probes](ci.md#native-tool-acceptance) exercise status codes, binary bodies, rejected requests and timeouts with an empty PATH. The release host needs separate isolation checks. |
 | Windows `Sleep` from `std/async.ouro` | Sequential native delays | Full `Nat` seconds are consumed as finite one-second OS waits. The [observer](../.github/scripts/native-platform.ps1) checks timing, sequencing and failures without a shell command for the delay. |
 | Git, CI runner, signing tools; Node for `site/` and editor extensions | Source/release environment and separate integrations | Remain external environment; they must not provide hidden compiler, runtime, or required native CLI/build semantics. |

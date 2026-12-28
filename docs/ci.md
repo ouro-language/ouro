@@ -3414,7 +3414,16 @@ the analyzer driver and the linter. The receiving job checks the native build
 receipt, source inputs, compiler and host ABI. A change to a Linux runner's
 image build can still use a linked tool for the same OS, architecture and libc.
 The artifact records the image and linker used to build it. Selected consumers
-run their own gates with these tools. CI retains PR build artifacts for 30 days.
+run their own gates with these tools. CI requests 30 days of retention for
+compiler archives and tools built in dedicated jobs. The tool cache markers
+expire after seven days, which limits reuse even if the archives remain.
+
+To trace reuse across pushes, look for `PR_CACHE: downloaded a verified archive`
+and the earlier run and attempt in the compiler job. Confirm that the
+import succeeded before counting a hit. For tools, `CI_PR_TOOL_CACHE: reused`
+identifies the family and its producer. Keep the producer run and its
+artifacts available. The [saved Windows compiler](build.md#save-and-reuse-the-verified-windows-compiler)
+has a separate lifetime and verification procedure.
 
 Editor and Site save npm package downloads under `~/.npm/_cacache` in the same
 pull request's merge-ref cache. Each job keys downloads by its own lockfile
