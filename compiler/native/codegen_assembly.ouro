@@ -114,13 +114,17 @@ private def codegen_atom_fixups_into (base offset : Nat) (atom : CodegenAtom) (t
 def codegen_atom_fixups (offset : Nat) (atom : CodegenAtom) : List PeFixup :=
     codegen_atom_fixups_into 0 offset atom [];
 
+private def codegen_atom_calls_into (base offset : Nat) (atom : CodegenAtom) (calls : List NativeCallSite)
+    : List NativeCallSite :=
+    if let CodegenBoundary block site := atom then
+      Cons NativeCallSite (NativeCallAt block site (pe_section_alignment + (base + offset))) calls
+    else calls;
+
 def codegen_prepend (base : Nat) (offset : Nat) (atom : CodegenAtom)
     (bytes : List Nat) (encoded : CodegenEncoded) : CodegenEncoded :=
     match encoded with | CodegenEncodedParts tail fixups calls =>
       CodegenEncodedParts (append Nat bytes tail) (codegen_atom_fixups_into base offset atom fixups)
-        (if let CodegenBoundary block site := (atom : CodegenAtom) then
-           Cons NativeCallSite (NativeCallAt block site (pe_section_alignment + (base + offset))) calls
-         else calls) end;
+        (codegen_atom_calls_into base offset atom calls) end;
 
 def codegen_emit_atoms (labels : List CodegenLabelAt) (base : Nat)
     : List CodegenAtom -> Nat -> Either NativeCodegenError CodegenEncoded :=
@@ -133,18 +137,23 @@ def codegen_emit_atoms (labels : List CodegenLabelAt) (base : Nat)
         | Left err => Left NativeCodegenError CodegenEncoded err | Right encoded =>
           Right NativeCodegenError CodegenEncoded (codegen_prepend base offset atom bytes encoded) end end end;
 
--- Resolve branches in source order. Only after every branch has passed may
--- the recorded atoms be prepended in reverse, at their original offsets.
+-- Resolve branches in source order. Only fixups and call sites still need
+-- their atom and offset when the bytes are collected in reverse.
 private inductive CodegenResolved : Type :=
   | CodegenResolvedEnd : CodegenResolved
+  | CodegenResolvedBytes : List Nat -> CodegenResolved -> CodegenResolved
   | CodegenResolvedAt : Nat -> CodegenAtom -> List Nat -> CodegenResolved -> CodegenResolved;
 
-private def codegen_collect_resolved : CodegenResolved -> Nat -> CodegenEncoded -> CodegenEncoded :=
-  fix collect (items : CodegenResolved) (base : Nat) (encoded : CodegenEncoded) : CodegenEncoded :=
+private def codegen_collect_resolved : CodegenResolved -> Nat -> List Nat -> List PeFixup -> List NativeCallSite ->
+    CodegenEncoded :=
+  fix collect (items : CodegenResolved) (base : Nat) (tail : List Nat) (fixups : List PeFixup)
+      (calls : List NativeCallSite) : CodegenEncoded :=
     match items with
-    | CodegenResolvedEnd => encoded
+    | CodegenResolvedEnd => CodegenEncodedParts tail fixups calls
+    | CodegenResolvedBytes bytes rest => collect rest base (append Nat bytes tail) fixups calls
     | CodegenResolvedAt offset atom bytes rest =>
-        collect rest base (codegen_prepend base offset atom bytes encoded)
+        collect rest base (append Nat bytes tail) (codegen_atom_fixups_into base offset atom fixups)
+          (codegen_atom_calls_into base offset atom calls)
     end;
 
 private def codegen_resolve_measured : List CodegenMeasured -> Nat -> CodegenResolved ->
@@ -153,15 +162,19 @@ private def codegen_resolve_measured : List CodegenMeasured -> Nat -> CodegenRes
       (lookup : CodegenLabel -> Either NativeCodegenError Nat) : Either NativeCodegenError CodegenResolved :=
     match measured with
     | Nil => Right NativeCodegenError CodegenResolved resolved
-    | Cons item rest => match item with | CodegenMeasuredAtom atom saved =>
-      let encoded : Either NativeCodegenError (List Nat) := match atom with
-        | CodegenJump _ | CodegenJumpIf _ _ => codegen_encode_atom_with lookup offset atom
-        | CodegenInstruction _ | CodegenDirectCall _ | CodegenImportCall _
-        | CodegenSymbolAddress _ _ | CodegenMark _ | CodegenBoundary _ _ =>
-            Right NativeCodegenError (List Nat) saved end in
-      match encoded with | Left err => Left NativeCodegenError CodegenResolved err
-      | Right bytes => emit rest (offset + length Nat bytes)
-          (CodegenResolvedAt offset atom bytes resolved) lookup end end end;
+    | Cons item rest => let (CodegenMeasuredAtom atom saved) := item in
+      match atom with
+      | CodegenJump _ | CodegenJumpIf _ _ => match codegen_encode_atom_with lookup offset atom with
+        | Left err => Left NativeCodegenError CodegenResolved err
+        | Right bytes => emit rest (offset + length Nat bytes) (CodegenResolvedBytes bytes resolved) lookup end
+      | CodegenInstruction _ =>
+          emit rest (offset + length Nat saved) (CodegenResolvedBytes saved resolved) lookup
+      | CodegenMark _ => match saved with
+        | Nil => emit rest offset resolved lookup
+        | Cons _ _ => emit rest (offset + length Nat saved) (CodegenResolvedBytes saved resolved) lookup end
+      | CodegenDirectCall _ | CodegenImportCall _ | CodegenSymbolAddress _ _ | CodegenBoundary _ _ =>
+          emit rest (offset + length Nat saved) (CodegenResolvedAt offset atom saved resolved) lookup
+      end end;
 
 -- These measured bytes are produced afresh by codegen_measure inside
 -- codegen_assemble; a caller-supplied layout is not an acceptance certificate.
@@ -170,7 +183,7 @@ def codegen_emit_measured (labels : List CodegenLabelAt) (base : Nat)
     match codegen_resolve_measured measured offset CodegenResolvedEnd (codegen_label_lookup labels) with
     | Left err => Left NativeCodegenError CodegenEncoded err
     | Right resolved => Right NativeCodegenError CodegenEncoded
-        (codegen_collect_resolved resolved base (CodegenEncodedParts [] [] []))
+        (codegen_collect_resolved resolved base [] [] [])
     end;
 
 def codegen_assemble (atoms : List CodegenAtom) (base : Nat) (initial : Nat) : Either NativeCodegenError CodegenEncoded :=

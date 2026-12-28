@@ -5,7 +5,7 @@
 
 import "pe_fixups.ouro", "pe_unwind.ouro", "image_types.ouro",
   "pe_model.ouro", "pe_imports.ouro", "x64.ouro";
-import "../../std/string_prims.ouro" exposing (String, prim_string_length, prim_string_slice,
+import "../../std/string_prims.ouro" exposing (String, prim_string_length, prim_string_slice, prim_string_byte_at,
   prim_string_concat, prim_string_of_char_codes, prim_string_to_char_codes);
 import "../../std/string.ouro" exposing (str_join);
 
@@ -272,27 +272,42 @@ private def pe_buffer_sections (text : String) (layout : PeLayout) : PeSection -
     pe_cached_section_lookup (map PePlacedSection (Pair PePlacedSection Nat)
       (pe_buffer_measure text) (pe_layout_sections layout));
 
--- Inspect each slot in the original text. Check the real cursor only after
--- slot and target validation, including for backwards offsets.
+private def pe_buffer_zero_slot (text : String) : Nat -> Nat -> Bool :=
+    fix scan (width offset : Nat) : Bool :=
+      match width with
+      | Z => True
+      | S rest => match prim_string_byte_at text offset with
+        | Z => scan rest (S offset)
+        | S _ => False end
+      end;
+
+-- Byte lookup returns zero outside the text. Check the entire slot first.
+-- Backwards offsets must still report slot and target errors before ordering.
 private def pe_buffer_step (text : String) (lookup : PeSection -> Maybe (Pair PePlacedSection Nat))
     (index : PeSymbolIndex) (imports : List (Pair Nat Nat)) (fixup : PeFixup)
     (last_section last_end : Nat) (_ : Unit) : Either PeError PeFixupStep :=
     let kind : PeSection := pe_fixup_section fixup in
     if pe_section_equal kind PeText then
       let offset : Nat := pe_fixup_offset fixup in
-      let slot : List Nat := prim_string_to_char_codes
-        (prim_string_slice text (minNat offset (prim_string_length text)) (pe_fixup_width fixup)) in
-      match pe_plan_fixup_step lookup index imports fixup (pe_section_code kind) offset True slot MkUnit with
+      let width : Nat := pe_fixup_width fixup in
+      let code : Nat := pe_section_code kind in
+      match pe_patch_bounds_with lookup kind offset width with
       | Left error => Left PeError PeFixupStep error
-      | Right step => if andb (eq_nat last_section (pe_section_code kind)) (leb_nat last_end offset) then
-          let (PeFixupStepOf patch _ _ _) := step in
-          let (PePatchAt _ _ bytes _) := patch in
-          match pe_check_byte_step (pe_fixup_width fixup) bytes MkUnit with
+      | Right extent => if pe_buffer_zero_slot text width offset then
+          match pe_resolve_fixup_indexed_with lookup index imports fixup extent with
           | Left error => Left PeError PeFixupStep error
-          | Right suffix => if andb (nullb Nat suffix) (eq_nat (length Nat bytes) (pe_fixup_width fixup))
-              then Right PeError PeFixupStep step else Left PeError PeFixupStep (PeInvalidFixup offset)
+          | Right patch => let (PePatchAt _ patch_offset bytes _) := patch in
+            if ltb_nat patch_offset offset then Left PeError PeFixupStep (PeUnorderedFixup patch_offset)
+            else if andb (eq_nat last_section code) (leb_nat last_end offset) then
+              match pe_check_byte_step width bytes MkUnit with
+              | Left error => Left PeError PeFixupStep error
+              | Right suffix => if andb (nullb Nat suffix) (eq_nat (length Nat bytes) width)
+                  then Right PeError PeFixupStep (PeFixupStepOf patch code (add patch_offset width) [])
+                  else Left PeError PeFixupStep (PeInvalidFixup offset)
+              end
+            else Left PeError PeFixupStep (PeUnorderedFixup offset)
           end
-        else Left(PeError, PeFixupStep, PeUnorderedFixup offset)
+        else Left PeError PeFixupStep (PeNonzeroFixup offset)
       end
     else pe_plan_fixup_step lookup index imports fixup last_section last_end False [] MkUnit;
 
@@ -303,9 +318,10 @@ private inductive PeBufferBatch : Type :=
 
 private def pe_buffer_batch_size : Nat := 1024;
 
-private def pe_buffer_patches (text : String) (layout : PeLayout) (index : PeSymbolIndex)
-    (imports : List (Pair Nat Nat)) (fixups : List PeFixup) : Either PeError (Pair String (List PePatch)) :=
-    let step := pe_buffer_step text (pe_buffer_sections text layout) index imports in
+private def pe_buffer_patches (text : String) (limit : Nat) (lookup : PeSection -> Maybe (Pair PePlacedSection Nat))
+    (index : PeSymbolIndex) (imports : List (Pair Nat Nat)) (fixups : List PeFixup)
+    : Either PeError (Pair String (List PePatch)) :=
+    let step := pe_buffer_step text lookup index imports in
     let size : Nat := prim_string_length text in
     let invalid := Left PeError (Pair String (List PePatch)) PeImageTooLarge in
     let block := fix plan (count : Nat) (rest : List PeFixup) (section position offset : Nat)
@@ -348,7 +364,7 @@ private def pe_buffer_patches (text : String) (layout : PeLayout) (index : PeSym
             batches next more tag last start (Cons String chunk chunks) patches
           end
         end
-      end) (pe_layout_rva layout) fixups 0 0 0 [] [];
+      end) limit fixups 0 0 0 [] [];
 
 private def pe_buffer_payload (text : String)
     : List (Pair PePlacedSection Nat) -> Either PeError (List String) :=
@@ -383,20 +399,20 @@ private def pe_serialize_buffer (text : String) (layout : PeLayout) (entry : Nat
         end)
       layout entry imports;
 
-private def pe_buffer_link (text : String) (layout : PeLayout) (symbols : List PeSymbol)
-    (imports : PeImportTable) (fixups : List PeFixup) (functions : List PeFunction) (entry : Nat)
-    : Either PeError String :=
+private def pe_buffer_link (text : String) (layout : PeLayout) (lookup : PeSection -> Maybe (Pair PePlacedSection Nat))
+    (symbols : List PeSymbol) (imports : PeImportTable) (fixups : List PeFixup) (functions : List PeFunction)
+    (entry : Nat) : Either PeError String :=
     let (PeImportTableData _ targets _ _ _) := imports in
     let index : PeSymbolIndex := pe_symbol_index_from_symbols symbols in
     let? (Left, Right) : Either PeError String do
-      let result : Pair String (List PePatch) := (pe_buffer_patches text layout index targets fixups)?;
+      let result : Pair String (List PePatch) := (pe_buffer_patches text (pe_layout_rva layout) lookup index targets fixups)?;
       let code : String := fst String (List PePatch) result;
       let patches : List PePatch := snd String (List PePatch) result;
       let other : List PePatch := filter PePatch (fun patch =>
         let (PePatchAt kind _ _ _) := patch in notb (pe_section_equal kind PeText)) patches;
       let updated : PeLayout := pe_apply_patches layout other;
       let checked : List PeFunctionInfo := (pe_collect_functions_with_lookup
-        (pe_function_scan_with (pe_buffer_sections code updated PeText)
+        (pe_function_scan_with (lookup PeText)
           (fun offset _start width _bytes _cursor => prim_string_to_char_codes (prim_string_slice code offset width)))
         (fun (name : Nat) => pe_symbol_index_lookup name index) functions)?;
       let address : Nat := (pe_entry_rva entry checked)?;
@@ -419,9 +435,11 @@ def pe_write_segments (program : PeProgram) (segments : List String) : Either Pe
         then Right PeError Unit MkUnit else Left PeError Unit PeImageTooLarge)?;
       let ro : PeLayout := (pe_place_section initial PeReadOnly readonly_data)?;
       let data : PeLayout := (pe_place_section ro PeWritable writable)?;
-      let _symbols : Unit := (pe_validate_symbols_with (pe_buffer_sections text data) symbols)?;
+      -- Imports have a separate target table. Patching preserves the input section extents.
+      let lookup : PeSection -> Maybe (Pair PePlacedSection Nat) := pe_buffer_sections text data;
+      let _symbols : Unit := (pe_validate_symbols_with lookup symbols)?;
       let imports : PeImportTable := (pe_build_imports (pe_layout_rva data) libraries)?;
       let bytes : List Nat := match imports with | PeImportTableData encoded _ _ _ _ => encoded end;
       let layout : PeLayout := (pe_place_section data PeImports bytes)?;
-      (pe_buffer_link text layout symbols imports fixups functions entry)?
+      (pe_buffer_link text layout lookup symbols imports fixups functions entry)?
     end;
