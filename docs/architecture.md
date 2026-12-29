@@ -430,6 +430,35 @@ imports, fixups and unwind information. Each function has its own entry
 in `.pdata`. Identical unwind records share storage in `.xdata`.
 [Execution contracts](rfc/0005-performance-execution-contracts.md)
 
+### Development code generation
+
+The [development compiler](tooling.md#development-builds-on-windows-x86-64)
+keeps one successful build in memory. Each request loads the full source
+closure, reuses compatible preparation and parsing results, and checks all
+reached declarations. Replay, erasure, MIR validation and optimization run
+again. The executing compiler is fixed for the session.
+
+The [coordinator](../tools/native_dev_codegen.ouro) compares the exact
+optimized function encoding and the implementations of direct word-access
+targets used by instruction selection. A negative lookup is also a dependency.
+Changes to the runtime layout, entry or import ABI invalidate the shared
+context. Only functions with shadow roots depend on their ordinal. The entry
+also depends on the descriptor lists. The cache holds relative bytes and
+fixups. Data, addresses, unwind records and PE layout are rebuilt from the
+current program.
+
+With at least two eligible misses, the coordinator balances serialized input
+bytes across two Win64 threads. The entry stays local. Values outside the
+wire range stay on the coordinator. It places each function at the sum of
+the preceding lengths in program order. A worker encoding error causes a
+local retry at that position. Malformed results fail the build.
+
+For functions with more than 96 densely numbered block labels, a private
+[scratch table](../compiler/native/codegen_arena.ouro) uses up to 512 KiB
+per function. Offsets are stored plus one so that zero means absent. Sparse
+labels and allocation failures use the ordinary lookup. Managed temporaries
+remain subject to collection on the [worker heap](tcb.md#development-worker-abi).
+
 ### Windows heap and liveness
 
 The managed heap uses exact, non-moving mark-and-sweep collection with typed

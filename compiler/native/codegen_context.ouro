@@ -1,0 +1,130 @@
+import "codegen.ouro", "codegen_model.ouro", "codegen_roots.ouro", "codegen_word_access.ouro",
+  "codegen_dependencies.ouro", "codegen_packet.ouro", "codegen_wire.ouro", "mir.ouro", "mir_model.ouro",
+  "mir_lookup.ouro", "nat_index.ouro", "x64.ouro", "pe_model.ouro", "../../std/listx.ouro";
+import "../../std/string_prims.ouro" exposing (String);
+
+inductive DevContext : Type :=
+  | DevContextOf : String -> NatIndex String -> String -> DevContext;
+
+def dev_wire_fits (words : List Nat) : Bool :=
+    all Nat (fun (word : Nat) => word <= pe_max_rva) words;
+
+def dev_context (program : MirProgram) : DevContext :=
+    let (MirProgramDef functions _ libraries entry) := program in
+    let (CodegenRuntimeAt runtime_id budget_offset _) := codegen_runtime_layout program in
+    let layout := dev_pack_words ([runtime_id, budget_offset, entry] : List Nat) in
+    let lib_words := dev_libraries_words libraries in
+    let imports := dev_pack_words lib_words in
+    (fix collect (remaining : List MirFunction) (ids : List Nat) (targets : NatIndex String)
+        (rows : List String) (fits : Bool) : DevContext :=
+      match remaining with
+      | Nil =>
+          let stamp := dev_join_parts ([layout, imports] : List String) in
+          DevContextOf stamp targets (if fits then
+            let symbols := dev_join_parts ([layout, dev_pack_words (reverse_lin Nat ids), imports] : List String) in
+            dev_join_parts ([symbols, dev_join_parts (reverse_lin String rows)] : List String) else "")
+      | Cons function rest =>
+          let id := mir_function_id function in
+          let next := Cons Nat id ids in
+          let operation := if eq_nat id entry then Nothing X64Instruction else codegen_word_access function in
+          match operation with | Nothing => collect rest next targets rows fits
+          | Just _ => let words := dev_function_words function in
+              let row := dev_pack_words words in
+              collect rest next (nat_index_set String id row targets) (Cons String row rows) (fits && dev_wire_fits words)
+          end end) functions [] (NatIndexEmpty String) []
+            (runtime_id <= pe_max_rva && budget_offset <= pe_max_rva && dev_wire_fits lib_words);
+
+def dev_word_dependencies (word_targets : NatIndex String) (function : MirFunction) : List String :=
+    let (MirFunctionDef _ _ _ _ _ _ blocks) := function in
+    let visit (rows : List String) (instruction : MirInstruction) : List String :=
+      if let MirCall _ _ target _ := (instruction : MirInstruction) then
+        if let MirDirect id := (target : MirCallTarget) then
+          Cons String (match nat_index_lookup String word_targets id with | Nothing => "" | Just row => row end) rows
+        else rows
+      else rows in
+    reverse_lin String (foldl MirBlock (List String)
+      (fun (rows : List String) (block : MirBlock) => let (MirBlockDef _ instructions _) := block in
+        foldl MirInstruction (List String) visit rows instructions) [] blocks);
+
+private def dev_context_two (A R : Type) (read : A -> A -> Maybe R) (items : List A) : Maybe R :=
+    let fail := Nothing R in
+    if let Cons first more := items then if let Cons second tail := more then
+      if nullb A tail then read first second else fail
+    else fail else fail;
+
+private def dev_context_three (A R : Type) (read : A -> A -> A -> Maybe R) (items : List A) : Maybe R :=
+    match items with | Nil => Nothing R | Cons first rest => dev_context_two A R (read first) rest end;
+
+private def dev_context_ids (probe : Nat) (ids : List Nat) (initial : NatIndex Nat) : Maybe (NatIndex Nat) :=
+    (fix insert (pending : List Nat) (rank : Nat) (tree : NatIndex Nat) : Maybe (NatIndex Nat) :=
+      match pending with | Nil => Just (NatIndex Nat) tree
+      | Cons id more => if id < probe then match nat_index_lookup Nat tree id with
+        | Nothing => insert more (S rank) (nat_index_set Nat id rank tree)
+        | Just _ => Nothing (NatIndex Nat) end else Nothing (NatIndex Nat) end) ids 0 initial;
+
+private def dev_context_ranks (probe entry : Nat) (ids : List Nat) (libraries : List MirLibrary)
+    : Maybe (NatIndex Nat) :=
+    let fail := Nothing (NatIndex Nat) in
+    match dev_context_ids probe ids (NatIndexEmpty Nat) with | Nothing => fail
+    | Just ranks => match nat_index_lookup Nat ranks entry with | Nothing => fail
+      | Just _ =>
+        let externs := mir_global_ids (MirProgramDef [] [] libraries entry) in
+        match dev_context_ids probe externs ranks with | Nothing => fail | Just _ => Just (NatIndex Nat) ranks end
+      end end;
+
+private def dev_context_word (row : String) : Maybe (Pair Nat X64Instruction) :=
+    let? (Nothing, Just) : Maybe (Pair Nat X64Instruction) do
+      let words : List Nat := (dev_unpack_words row)?;
+      let function : MirFunction := (dev_read_function words)?;
+      let operation : X64Instruction := (codegen_word_access function)?;
+      MkPair Nat X64Instruction (mir_function_id function) operation
+    end;
+
+private def dev_context_targets (entry : Nat) (ranks : NatIndex Nat) (rows : List String)
+    : Maybe (NatIndex X64Instruction) :=
+    let fail := Nothing (NatIndex X64Instruction) in
+    (fix collect (pending : List String) (minimum : Nat) (targets : NatIndex X64Instruction)
+        : Maybe (NatIndex X64Instruction) :=
+      match pending with | Nil => Just (NatIndex X64Instruction) targets
+      | Cons row more => match dev_context_word row with | Nothing => fail
+        | Just found => let (MkPair id operation) := found in
+          match nat_index_lookup Nat ranks id with | Nothing => fail
+          | Just rank => if orb (eq_nat id entry) (rank < minimum) then fail
+            else collect more (S rank) (nat_index_set X64Instruction id operation targets)
+          end end end) rows 0 (NatIndexEmpty X64Instruction);
+
+private def dev_context_selector (ids : List Nat) (libraries : List MirLibrary) (rows : List String)
+    (runtime_id budget_offset entry : Nat) : Maybe (Pair Nat CodegenSelector) :=
+    if (budget_offset < 40) || notb (eq_nat (mod_nat (budget_offset - 40) 16) 0) then
+      Nothing (Pair Nat CodegenSelector)
+    else
+      let? (Nothing, Just) : Maybe (Pair Nat CodegenSelector) do
+        let ranks : NatIndex Nat := (dev_context_ranks (pred runtime_id) entry ids libraries)?;
+        let targets : NatIndex X64Instruction := (dev_context_targets entry ranks rows)?;
+        let symbols := CodegenSymbolsOf (mir_extern_lookup libraries) (fun (_ : Unit) => runtime_id)
+          (nat_index_lookup Nat ranks);
+        -- The parent emits the entry function and its descriptor initialization.
+        let layout := CodegenRuntimeAt runtime_id budget_offset (fun (_ : Nat) => ([] : List CodegenAtom));
+        MkPair Nat CodegenSelector entry (codegen_select_with targets (codegen_body_with layout symbols))
+      end;
+
+private def dev_context_shared (rows : List String) (layout ids imports : String)
+    : Maybe (Pair Nat CodegenSelector) :=
+    let? (Nothing, Just) : Maybe (Pair Nat CodegenSelector) do
+      let fields : List Nat := (dev_unpack_words layout)?;
+      let functions : List Nat := (dev_unpack_words ids)?;
+      let words : List Nat := (dev_unpack_words imports)?;
+      let libraries : List MirLibrary := (dev_read_libraries words)?;
+      (dev_context_three Nat (Pair Nat CodegenSelector) (dev_context_selector functions libraries rows) fields)?
+    end;
+
+private def dev_context_parts (shared targets : String) : Maybe (Pair Nat CodegenSelector) :=
+    let? (Nothing, Just) : Maybe (Pair Nat CodegenSelector) do
+      let fields : List String := (dev_split_parts shared)?;
+      let rows : List String := (dev_split_parts targets)?;
+      (dev_context_three String (Pair Nat CodegenSelector) (dev_context_shared rows) fields)?
+    end;
+
+def dev_read_context (packet : String) : Maybe (Pair Nat CodegenSelector) :=
+    match dev_split_parts packet with | Nothing => Nothing (Pair Nat CodegenSelector)
+    | Just parts => dev_context_two String (Pair Nat CodegenSelector) dev_context_parts parts end;

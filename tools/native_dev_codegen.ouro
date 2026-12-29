@@ -1,0 +1,129 @@
+import "native_dev_workers.ouro", "../std/collections.ouro", "../std/output.ouro", "../std/string.ouro",
+  "../compiler/native/diagnostics.ouro",
+  "../compiler/native/codegen.ouro", "../compiler/native/codegen_context.ouro",
+  "../compiler/native/codegen_dependencies.ouro", "../compiler/native/codegen_wire.ouro",
+  "../compiler/native/codegen_buffers.ouro", "../compiler/native/codegen_piece.ouro",
+  "../compiler/native/codegen_encode_piece.ouro", "../compiler/native/codegen_roots.ouro",
+  "../compiler/native/mir_model.ouro", "../compiler/native/mir_managed.ouro",
+  "../compiler/native/nat_index.ouro", "../compiler/native/pe_model.ouro";
+
+private inductive DevRow : Type :=
+  | DevRowOf : String -> List String -> DevPiece -> DevRow;
+
+private inductive DevCacheData : Type :=
+  | DevCacheOf : String -> NatIndex DevRow -> DevCacheData;
+
+def DevCache : Type := DevCacheData;
+
+def empty_dev_cache : DevCache := DevCacheOf "" (NatIndexEmpty DevRow);
+
+inductive DevProduct : Type :=
+  | DevProductOf : DevCache -> String -> Nat -> Nat -> DevProduct;
+
+private inductive DevJob : Type :=
+  | DevJobOf : MirFunction -> String -> List String -> Maybe DevPiece -> DevJob;
+
+private inductive DevPlan : Type :=
+  | DevPlanOf : List DevJob -> List (Pair Nat String) -> List (Pair Nat String) -> DevPlan;
+
+-- The executing compiler is fixed for this session. Keep exact inputs, including failed word lookups.
+private def dev_cached (rows : NatIndex DevRow) (id : Nat) (key : String) (reads : List String)
+    : Maybe DevPiece :=
+    match nat_index_lookup DevRow rows id with
+    | Nothing => Nothing DevPiece
+    | Just row => let (DevRowOf previous dependencies piece) := row in
+        if prim_string_eq key previous && list_eq String prim_string_eq reads dependencies then Just DevPiece piece
+        else Nothing DevPiece
+    end;
+
+private def dev_plan (program : MirProgram) (targets : NatIndex String) (rows : NatIndex DevRow) : DevPlan :=
+    let (MirProgramDef functions _ _ entry) := program in
+    let descriptors := if mir_managed_enabled program then
+      ([dev_pack_words (mir_managed_descriptors program), dev_pack_words (codegen_runtime_descriptors program)] : List String)
+      else ([] : List String) in
+    (fix plan (rest : List MirFunction) (jobs : List DevJob) (a b : List (Pair Nat String))
+        (ordinal left_size right_size : Nat) : DevPlan :=
+      match rest with
+      | Nil => DevPlanOf (reverse_lin DevJob jobs) a b
+      | Cons function tail =>
+        let id := mir_function_id function in
+        let words := dev_function_words function in
+        let key := dev_pack_words words in
+        let calls := dev_word_dependencies targets function in
+        let layout := if eq_nat id entry then append String descriptors calls else calls in
+        -- Only a shadow frame embeds this function's position in the descriptor table.
+        let reads := if mir_function_has_roots function then Cons String (dev_pack_words [ordinal]) layout else layout in
+        let hit := dev_cached rows id key reads in
+        let next := Cons DevJob (DevJobOf function key reads hit) jobs in
+        if eq_nat id entry || (if let Just _ := hit then True else False) || notb (dev_wire_fits words) then
+          plan tail next a b (S ordinal) left_size right_size
+        else let task := MkPair Nat String id key in
+          if left_size <= right_size then
+            plan tail next (Cons (Pair Nat String) task a) b (S ordinal) (left_size + str_len key) right_size
+          else plan tail next a (Cons (Pair Nat String) task b) (S ordinal) left_size (right_size + str_len key)
+      end) functions [] [] [] 0 0 0;
+
+private def dev_backend_failure (error : NativeCodegenError) : IO (Either String DevProduct) :=
+    io_pure (Either String DevProduct) (Left String DevProduct (managed_driver_error error));
+
+private def dev_obtain (selector : CodegenSelector) (workers : NatIndex DevPiece) (job : DevJob) (base : Nat)
+    : IO (Either NativeCodegenError DevPiece) :=
+    let (DevJobOf function _ _ hit) := job in
+    let ready (piece : DevPiece) : IO (Either NativeCodegenError DevPiece) :=
+      io_pure (Either NativeCodegenError DevPiece) (Right NativeCodegenError DevPiece piece) in
+    match hit with | Just saved => ready saved
+    | Nothing => match nat_index_lookup DevPiece workers (mir_function_id function) with
+      | Just result => ready result
+      | Nothing => dev_local_piece selector function base
+      end end;
+
+private def dev_link (program : MirProgram) (shared : String) (workers : NatIndex DevPiece)
+    (jobs : List DevJob) (initial : CodegenBuffers) : IO (Either String DevProduct) :=
+    let selector := codegen_select_function program in
+    (fix place (remaining : List DevJob) (state : CodegenBuffers) (rows : NatIndex DevRow)
+        (hits misses : Nat) : IO (Either String DevProduct) :=
+      match remaining with
+      | Nil => match codegen_buffers_end program (fun (libs : List PeLibrary) => libs) state with
+        | Left error => dev_backend_failure error
+        | Right bytes => io_pure (Either String DevProduct)
+            (Right String DevProduct (DevProductOf (DevCacheOf shared rows) bytes hits misses))
+        end
+      | Cons job rest =>
+        let (CodegenBuffersOf _ base _ _) := state in
+        let (DevJobOf function key reads hit) := job in
+        match! dev_obtain selector workers job base with
+        | Left error => dev_backend_failure error
+        | Right piece => match dev_place_piece function piece base with
+          | Left error => dev_backend_failure error
+          | Right placed => let (MkPair bytes fragment) := placed in
+            match codegen_buffers_add state fragment bytes with
+            | Left error => dev_backend_failure error
+            | Right next =>
+              let saved := nat_index_set DevRow (mir_function_id function) (DevRowOf key reads piece) rows in
+              match hit with
+              | Just _ => place rest next saved (S hits) misses
+              | Nothing => place rest next saved hits (S misses)
+              end
+            end end end
+      end) jobs initial (NatIndexEmpty DevRow) 0 0;
+
+def dev_compile (cache : DevCache) (input : MirProgram) : IO (Either String DevProduct) :=
+    match codegen_verified_program native_compiler_limits input with
+    | Left error => dev_backend_failure error
+    | Right program => match codegen_buffers_begin with
+      | Left error => dev_backend_failure error
+      | Right initial =>
+        let (MirProgramDef _ _ libraries _) := program in
+        let reserved (library : MirLibrary) : Bool :=
+          let (MirLibraryDef name _) := library in pe_library_equal name b"ouro-worker-v1.dll" in
+        if any MirLibrary reserved libraries then
+          io_pure (Either String DevProduct) (Left String DevProduct "reserved worker import")
+        else let (DevContextOf shared targets packet) := dev_context program in
+        let (DevCacheOf previous saved) := cache in
+        let rows := if prim_string_eq shared previous then saved else NatIndexEmpty DevRow in
+        let (DevPlanOf jobs a b) := dev_plan program targets rows in
+        match! dev_dispatch packet (if str_null packet then [] else a) b with
+        | Left cause => io_pure (Either String DevProduct) (Left String DevProduct cause)
+        | Right workers => dev_link program shared workers jobs initial
+        end
+      end end;

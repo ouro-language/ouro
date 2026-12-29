@@ -373,6 +373,30 @@ An OS release failure preserves the remaining objects or heap handle.
 The private context gains one raw handle word after its allocation budget;
 native images and raw context clients must be rebuilt for that footer.
 
+### Development worker ABI
+
+The [development builder](../tools/native_dev_builder.ouro) trusts the
+checkout that supplies the host and probe. It checks and lowers one of two
+fixed roots. The [Win64 emitter](../compiler/native/codegen_thread_host.ouro)
+validates the managed entry shape, adds a returning worker adapter, validates
+the extended MIR and binds three exact NoGc imports from `ouro-worker-v1.dll`
+to local stubs. The DLL must be absent from the final import table.
+This private ABI is outside the release compiler and P7.
+
+The nonreturning process entry sets R15 to the main context. The thread
+thunk saves R15 and sets it to the private context after a 32-byte slot
+header. Generated code must preserve this register across calls. Each thread
+owns its shadow stack, descriptors, allocation list, collection budget and
+heap handle. The returning adapter checks the shadow chain and releases
+the heap before returning a status. The thunk restores R15.
+
+Only copied byte strings cross the [slot boundary](../runtime/platform/windows_codegen_slot.ouro).
+The parent retains the slots until every started thread has joined. A failed
+wait terminates the process before slot release. The OS, the thread stubs,
+the byte copies and the worker encoder are trusted for execution correctness.
+Protocol checks constrain IDs, frame size and relocation fields. They cannot
+prove that a returned instruction sequence implements its input.
+
 ### Frontend allocation lifetimes
 
 The split frontend host bounds temporary allocations around the canonical

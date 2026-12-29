@@ -1,0 +1,122 @@
+import "codegen_buffers.ouro", "codegen_thread_model.ouro", "codegen_thread_stubs.ouro",
+  "codegen_word_access.ouro", "codegen_roots.ouro", "codegen.ouro", "mir_model.ouro",
+  "codegen_model.ouro", "pe.ouro", "pe_model.ouro", "x64.ouro";
+import "../../std/string_prims.ouro" exposing (String);
+
+private def thread_library : List Nat := b"ouro-worker-v1.dll";
+
+private inductive ThreadImports : Type :=
+  | ThreadImportsOf : Nat -> Nat -> Nat -> ThreadImports;
+
+private def thread_method (externs : List MirExtern) (name : List Nat) (result : MirType) : Maybe Nat :=
+    let matches (external : MirExtern) : Bool :=
+      let (MirSignatureOf parameters output) := mir_extern_signature external in
+      if let MirNoGc := mir_extern_gc external then
+        if let Just ty := output then nullb MirType parameters && mir_type_equal ty result &&
+          notb (mir_extern_binary64 external) && pe_bytes_equal (mir_extern_name external) name
+        else False
+      else False in
+    match filter MirExtern matches externs with
+    | Nil => Nothing Nat
+    | Cons external rest => if nullb MirExtern rest then Just Nat (mir_extern_id external) else Nothing Nat
+    end;
+
+private def thread_imports (libraries : List MirLibrary) : Maybe ThreadImports :=
+    let selected (library : MirLibrary) : Bool :=
+      let (MirLibraryDef name _) := library in pe_library_equal name thread_library in
+    match filter MirLibrary selected libraries with
+    | Nil => Nothing ThreadImports
+    | Cons library rest =>
+      let (MirLibraryDef _ externs) := library in
+      if nullb MirLibrary rest && eq_nat (length MirExtern externs) 3 then
+        let? (Nothing, Just) : Maybe ThreadImports do
+          let entry : Nat := (thread_method externs b"OuroWorkerEntry" MirRawPtr)?;
+          let current : Nat := (thread_method externs b"OuroWorkerCurrent" MirRawPtr)?;
+          let size : Nat := (thread_method externs b"OuroWorkerContextSize" MirUSize)?;
+          ThreadImportsOf entry current size
+        end
+      else Nothing ThreadImports
+    end;
+
+private def thread_os_library (library : PeLibrary) : Bool :=
+    let (PeImportLibrary name _) := library in notb (pe_library_equal name thread_library);
+
+private def thread_select (program : MirProgram) (worker : Nat) (imports : ThreadImports) : CodegenSelector :=
+    let (MirProgramDef _ _ _ entry) := program in
+    let (ThreadImportsOf start current size) := imports in
+    let local (id : Nat) : Bool := eq_nat id start || eq_nat id current || eq_nat id size in
+    let (CodegenRuntimeAt runtime budget initialize) := codegen_runtime_layout program in
+    let layout := CodegenRuntimeAt runtime budget
+      (fun (id : Nat) => initialize (if eq_nat id worker then entry else id)) in
+    let select := codegen_select_with (codegen_word_targets program)
+      (codegen_body_with layout (codegen_index_symbols program runtime)) in
+    let rewrite (atom : CodegenAtom) : CodegenAtom :=
+      match atom with
+      | CodegenSymbolAddress id imported =>
+        if eq_nat id runtime then CodegenInstruction (X64Mov X64Bits64 X64Rax X64R15)
+        else if imported && local id then CodegenSymbolAddress id False else atom
+      | CodegenImportCall id => if local id then CodegenDirectCall id else atom
+      | CodegenInstruction _ | CodegenMark _ | CodegenJump _ | CodegenJumpIf _ _
+      | CodegenDirectCall _ | CodegenBoundary _ _ => atom
+      end in
+    fun (function : MirFunction) (frame : CodegenFrame) =>
+      match select function frame with
+      | Left error => Left NativeCodegenError (List CodegenAtom) error
+      | Right atoms =>
+        let body := foldl CodegenAtom (List CodegenAtom)
+          (fun (tail : List CodegenAtom) (atom : CodegenAtom) => Cons CodegenAtom (rewrite atom) tail)
+          [] (reverse_lin CodegenAtom atoms) in
+        codegen_ready (if eq_nat (mir_function_id function) entry then
+          Cons CodegenAtom (CodegenSymbolAddress runtime False)
+            (Cons CodegenAtom (CodegenInstruction (X64Mov X64Bits64 X64R15 X64Rax)) body)
+          else body)
+      end;
+
+private def thread_add (state : CodegenBuffers) (fragment : CodegenFunctions)
+    : Either NativeCodegenError CodegenBuffers :=
+    let (CodegenFunctionsOf bytes _ _ _ _) := fragment in
+    match pe_checked_buffer bytes with
+    | Left error => Left NativeCodegenError CodegenBuffers (NativePeError error)
+    | Right part => codegen_buffers_add state fragment part
+    end;
+
+private def thread_emit (program : MirProgram) (worker : Nat) (imports : ThreadImports)
+    : Either NativeCodegenError String :=
+    let (MirProgramDef functions _ _ _) := program in
+    let encode := codegen_encode_function (thread_select program worker imports) in
+    let emit := fix emit (remaining : List MirFunction) (state : CodegenBuffers)
+        : Either NativeCodegenError CodegenBuffers :=
+      let (CodegenBuffersOf _ base _ _) := state in
+      match remaining with
+      | Nil =>
+        let (ThreadImportsOf entry current size) := imports in
+        let runtime := codegen_runtime_id program in
+        let thunk := S (runtime + length MirFunction functions) in
+        let capacity := 16 + codegen_runtime_budget_offset program in
+        match codegen_thread_stubs runtime capacity worker thunk entry current size base with
+        | Left error => Left NativeCodegenError CodegenBuffers error
+        | Right stubs => thread_add state stubs end
+      | Cons function rest => match codegen_place_function (encode function) base with
+        | Left error => Left NativeCodegenError CodegenBuffers error
+        | Right result => let (MkPair _ fragment) := result in
+          match thread_add state fragment with
+          | Left error => Left NativeCodegenError CodegenBuffers error
+          | Right next => emit rest next end end
+      end in
+    let? (Left, Right) : Either NativeCodegenError String do
+      let first : CodegenBuffers := codegen_buffers_begin?;
+      let finished : CodegenBuffers := (emit functions first)?;
+      (codegen_buffers_end program (filter PeLibrary thread_os_library) finished)?
+    end;
+
+def codegen_thread_host (limits : MirLimits) (input : MirProgram) : Either NativeCodegenError String :=
+    match codegen_thread_program limits input with
+    | Left error => Left NativeCodegenError String error
+    | Right ready =>
+      let (MkPair worker program) := ready in
+      let (MirProgramDef _ _ libraries entry) := program in
+      match thread_imports libraries with
+      | Nothing => Left NativeCodegenError String (NativeMirError (MirInvalidEntry entry))
+      | Just imports => thread_emit program worker imports
+      end
+    end;

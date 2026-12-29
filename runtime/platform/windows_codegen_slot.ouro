@@ -1,0 +1,104 @@
+import "windows_fs_bounded.ouro", "windows_file_bounded.ouro", "windows_x64.ouro",
+  "../managed_memory.ouro", "../native_types.ouro", "../../std/output_prims.ouro";
+
+extern dev_thread_entry : Runtime (RawPtr U8) :=
+    "windows-x86_64" "win64" "ouro-worker-v1.dll" "OuroWorkerEntry" "nogc";
+extern dev_thread_current : Runtime (RawPtr U8) :=
+    "windows-x86_64" "win64" "ouro-worker-v1.dll" "OuroWorkerCurrent" "nogc";
+extern dev_thread_context_size : Runtime USize :=
+    "windows-x86_64" "win64" "ouro-worker-v1.dll" "OuroWorkerContextSize" "nogc";
+
+private def dev_slot_error (message : String) : IO (Either String (Pair String String)) :=
+    io_pure (Either String (Pair String String)) (Left String (Pair String String) message);
+
+private def dev_slot_release (owner : RawPtr U8) : IO Unit :=
+    do let! released := raw_pages_release owner;
+       managed_require released (usize_literal 0);
+
+private def dev_slot_copy (source : String) (buffer : RawPtr U8) : IO Bool :=
+    match! windows_fs_bounded_copy source buffer (usize_literal 1) (prim_string_length source) 0 (usize_literal 0) with
+    | WindowsBoundedReadGuard => io_pure Bool False
+    | WindowsBoundedReadValue result => io_pure Bool (match result with | Left _ => False | Right _ => True end)
+    end;
+
+-- A null pointer signals failure. Even an empty packet owns one byte.
+private def dev_slot_reservation (bytes : USize) : USize :=
+    if usize_equal bytes (usize_literal 0) then usize_literal 1 else bytes;
+
+private def dev_slot_decode (slot : RawPtr U8) (field : USize) : IO (Maybe String) :=
+    do let! absent := managed_pointer_is_null slot;
+       if absent then io_pure (Maybe String) (Nothing String) else
+         do let! buffer := managed_read_pointer slot (usize_add field (usize_literal 1));
+            let! address := raw_to_bits U8 buffer;
+            if usize_equal address (usize_literal 0) then io_pure (Maybe String) (Nothing String) else
+              do let! bytes := managed_read_word slot field;
+                 -- A native String needs 40 header bytes and up to seven padding bytes.
+                 if orb (usize_less (usize_add address bytes) address)
+                     (usize_less (usize_add bytes (usize_literal 47)) bytes) then
+                   io_pure (Maybe String) (Nothing String)
+                 else
+                   do let! text := windows_bounded_read_bytes buffer (usize_literal 1)
+                        (bounded_file_usize_to_nat bytes) (usize_literal 0) (Nil Nat);
+                      io_pure (Maybe String) (Just String text);
+
+def dev_slot_read (slot : RawPtr U8) : IO (Maybe String) :=
+    dev_slot_decode slot (usize_literal 2);
+
+-- Publish the pointer last. The parent reads both fields after joining this worker.
+private def dev_slot_publish (slot : RawPtr U8) (text : String) : IO Unit :=
+    match usize_from_nat (prim_string_length text) with | Nothing => io_pure Unit MkUnit
+    | Just bytes =>
+      do let! buffer := raw_pages_allocate (dev_slot_reservation bytes) (usize_literal 8);
+         let! absent := managed_pointer_is_null buffer;
+         if absent then io_pure Unit MkUnit else
+           do let! copied := dev_slot_copy text buffer;
+              if copied then
+                do managed_write_word slot (usize_literal 2) bytes;
+                   managed_write_pointer slot (usize_literal 3) buffer
+              else dev_slot_release buffer end;
+
+def dev_slot_run (compile : String -> IO (Maybe String)) (slot : RawPtr U8) : IO Unit :=
+    match! dev_slot_decode slot (usize_literal 0) with
+    | Nothing => io_pure Unit MkUnit
+    | Just request =>
+      do let! previous := managed_read_pointer slot (usize_literal 3);
+         let! vacant := managed_pointer_is_null previous;
+         if vacant then match! compile request with
+           | Nothing => io_pure Unit MkUnit | Just response => dev_slot_publish slot response end
+         else io_pure Unit MkUnit end;
+
+private def dev_slot_use (slot : RawPtr U8) (prefix bytes : USize) (input : String)
+    (run : RawPtr U8 -> IO (Either String (Pair String String))) : IO (Either String (Pair String String)) :=
+    do let! buffer := raw_add U8 slot prefix;
+       let! copied := dev_slot_copy input buffer;
+       if copied then
+         do managed_write_word slot (usize_literal 0) bytes;
+            managed_write_pointer slot (usize_literal 1) buffer;
+            let! result := run slot;
+            let! output := managed_read_pointer slot (usize_literal 3);
+            let! absent := managed_pointer_is_null output;
+            if absent then io_pure (Either String (Pair String String)) result
+            else do dev_slot_release output; io_pure (Either String (Pair String String)) result
+       else dev_slot_error "worker input copy failed";
+
+-- The slot owns four header words, the private context and the input bytes in that order.
+-- The callback joins every started worker before its output or the slot can be released.
+def dev_with_slot (size : USize) (input : String)
+    (run : RawPtr U8 -> IO (Either String (Pair String String))) : IO (Either String (Pair String String)) :=
+    match usize_from_nat (prim_string_length input) with
+    | Nothing => dev_slot_error "worker input size exceeds USize"
+    | Just bytes =>
+      do let! expected := dev_thread_context_size;
+         let prefix := usize_add (usize_literal 32) size in
+         let total := usize_add prefix (dev_slot_reservation bytes) in
+         if notb (usize_equal expected size) then dev_slot_error "worker context size mismatch"
+         else if orb (usize_less size (usize_literal 56)) (usize_less prefix size) then
+           dev_slot_error "invalid worker context extent"
+         else if usize_less total prefix then dev_slot_error "worker slot extent overflow"
+         else
+           do let! slot := raw_pages_allocate total (usize_literal 8);
+              let! absent := managed_pointer_is_null slot;
+              if absent then dev_slot_error "worker slot allocation failed" else
+                do let! result := dev_slot_use slot prefix bytes input run;
+                   dev_slot_release slot;
+                   io_pure (Either String (Pair String String)) result end;

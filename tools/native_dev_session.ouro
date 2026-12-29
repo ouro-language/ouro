@@ -1,0 +1,154 @@
+import "native_build_core.ouro", "native_build_execution_contracts.ouro", "native_dev_codegen.ouro",
+  "../compiler/pipeline_support.ouro", "../compiler/native/lower_model.ouro";
+import "../compiler/incremental_units.ouro" as Reuse exposing (SourceUnitCache, empty_source_unit_cache,
+  source_unit_cache_hits, compile_source_packet_cached);
+
+private inductive DevSessionState : Type :=
+  | DevSessionStateOf : SourceUnitCache -> DevCache -> DevSessionState;
+
+private def dev_session_ok (A : Type) (value : A) : IO (Either String A) :=
+    io_pure (Either String A) (Right String A value);
+
+private def dev_session_error (A : Type) (message : String) : IO (Either String A) :=
+    io_pure (Either String A) (Left String A message);
+
+private def dev_session_key (path : String) : String := str_lower (collect_path_normalize path);
+
+-- A new output can still reach an existing tree through a junction in its parent path.
+private def dev_output_path (path : String) : IO (Either String String) :=
+    (fix resolve (remaining : Nat) (part : String) : IO (Either String String) :=
+      let failed := dev_session_error String (str_concat "cannot resolve output path " part) in
+      match remaining with | Z => failed | S next =>
+        do let! actual := prim_fs_realpath part;
+           if notb (str_null actual) then dev_session_ok String actual
+           else match! fs_kind_checked part with
+             | Left cause => dev_session_error String (fs_error_message cause)
+             | Right kind => if let FsPathUnavailable := kind then
+                 let parent := native_build_dirname part in
+                 if str_eq part parent then failed else match! resolve next parent with
+                   | Left cause => dev_session_error String cause
+                   | Right resolved => dev_session_ok String (native_path_join resolved (path_basename part))
+                   end
+               else failed
+             end
+      end) (S (str_len path)) path;
+
+private def dev_protect_sources (target : String) : NativeBuildFiles -> IO (Either String Unit) :=
+    fix check (files : NativeBuildFiles) : IO (Either String Unit) := match files with
+      | Nil => dev_session_ok Unit MkUnit
+      | Cons file rest => let (MkPair path _) := file in let spelling := str_of_codes path in
+          do let! actual := prim_fs_realpath spelling;
+             if str_null actual then dev_session_error Unit (str_concat "cannot resolve source " spelling)
+             else if str_eq target (dev_session_key actual) then
+               dev_session_error Unit (str_concat "output would replace source " spelling)
+             else check rest
+      end;
+
+private def dev_publish (output : String) (files : NativeBuildFiles) (bytes : String)
+    : IO (Either String Unit) :=
+    match! dev_output_path output with
+    | Left cause => dev_session_error Unit cause
+    | Right path => match! dev_protect_sources (dev_session_key path) files with
+      | Left cause => dev_session_error Unit cause
+      | Right _ => match! native_build_publish_bytes output bytes with
+        | Left cause => dev_session_error Unit (native_build_error_message cause)
+        | Right _ => dev_session_ok Unit MkUnit
+        end
+      end
+    end;
+
+private def dev_session_stats (sources : SourceUnitCache) (hits misses : Nat) : String :=
+    let (MkPair prepared parsed) := Reuse.source_unit_cache_hits sources in
+    str_join " " ([ "DEV_CACHE", str_concat "prepared_hits=" (str_of_nat prepared),
+      str_concat "parsed_hits=" (str_of_nat parsed), str_concat "function_hits=" (str_of_nat hits),
+      str_concat "function_misses=" (str_of_nat misses)] : List String);
+
+private def dev_build_files (request : NativeBuildRequest) (previous : DevSessionState)
+    (root : String) (files : NativeBuildFiles) : IO (Either String DevSessionState) :=
+    let (DevSessionStateOf sources functions) := previous in
+    let fuel := native_build_request_fuel request in
+    let (MkPair next observed) := Reuse.compile_source_packet_cached sources fuel
+      (str_codes (native_build_normalize root)) files in
+    let (MkPair result state) := observed in
+    match result with
+    | SourceErr failure => dev_session_error DevSessionState (native_build_error_message
+        (NativeBuildCheck failure state (native_build_check_excerpt fuel files failure state)))
+    | SourceOk packet => match native_build_lower_entry request (checked_source_packet_program packet) with
+      | Left cause => dev_session_error DevSessionState (native_build_error_message cause)
+      | Right lowered => let (NativeLoweredOf _ _ program) := lowered in
+          match! dev_compile functions program with
+          | Left cause => dev_session_error DevSessionState cause
+          | Right product => let (DevProductOf saved bytes hits misses) := product in
+              let output := native_build_request_out request in
+              match! dev_publish output files bytes with
+              | Left cause => dev_session_error DevSessionState cause
+              | Right _ => do eprintln (dev_session_stats next hits misses); println output; flush;
+                              dev_session_ok DevSessionState (DevSessionStateOf next saved)
+              end
+          end
+      end
+    end;
+
+private def dev_build_once (request : NativeBuildRequest) (previous : DevSessionState) : IO (Either String DevSessionState) :=
+    match native_build_validate_request request with
+    | Left error => dev_session_error DevSessionState (native_build_error_message error)
+    | Right _ => match! native_build_load_source (native_build_request_source request) with
+      | Left error => dev_session_error DevSessionState (native_build_error_message error)
+      | Right snapshot => let (MkPair root files) := snapshot in
+          dev_build_files request previous root files
+      end
+    end;
+
+private inductive DevSessionCommand : Type :=
+  | DevBuildAgain : DevSessionCommand | DevBuildQuit : DevSessionCommand | DevBuildInvalid : DevSessionCommand;
+
+private def dev_read_command : IO DevSessionCommand :=
+    (fix read (room : Nat) (line : String) : IO DevSessionCommand := match room with
+      | Z => io_pure DevSessionCommand DevBuildInvalid
+      | S next => do let! byte := prim_stdin_read_bytes 1;
+          if str_null byte then io_pure DevSessionCommand (if str_null line then DevBuildQuit else DevBuildInvalid)
+          else if str_eq byte "\n" then io_pure DevSessionCommand
+            (if str_eq line "build" || str_eq line "build\r" then DevBuildAgain
+             else if str_eq line "quit" || str_eq line "quit\r" then DevBuildQuit else DevBuildInvalid)
+          else read next (str_concat line byte)
+      end) 7 "";
+
+private def dev_run_session (request : NativeBuildRequest) (watch : Bool) : IO Unit :=
+    (fix build (remaining : Nat) (previous : DevSessionState) : IO Unit :=
+      match remaining with
+      | Z => do eprintln "64 builds completed, start a new session"; exit 2
+      | S next =>
+          let finish (saved : DevSessionState) (status : Nat) : IO Unit :=
+            if watch then match! dev_read_command with
+              | DevBuildQuit => exit status
+              | DevBuildInvalid => do eprintln "expected build or quit followed by LF"; exit 2
+              | DevBuildAgain => build next saved
+              end
+            else exit status in
+          match! dev_build_once request previous with
+          | Left cause => do eprintln (str_concat "DEV_BUILD_FAIL " cause); finish previous 1
+          | Right saved => finish saved 0
+          end
+      end) 64 (DevSessionStateOf Reuse.empty_source_unit_cache empty_dev_cache);
+
+def native_dev_session (request : NativeBuildRequest) (watch : Bool) : IO Unit :=
+    let (NativeBuildContractsOf noalloc tailrec) := native_build_request_contracts request in
+    let absent (name : Maybe String) : Bool := if let Nothing := name then True else False in
+    if native_build_kernel_target (native_build_request_target request) || notb (absent noalloc && absent tailrec) then
+      do eprintln "DEV_BUILD_FAIL expected a Windows user program without execution contracts"; exit 1
+    else dev_run_session request watch;
+
+private def dev_command_usage : IO Unit :=
+    do eprintln "usage: ouro-native-dev [--watch] ROOT.ouro OUT.exe"; exit 2;
+
+def native_dev_command (words : List String) : IO Unit :=
+    let watch := str_eq (head String "" words) "--watch" in
+    let paths := if watch then tail String words else words in
+    match paths with | Nil => dev_command_usage | Cons root rest => match rest with
+      | Nil => dev_command_usage | Cons output extra =>
+        let invalid (path : String) : Bool := str_null path || str_starts path "-" in
+        if invalid root || invalid output || notb (str_ends (str_lower output) ".exe") ||
+            notb (nullb String extra) then dev_command_usage
+        else native_dev_session (MkNativeBuildRequest native_build_backend_native native_build_default_target
+          root output native_build_default_entry native_build_fuel native_build_default_contracts) watch
+      end end;

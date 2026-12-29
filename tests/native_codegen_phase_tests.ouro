@@ -7,6 +7,12 @@ import "native_mir_optimize_support.ouro",
   "native_call_site_words.ouro";
 import "../std/num.ouro" exposing (nat_range_count);
 import "native_codegen_assembly_tests.ouro" as Assembly exposing (assembly_test_fixup, assembly_test_words);
+import "../compiler/native/codegen_dependencies.ouro" exposing (dev_function_words, dev_libraries_words);
+import "../compiler/native/codegen_packet.ouro" exposing (dev_read_function, dev_read_libraries);
+import "../compiler/native/codegen_wire.ouro" exposing (dev_pack_words, dev_unpack_words, dev_join_parts, dev_split_parts);
+import "../compiler/native/codegen_context.ouro" exposing (DevContext, DevContextOf, dev_context, dev_read_context);
+import "../compiler/native/codegen_piece.ouro" exposing (DevPiece, DevPieceOf, dev_pack_piece, dev_read_piece, dev_place_piece);
+import "../compiler/native/codegen_thread_stubs.ouro" exposing (codegen_thread_stubs);
 
 def phase_reference_prepare (program : MirProgram) : Either NativeCodegenError CodegenPrepared :=
     match program with | MirProgramDef functions objects libraries entry =>
@@ -89,6 +95,62 @@ def phase_reject_short_driver : Test :=
             | NativeEncodingError _ => False | NativePeError _ => False | NativeMissingSlot _ => False
             | NativeMissingLabel _ => False end) end end;
 
+private def phase_dev_function_packet : Test :=
+    let round_trip (function : MirFunction) : Bool :=
+      let words := dev_function_words function in
+      match dev_read_function words with | Nothing => False
+      | Just parsed => eq_nat_list words (dev_function_words parsed) end in
+    let program (fixture : MirProgram) : Bool :=
+      let (MirProgramDef functions _ _ _) := fixture in all MirFunction round_trip functions in
+    let rejected (words : List Nat) : Bool :=
+      match dev_read_function words with | Nothing => True | Just _ => False end in
+    let simple := MirFunctionDef 29 [97] [] [] mir_fixture_void 4 [MirBlockDef 4 [] MirTrap] in
+    let expected : List Nat := [29,1,97,0,0,0,4,1,4,0,3] in
+    let prefix := init Nat expected in
+    assert_true "Dev function packets preserve MIR and reject missing, unknown or trailing words"
+      (eq_nat_list expected (dev_function_words simple) &&
+       all MirFunction round_trip [simple, mir_fixture_clobber, mir_fixture_sum, mir_fixture_managed] &&
+       program mir_fixture_control && program mir_fixture_memory &&
+       rejected prefix && rejected (append Nat prefix [99]) && rejected (append Nat expected [0]));
+
+private def phase_dev_library_packet : Test :=
+    let round_trip (libraries : List MirLibrary) : Bool :=
+      let words := dev_libraries_words libraries in
+      match dev_read_libraries words with | Nothing => False
+      | Just parsed => eq_nat_list words (dev_libraries_words parsed) end in
+    let rejected (words : List Nat) : Bool :=
+      match dev_read_libraries words with | Nothing => True | Just _ => False end in
+    let signature := MirSignatureOf [] mir_fixture_void in
+    let scalar := MirLibraryDef [] [MirExternBinary64Def MirMayGc 72 [] signature] in
+    let expected : List Nat := [1,0,1,1,1,72,0,0,0] in
+    assert_true "Dev library packets preserve both import kinds, library order and record boundaries"
+      (eq_nat_list expected (dev_libraries_words [scalar]) && round_trip [] &&
+       round_trip [mir_fixture_kernel [mir_fixture_pid], scalar, MirLibraryDef [98] []] &&
+       rejected (init Nat expected) && rejected [1,0,1,2,1,72,0,0,0] && rejected (append Nat expected [0]));
+
+private def phase_dev_wire_packet : Test :=
+    let round_words (words : List Nat) : Bool :=
+      match dev_unpack_words (dev_pack_words words) with | Nothing => False | Just found => eq_nat_list words found end in
+    let rejected_words (bytes : List Nat) : Bool :=
+      match dev_unpack_words (str_of_codes bytes) with | Nothing => True | Just _ => False end in
+    let round_parts (parts : List String) : Bool :=
+      match dev_split_parts (dev_join_parts parts) with | Nothing => False
+      | Just found => Assembly.assembly_test_words (map String (List Nat) str_codes parts)
+          (map String (List Nat) str_codes found) end in
+    let packet := dev_join_parts ["end"] in
+    let cut := str_slice packet 0 (str_len packet - 1) in
+    assert_true "Dev wire packets preserve word widths and empty parts and reject truncated payloads"
+      (round_words [] && round_words [0,1,127,128,255,256,65535,65536] &&
+       eq_nat_list (str_codes (dev_pack_words [127,128,255,256])) [127,128,1,255,1,128,2] &&
+       rejected_words [128] && rejected_words [129,0] &&
+       round_parts [] && round_parts ["",":12\n",dev_pack_words [0,256],""] &&
+       (match dev_split_parts cut with | Nothing => True | Just _ => False end));
+
+private def phase_fragment_probe_error (problem : PeError) : Bool :=
+    if let PeInstructionError cause := problem then
+      if let X64DisplacementOutOfRange := (cause : X64EncodeError) then True else False
+    else False;
+
 private def phase_fragment_tests : List Test :=
     let function := mir_fixture_large_function in
     let (MirFunctionDef id name _ _ _ _ _) := function in
@@ -131,13 +193,11 @@ private def phase_fragment_tests : List Test :=
           | Right _ => False | Left error => if let NativeCodeTooLarge := (error : NativeCodegenError)
               then True else False end) end in
     let invalid := encode [CodegenJump (CodegenBlockLabel 81)] in
-    let missing := match codegen_place_function invalid 0 with | Right _ => False
+    let missing : Bool := match codegen_place_function invalid 0 with | Right _ => False
       | Left error => if let NativeMissingLabel key := (error : NativeCodegenError) then eq_nat key 81 else False end in
-    let probe_error := match codegen_place_function invalid pe_max_rva with | Right _ => False
+    let probe_error : Bool := match codegen_place_function invalid pe_max_rva with | Right _ => False
       | Left error => if let NativePeError problem := (error : NativeCodegenError) then
-          if let PeInstructionError encoding := (problem : PeError) then
-            if let X64DisplacementOutOfRange := (encoding : X64EncodeError) then True else False
-          else False else False end in
+          phase_fragment_probe_error problem else False end in
     [assert_true "One probed fragment matches direct bytes, fixups and call sites at two bases"
       (pe_section_alignment <= allocation && same 0 && same 701),
      assert_true "Fragment placement accepts the PE size limit and rejects a one-byte overflow" bounds,
@@ -546,9 +606,74 @@ private def phase_shadow_symbols : Test :=
     assert_true "Win64 descriptor positions include gaps and preserve the first definition for wide and repeated symbols"
       (context && valid (codegen_list_symbols program) && valid (codegen_index_symbols program runtime));
 
+private def phase_thread_target (fixup : PeFixup) : List Nat :=
+    match fixup with
+    | PeRel32 section _ _ destination => match destination with | PeImportTarget _ => []
+      | PeSymbolTarget id => if pe_section_equal section PeText then [id] else [] end
+    | PeRva32 _ _ _ | PeVa64 _ _ _ => [] end;
+
+private def phase_dev_thread_stubs : Test :=
+    let stubs (size_id : Nat) : Either NativeCodegenError CodegenFunctions :=
+      codegen_thread_stubs 44 96 10 20 21 22 size_id 13 in
+    let valid : Bool := match stubs 23 with | Left _ => False | Right encoded =>
+      let (CodegenFunctionsOf bytes symbols fixups records _) := encoded in
+      let thunk : Bool := match records with | Nil => False | Cons first _ =>
+        let (PeCodeFunction _ size _ _) := first in
+        eq_nat_list (take Nat 2 bytes) [65,87] && eq_nat_list (take Nat 3 (drop Nat (size - 3) bytes)) [65,95,195] end in
+      thunk && eq_nat_list (map PeSymbol Nat pe_symbol_id symbols) [20,21,22,23] &&
+        eq_nat (length PeFixup fixups) 3 && eq_nat_list (concat_map PeFixup Nat phase_thread_target fixups) [10,20,44] &&
+        eq_nat_list (drop Nat (length Nat bytes - 6) bytes) [184,96,0,0,0,195] end in
+    let duplicate : Bool := match stubs 20 with | Right _ => False | Left error =>
+      if let NativePeError problem := (error : NativeCodegenError) then
+        if let PeDuplicateSymbol id := (problem : PeError) then eq_nat id 20 else False
+      else False end in
+    assert_true "Win64 worker stubs preserve R15, link all three targets and reject a duplicate symbol"
+      (valid && duplicate);
+
+private def phase_dev_piece : Test :=
+    let body := str_of_codes [232,0,0,0,0,195] in
+    let fixup := PeRel32 PeText 8 12 (PeSymbolTarget 7) in
+    let piece : DevPiece := DevPieceOf 3 40 7 body [fixup] in
+    let packet (tag : Nat) (code : String) : String := dev_join_parts [dev_pack_words [3,40,7,8,12,tag,7],code] in
+    let valid : Bool := match dev_pack_piece piece with | Nothing => False | Just text =>
+      str_eq text (packet 0 body) && (match dev_read_piece text with | Nothing => False | Just parsed =>
+        match dev_place_piece mir_fixture_clobber parsed 30 with | Left _ => False | Right result =>
+          let (MkPair code metadata) := result in
+          let (CodegenFunctionsOf _ _ fixups _ _) := metadata in
+          eq_nat_list (str_codes code) [72,129,236,40,0,0,0,232,0,0,0,0,195] &&
+            Assembly.assembly_test_words (map PeFixup (List Nat) Assembly.assembly_test_fixup fixups) [[0,0,38,42,0,7]]
+        end end) end in
+    let rejected (text : String) : Bool := match dev_read_piece text with | Nothing => True | Just _ => False end in
+    let wrong_frame : Bool := match dev_place_piece mir_fixture_clobber (DevPieceOf 3 56 7 body [fixup]) 30 with
+      | Right _ => False | Left error => if let NativePeError problem := (error : NativeCodegenError) then
+          if let PePrologMismatch id := (problem : PeError) then eq_nat id 3 else False
+        else False end in
+    assert_true "Dev pieces relocate a call and reject invalid fixups or a mismatched frame"
+      (valid && wrong_frame && rejected (packet 2 body) && rejected (packet 0 (str_of_codes [232,0,0,0,1,195])));
+
+private def phase_dev_context : Test :=
+    let main_function := mir_fixture_function [] [MirBlockDef 0 [] MirTrap] in
+    let program := MirProgramDef [main_function,mir_fixture_clobber] [] [] 1 in
+    let encoded : DevContext := dev_context program in
+    let (DevContextOf _ _ packet) := encoded in
+    let valid : Bool := match dev_read_context packet with | Nothing => False | Just result =>
+      let (MkPair entry select) := result in
+      let frame := codegen_frame mir_fixture_clobber in
+      eq_nat entry 1 && (match select mir_fixture_clobber frame with | Left _ => False | Right actual =>
+        match codegen_body program mir_fixture_clobber frame with
+        | Left _ => False | Right expected => phase_same_atoms actual expected end end) end in
+    let rejected (text : String) : Bool := match dev_read_context text with | Nothing => True | Just _ => False end in
+    let duplicates := dev_join_parts [dev_pack_words [5,40,1],dev_pack_words [1,3,3],dev_pack_words [0]] in
+    let shared := dev_join_parts [dev_pack_words [5,40,1],dev_pack_words [1,3],dev_pack_words [0]] in
+    let invalid_target := dev_join_parts [dev_pack_words (dev_function_words mir_fixture_clobber)] in
+    assert_true "Dev context restores the selector and rejects duplicate functions or an invalid word target"
+      (valid && rejected (dev_join_parts [duplicates,""]) && rejected (dev_join_parts [shared,invalid_target]));
+
 def native_codegen_phase_tests : List Test :=
     append Test (append Test phase_fragment_tests (append Test phase_root_plans phase_successor_facts))
-    [phase_register_normalization, phase_part_order, phase_part_error, phase_call_arguments, phase_call_argument_error,
+    [phase_dev_function_packet, phase_dev_library_packet, phase_dev_wire_packet,
+      phase_dev_thread_stubs, phase_dev_piece, phase_dev_context,
+      phase_register_normalization, phase_part_order, phase_part_error, phase_call_arguments, phase_call_argument_error,
       phase_clear_sequences, phase_repeated_root_writes, phase_register_lookahead, phase_import_symbols,
       phase_register_read_counts, phase_runtime_ids, phase_shadow_symbols,
       phase_same_image "Incremental control code retains every image byte" mir_fixture_control,

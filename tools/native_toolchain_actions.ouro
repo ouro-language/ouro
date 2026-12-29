@@ -217,25 +217,51 @@ def native_toolchain_stage (policy : NativeToolchainPolicy) (stage : String) (lo
     native_toolchain_stage_for policy stage logs original snapshot files units producer producer_image
       native_toolchain_root output;
 
-def native_toolchain_stages (policy : NativeToolchainPolicy) (original : String) (snapshot : String)
-    (output : String) (files : List (Pair String String)) (units : List String) (seed : String)
+private def native_toolchain_record_comparison (dev : Bool) (output : String) (comparison : NativeToolchainComparison)
+    : IO (Either NativeToolchainError NativeToolchainComparison) :=
+    if dev then match! native_toolchain_write (native_toolchain_join output "rebuild-dev.result")
+        (str_concat (native_toolchain_dev_status comparison) "\n") with
+      | Left error => native_toolchain_fail NativeToolchainComparison error
+      | Right _ => native_toolchain_ok NativeToolchainComparison comparison
+      end
+    else native_toolchain_ok NativeToolchainComparison comparison;
+
+private def native_toolchain_require_n3 (work : IO (Either NativeToolchainError NativeToolchainComparison))
     : IO (Either NativeToolchainError Unit) :=
+    match! work with
+    | Left error => native_toolchain_fail Unit error
+    | Right comparison => match comparison with
+      | ToolchainN1EqualsN2 => native_toolchain_fail Unit (ToolchainInputError "rebuild requires a fresh N3")
+      | ToolchainN2EqualsN3 => native_toolchain_ok Unit MkUnit
+      end
+    end;
+
+private def native_toolchain_stages_for (dev : Bool) (policy : NativeToolchainPolicy) (original : String) (snapshot : String)
+    (output : String) (files : List (Pair String String)) (units : List String) (seed : String)
+    : IO (Either NativeToolchainError NativeToolchainComparison) :=
     let n2 : String := native_toolchain_join output "N2.exe" in
     let n3 : String := native_toolchain_join output "N3.exe" in
     match! native_toolchain_image policy seed with
-    | Left error => native_toolchain_fail Unit error
+    | Left error => native_toolchain_fail NativeToolchainComparison error
     | Right n1_image =>
         match! native_toolchain_stage policy "N2" output original snapshot files units seed n1_image n2 with
-        | Left error => native_toolchain_fail Unit error
+        | Left error => native_toolchain_fail NativeToolchainComparison error
         | Right n2_image =>
-            match! native_toolchain_stage policy "N3" output original snapshot files units n2 n2_image n3 with
-            | Left error => native_toolchain_fail Unit error
+          if native_toolchain_skip_n3 dev n1_image n2_image then
+            native_toolchain_record_comparison dev output ToolchainN1EqualsN2
+          else match! native_toolchain_stage policy "N3" output original snapshot files units n2 n2_image n3 with
+            | Left error => native_toolchain_fail NativeToolchainComparison error
             | Right n3_image => if native_toolchain_compare n2_image n3_image then
-                native_toolchain_ok Unit MkUnit
-              else native_toolchain_fail Unit ToolchainImageMismatch
+                native_toolchain_record_comparison dev output ToolchainN2EqualsN3
+              else native_toolchain_fail NativeToolchainComparison ToolchainImageMismatch
             end
         end
     end;
+
+def native_toolchain_stages (policy : NativeToolchainPolicy) (original : String) (snapshot : String)
+    (output : String) (files : List (Pair String String)) (units : List String) (seed : String)
+    : IO (Either NativeToolchainError Unit) :=
+    native_toolchain_require_n3 (native_toolchain_stages_for False policy original snapshot output files units seed);
 
 def native_toolchain_policy_text (policy : NativeToolchainPolicy) : String :=
     let (ProcessCaptureLimitsOf timeout memory cpu stdout stderr) := native_toolchain_child_limits policy in
@@ -252,54 +278,67 @@ def native_toolchain_policy_text (policy : NativeToolchainPolicy) : String :=
       str_concat "stdout_bytes=" (str_of_nat stdout),
       str_concat "stderr_bytes=" (str_of_nat stderr), ""];
 
-def native_toolchain_prepare (policy : NativeToolchainPolicy) (original : String) (output : String)
+private def native_toolchain_prepare_for (dev : Bool) (policy : NativeToolchainPolicy) (original : String) (output : String)
     (seed : String) (units : List String) (files : List (Pair String String))
-    : IO (Either NativeToolchainError Unit) := match! fs_create_dir_exclusive_checked output with
-    | Left error => native_toolchain_fail Unit (ToolchainCreateError output error)
+    : IO (Either NativeToolchainError NativeToolchainComparison) := match! fs_create_dir_exclusive_checked output with
+    | Left error => native_toolchain_fail NativeToolchainComparison (ToolchainCreateError output error)
     | Right _ =>
         do let! owned := prim_fs_realpath output;
            if str_null owned then
-             native_toolchain_fail Unit (ToolchainInputError "cannot resolve created output directory")
+             native_toolchain_fail NativeToolchainComparison (ToolchainInputError "cannot resolve created output directory")
            else let snapshot : String := native_toolchain_join owned "source" in
              match! fs_create_dir_exclusive_checked snapshot with
-             | Left error => native_toolchain_fail Unit (ToolchainCreateError snapshot error)
+             | Left error => native_toolchain_fail NativeToolchainComparison (ToolchainCreateError snapshot error)
              | Right _ => match! native_toolchain_copy snapshot files with
-               | Left error => native_toolchain_fail Unit error
+               | Left error => native_toolchain_fail NativeToolchainComparison error
                | Right _ => match! native_toolchain_write
                    (native_toolchain_join owned "rebuild.sources") (str_unlines units) with
-                 | Left error => native_toolchain_fail Unit error
+                 | Left error => native_toolchain_fail NativeToolchainComparison error
                  | Right _ => match! native_toolchain_write
                      (native_toolchain_join owned "rebuild.policy") (native_toolchain_policy_text policy) with
-                   | Left error => native_toolchain_fail Unit error
-                   | Right _ => native_toolchain_stages policy original snapshot owned files units seed
+                   | Left error => native_toolchain_fail NativeToolchainComparison error
+                   | Right _ => native_toolchain_stages_for dev policy original snapshot owned files units seed
                    end
                  end
                end
              end
     end;
 
-def native_toolchain_rebuild (policy : NativeToolchainPolicy) (request : NativeToolchainRequest)
-    (seed : String) : IO (Either NativeToolchainError Unit) :=
+def native_toolchain_prepare (policy : NativeToolchainPolicy) (original : String) (output : String)
+    (seed : String) (units : List String) (files : List (Pair String String))
+    : IO (Either NativeToolchainError Unit) :=
+    native_toolchain_require_n3 (native_toolchain_prepare_for False policy original output seed units files);
+
+private def native_toolchain_rebuild_for (dev : Bool) (policy : NativeToolchainPolicy) (request : NativeToolchainRequest)
+    (seed : String) : IO (Either NativeToolchainError NativeToolchainComparison) :=
     let (NativeToolchainRequestOf source destination) := request in
     match native_toolchain_request_checked source destination with
-    | Left error => native_toolchain_fail Unit error
+    | Left error => native_toolchain_fail NativeToolchainComparison error
     | Right _ => do let! original := prim_fs_realpath source;
        let! parent := prim_fs_realpath (native_build_dirname destination);
        if orb (str_null original) (str_null parent) then
-         native_toolchain_fail Unit (ToolchainInputError "cannot resolve source or output parent")
+         native_toolchain_fail NativeToolchainComparison (ToolchainInputError "cannot resolve source or output parent")
        else let output : String := native_toolchain_join parent (path_basename destination) in
          match! native_toolchain_collect original (native_toolchain_source_cap policy) with
-         | Left error => native_toolchain_fail Unit error
+         | Left error => native_toolchain_fail NativeToolchainComparison error
          | Right units => match! native_toolchain_capture original (native_toolchain_source_cap policy)
              (Cons String "Ouro.seal" units) with
-           | Left error => native_toolchain_fail Unit error
+           | Left error => native_toolchain_fail NativeToolchainComparison error
            | Right files => match! native_toolchain_validate_capture units files with
-             | Left error => native_toolchain_fail Unit error
-             | Right _ => native_toolchain_prepare policy original output seed units files
+             | Left error => native_toolchain_fail NativeToolchainComparison error
+             | Right _ => native_toolchain_prepare_for dev policy original output seed units files
              end
            end
          end
     end;
+
+def native_toolchain_rebuild (policy : NativeToolchainPolicy) (request : NativeToolchainRequest)
+    (seed : String) : IO (Either NativeToolchainError Unit) :=
+    native_toolchain_require_n3 (native_toolchain_rebuild_for False policy request seed);
+
+def native_toolchain_rebuild_dev (policy : NativeToolchainPolicy) (request : NativeToolchainRequest) (seed : String)
+    : IO (Either NativeToolchainError NativeToolchainComparison) :=
+    native_toolchain_rebuild_for True policy request seed;
 
 private def native_toolchain_print_streams (output : String) (errors : String) : IO Unit :=
     do eprint output; eprint errors

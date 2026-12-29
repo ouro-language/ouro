@@ -1,0 +1,70 @@
+import "codegen.ouro", "codegen_assembly.ouro", "codegen_model.ouro", "errors_model.ouro",
+  "image_types.ouro", "mir_model.ouro", "pe_model.ouro", "pe_unwind.ouro", "x64.ouro";
+
+private inductive CodegenThreadStub : Type :=
+  | CodegenThreadStubOf : Nat -> List Nat -> PeFrame -> List CodegenAtom -> CodegenThreadStub;
+
+private def codegen_thread_ids : List Nat -> Either NativeCodegenError Unit :=
+  fix validate (ids : List Nat) : Either NativeCodegenError Unit :=
+    match ids with
+    | Nil => Right NativeCodegenError Unit MkUnit
+    | Cons id rest =>
+      if pe_max_rva < id then Left NativeCodegenError Unit (NativePeError (PeInvalidSymbol id))
+      else if mir_has id rest then Left NativeCodegenError Unit (NativePeError (PeDuplicateSymbol id))
+      else validate rest
+    end;
+
+private def codegen_place_thread_stubs : List CodegenThreadStub -> Nat -> Either NativeCodegenError CodegenFunctions :=
+  fix place (stubs : List CodegenThreadStub) (base : Nat) : Either NativeCodegenError CodegenFunctions :=
+    match stubs with
+    | Nil => Right NativeCodegenError CodegenFunctions (CodegenFunctionsOf [] [] [] [] [])
+    | Cons stub rest =>
+      let (CodegenThreadStubOf id name frame atoms) := stub in
+      match pe_encode_frame id frame with
+      | Left error => Left NativeCodegenError CodegenFunctions (NativePeError error)
+      | Right info =>
+        let (PeUnwindInfoData prolog _) := info in
+        let initial := length Nat prolog in
+        match codegen_assemble atoms base initial with
+        | Left error => Left NativeCodegenError CodegenFunctions error
+        | Right encoded =>
+          let (CodegenEncodedParts bytes fixups _) := encoded in
+          let size := initial + length Nat bytes in
+          if pe_max_rva - base < size then Left NativeCodegenError CodegenFunctions NativeCodeTooLarge
+          else
+            let placed := CodegenFunctionsOf (append Nat prolog bytes) [PeNamedSymbol id PeText base]
+              fixups [PeCodeFunction id size name frame] [] in
+            mapRight NativeCodegenError CodegenFunctions CodegenFunctions (codegen_prepend_functions placed)
+              (place rest (base + size))
+        end
+      end
+    end;
+
+def codegen_thread_stubs (runtime_id context_size worker_id thunk_id entry_id current_id size_id base : Nat)
+    : Either NativeCodegenError CodegenFunctions :=
+    if orb (pe_max_rva < context_size) (pe_max_rva < base) then
+      Left NativeCodegenError CodegenFunctions NativeCodeTooLarge
+    else match codegen_thread_ids [runtime_id, worker_id, thunk_id, entry_id, current_id, size_id] with
+    | Left error => Left NativeCodegenError CodegenFunctions error
+    | Right _ =>
+      -- R15 points to the context just past the worker slot header.
+      let slot_header_bytes : Nat := 32 in
+      let thunk := CodegenThreadStubOf thunk_id b"ouro_thread_thunk" (PeCallFrame [X64R15] 32)
+        [CodegenInstruction (X64Lea X64R15 (X64Base X64Rcx (codegen_disp slot_header_bytes))),
+         CodegenDirectCall worker_id,
+         CodegenInstruction (X64ArithmeticImm32 X64Bits64 X64Add X64Rsp (pe_word32 32)),
+         CodegenInstruction (X64Pop X64R15), CodegenInstruction X64Return] in
+      let entry := CodegenThreadStubOf entry_id b"OuroWorkerEntry" PeLeaf
+        [CodegenSymbolAddress thunk_id False, CodegenInstruction X64Return] in
+      let primary := CodegenBlockLabel 0 in
+      let current := CodegenThreadStubOf current_id b"OuroWorkerCurrent" PeLeaf
+        [CodegenSymbolAddress runtime_id False,
+         CodegenInstruction (X64ArithmeticReg X64Bits64 X64Compare X64R15 X64Rax),
+         CodegenJumpIf X64Equal primary,
+         CodegenInstruction (X64Lea X64Rax (X64Base X64R15 (X64Backward (pe_word32 slot_header_bytes)))),
+         CodegenInstruction X64Return, CodegenMark primary,
+         CodegenInstruction (X64MovImm32 X64Rax codegen_zero), CodegenInstruction X64Return] in
+      let size := CodegenThreadStubOf size_id b"OuroWorkerContextSize" PeLeaf
+        [CodegenInstruction (X64MovImm32 X64Rax (pe_word32 context_size)), CodegenInstruction X64Return] in
+      codegen_place_thread_stubs [thunk, entry, current, size] base
+    end;

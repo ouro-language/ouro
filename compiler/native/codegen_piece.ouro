@@ -1,0 +1,109 @@
+import "codegen.ouro", "codegen_model.ouro", "codegen_wire.ouro",
+  "pe.ouro", "pe_model.ouro", "pe_unwind.ouro", "mir_model.ouro";
+import "../../std/string_prims.ouro" exposing (String, prim_string_length, prim_string_byte_at, prim_string_concat);
+
+-- The body excludes the prolog. Fixup offsets include it.
+inductive DevPiece : Type :=
+  | DevPieceOf : Nat -> Nat -> Nat -> String -> List PeFixup -> DevPiece;
+
+private def dev_piece_zero_field (body : String) (start : Nat) : Bool :=
+    let zero (offset : Nat) : Bool := eq_nat (prim_string_byte_at body offset) 0 in
+    zero start && zero (S start) && zero (start + 2) && zero (start + 3);
+
+-- Local symbol and import IDs are arbitrary naturals. Wire words fit in pe_max_rva.
+private def dev_piece_fold (A : Type) (wire_ids : Bool) (save : Nat -> Nat -> Nat -> Nat -> A -> A) (state : A)
+    (piece : DevPiece) : Either PeError A :=
+    let (DevPieceOf id allocation initial body fixups) := piece in
+    let size := prim_string_length body in
+    let fail := Left PeError A in
+    if wire_ids && pe_max_rva < id then fail (PeInvalidFunction id)
+    else if pe_max_rva < allocation then fail (PeUnsupportedFrame id)
+    else if (pe_max_rva < initial) || (pe_max_rva - initial < size) then fail PeImageTooLarge
+    else let limit := initial + size in
+      (fix scan (items : List PeFixup) (previous : Nat) (result : A) : Either PeError A :=
+        match items with | Nil => Right PeError A result | Cons fixup rest =>
+          match fixup with
+          | PeRva32 _ field _ => fail (PeInvalidFixup field)
+          | PeVa64 _ field _ => fail (PeInvalidFixup field)
+          | PeRel32 section field origin target =>
+            if notb (pe_section_equal section PeText && initial <= field &&
+                eq_nat origin (field + 4) && origin <= limit) then fail (PeInvalidFixup field)
+            else if field < previous then fail (PeUnorderedFixup field)
+            else if notb (dev_piece_zero_field body (field - initial)) then fail (PeNonzeroFixup field)
+            else let keep_target (tag key : Nat) : Either PeError A :=
+                if wire_ids && pe_max_rva < key then fail (PeInvalidFixup field)
+                else scan rest origin (save field origin tag key result) in
+              match target with | PeSymbolTarget key => keep_target 0 key | PeImportTarget key => keep_target 1 key end
+          end end) fixups initial state;
+
+private def dev_piece_validate (piece : DevPiece) : Either PeError Unit :=
+    dev_piece_fold Unit False (fun (_ : Nat) (_ : Nat) (_ : Nat) (_ : Nat) (state : Unit) => state) MkUnit piece;
+
+-- Each fixup stores field, origin, target kind and target ID. Kind zero selects a symbol and one selects an import.
+def dev_pack_piece (piece : DevPiece) : Maybe String :=
+    let (DevPieceOf id allocation initial body _) := piece in
+    let save (field origin tag key : Nat) (words : List Nat) : List Nat :=
+      Cons Nat key (Cons Nat tag (Cons Nat origin (Cons Nat field words))) in
+    match dev_piece_fold (List Nat) True save ([initial,allocation,id] : List Nat) piece with
+    | Left _ => Nothing String
+    | Right words => Just String (dev_join_parts ([dev_pack_words (reverse_lin Nat words),body] : List String))
+    end;
+
+private def dev_piece_read_fixups : List Nat -> List PeFixup -> Maybe (List PeFixup) :=
+    fix read (words : List Nat) (items : List PeFixup) : Maybe (List PeFixup) :=
+      match words with | Nil => Just (List PeFixup) (reverse_lin PeFixup items) | Cons field after_field =>
+        let fail := Nothing (List PeFixup) in
+        if let Cons origin after_origin := after_field then
+          if let Cons tag after_tag := after_origin then
+            if let Cons key rest := after_tag then
+              let add_target (target : PeTarget) : Maybe (List PeFixup) :=
+                read rest (Cons PeFixup (PeRel32 PeText field origin target) items) in
+              if eq_nat tag 0 then add_target (PeSymbolTarget key)
+              else if eq_nat tag 1 then add_target (PeImportTarget key) else fail
+            else fail
+          else fail
+        else fail end;
+
+private def dev_piece_read_header (words : List Nat) (body : String) : Maybe DevPiece :=
+    let fail := Nothing DevPiece in
+    if let Cons id after_id := words then
+      if let Cons allocation after_allocation := after_id then
+        if let Cons initial tail := after_allocation then
+          match dev_piece_read_fixups tail [] with | Nothing => fail | Just fixups =>
+            let piece := DevPieceOf id allocation initial body fixups in
+            match dev_piece_validate piece with | Left _ => fail | Right _ => Just DevPiece piece end end
+        else fail
+      else fail
+    else fail;
+
+def dev_read_piece (bytes : String) : Maybe DevPiece :=
+    let fail := Nothing DevPiece in
+    match dev_split_parts bytes with | Nothing => fail | Just parts =>
+      if let Cons header more := parts then if let Cons body tail := more then
+        if nullb String tail then match dev_unpack_words header with
+          | Nothing => fail | Just words => dev_piece_read_header words body end
+        else fail
+      else fail else fail end;
+
+def dev_place_piece (function : MirFunction) (piece : DevPiece) (base : Nat)
+    : Either NativeCodegenError (Pair String CodegenFunctions) :=
+    let fail := Left NativeCodegenError (Pair String CodegenFunctions) in
+    let (MirFunctionDef expected name _ _ _ _ _) := function in
+    let (DevPieceOf id allocation initial body fixups) := piece in
+    if notb (eq_nat id expected) then fail (NativePeError (PeInvalidFunction id)) else
+    let (CodegenFrameOf expected_allocation _) := codegen_frame function in
+    if notb (eq_nat allocation expected_allocation) then fail (NativePeError (PePrologMismatch id)) else
+    let frame := codegen_pe_frame allocation base in
+    match pe_encode_frame id frame with | Left error => fail (NativePeError error)
+    | Right info => let (PeUnwindInfoData prolog _) := info in
+      let size := initial + prim_string_length body in
+      if notb (eq_nat initial (length Nat prolog)) then fail (NativePeError (PePrologMismatch id))
+      else if (pe_max_rva < base) || (pe_max_rva - base < size) then fail NativeCodeTooLarge
+      else match dev_piece_validate piece with | Left error => fail (NativePeError error) | Right _ =>
+        match pe_checked_buffer prolog with | Left error => fail (NativePeError error) | Right prefix =>
+          let bytes := prim_string_concat prefix body in
+          if eq_nat (prim_string_length bytes) size then
+            let metadata := CodegenFunctionsOf [] [PeNamedSymbol id PeText base] (codegen_place_fixups base fixups)
+              [PeCodeFunction id size name frame] [] in
+            Right NativeCodegenError (Pair String CodegenFunctions) (MkPair String CodegenFunctions bytes metadata)
+          else fail (NativePeError PeImageTooLarge) end end end;

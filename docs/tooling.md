@@ -1620,6 +1620,53 @@ A separate P7 job runs the runtime cases with N1. Release acceptance still
 requires the [native toolchain contract](design.md#native-toolchain-contract)
 and isolated-host evidence.
 
+### Development builds on Windows x86-64
+
+For a quick convergence check, use the standalone toolchain with the same
+sibling N1 and a new output directory. It takes the full self-host limits
+and always builds N2 from a fresh snapshot.
+
+```powershell
+.\_build\native\ouro-toolchain.exe rebuild-dev --source . --out _build/dev-rebuild
+```
+
+The command writes its result to stdout and `rebuild-dev.result`. If every
+byte of N1 and N2 matches, it reports
+`NATIVE_REBUILD_DEV_N3_SKIPPED_N1_EQUALS_N2` and leaves N3 absent. Otherwise
+it builds N3 and requires full N2/N3 equality before reporting
+`NATIVE_REBUILD_DEV_N2_N3_MATCH`. Neither result qualifies as P7 evidence.
+Keep using the full three-stage command for acceptance.
+
+For repeated edits, build the experimental compiler from a trusted checkout.
+Run the following commands at the repository root with a current compiler
+in `_build/native`. These developer tools are outside the exported source
+inventory. The builder links the private worker ABI into the host. A direct
+build of `tools/native_dev.ouro` would leave unresolved worker imports.
+
+```powershell
+$bin = "_build/native"
+& "$bin/ouro-native-build.exe" tools/native_dev_builder.ouro "$bin/dev-builder.exe"
+if ($LASTEXITCODE) { throw "Builder compilation failed" }
+& "$bin/dev-builder.exe" --probe "$bin/thread-probe.exe"
+if ($LASTEXITCODE) { throw "Probe compilation failed" }
+& "$bin/thread-probe.exe"
+if ($LASTEXITCODE) { throw "Thread probe failed" }
+& "$bin/dev-builder.exe" "$bin/ouro-native-dev.exe"
+if ($LASTEXITCODE) { throw "Development compiler build failed" }
+& "$bin/ouro-native-dev.exe" --watch tools/native_build.ouro _build/dev-compiler.exe
+```
+
+The probe must print `NATIVE_CODEGEN_THREADS_OK`. The last command builds
+immediately. Enter `build` after an edit and `quit` to exit with the last
+build status. The session accepts up to 64 builds. Omit `--watch` for one
+build. Use a separate output path and keep inputs stable during each build.
+The session targets Windows user programs with the default entry and fuel.
+It prints the output path on success. On stderr, `DEV_WORKERS` counts
+accepted worker results and `DEV_CACHE` reports frontend and function reuse.
+A failed request retains the last published cache. Restart after changing
+the host itself. The [cache and placement rules](architecture.md#development-code-generation)
+apply only inside one process.
+
 ## Formatter
 
 Preview formatted text on stdout, check a file without changing it or

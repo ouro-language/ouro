@@ -1,0 +1,166 @@
+import "mir_model.ouro", "x64.ouro", "../../std/collections.ouro";
+
+private def PacketReader (A : Type) : Type := List Nat -> Maybe (Pair A (List Nat));
+
+private def packet_value (A : Type) (value : A) (words : List Nat) : Maybe (Pair A (List Nat)) :=
+    Just (Pair A (List Nat)) (MkPair A (List Nat) value words);
+
+private def packet_failure (A : Type) (_ : List Nat) : Maybe (Pair A (List Nat)) :=
+    Nothing (Pair A (List Nat));
+
+private def packet_nat (words : List Nat) : Maybe (Pair Nat (List Nat)) :=
+    match words with | Nil => Nothing (Pair Nat (List Nat))
+    | Cons word rest => packet_value Nat word rest end;
+
+private def packet_then (A B : Type) (read : PacketReader A) (next : A -> PacketReader B)
+    (words : List Nat) : Maybe (Pair B (List Nat)) :=
+    match read words with | Nothing => Nothing (Pair B (List Nat))
+    | Just pair => let (MkPair value rest) := pair in next value rest end;
+
+private def packet_field (A R : Type) (make : A -> R) (read : PacketReader A) : PacketReader R :=
+    packet_then A R read (fun (a : A) => packet_value R (make a));
+
+private def packet_fields2 (A B R : Type) (make : A -> B -> R)
+    (first : PacketReader A) (second : PacketReader B) : PacketReader R :=
+    packet_then A R first (fun (a : A) => packet_field B R (make a) second);
+
+private def packet_fields3 (A B C R : Type) (make : A -> B -> C -> R)
+    (first : PacketReader A) (second : PacketReader B) (third : PacketReader C) : PacketReader R :=
+    packet_then A R first (fun (a : A) => packet_fields2 B C R (make a) second third);
+
+private def packet_fields4 (A B C D R : Type) (make : A -> B -> C -> D -> R)
+    (first : PacketReader A) (second : PacketReader B) (third : PacketReader C) (fourth : PacketReader D)
+    : PacketReader R :=
+    packet_then A R first (fun (a : A) => packet_fields3 B C D R (make a) second third fourth);
+
+private def packet_fields5 (A B C D E R : Type) (make : A -> B -> C -> D -> E -> R)
+    (first : PacketReader A) (second : PacketReader B) (third : PacketReader C)
+    (fourth : PacketReader D) (fifth : PacketReader E) : PacketReader R :=
+    packet_then A R first (fun (a : A) => packet_fields4 B C D E R (make a) second third fourth fifth);
+
+private def packet_enum (A : Type) (values : List A) : PacketReader A :=
+    packet_then Nat A packet_nat (fun (tag : Nat) =>
+      match nth_maybe A tag values with | Nothing => packet_failure A | Just value => packet_value A value end);
+
+-- A variant's position in this table is its wire tag.
+private def packet_choice (A : Type) (variants : List (PacketReader A)) : PacketReader A :=
+    packet_then Nat A packet_nat (fun (tag : Nat) =>
+      match nth_maybe (PacketReader A) tag variants with | Nothing => packet_failure A | Just read => read end);
+
+private def packet_optional (A : Type) (read : PacketReader A) : PacketReader (Maybe A) :=
+    packet_choice (Maybe A) ([packet_value (Maybe A) (Nothing A), packet_field A (Maybe A) (Just A) read]
+      : List (PacketReader (Maybe A)));
+
+-- Each element consumes at least one word. A short packet stops the walk even for a large declared count.
+private def packet_list (A : Type) (read : PacketReader A) : PacketReader (List A) :=
+    packet_then Nat (List A) packet_nat (fun (count : Nat) =>
+      (fix collect (remaining : Nat) (reversed : List A) (words : List Nat) : Maybe (Pair (List A) (List Nat)) :=
+        match remaining with
+        | Z => packet_value (List A) (reverse_lin A reversed) words
+        | S next => match words with | Nil => Nothing (Pair (List A) (List Nat))
+          | Cons _ _ => match read words with | Nothing => Nothing (Pair (List A) (List Nat))
+            | Just pair => let (MkPair value rest) := pair in collect next (Cons A value reversed) rest end end
+        end) count (Nil A));
+
+private def packet_byte : PacketReader Nat :=
+    packet_then Nat Nat packet_nat (fun (byte : Nat) =>
+      if byte < native_byte_base then packet_value Nat byte else packet_failure Nat);
+
+private def packet_word32 : PacketReader X64Word32 :=
+    packet_fields4 Nat Nat Nat Nat X64Word32 X64Bytes32 packet_byte packet_byte packet_byte packet_byte;
+
+private def packet_word64 : PacketReader X64Word64 :=
+    packet_fields2 X64Word32 X64Word32 X64Word64 X64Words64 packet_word32 packet_word32;
+
+private def packet_displacement : PacketReader X64Displacement :=
+    packet_choice X64Displacement ([packet_field X64Word32 X64Displacement X64Forward packet_word32,
+      packet_field X64Word32 X64Displacement X64Backward packet_word32] : List (PacketReader X64Displacement));
+
+private def packet_type : PacketReader MirType :=
+    packet_enum MirType ([MirU8, MirU32, MirU64, MirI32, MirUSize, MirRawPtr, MirManagedPtr,
+      MirI8, MirI16, MirU16, MirI64, MirF32, MirF64] : List MirType);
+
+private def packet_local : PacketReader MirLocal :=
+    packet_fields2 Nat MirType MirLocal MirLocalDef packet_nat packet_type;
+
+private def packet_operand : PacketReader MirValue :=
+    packet_choice MirValue ([packet_field Nat MirValue MirUse packet_nat,
+      packet_fields2 MirType X64Word64 MirValue MirBits packet_type packet_word64] : List (PacketReader MirValue));
+
+private def packet_signature : PacketReader MirSignature :=
+    packet_fields2 (List MirType) (Maybe MirType) MirSignature MirSignatureOf
+      (packet_list MirType packet_type) (packet_optional MirType packet_type);
+
+private def packet_binary : PacketReader MirBinary :=
+    packet_enum MirBinary ([MirAdd, MirSub, MirMul, MirAnd, MirOr, MirXor, MirDiv, MirRem, MirShl, MirShr] : List MirBinary);
+
+private def packet_comparison : PacketReader MirComparison :=
+    packet_enum MirComparison ([MirEqual, MirNotEqual, MirLess, MirLessEqual, MirGreater, MirGreaterEqual] : List MirComparison);
+
+private def packet_conversion : PacketReader MirConversion :=
+    packet_enum MirConversion ([MirNarrow, MirZeroExtend, MirSignExtend, MirReinterpret,
+      MirRawToBits, MirRawFromBits, MirIntToFloat] : List MirConversion);
+
+private def packet_gc : PacketReader MirGc := packet_enum MirGc ([MirNoGc, MirMayGc] : List MirGc);
+
+private def packet_target : PacketReader MirCallTarget :=
+    packet_choice MirCallTarget ([packet_field Nat MirCallTarget MirDirect packet_nat,
+      packet_fields2 MirSignature MirValue MirCallTarget MirIndirect packet_signature packet_operand]
+      : List (PacketReader MirCallTarget));
+
+private def packet_instruction : PacketReader MirInstruction :=
+    packet_choice MirInstruction ([
+      packet_fields2 Nat MirValue MirInstruction MirMove packet_nat packet_operand,
+      packet_fields4 Nat MirBinary MirValue MirValue MirInstruction MirBinaryOp
+        packet_nat packet_binary packet_operand packet_operand,
+      packet_fields4 Nat MirComparison MirValue MirValue MirInstruction MirCompare
+        packet_nat packet_comparison packet_operand packet_operand,
+      packet_fields3 Nat MirConversion MirValue MirInstruction MirConvert packet_nat packet_conversion packet_operand,
+      packet_fields3 Nat MirValue X64Displacement MirInstruction MirLoad packet_nat packet_operand packet_displacement,
+      packet_fields3 MirValue X64Displacement MirValue MirInstruction MirStore packet_operand packet_displacement packet_operand,
+      packet_fields3 Nat MirValue MirValue MirInstruction MirLoadAt packet_nat packet_operand packet_operand,
+      packet_fields3 MirValue MirValue MirValue MirInstruction MirStoreAt packet_operand packet_operand packet_operand,
+      packet_fields2 Nat Nat MirInstruction MirAddress packet_nat packet_nat,
+      packet_fields3 Nat MirValue MirValue MirInstruction MirPointerAdd packet_nat packet_operand packet_operand,
+      packet_fields4 MirGc (Maybe Nat) MirCallTarget (List MirValue) MirInstruction MirCall
+        packet_gc (packet_optional Nat packet_nat) packet_target (packet_list MirValue packet_operand),
+      packet_fields5 Nat Nat Nat Nat MirValue MirInstruction MirManagedAlloc
+        packet_nat packet_nat packet_nat packet_nat packet_operand,
+      packet_field Nat MirInstruction MirManagedContext packet_nat] : List (PacketReader MirInstruction));
+
+private def packet_terminator : PacketReader MirTerminator :=
+    packet_choice MirTerminator ([
+      packet_field Nat MirTerminator MirJump packet_nat,
+      packet_fields3 MirValue Nat Nat MirTerminator MirBranch packet_operand packet_nat packet_nat,
+      packet_field (Maybe MirValue) MirTerminator MirReturn (packet_optional MirValue packet_operand),
+      packet_value MirTerminator MirTrap] : List (PacketReader MirTerminator));
+
+private def packet_block : PacketReader MirBlock :=
+    packet_fields3 Nat (List MirInstruction) MirTerminator MirBlock MirBlockDef
+      packet_nat (packet_list MirInstruction packet_instruction) packet_terminator;
+
+private def packet_function : PacketReader MirFunction :=
+    packet_then Nat MirFunction packet_nat (fun (id : Nat) =>
+      packet_then (List Nat) MirFunction (packet_list Nat packet_nat) (fun (name : List Nat) =>
+        packet_fields5 (List MirLocal) (List MirLocal) (Maybe MirType) Nat (List MirBlock) MirFunction
+          (MirFunctionDef id name) (packet_list MirLocal packet_local) (packet_list MirLocal packet_local)
+          (packet_optional MirType packet_type) packet_nat (packet_list MirBlock packet_block)));
+
+private def packet_external : PacketReader MirExtern :=
+    let fields (make : MirGc -> Nat -> List Nat -> MirSignature -> MirExtern) : PacketReader MirExtern :=
+      packet_fields4 MirGc Nat (List Nat) MirSignature MirExtern make
+        packet_gc packet_nat (packet_list Nat packet_nat) packet_signature in
+    packet_choice MirExtern ([fields MirExternDef, fields MirExternBinary64Def] : List (PacketReader MirExtern));
+
+private def packet_library : PacketReader MirLibrary :=
+    packet_fields2 (List Nat) (List MirExtern) MirLibrary MirLibraryDef
+      (packet_list Nat packet_nat) (packet_list MirExtern packet_external);
+
+private def packet_complete (A : Type) (read : PacketReader A) (words : List Nat) : Maybe A :=
+    match read words with | Nothing => Nothing A
+    | Just pair => let (MkPair value rest) := pair in match rest with | Nil => Just A value | Cons _ _ => Nothing A end end;
+
+def dev_read_function (words : List Nat) : Maybe MirFunction := packet_complete MirFunction packet_function words;
+
+def dev_read_libraries (words : List Nat) : Maybe (List MirLibrary) :=
+    packet_complete (List MirLibrary) (packet_list MirLibrary packet_library) words;
