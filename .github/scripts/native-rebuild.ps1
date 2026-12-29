@@ -55,11 +55,17 @@ function Assert-Inputs([switch]$Built) {
     $quality = "quality/(?:api_surface\.tsv|$fragment|clippy_grade_rules\.json|diagnostics\.json)"
     $unit = '(?:compiler|runtime|std|tools)/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.ouro'
     $rowPattern = "^([a-f0-9]{64})  ($unit|LICENSE|Ouro\.seal|docs/(?:native_seed\.json|tcb\.md)|$quality)$"
+    $retired = @('compiler/backend.ouro', 'compiler/checked_program_c.ouro', 'compiler/extract.ouro',
+                 'compiler/jsir.ouro', 'compiler/pipeline.ouro', 'compiler/print_c.ouro')
     foreach ($row in [IO.File]::ReadAllLines($manifest, $utf8)) {
         if ($row -cnotmatch $rowPattern) {
             throw "Malformed source manifest row"
         }
         $name = $Matches[2]
+        if ($name -in $retired -or $name -ilike 'compiler/stage0/*' -or $name -ilike 'compiler/bootstrap/*' -or
+            $name -ilike 'runtime/hosted/*' -or $name -ilike 'tools/hosted/*') {
+            throw "Retired native source $name"
+        }
         $wanted.Add($name, $Matches[1])
         for ($i = $name.IndexOf('/'); $i -ge 0; $i = $name.IndexOf('/', $i + 1)) {
             [void]$dirs.Add($name.Substring(0, $i))

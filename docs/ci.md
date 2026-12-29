@@ -712,6 +712,9 @@ check every input and the ordered compiler arguments, clear the compiler
 environment except for SystemRoot and an empty PATH, and require byte-for-byte
 agreement with the pinned image. Both jobs check the files beside the
 compiler as well as the entire source tree before and after the build.
+The observer independently rejects retired C backend modules and paths
+under `compiler/stage0/`, `compiler/bootstrap/`, `runtime/hosted/` and
+`tools/hosted/`, even if the manifest lists them with matching hashes.
 The second job checks the digest of the first job's receipt before using N2.
 The observer and its receipts remain
 outside the source root. The Windows runner may still have installed build

@@ -242,7 +242,7 @@ class PlanTests(unittest.TestCase):
 class RebuildTransferTests(unittest.TestCase):
     """Run the actual receiver on a tiny Linux fixture, outside the real stage directories."""
 
-    def observe(self, case):
+    def observe(self, case, *, retired_unit=None):
         with tempfile.TemporaryDirectory(prefix="native transfer ") as folder:
             root = Path(folder)
             source = root / "source"
@@ -257,6 +257,10 @@ class RebuildTransferTests(unittest.TestCase):
             names = sorted((stage.SOURCE_METADATA - {stage.SOURCE_MANIFEST}) | {entry})
             if case == "unknown fragment":
                 names.append("quality/api_surface/practical-workflow-extra.tsv")
+                names.sort()
+            if retired_unit is not None:
+                (source / retired_unit).parent.mkdir(parents=True, exist_ok=True)
+                names.append(retired_unit)
                 names.sort()
             for name in names:
                 (source / name).write_bytes(b"fixture\n")
@@ -281,13 +285,16 @@ class RebuildTransferTests(unittest.TestCase):
                 order.write_bytes(b"tools/other.ouro\n")
             elif case == "stale image":
                 (root / "N2.exe").write_bytes(seed.read_bytes())
-            if case in {"valid", "extra directory", "unknown fragment", "untrusted order"}:
+            if case in {"valid", "extra directory", "unknown fragment", "untrusted order", "retired unit"}:
                 probe = subprocess.run(["pwsh", "-NoProfile", "-File", str(observer), "-Stage", "Inputs"],
                                        env=env, capture_output=True, timeout=60, text=True)
                 self.assertEqual(probe.returncode == 0, case == "valid", probe.stderr)
                 if case == "valid":
                     self.assertEqual(probe.stdout.strip(), f"NATIVE_INPUTS_OK files={len(names) + 1}")
                 self.assertFalse((root / "Inputs.exe").exists() or (root / "Inputs.json").exists())
+                if retired_unit is not None:
+                    self.assertIn(f"Retired native source {retired_unit}", probe.stderr)
+                    return
             for name in ("N2", "N3"):
                 result = subprocess.run(["pwsh", "-NoProfile", "-File", str(observer), "-Stage", name],
                                         env=env, capture_output=True, timeout=60, text=True)
@@ -314,6 +321,12 @@ class RebuildTransferTests(unittest.TestCase):
 
     def test_two_images_and_receipts(self):
         self.observe("valid")
+
+    def test_reject_retired_units_in_matching_manifest(self):
+        for name in (*sorted(stage.SOURCE_RETIRED), "compiler/BackEnd.ouro", "compiler/STAGE0/a.ouro",
+                     "compiler/Bootstrap/b.ouro", "runtime/hosted/sub/c.ouro", "tools/Hosted/d.ouro"):
+            with self.subTest(name=name):
+                self.observe("retired unit", retired_unit=name)
 
     def test_reject_incomplete_or_changed_transfers(self):
         for case in ("changed source", "changed image", "extra directory", "added sidecar", "alias",

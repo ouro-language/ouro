@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 import zipfile
 
 import ci_pr_compiler_cache as cache
+from ci_pr_compiler_cache import _same_policy_tree
 
 
 class PullRequestCompilerCacheTests(unittest.TestCase):
@@ -279,12 +280,12 @@ class PullRequestCompilerCacheTests(unittest.TestCase):
         new_native = {"x64.ouro": after, "added.ouro": after}
         self.tree_rows.update({"3" * 40: old_compiler, "7" * 40: old_native})
         local_entries = {"4" * 40: new_compiler, "8" * 40: new_native}
-        with (patch.object(cache, "_local_entries", side_effect=lambda tree, ignored: local_entries[tree]),
+        with (patch.object(cache, "_local_entries", side_effect=lambda tree, _ignored: local_entries[tree]),
               patch.object(cache, "download_member") as fetch):
             self.assertEqual(self.invoke("restore-history"), (0, f"sha256={self.digest}\n"))
             args = "/repos/owner/repo", self.tree, self.local
-            self.assertFalse(cache._same_policy_tree(*args, cache.COMPILER_PASSIVE))
-            self.assertFalse(cache._same_policy_tree(*args, cache.PASSIVE, historical=True))
+            self.assertFalse(_same_policy_tree(*args, cache.COMPILER_PASSIVE))
+            self.assertFalse(_same_policy_tree(*args, cache.PASSIVE, historical=True))
             fetch.reset_mock()
             for rows, name, entry in (
                     (old_compiler, "driver.ouro", ("120000", "blob", before[2])),

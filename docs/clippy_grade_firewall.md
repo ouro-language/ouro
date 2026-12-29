@@ -73,9 +73,12 @@ for focused suites.
 imports for each requested root. To limit memory, it retains function bodies
 and expression spans only for the selected root. Direct imports are loaded.
 For indirect imports, `cm_skip_import_path` identifies platform sources,
-`std/process.ouro` and selected implementation modules to stub. The loader
-retains collection, path, format and JSON access helpers and the bounded Windows file
-adapter. A root under `runtime/` also keeps indirect `runtime/platform/`
+`std/json.ouro` and selected implementation modules to stub. The loader
+retains collection, path, format and JSON access helpers and the bounded
+Windows file adapter. It also retains the declarations in `std/process.ouro`.
+Resolving a name collision requires checking selective imports throughout
+the graph, including the path validators imported by `tools/native_windows_paths.ouro`.
+A root under `runtime/` also keeps indirect `runtime/platform/`
 imports. Missing required imports and exhausted queue, file or graph
 budgets produce input errors.
 
