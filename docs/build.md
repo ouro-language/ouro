@@ -575,7 +575,7 @@ from the exported tree. For a known pre-retirement source snapshot, use
 a separate directory in a Git clone containing the P8 merge.
 
 ```sh
-git worktree add --detach ../ouro-p8 759e2f8a04b81bba8bf3a5470ddc5adf78e958ac
+git worktree add --detach ../ouro-p8 ecdd098353798bd7d44d9b7a110085bdfc3a8324
 cd ../ouro-p8
 python3 -B scripts/ouro_build.py build --no-cache
 ```

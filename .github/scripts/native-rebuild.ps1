@@ -51,10 +51,16 @@ function Assert-Inputs([switch]$Built) {
     $wanted = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
     $wanted.Add('docs/native_source.tsv', $env:MANIFEST_SHA256)
     $dirs = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    $fragment = 'api_surface/practical-(?:capability|workflow-(?:config-data|lines|process-report|tables-validation|workspace))\.tsv'
-    $quality = "quality/(?:api_surface\.tsv|$fragment|clippy_grade_rules\.json|diagnostics\.json)"
+    $metadata = @(
+        'LICENSE', 'Ouro.seal', 'docs/native_seed.json', 'docs/tcb.md',
+        'quality/api_surface.tsv', 'quality/clippy_grade_rules.json', 'quality/diagnostics.json',
+        'quality/api_surface/practical-capability.tsv', 'quality/api_surface/practical-workflow-config-data.tsv',
+        'quality/api_surface/practical-workflow-lines.tsv', 'quality/api_surface/practical-workflow-process-report.tsv',
+        'quality/api_surface/practical-workflow-tables-validation.tsv', 'quality/api_surface/practical-workflow-workspace.tsv'
+    )
+    $metadataPattern = ($metadata | ForEach-Object { [Regex]::Escape($_) }) -join '|'
     $unit = '(?:compiler|runtime|std|tools)/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.ouro'
-    $rowPattern = "^([a-f0-9]{64})  ($unit|LICENSE|Ouro\.seal|docs/(?:native_seed\.json|tcb\.md)|$quality)$"
+    $rowPattern = "^([a-f0-9]{64})  ($unit|$metadataPattern)$"
     $retired = @('compiler/backend.ouro', 'compiler/checked_program_c.ouro', 'compiler/extract.ouro',
                  'compiler/jsir.ouro', 'compiler/pipeline.ouro', 'compiler/print_c.ouro')
     foreach ($row in [IO.File]::ReadAllLines($manifest, $utf8)) {
@@ -70,6 +76,9 @@ function Assert-Inputs([switch]$Built) {
         for ($i = $name.IndexOf('/'); $i -ge 0; $i = $name.IndexOf('/', $i + 1)) {
             [void]$dirs.Add($name.Substring(0, $i))
         }
+    }
+    foreach ($name in $metadata) {
+        if (!$wanted.ContainsKey($name)) { throw "Missing required metadata $name" }
     }
     foreach ($unit in $units) {
         if (!$wanted.ContainsKey($unit) -or !$unit.EndsWith('.ouro', [StringComparison]::Ordinal)) {

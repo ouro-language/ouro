@@ -238,11 +238,11 @@ class PlanTests(unittest.TestCase):
                 stage.check_job(dict(row, **{key: value}), argv, ROOT)
 
 
-@unittest.skipUnless(sys.platform == "linux", "run by the Linux source transfer job")
+@unittest.skipUnless(sys.platform in {"linux", "win32"}, "requires PowerShell on Linux or Windows")
 class RebuildTransferTests(unittest.TestCase):
-    """Run the actual receiver on a tiny Linux fixture, outside the real stage directories."""
+    """Run the actual receiver on a fixture outside the real stage directories."""
 
-    def observe(self, case, *, retired_unit=None):
+    def observe(self, case, *, retired_unit=None, missing_metadata=None):
         with tempfile.TemporaryDirectory(prefix="native transfer ") as folder:
             root = Path(folder)
             source = root / "source"
@@ -255,6 +255,8 @@ class RebuildTransferTests(unittest.TestCase):
             order.write_bytes((entry + "\n").encode())
             manifest = source / stage.SOURCE_MANIFEST
             names = sorted((stage.SOURCE_METADATA - {stage.SOURCE_MANIFEST}) | {entry})
+            if missing_metadata is not None:
+                names.remove(missing_metadata)
             if case == "unknown fragment":
                 names.append("quality/api_surface/practical-workflow-extra.tsv")
                 names.sort()
@@ -266,17 +268,21 @@ class RebuildTransferTests(unittest.TestCase):
                 (source / name).write_bytes(b"fixture\n")
             manifest.write_bytes("".join(f"{stage.sha256_file(source / name)}  {name}\n" for name in names).encode())
             seed = root / "N1.exe"
-            copy = "/bin/ln" if case == "linked image" else "/bin/cp"
-            action = {"changed source": 'echo changed >> "$1"', "changed image": 'echo changed >> "$2"',
-                      "added sidecar": "echo extra > ../N1.exe.local", "stderr": "echo error >&2",
-                      "stdout": "echo extra"}.get(case, "")
-            seed.write_bytes(('#!/bin/sh\nset -eu\n[ -z "$PATH" ]\n[ "$#" = 3 ]\n'
-                              f'[ "$1" = "{entry}" ]\n[ "$3" = "$1" ]\n{copy} "$0" "$2"\n'
-                              f'printf "%s\\n" "$2"\n{action}\n').encode())
-            seed.chmod(0o700)
+            inputs_only = case in {"inputs", "missing metadata", "retired unit"}
+            if inputs_only:
+                seed.write_bytes(b"input fixture\n")
+            else:
+                copy = "/bin/ln" if case == "linked image" else "/bin/cp"
+                action = {"changed source": 'echo changed >> "$1"', "changed image": 'echo changed >> "$2"',
+                          "added sidecar": "echo extra > ../N1.exe.local", "stderr": "echo error >&2",
+                          "stdout": "echo extra"}.get(case, "")
+                seed.write_bytes(('#!/bin/sh\nset -eu\n[ -z "$PATH" ]\n[ "$#" = 3 ]\n'
+                                  f'[ "$1" = "{entry}" ]\n[ "$3" = "$1" ]\n{copy} "$0" "$2"\n'
+                                  f'printf "%s\\n" "$2"\n{action}\n').encode())
+                seed.chmod(0o700)
             env = dict(os.environ, OBSERVER_SHA256=stage.sha256_file(observer), UNITS_SHA256=stage.sha256_file(order),
                        MANIFEST_SHA256=stage.sha256_file(manifest), P7_COMPILER_SHA256=stage.sha256_file(seed),
-                       SystemRoot="/", GITHUB_SHA="1" * 40)
+                       SystemRoot=os.environ.get("SystemRoot", "/"), GITHUB_SHA="1" * 40)
             if case == "extra directory":
                 (source / "tools/hosted").mkdir()
             elif case == "alias":
@@ -285,15 +291,20 @@ class RebuildTransferTests(unittest.TestCase):
                 order.write_bytes(b"tools/other.ouro\n")
             elif case == "stale image":
                 (root / "N2.exe").write_bytes(seed.read_bytes())
-            if case in {"valid", "extra directory", "unknown fragment", "untrusted order", "retired unit"}:
+            if inputs_only or case in {"valid", "extra directory", "unknown fragment", "untrusted order"}:
                 probe = subprocess.run(["pwsh", "-NoProfile", "-File", str(observer), "-Stage", "Inputs"],
                                        env=env, capture_output=True, timeout=60, text=True)
-                self.assertEqual(probe.returncode == 0, case == "valid", probe.stderr)
-                if case == "valid":
+                accepted = case in {"valid", "inputs"}
+                self.assertEqual(probe.returncode == 0, accepted, (probe.stdout, probe.stderr))
+                if accepted:
                     self.assertEqual(probe.stdout.strip(), f"NATIVE_INPUTS_OK files={len(names) + 1}")
                 self.assertFalse((root / "Inputs.exe").exists() or (root / "Inputs.json").exists())
                 if retired_unit is not None:
                     self.assertIn(f"Retired native source {retired_unit}", probe.stderr)
+                if missing_metadata is not None:
+                    self.assertIn("Missing required metadata", probe.stderr)
+                    self.assertIn(missing_metadata, probe.stderr)
+                if inputs_only:
                     return
             for name in ("N2", "N3"):
                 result = subprocess.run(["pwsh", "-NoProfile", "-File", str(observer), "-Stage", name],
@@ -319,8 +330,15 @@ class RebuildTransferTests(unittest.TestCase):
                 if case == "replaced receipt":
                     receipt.write_bytes(b"{}")
 
+    @unittest.skipUnless(sys.platform == "linux", "requires the Linux fixture producer")
     def test_two_images_and_receipts(self):
         self.observe("valid")
+
+    def test_inputs_require_metadata_in_matching_manifest(self):
+        self.observe("inputs")
+        for name in ("Ouro.seal", "quality/diagnostics.json", "quality/api_surface/practical-capability.tsv"):
+            with self.subTest(name=name):
+                self.observe("missing metadata", missing_metadata=name)
 
     def test_reject_retired_units_in_matching_manifest(self):
         for name in (*sorted(stage.SOURCE_RETIRED), "compiler/BackEnd.ouro", "compiler/STAGE0/a.ouro",
@@ -328,6 +346,7 @@ class RebuildTransferTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.observe("retired unit", retired_unit=name)
 
+    @unittest.skipUnless(sys.platform == "linux", "requires the Linux fixture producer")
     def test_reject_incomplete_or_changed_transfers(self):
         for case in ("changed source", "changed image", "extra directory", "added sidecar", "alias",
                      "linked image", "untrusted order", "stale image", "replaced receipt", "stdout", "stderr",

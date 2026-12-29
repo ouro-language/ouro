@@ -712,6 +712,9 @@ check every input and the ordered compiler arguments, clear the compiler
 environment except for SystemRoot and an empty PATH, and require byte-for-byte
 agreement with the pinned image. Both jobs check the files beside the
 compiler as well as the entire source tree before and after the build.
+The observer requires all 13 metadata files listed alongside the Ouro
+modules, including the seal, seed description and API fingerprint fragments.
+Removing a required file and its manifest row fails the input check.
 The observer independently rejects retired C backend modules and paths
 under `compiler/stage0/`, `compiler/bootstrap/`, `runtime/hosted/` and
 `tools/hosted/`, even if the manifest lists them with matching hashes.

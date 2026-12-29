@@ -1589,7 +1589,9 @@ source root. Native handle-based resolution checks that each source parent
 matches its requested path beneath the resolved root. A directory junction
 to a different location inside the tree also fails this check. The bounded
 file reader refuses final reparse points. The
-inventory retains logical relative paths and their order. The parent working
+inventory retains logical relative paths and their order. The entry must
+come last. The inventory rejects paths that differ only in ASCII case
+before copying the source files. The parent working
 directory does not change. The command is subject to
 time-of-check to time-of-use races if another process modifies these paths.
 
