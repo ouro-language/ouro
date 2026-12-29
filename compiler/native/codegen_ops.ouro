@@ -292,7 +292,7 @@ def codegen_instruction (program : MirProgram) (slots : List CodegenSlot) (block
     codegen_instruction_with (codegen_list_symbols program) (codegen_slot_list slots) (codegen_managed_alloc program slots) block site instruction;
 
 private def codegen_terminator_with (load : X64Register -> MirValue -> Either NativeCodegenError (List CodegenAtom))
-    (symbols : CodegenSymbols) (slots : List CodegenSlot) (allocation : Nat)
+    (leave : Nat -> Nat -> List CodegenAtom) (allocation : Nat)
     (block : Nat) (site : Nat) (term : MirTerminator) : Either NativeCodegenError (List CodegenAtom) :=
     match term with
     | MirJump target => codegen_ready ([CodegenJump (CodegenBlockLabel target)] : List CodegenAtom)
@@ -300,7 +300,7 @@ private def codegen_terminator_with (load : X64Register -> MirValue -> Either Na
         codegen_ready [CodegenInstruction (X64ArithmeticImm32 X64Bits32 X64Compare X64Rax codegen_zero)],
         codegen_ready ([CodegenJumpIf(X64NotEqual, CodegenBlockLabel yes), CodegenJump (CodegenBlockLabel no)] : List CodegenAtom)]
           : List (Either(NativeCodegenError, List CodegenAtom)))
-    | MirReturn result => codegen_parts ([codegen_ready (codegen_shadow_leave_with symbols allocation slots block site),
+    | MirReturn result => codegen_parts ([codegen_ready (leave block site),
       match result with | Nothing => codegen_ready ([] : List CodegenAtom)
         | Just value => load X64Rax value end,
         codegen_ready (codegen_raw ([X64ArithmeticImm32 X64Bits64 X64Add X64Rsp (pe_word32 allocation), X64Return]
@@ -309,7 +309,8 @@ private def codegen_terminator_with (load : X64Register -> MirValue -> Either Na
 
 def codegen_terminator (program : MirProgram) (slots : List CodegenSlot) (allocation : Nat)
     (block : Nat) (site : Nat) (term : MirTerminator) : Either NativeCodegenError (List CodegenAtom) :=
-    codegen_terminator_with (codegen_load_value slots) (codegen_list_symbols program) slots allocation block site term;
+    codegen_terminator_with (codegen_load_value slots) (codegen_shadow_leave program allocation slots)
+      allocation block site term;
 
 private def codegen_root_ids (slots : List CodegenSlot) : List Nat :=
     map NativeRootSlot Nat (fun (root : NativeRootSlot) => let (NativeRootAt id _) := root in id)
@@ -321,12 +322,12 @@ private def codegen_without_live (instructions : List MirInstruction)
       (map MirInstruction (Pair MirInstruction (List Nat)) (fun (instruction : MirInstruction) =>
         MkPair MirInstruction (List Nat) instruction []) instructions);
 
-private def codegen_live_from_roots (roots : List Nat) (is_root : Nat -> Bool) (facts : List MirBlockFact)
-    : Bool -> MirBlock -> Either NativeCodegenError (List (Pair MirInstruction (List Nat))) :=
-    let after_block := mir_live_after_for_sites is_root facts in
-    fun (need_live : Bool) (block : MirBlock) => match block with | MirBlockDef _ instructions _ => match roots with
+private def codegen_live_from_roots (roots : List Nat) (is_root : Nat -> Bool) (need_live : Bool)
+    (after_block : MirBlock -> Either MirError (List Nat))
+    : MirBlock -> Either NativeCodegenError (List (Pair MirInstruction (List Nat))) :=
+    fun (block : MirBlock) => match block with | MirBlockDef _ instructions _ => match roots with
       | Nil => codegen_without_live instructions
-      | Cons _ _ => match after_block need_live block with
+      | Cons _ _ => match after_block block with
         | Left err => Left(NativeCodegenError, List (Pair(MirInstruction, List Nat)), NativeMirError err)
         | Right after => if need_live then
             match mir_live_instructions_with is_root instructions after with | MkPair _ annotated =>
@@ -336,7 +337,8 @@ private def codegen_live_from_roots (roots : List Nat) (is_root : Nat -> Bool) (
 def codegen_live_instructions (slots : List CodegenSlot) (facts : List MirBlockFact)
     : MirBlock -> Either NativeCodegenError (List (Pair MirInstruction (List Nat))) :=
     let roots : List Nat := codegen_root_ids slots in
-    codegen_live_from_roots roots (mir_id_membership roots) facts True;
+    let is_root := mir_id_membership roots in
+    codegen_live_from_roots roots is_root True (mir_live_after_indexed is_root facts);
 
 private def codegen_written_roots (is_root : Nat -> Bool) (dirty : List Nat) (instruction : MirInstruction)
     : List Nat :=
@@ -368,7 +370,7 @@ def codegen_block_instructions (slots : List CodegenSlot) (facts : List MirBlock
     let roots : List Nat := codegen_root_ids slots in
     let is_root : Nat -> Bool := mir_id_membership roots in
     let annotate : MirBlock -> Either NativeCodegenError (List (Pair MirInstruction (List Nat))) :=
-      codegen_live_from_roots roots is_root facts True in
+      codegen_live_from_roots roots is_root True (mir_live_after_indexed is_root facts) in
     match roots with | Nil => annotate
     | Cons _ _ => let plan : List (Pair MirInstruction (List Nat)) -> List (Pair MirInstruction (List Nat)) :=
         codegen_plan_clears is_root roots in
@@ -431,11 +433,12 @@ def codegen_tail_live_result (blocks : List MirBlock) (term : MirTerminator)
 -- a safepoint. The final ADD RSP; JMP [R11] is a legal Windows unwind epilog
 -- (memory ModRM.mod=00). A register JMP is not an equivalent unwind encoding.
 -- Calls requiring stack arguments keep the ordinary call/return sequence.
-private def codegen_tail_call_with (symbols : CodegenSymbols) (slots : List CodegenSlot) (lookup_slot : CodegenSlotLookup) (allocation : Nat)
+private def codegen_tail_call_with (symbols : CodegenSymbols) (leave : Nat -> Nat -> List CodegenAtom)
+    (lookup_slot : CodegenSlotLookup) (allocation : Nat)
     (block : Nat) (site : Nat) (target : MirCallTarget) (args : List MirValue)
     : Either NativeCodegenError (List CodegenAtom) :=
     let home : X64Address := X64Base(X64Rsp, codegen_disp (allocation + 8)) in
-    codegen_parts ([codegen_ready (codegen_shadow_leave_with symbols allocation slots block site),
+    codegen_parts ([codegen_ready (leave block site),
       match target with | MirIndirect _ address => codegen_load_value_with lookup_slot X64Rax address
       | MirDirect id => let (CodegenSymbolsOf _ _ ordinal) := symbols in
           codegen_ready ([CodegenSymbolAddress id
@@ -667,9 +670,13 @@ private def codegen_block_with_reads (emit_instruction : CodegenInstructionEmitt
     (facts : List MirBlockFact) (blocks : List MirBlock) (read_once : Nat -> Bool)
     : MirBlock -> Either NativeCodegenError (List CodegenAtom) :=
     let roots : List Nat := codegen_root_ids slots in
+    let has_roots : Bool := notb (nullb Nat roots) in
+    let leave := codegen_shadow_epilog symbols allocation has_roots in
     let is_root : Nat -> Bool := mir_id_membership roots in
     let (CodegenSymbolsOf program _ _) := symbols in
-    let annotate := codegen_live_from_roots roots is_root facts in
+    let after_block := mir_live_after_for_sites is_root facts in
+    let with_live := codegen_live_from_roots roots is_root True (after_block True) in
+    let without_live := codegen_live_from_roots roots is_root False (after_block False) in
     let plan := codegen_plan_clears is_root roots in
     let clear_entry := codegen_clear_entry_roots slots in
     let clear_planned := codegen_clear_planned_roots slots in
@@ -677,9 +684,9 @@ private def codegen_block_with_reads (emit_instruction : CodegenInstructionEmitt
     fun (block : MirBlock) => match block with | MirBlockDef id operations term =>
       -- Only safepoints consume live sets here. Frames with roots must
       -- still check successor facts before selecting a loop or instruction.
-      let sites := if nullb Nat roots then CodegenNoSites else codegen_safepoints operations False in
-      let need_live := if let CodegenNoSites := sites then False else True in
-      match annotate need_live block with | Left err => Left NativeCodegenError (List CodegenAtom) err
+      let sites := if has_roots then codegen_safepoints operations False else CodegenNoSites in
+      let annotate := if let CodegenNoSites := sites then without_live else with_live in
+      match annotate block with | Left err => Left NativeCodegenError (List CodegenAtom) err
       | Right live => match loop_at id with
       | Just loop => codegen_register_loop_atoms lookup_slot id loop
       | Nothing =>
@@ -691,7 +698,7 @@ private def codegen_block_with_reads (emit_instruction : CodegenInstructionEmitt
         (fix go (fuel : Nat) (rest : List (Pair MirInstruction (List Nat))) (site : Nat)
             : Either NativeCodegenError (List CodegenAtom) :=
           match rest with
-          | Nil => codegen_terminator_with (codegen_load_value_with lookup_slot) symbols slots allocation id site term
+          | Nil => codegen_terminator_with (codegen_load_value_with lookup_slot) leave allocation id site term
           | Cons item tail => match fuel with | Z => Left NativeCodegenError (List CodegenAtom) NativeCodeTooLarge
           | S remaining => match item with | MkPair instruction clear =>
             let ordinary (_ : Unit) : Either NativeCodegenError (List CodegenAtom) :=
@@ -704,7 +711,7 @@ private def codegen_block_with_reads (emit_instruction : CodegenInstructionEmitt
             | MirCall _ dest target args => match dest with | Nothing => ordinary MkUnit | Just value =>
                 match (nullb MirValue (drop MirValue 4 args) && codegen_tail_live_result blocks term value tail &&
                   notb (codegen_win64_binary64_target program target)) with | False => ordinary MkUnit
-                | True => codegen_tail_call_with symbols slots lookup_slot allocation id site target args end end
+                | True => codegen_tail_call_with symbols leave lookup_slot allocation id site target args end end
             | MirCompare dest operation left right => match tail with | Cons _ _ => ordinary MkUnit
               | Nil => match codegen_compare_branch lookup_slot read_once dest operation left right term with
                 | Nothing => ordinary MkUnit | Just atoms => atoms end end
@@ -727,7 +734,7 @@ private def codegen_block_with_reads (emit_instruction : CodegenInstructionEmitt
                   (fun (bindings : List CodegenRegisterBinding) (next : Nat) => match terminal with
                     | Nothing => codegen_ready []
                     | Just finish => codegen_terminator_with (codegen_register_load_with lookup_slot bindings)
-                        symbols slots allocation id next finish end) span [] site in
+                        leave allocation id next finish end) span [] site in
                 match terminal with | Just _ => selected
                 | Nothing => codegen_parts [selected, go(remaining, after, add site (length MirInstruction span))] end
               end end end end end) (length (Pair MirInstruction (List Nat)) instructions) instructions 0 in
