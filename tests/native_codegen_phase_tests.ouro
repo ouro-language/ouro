@@ -6,7 +6,8 @@ import "native_mir_optimize_support.ouro",
   "../std/test.ouro",
   "native_call_site_words.ouro";
 import "../std/num.ouro" exposing (nat_range_count);
-import "native_codegen_assembly_tests.ouro" as Assembly exposing (assembly_test_fixup, assembly_test_words);
+import "native_codegen_assembly_tests.ouro" as Assembly exposing (assembly_test_error, assembly_test_fixup, assembly_test_words);
+import "../compiler/native/codegen_assembly.ouro" exposing (CodegenBuffer, CodegenBufferOf, codegen_assemble_buffer);
 import "../compiler/native/codegen_dependencies.ouro" exposing (dev_function_words, dev_libraries_words);
 import "../compiler/native/codegen_packet.ouro" exposing (dev_read_function, dev_read_libraries);
 import "../compiler/native/codegen_wire.ouro" exposing (dev_pack_words, dev_unpack_words, dev_join_parts, dev_split_parts);
@@ -69,7 +70,7 @@ def phase_same_image (name : String) (program : MirProgram) : Test :=
       | Right actual => assert_true(name, phase_image_equal actual expected) end end;
 
 def phase_pending_sizes (state : CodegenBuild) (remaining : Nat) (completed : Nat) : Bool :=
-    match state with | CodegenFinished _ => False
+    match state with | CodegenFinished _ | CodegenBuffered _ _ _ _ => False
     | CodegenPending _ pending _ outputs => andb (eq_nat(length MirFunction pending, remaining))
         (eq_nat(length CodegenFunctions outputs, completed)) end;
 
@@ -151,6 +152,43 @@ private def phase_fragment_probe_error (problem : PeError) : Bool :=
       if let X64DisplacementOutOfRange := (cause : X64EncodeError) then True else False
     else False;
 
+private def phase_assembly_buffers : List Test :=
+    let first := CodegenBlockLabel 3 in
+    let last := CodegenSiteLabel 3 2 1 in
+    let padding := replicate CodegenAtom (CodegenInstruction X64Return) 257 in
+    let returns := replicate Nat 195 257 in
+    let atoms := append CodegenAtom [CodegenMark first, CodegenJumpIf X64Equal last]
+      (append CodegenAtom padding [CodegenDirectCall 17, CodegenBoundary 4 2, CodegenImportCall 23,
+        CodegenMark first, CodegenJump first, CodegenMark last, CodegenSymbolAddress 31 False,
+        CodegenSymbolAddress 37 True, CodegenBoundary 4 3]) in
+    let expected := append Nat [15,132,17,1,0,0] (append Nat returns
+      [232,0,0,0,0,255,21,0,0,0,0,233,233,254,255,255,72,141,5,0,0,0,0,72,139,5,0,0,0,0]) in
+    let placed (base : Nat) : Bool := match codegen_assemble_buffer atoms base 7 with
+      | Left _ => False | Right result => let (CodegenBufferOf bytes fixups sites) := result in
+        let start := base + 7 in
+        pe_bytes_equal (str_codes bytes) expected &&
+          Assembly.assembly_test_words (map PeFixup (List Nat) Assembly.assembly_test_fixup fixups)
+            [[0,0,start + 264,start + 268,0,17], [0,0,start + 270,start + 274,1,23],
+             [0,0,start + 282,start + 286,0,31], [0,0,start + 289,start + 293,1,37]] &&
+          eq_nat_list (concat_map NativeCallSite Nat native_call_site_words sites)
+            [4,2,pe_section_alignment + (start + 268),4,3,pe_section_alignment + (start + 293)] end in
+    let plain (body : List CodegenAtom) (initial : Nat) (wanted : List Nat) : Bool :=
+      match codegen_assemble_buffer body 0 initial with | Left _ => False
+      | Right result => let (CodegenBufferOf bytes fixups sites) := result in
+          pe_bytes_equal (str_codes bytes) wanted && nullb PeFixup fixups && nullb NativeCallSite sites end in
+    let missing := CodegenJump first in
+    [assert_true "Binary assembly preserves both branch directions, fixup fields and call sites at two bases"
+       (placed 0 && placed 700),
+     assert_true "Binary assembly preserves empty output and a label-free body ending at the RVA limit"
+       (plain [] (S pe_max_rva) [] && plain padding (pe_max_rva - 257) returns),
+     Assembly.assembly_test_error CodegenBuffer "Binary assembly rejects a one-byte overflow"
+       (codegen_assemble_buffer padding 0 (pe_max_rva - 256)) "size",
+     Assembly.assembly_test_error CodegenBuffer "Binary assembly resolves the first missing label"
+       (codegen_assemble_buffer [missing,CodegenJump (CodegenSiteLabel 9 2 1)] 0 7) "missing:3",
+     Assembly.assembly_test_error CodegenBuffer "Binary assembly checks operands before resolving missing labels"
+       (codegen_assemble_buffer [missing,CodegenInstruction (X64ShiftImm X64Bits32 X64ShiftLeft X64Rax 32)] 0 7)
+       "shift32:32"];
+
 private def phase_fragment_tests : List Test :=
     let function := mir_fixture_large_function in
     let (MirFunctionDef id name _ _ _ _ _) := function in
@@ -224,7 +262,8 @@ def phase_completed_step : Test :=
     | Right prepared => match codegen_prepare_step(mir_fixture_control, CodegenFinished prepared) with
       | Left _ => test_fail "Stepping completed preparation preserves its full image" "step failed"
       | Right final => match final with
-        | CodegenPending _ _ _ _ => test_fail "Stepping completed preparation preserves its full image" "reopened preparation"
+        | CodegenPending _ _ _ _ | CodegenBuffered _ _ _ _ =>
+            test_fail "Stepping completed preparation preserves its full image" "reopened preparation"
         | CodegenFinished same => match codegen_write prepared, codegen_write same with
           | Right before, Right after => assert_true "Stepping completed preparation preserves its full image"
               (phase_image_equal before after)
@@ -670,7 +709,8 @@ private def phase_dev_context : Test :=
       (valid && rejected (dev_join_parts [duplicates,""]) && rejected (dev_join_parts [shared,invalid_target]));
 
 def native_codegen_phase_tests : List Test :=
-    append Test (append Test phase_fragment_tests (append Test phase_root_plans phase_successor_facts))
+    append Test (append Test phase_assembly_buffers
+      (append Test phase_fragment_tests (append Test phase_root_plans phase_successor_facts)))
     [phase_dev_function_packet, phase_dev_library_packet, phase_dev_wire_packet,
       phase_dev_thread_stubs, phase_dev_piece, phase_dev_context,
       phase_register_normalization, phase_part_order, phase_part_error, phase_call_arguments, phase_call_argument_error,

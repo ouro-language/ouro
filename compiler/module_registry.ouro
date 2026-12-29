@@ -333,9 +333,8 @@ private def module_merge_common_names (common names : List Nat) (index : NatInde
       | Nothing => prepend rest (Cons Nat name result) (S count) end
     end) common names Z;
 
-private def module_scope_maps_using (owner : Nat) (names : List Nat) (members : List ModuleMember)
+private def module_scope_maps_using (locals : List (Pair Nat Nat)) (names : List Nat)
     (exports : List (Pair Nat Nat)) (missing : Nat) (ready : Maybe (NatIndex ModuleDecision)) : ModuleMaps :=
-  let locals : List (Pair Nat Nat) := module_heads_for owner (fun (_ : Nat) => True) members in
   let local : Nat -> Maybe (Pair Nat Nat) :=
     nat_index_lookup_from (Pair Nat Nat) (fst Nat Nat) locals in
   let present (selected : NatIndex Nat) (row : Pair Nat Nat) : Bool :=
@@ -366,7 +365,8 @@ private def module_scope_maps_using (owner : Nat) (names : List Nat) (members : 
 
 def module_scope_maps (owner : Nat) (names : List Nat) (members : List ModuleMember)
     (exports : List (Pair Nat Nat)) : ModuleMaps :=
-  module_scope_maps_using owner names members exports Z (Nothing (NatIndex ModuleDecision));
+  module_scope_maps_using (module_heads_for owner (fun (_ : Nat) => True) members)
+    names exports Z (Nothing (NatIndex ModuleDecision));
 
 -- As in module_split_marker, only the first @ can separate two nonempty parts.
 -- Filtering the intern table needs no copy of either part.
@@ -602,8 +602,43 @@ def ModuleRewriteCache : Type := Pair (Maybe (List Nat)) ModuleCtorIndex;
 private def module_rewrite_initial_cache (constructors : ModuleCtorIndex) : ModuleRewriteCache :=
   MkPair (Maybe (List Nat)) ModuleCtorIndex (Nothing (List Nat)) constructors;
 
+inductive ModuleVisibility : Type :=
+  | ModuleVisibilityOf : NatIndex (Pair Nat Nat) -> Pair (NatIndex (List (Pair Nat Nat))) (List Nat) -> ModuleVisibility;
+
+private def module_program_visibility (members : List ModuleMember) (markers : List (Pair (List Nat) Nat))
+    : ModuleVisibility :=
+  (fix collect (rows : List ModuleMember) (ordinal : Nat) (ranks : NatIndex (Pair Nat Nat))
+      (owners : NatIndex (List (Pair Nat Nat))) : ModuleVisibility := match rows with
+    | Nil =>
+        -- A marker that is also a member must still participate in duplicate and overlap checks.
+        let keys := filter Nat (fun (name : Nat) =>
+          if let Just _ := nat_index_lookup (Pair Nat Nat) ranks name then True else False)
+          (map (Pair (List Nat) Nat) Nat (snd (List Nat) Nat) markers) in
+        ModuleVisibilityOf ranks (MkPair (NatIndex (List (Pair Nat Nat))) (List Nat) owners keys)
+    | Cons row rest => let (MkModuleMember owner short symbol _) := row in
+        let local := fromMaybe (List (Pair Nat Nat)) [] (nat_index_lookup (List (Pair Nat Nat)) owners owner) in
+        collect rest (S ordinal)
+          (nat_index_insert (Pair Nat Nat) False short (MkPair Nat Nat ordinal short) ranks)
+          (nat_index_set (List (Pair Nat Nat)) owner (Cons (Pair Nat Nat) (MkPair Nat Nat short symbol) local) owners)
+    end) members Z (NatIndexEmpty (Pair Nat Nat)) (NatIndexEmpty (List (Pair Nat Nat)));
+
+private def module_visible_locals (scope : ModuleVisibility) (owner : Nat)
+    : Pair (List Nat) (List (Pair Nat Nat)) :=
+  let (ModuleVisibilityOf ranks indexed) := scope in
+  let (MkPair owners markers) := indexed in
+  let locals := reverse_lin (Pair Nat Nat) (fromMaybe (List (Pair Nat Nat)) []
+    (nat_index_lookup (List (Pair Nat Nat)) owners owner)) in
+  let relevant := module_unique_names markers (module_export_names locals) in
+  let ranked := map Nat (Pair Nat Nat) (fun (name : Nat) =>
+    fromMaybe (Pair Nat Nat) (MkPair Nat Nat Z name) (nat_index_lookup (Pair Nat Nat) ranks name)) relevant in
+  -- The complete name list runs from the last distinct name to the first. Keep its order for these rows.
+  let ordered := stable_sort (Pair Nat Nat) (fun (a b : Pair Nat Nat) =>
+    leb_nat (fst Nat Nat b) (fst Nat Nat a)) ranked in
+  MkPair (List Nat) (List (Pair Nat Nat)) (map (Pair Nat Nat) Nat (snd Nat Nat) ordered) locals;
+
 -- Reuse applies only to the units and members of the original rewrite batch.
-def module_maps_for_cached_pure (units : List SrcUnit) (aliases : List ModuleAliasUnit)
+private def module_maps_for_visibility (visibility : Maybe ModuleVisibility)
+    (units : List SrcUnit) (aliases : List ModuleAliasUnit)
     (members : List ModuleMember) (conflicts : List Nat)
     (markers : List (Pair (List Nat) Nat)) (scope_cache : List ModuleExports)
     (st : InternState) (owner : Nat) (cache : Pair Bool ModuleRewriteCache)
@@ -630,17 +665,22 @@ def module_maps_for_cached_pure (units : List SrcUnit) (aliases : List ModuleAli
           match scoped with
           | RErr code detail => RErr (Pair (Pair ModuleMaps (List Nat)) ModuleRewriteCache) code detail
           | ROk exports =>
-              let common : List Nat := match isolate with
-                | True => match cached_names with
-                  | Nothing => module_all_names members | Just known_names => known_names end
-                | False => conflicts end in
-              let next_names := if isolate then Just (List Nat) common else cached_names in
+              let local_scope : Pair (List Nat) (List (Pair Nat Nat)) := match isolate with
+                | False => MkPair (List Nat) (List (Pair Nat Nat)) conflicts []
+                | True => match visibility with | Just indexed => module_visible_locals indexed owner
+                  | Nothing => let wide_names := match cached_names with
+                    | Nothing => module_all_names members | Just known_names => known_names end in
+                    MkPair (List Nat) (List (Pair Nat Nat)) wide_names
+                      (module_heads_for owner (fun (_ : Nat) => True) members) end end in
+              let (MkPair common locals) := local_scope in
+              let next_names := match visibility with | Just _ => cached_names
+                | Nothing => if isolate then Just (List Nat) common else cached_names end in
               let scoped_names : Pair (List Nat) ModuleMaps := match isolate with
                 | True =>
                     let (MkPair keys index) := module_export_decisions exports in
                     let (MkPair merged missing) := module_merge_common_names common keys index in
                     MkPair (List Nat) ModuleMaps merged
-                      (module_scope_maps_using owner merged members exports missing
+                      (module_scope_maps_using locals merged exports missing
                         (Just (NatIndex ModuleDecision) index))
                 | False => MkPair (List Nat) ModuleMaps conflicts
                     (module_unqualified_maps owner visible conflicts members) end in
@@ -688,6 +728,13 @@ def module_maps_for_cached_pure (units : List SrcUnit) (aliases : List ModuleAli
       end
   end;
 
+def module_maps_for_cached_pure (units : List SrcUnit) (aliases : List ModuleAliasUnit)
+    (members : List ModuleMember) (conflicts : List Nat)
+    (markers : List (Pair (List Nat) Nat)) (scope_cache : List ModuleExports)
+    (st : InternState) (owner : Nat) (cache : Pair Bool ModuleRewriteCache)
+    : ResolveResult (Pair (Pair ModuleMaps (List Nat)) ModuleRewriteCache) :=
+  module_maps_for_visibility (Nothing ModuleVisibility) units aliases members conflicts markers scope_cache st owner cache;
+
 def module_maps_for (units : List SrcUnit) (aliases : List ModuleAliasUnit)
     (members : List ModuleMember) (conflicts : List Nat)
     (markers : List (Pair (List Nat) Nat)) (scope_cache : List ModuleExports)
@@ -701,18 +748,22 @@ def module_maps_for (units : List SrcUnit) (aliases : List ModuleAliasUnit)
 def module_rewrite_unit_cached_pure
     (shared_names : Pair (Pair (Pair (List SrcUnit) (List ModuleAliasUnit))
       (Pair (Pair (List ModuleMember) (List Nat))
-        (Pair (List (Pair (List Nat) Nat)) (List ModuleExports)))) ModuleRewriteCache)
+        (Pair (List (Pair (List Nat) Nat)) (List ModuleExports)))) (Pair ModuleRewriteCache (Maybe ModuleVisibility)))
     (fuel : Nat) (marker_ids : List Nat) (current : InternState)
     (isolate : Bool) (owner : Nat) (body : Pair (List Decl) (List Nat))
     : ResolveResult (Pair (Pair SrcUnit InternState) ModuleRewriteCache) :=
-  let (MkPair shared cache) := shared_names in
+  let (MkPair shared options) := shared_names in
+  let (MkPair cache prepared) := options in
+  let visibility := if isolate then prepared else Nothing ModuleVisibility in
   let (MkPair unit_inputs scope_inputs) := shared in
   let (MkPair units aliases) := unit_inputs in
   let (MkPair member_inputs marker_inputs) := scope_inputs in
   let (MkPair members conflicts) := member_inputs in
   let (MkPair markers scope_cache) := marker_inputs in
   let (MkPair decls private_names) := body in
-  match module_maps_for_cached_pure units aliases members conflicts
+  let maps_for := match visibility with | Nothing => module_maps_for_cached_pure
+    | Just _ => module_maps_for_visibility visibility end in
+  match maps_for units aliases members conflicts
       markers scope_cache current owner (MkPair Bool ModuleRewriteCache isolate cache) with
   | RErr code detail => RErr (Pair (Pair SrcUnit InternState) ModuleRewriteCache) code detail
   | ROk cached_maps => let (MkPair scoped_maps next_cache) := cached_maps in
@@ -726,7 +777,11 @@ def module_rewrite_unit_cached_pure
       let pure_label : Nat :=
         match module_ident_id next_st name_pure with | Nothing => 0 | Just name => name end in
       let array_label (_ : Unit) : Nat := fromMaybe Nat Z (module_ident_id next_st name_array_bytes) in
-      match module_rewrite_decls_with_opens_pure fuel
+      let rewrite := match visibility with | Nothing => module_rewrite_decls_with_opens_pure
+        | Just scope => let (ModuleVisibilityOf ranks _) := scope in
+          module_rewrite_decls_with_visibility (fun (name : Nat) =>
+            if let Just _ := nat_index_lookup (Pair Nat Nat) ranks name then True else False) end in
+      match rewrite fuel
           heads refs errors opens marker_ids constructors binders (MkPair Nat (Unit -> Nat) pure_label array_label) decls with
       | RErr code detail => RErr (Pair (Pair SrcUnit InternState) ModuleRewriteCache) code detail
       | ROk updated => ROk (Pair (Pair SrcUnit InternState) ModuleRewriteCache)
@@ -748,8 +803,9 @@ def module_rewrite_unit_pure
     (module_rewrite_unit_cached_pure
       (MkPair (Pair (Pair (List SrcUnit) (List ModuleAliasUnit))
       (Pair (Pair (List ModuleMember) (List Nat))
-        (Pair (List (Pair (List Nat) Nat)) (List ModuleExports)))) ModuleRewriteCache shared
-        (module_rewrite_initial_cache ModuleCtorIndexOnDemand))
+        (Pair (List (Pair (List Nat) Nat)) (List ModuleExports)))) (Pair ModuleRewriteCache (Maybe ModuleVisibility)) shared
+        (MkPair ModuleRewriteCache (Maybe ModuleVisibility)
+          (module_rewrite_initial_cache ModuleCtorIndexOnDemand) (Nothing ModuleVisibility)))
       fuel marker_ids current isolate owner body);
 
 private def module_imported_grant_owners (aliases : List ModuleAliasUnit) : SourceNameIndex :=
@@ -798,6 +854,8 @@ def module_rewrite_units_with_metadata (retain_slots : Bool) (fuel : Nat) (units
           | Nil => ModuleCtorIndexOnDemand | Cons _ _ => ModuleCtorIndexPending end
       end
     else ModuleCtorIndexOnDemand in
+  let visibility := match ctor_index with | ModuleCtorIndexOnDemand | ModuleCtorIndexReady _ => Nothing ModuleVisibility
+    | ModuleCtorIndexPending => Just ModuleVisibility (module_program_visibility members markers) end in
   let is_reached : Nat -> Bool :=
     if nullb Nat (tail Nat reached) then fun (owner : Nat) => memNat owner reached
     else let lookup : Nat -> Maybe Nat := nat_index_lookup_from Nat (fun (path : Nat) => path) reached in
@@ -821,7 +879,8 @@ def module_rewrite_units_with_metadata (retain_slots : Bool) (fuel : Nat) (units
               (MkPair (Pair (Pair (List SrcUnit) (List ModuleAliasUnit))
                 (Pair (Pair (List ModuleMember) (List Nat))
                   (Pair (List (Pair (List Nat) Nat)) (List ModuleExports))))
-                ModuleRewriteCache shared cache) fuel marker_ids current isolate owner body with
+                (Pair ModuleRewriteCache (Maybe ModuleVisibility)) shared
+                (MkPair ModuleRewriteCache (Maybe ModuleVisibility) cache visibility)) fuel marker_ids current isolate owner body with
           | RErr code detail => RErr ModuleResolvedUnits code detail
           | ROk updated => let (MkPair unit_state next_cache) := updated in
             let (MkPair updated_unit next_st) := unit_state in

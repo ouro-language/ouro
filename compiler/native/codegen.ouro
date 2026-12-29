@@ -4,7 +4,7 @@ import "codegen_ops.ouro", "codegen_word_access.ouro", "codegen_assembly.ouro", 
   "codegen_roots.ouro", "nat_index.ouro", "mir_model.ouro", "x64.ouro", "pe_model.ouro",
   "mir_flow.ouro", "mir_managed.ouro", "mir_live.ouro", "pe_unwind.ouro",
   "mir.ouro", "mir_reachable.ouro", "mir_dominating_guards.ouro", "mir_tail_loop.ouro", "mir_inline.ouro", "pe.ouro";
-import "../../std/string_prims.ouro" exposing (String);
+import "../../std/string_prims.ouro" exposing (String, prim_string_length);
 
 inductive CodegenFunctions : Type :=
   | CodegenFunctionsOf : List Nat -> List PeSymbol -> List PeFixup
@@ -222,7 +222,8 @@ def codegen_libraries (libraries : List MirLibrary) : List PeLibrary :=
 -- offsets, fixups, metadata and error decisions remain in Ouro.
 inductive CodegenBuild : Type :=
   | CodegenPending : CodegenEncoded -> List MirFunction -> Nat -> List CodegenFunctions -> CodegenBuild
-  | CodegenFinished : CodegenPrepared -> CodegenBuild;
+  | CodegenFinished : CodegenPrepared -> CodegenBuild
+  | CodegenBuffered : List MirFunction -> Nat -> List CodegenFunctions -> List String -> CodegenBuild;
 
 def codegen_finish_preparation (program : MirProgram) (probe : CodegenEncoded)
     (encoded : CodegenFunctions) : CodegenPrepared :=
@@ -250,10 +251,49 @@ def codegen_prepare_begin (program : MirProgram) : Either NativeCodegenError Cod
         Right NativeCodegenError CodegenBuild (CodegenPending probe functions (length Nat bytes)
           ([] : List CodegenFunctions)) end end end;
 
+-- Keep the prolog and body separate until PE layout. The hosted compiler
+-- releases temporary instruction data at the same step boundary.
+private def codegen_buffer_step (select : CodegenSelector) (function : MirFunction) (rest : List MirFunction)
+    (base : Nat) (completed : List CodegenFunctions) (segments : List String) : Either NativeCodegenError CodegenBuild :=
+    let (MirFunctionDef id name _ _ _ _ _) := function in
+    let layout := codegen_frame function in
+    let (CodegenFrameOf allocation _) := layout in
+    let frame := codegen_pe_frame allocation base in
+    let fail := Left NativeCodegenError CodegenBuild in
+    match pe_encode_frame id frame with
+    | Left error => fail (NativePeError error)
+    | Right info =>
+      let (PeUnwindInfoData prolog _) := info in
+      let initial := length Nat prolog in
+      match select function layout with
+      | Left error => fail error
+      | Right atoms => match codegen_assemble_buffer atoms base initial with
+        | Left error => fail error
+        | Right encoded =>
+          let (CodegenBufferOf body fixups _) := encoded in
+          let size := initial + prim_string_length body in
+          if pe_max_rva - base < size then fail NativeCodeTooLarge else
+          match pe_checked_buffer prolog with
+          | Left error => fail (NativePeError error)
+          | Right prefix =>
+            let metadata := CodegenFunctionsOf [] [PeNamedSymbol id PeText base] fixups
+              [PeCodeFunction id size name frame] [] in
+            Right NativeCodegenError CodegenBuild (CodegenBuffered rest (base + size)
+              (Cons CodegenFunctions metadata completed) (Cons String body (Cons String prefix segments)))
+          end
+        end
+      end
+    end;
+
 def codegen_prepare_step (program : MirProgram) : CodegenBuild -> Either NativeCodegenError CodegenBuild :=
-    let encode := codegen_encode_function (codegen_select_function program) in
+    let select := codegen_select_function program in
+    let encode := codegen_encode_function select in
     fun (state : CodegenBuild) =>
     match state with | CodegenFinished _ => Right NativeCodegenError CodegenBuild state
+    | CodegenBuffered pending base completed segments => match pending with
+      | Nil => Right NativeCodegenError CodegenBuild state
+      | Cons function rest => codegen_buffer_step select function rest base completed segments
+      end
     | CodegenPending probe pending base completed => match pending with
       | Nil => let empty : CodegenFunctions := CodegenFunctionsOf ([] : List Nat) ([] : List PeSymbol)
           ([] : List PeFixup) ([] : List PeFunction) ([] : List NativeFrameInfo) in
@@ -276,7 +316,7 @@ def codegen_prepare_run (program : MirProgram) : List MirFunction -> CodegenBuil
     | Left error => Left NativeCodegenError CodegenPrepared error
     | Right next => match remaining with | Cons _ rest => codegen_prepare_run rest next
       | Nil => match next with | CodegenFinished prepared => Right NativeCodegenError CodegenPrepared prepared
-        | CodegenPending _ _ _ _ => Left NativeCodegenError CodegenPrepared NativeCodeTooLarge end end end;
+        | CodegenPending _ _ _ _ | CodegenBuffered _ _ _ _ => Left NativeCodegenError CodegenPrepared NativeCodeTooLarge end end end;
 
 def codegen_prepare (program : MirProgram) : Either NativeCodegenError CodegenPrepared :=
     match codegen_prepare_begin program with | Left error => Left NativeCodegenError CodegenPrepared error
@@ -328,37 +368,32 @@ def CodegenSegments : Type := CodegenSegmentsData;
 private def codegen_segments_checked (program : MirProgram) : Either NativeCodegenError CodegenSegments :=
     let step := codegen_prepare_step program in
     let invalid := Left NativeCodegenError CodegenSegments NativeCodeTooLarge in
-    let run := fix run (remaining : List MirFunction) (state : CodegenBuild) (segments : List String)
-        : Either NativeCodegenError CodegenSegments :=
-      match step state with
-      | Left error => Left NativeCodegenError CodegenSegments error
-      | Right next => match remaining with
-        | Nil => match next with | CodegenFinished prepared =>
-            let (CodegenPreparedOf pe _) := prepared in
-            Right NativeCodegenError CodegenSegments (CodegenSegmentsOf pe (reverse_lin String segments))
-          | CodegenPending _ _ _ _ => invalid end
-        | Cons _ tail => match next with
-          | CodegenFinished _ => invalid
-          | CodegenPending probe pending base completed => match completed with
-            | Nil => invalid
-            | Cons encoded previous =>
-              let (CodegenFunctionsOf bytes symbols fixups functions _) := encoded in
-              match pe_checked_buffer bytes with
-              | Left error => Left NativeCodegenError CodegenSegments (NativePeError error)
-              | Right part =>
-                -- Only the image-producing API returns frame metadata. The PE
-                -- writer needs the function records and keeps all its own checks.
-                let metadata := CodegenFunctionsOf [] symbols fixups functions [] in
-                run tail (CodegenPending probe pending base (Cons CodegenFunctions metadata previous))
-                  (Cons String part segments)
-              end
-            end
-          end
-        end
-      end in
     match codegen_prepare_begin program with
     | Left error => Left NativeCodegenError CodegenSegments error
-    | Right state => let (MirProgramDef functions _ _ _) := program in run functions state []
+    | Right state => match state with
+      | CodegenFinished _ | CodegenBuffered _ _ _ _ => invalid
+      | CodegenPending probe functions initial empty =>
+        (fix run (remaining : List MirFunction) (base : Nat) (completed : List CodegenFunctions) (segments : List String)
+            : Either NativeCodegenError CodegenSegments :=
+          match remaining with
+          | Nil => match step (CodegenPending probe [] base completed) with
+            | Left error => Left NativeCodegenError CodegenSegments error
+            | Right result => match result with
+              | CodegenFinished prepared =>
+                let (CodegenPreparedOf pe _) := prepared in
+                Right NativeCodegenError CodegenSegments (CodegenSegmentsOf pe (reverse_lin String segments))
+              | CodegenPending _ _ _ _ | CodegenBuffered _ _ _ _ => invalid
+              end
+            end
+          | Cons _ tail => match step (CodegenBuffered remaining base completed segments) with
+            | Left error => Left NativeCodegenError CodegenSegments error
+            | Right result => match result with
+              | CodegenBuffered _ next records parts => run tail next records parts
+              | CodegenFinished _ | CodegenPending _ _ _ _ => invalid
+              end
+            end
+          end) functions initial empty []
+      end
     end;
 
 def codegen_write_segments (encoded : CodegenSegments) : Either NativeCodegenError String :=
