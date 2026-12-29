@@ -44,14 +44,6 @@ def module_result_list (A : Type) (B : Type)
 def module_lookup : Nat -> List (Pair Nat Nat) -> Maybe Nat :=
   lookup Nat Nat eqNat;
 
-def module_open_errors (opened : List (Pair Nat Nat)) : List (Pair Nat Nat) -> List (Pair Nat Nat) :=
-  fix go (errors : List (Pair Nat Nat)) : List (Pair Nat Nat) :=
-    match errors with | Nil => Nil (Pair Nat Nat)
-    | Cons item rest => let (MkPair key _) := item in
-      match module_lookup key opened with | Just _ => go rest
-      | Nothing => Cons (Pair Nat Nat) item (go rest) end
-    end;
-
 def module_open_constructors (opened : List (Pair Nat Nat))
     (selected : List Nat) (visible : List Nat) : List Nat :=
     append Nat selected (filter Nat (fun (name : Nat) =>
@@ -59,6 +51,9 @@ def module_open_constructors (opened : List (Pair Nat Nat))
 
 -- Empty signals a duplicate. Insertion never shrinks the child. If it stays
 -- below the old parent height, no rotation or height update is needed.
+-- A rotation restores the old height. Each demoted node is one level
+-- taller than the unchanged sibling. Only the growing grandchild reached
+-- that height. Growth on the inside requires a double rotation.
 private def module_try_add_key (key value : Nat) : NatIndex Nat -> NatIndex Nat :=
   fix insert (tree : NatIndex Nat) : NatIndex Nat := match tree with
     | NatIndexEmpty => NatIndexNode Nat 1 key value (NatIndexEmpty Nat) (NatIndexEmpty Nat)
@@ -66,19 +61,39 @@ private def module_try_add_key (key value : Nat) : NatIndex Nat -> NatIndex Nat 
       | EQ => NatIndexEmpty Nat
       | LT => let child : NatIndex Nat := insert left in
           match child with | NatIndexEmpty => NatIndexEmpty Nat
-          | NatIndexNode size _ _ _ _ =>
-              if compiler_lt_nat size height then NatIndexNode Nat height current stored child right
-              else if compiler_lt_nat (S (nat_index_height Nat right)) size then
-                nat_index_left_heavy Nat current stored child right
-              else NatIndexNode Nat (S size) current stored child right
+          | NatIndexNode size first first_value outer inner =>
+              if let LT := compareNat size height then NatIndexNode Nat height current stored child right
+              else let lower : Nat := S (nat_index_height Nat right) in
+                if let LT := compareNat lower size then
+                  let single (_ : Unit) : NatIndex Nat := NatIndexNode Nat height first first_value outer
+                    (NatIndexNode Nat lower current stored inner right) in
+                  match inner with
+                  | NatIndexEmpty => single MkUnit
+                  | NatIndexNode depth middle middle_value a b =>
+                      if eqNat depth lower then NatIndexNode Nat height middle middle_value
+                        (NatIndexNode Nat lower first first_value outer a)
+                        (NatIndexNode Nat lower current stored b right)
+                      else single MkUnit
+                  end
+                else NatIndexNode Nat (S size) current stored child right
           end
       | GT => let child : NatIndex Nat := insert right in
           match child with | NatIndexEmpty => NatIndexEmpty Nat
-          | NatIndexNode size _ _ _ _ =>
-              if compiler_lt_nat size height then NatIndexNode Nat height current stored left child
-              else if compiler_lt_nat (S (nat_index_height Nat left)) size then
-                nat_index_right_heavy Nat current stored left child
-              else NatIndexNode Nat (S size) current stored left child
+          | NatIndexNode size last last_value inner outer =>
+              if let LT := compareNat size height then NatIndexNode Nat height current stored left child
+              else let lower : Nat := S (nat_index_height Nat left) in
+                if let LT := compareNat lower size then
+                  let single (_ : Unit) : NatIndex Nat := NatIndexNode Nat height last last_value
+                    (NatIndexNode Nat lower current stored left inner) outer in
+                  match inner with
+                  | NatIndexEmpty => single MkUnit
+                  | NatIndexNode depth middle middle_value a b =>
+                      if eqNat depth lower then NatIndexNode Nat height middle middle_value
+                        (NatIndexNode Nat lower current stored left a)
+                        (NatIndexNode Nat lower last last_value b outer)
+                      else single MkUnit
+                  end
+                else NatIndexNode Nat (S size) current stored left child
           end
       end
     end;
@@ -120,11 +135,14 @@ def module_duplicate_key : List (Pair Nat Nat) -> Maybe Nat :=
       end
     end;
 
-private def module_overlap_index (known : NatIndex Nat) : List (Pair Nat Nat) -> Maybe Nat :=
-  fix go (items : List (Pair Nat Nat)) : Maybe Nat := match items with | Nil => Nothing Nat
-    | Cons pair rest => let (MkPair key _) := pair in
-      match nat_index_lookup Nat known key with | Just _ => Just Nat key | Nothing => go rest end
-    end;
+private def module_overlap_index (known : NatIndex Nat) (refs : List (Pair Nat Nat)) : Maybe Nat :=
+  match known with | NatIndexEmpty => Nothing Nat
+  | NatIndexNode _ _ _ _ _ =>
+    (fix go (items : List (Pair Nat Nat)) : Maybe Nat := match items with | Nil => Nothing Nat
+      | Cons pair rest => let (MkPair key _) := pair in
+        match nat_index_lookup Nat known key with | Just _ => Just Nat key | Nothing => go rest end
+      end) refs
+  end;
 
 def module_overlap_key (refs : List (Pair Nat Nat)) (errors : List (Pair Nat Nat)) : Maybe Nat :=
   match refs with
@@ -207,17 +225,21 @@ def module_binder_names (binders : List (Pair Nat Nat)) (names : List Nat) : Lis
     map Nat Nat (module_binder_name binders) names;
 
 -- A lexical binder always wins over registry errors and free-reference maps.
-def module_ref_using (refs errors : Nat -> Maybe Nat)
+def module_resolve_bound (free : Nat -> ResolveResult Nat)
     (binders : List (Pair Nat Nat)) (bound : List Nat) (name : Nat) : ResolveResult Nat :=
-    let local : Nat := module_binder_name binders name in
+    let local : Nat := match bound with
+      | Nil => name | Cons _ _ => module_binder_name binders name end in
     let is_bound : Bool :=
       if memNat name bound then True
       else if eqNat name local then False else memNat local bound in
-    if is_bound then ROk Nat local
-    else match errors name with | Just code => RErr Nat code name
-      | Nothing => match refs name with
-        | Just qualified => ROk Nat qualified | Nothing => ROk Nat name end
-      end;
+    if is_bound then ROk Nat local else free name;
+
+def module_ref_using (refs errors : Nat -> Maybe Nat)
+    (binders : List (Pair Nat Nat)) (bound : List Nat) (name : Nat) : ResolveResult Nat :=
+    module_resolve_bound (fun (key : Nat) => match errors key with | Just code => RErr Nat code key
+      | Nothing => match refs key with
+        | Just qualified => ROk Nat qualified | Nothing => ROk Nat key end
+      end) binders bound name;
 
 def module_ref_with_binders (refs : List (Pair Nat Nat)) (errors : List (Pair Nat Nat))
     (binders : List (Pair Nat Nat)) (bound : List Nat) (name : Nat) : ResolveResult Nat :=
@@ -228,10 +250,6 @@ def module_ref (refs : List (Pair Nat Nat)) (errors : List (Pair Nat Nat))
     (bound : List Nat) (name : Nat) : ResolveResult Nat :=
     module_ref_with_binders refs errors (Nil (Pair Nat Nat)) bound name;
 
-def module_rewrite_ids (refs : List (Pair Nat Nat))
-    (errors : List (Pair Nat Nat)) (bound : List Nat) (ids : List Nat) : ResolveResult (List Nat) :=
-    module_result_list Nat Nat (module_ref refs errors bound) ids;
-
 -- The strict C packer treats a leading nullary tag-zero value in this triple
 -- as a legacy dummy field. Keep the runtime flag last.
 private inductive ModulePatternHeadView : Type :=
@@ -239,16 +257,15 @@ private inductive ModulePatternHeadView : Type :=
 
 -- Qualified heads must resolve to constructors before lowering. Otherwise
 -- the lowerer would treat a qualified non-constructor as a pattern binder.
-private def module_pattern_head_view (refs : List (Pair Nat Nat))
-    (errors : List (Pair Nat Nat)) (markers : List Nat)
-    (constructors : List Nat) (_binders : List (Pair Nat Nat))
+private def module_pattern_head_view (resolve : Nat -> ResolveResult Nat)
+    (markers constructors : List Nat)
     (head : Nat) (vars : List Nat) : ResolveResult ModulePatternHeadView :=
-    match module_lookup head errors with | Just code => RErr ModulePatternHeadView code head
-    | Nothing => let known_ctor : Bool := memNat head constructors in
+    match resolve head with | RErr code detail => RErr ModulePatternHeadView code detail
+    | ROk resolved => let known_ctor : Bool := memNat head constructors in
       let scope : List Nat := if known_ctor then vars else Cons Nat head vars in
       module_result_map Unit ModulePatternHeadView
         (fun (_ : Unit) => MkModulePatternHeadView
-          (if known_ctor then module_head refs head else head) scope known_ctor)
+          (if known_ctor then resolved else head) scope known_ctor)
         (module_check_names markers scope)
     end;
 
@@ -259,21 +276,25 @@ def module_pattern_head_with_binders (refs : List (Pair Nat Nat))
     module_result_map ModulePatternHeadView (Pair Nat (List Nat)) (fun (rewritten : ModulePatternHeadView) =>
         let (MkModulePatternHeadView name scope _) := rewritten in
         MkPair Nat (List Nat) name scope)
-      (module_pattern_head_view refs errors markers constructors binders head vars);
+      (module_pattern_head_view (module_ref_with_binders refs errors binders []) markers constructors head vars);
 
 def module_pattern_head (refs : List (Pair Nat Nat)) (errors : List (Pair Nat Nat)) (markers : List Nat)
     (constructors : List Nat) (head : Nat) (vars : List Nat) : ResolveResult (Pair Nat (List Nat)) :=
     module_pattern_head_with_binders refs errors markers constructors (Nil (Pair Nat Nat)) head vars;
 
+def module_constructor_ref_using (resolve : Nat -> ResolveResult Nat)
+    (constructors : List Nat) (name : Nat) : ResolveResult Nat :=
+  match memNat name constructors with | False => RErr Nat 8 name
+  | True => resolve name end;
+
 def module_constructor_ref (refs : List (Pair Nat Nat))
     (errors : List (Pair Nat Nat)) (constructors : List Nat)
     (binders : List (Pair Nat Nat)) (name : Nat) : ResolveResult Nat :=
-  match memNat name constructors with | False => RErr Nat 8 name
-  | True => module_ref_with_binders refs errors binders (Nil Nat) name end;
+    module_constructor_ref_using (module_ref_with_binders refs errors binders []) constructors name;
 
 -- Constructor heads resolve globally; variable-pattern heads and tails bind
 -- only inside this branch body, never in the next branch.
-def module_branch_pack (refs : List (Pair Nat Nat)) (errors : List (Pair Nat Nat)) (markers : List Nat)
+def module_branch_pack_using (resolve : Nat -> ResolveResult Nat) (markers : List Nat)
     (constructors : List Nat) (binders : List (Pair Nat Nat))
     (bound : List Nat) (packed : List Nat) : ResolveResult (Pair (List Nat) (List Nat)) := match packed with
     | Nil => ROk (Pair (List Nat) (List Nat)) (MkPair (List Nat) (List Nat) (Nil Nat) bound)
@@ -283,8 +304,13 @@ def module_branch_pack (refs : List (Pair Nat Nat)) (errors : List (Pair Nat Nat
             MkPair (List Nat) (List Nat)
               (Cons Nat (if known_ctor then name else module_binder_name binders name)
                 (module_binder_names binders vars)) (append Nat new_bound bound))
-          (module_pattern_head_view refs errors markers constructors binders head vars)
+          (module_pattern_head_view resolve markers constructors head vars)
     end;
+
+def module_branch_pack (refs : List (Pair Nat Nat)) (errors : List (Pair Nat Nat)) (markers : List Nat)
+    (constructors : List Nat) (binders : List (Pair Nat Nat))
+    (bound : List Nat) (packed : List Nat) : ResolveResult (Pair (List Nat) (List Nat)) :=
+    module_branch_pack_using (module_ref_with_binders refs errors binders []) markers constructors binders bound packed;
 
 -- A do binder starts after its action, including when wrapped in a span.
 def module_rewrite_do (rewrite : List Nat -> Expr -> ResolveResult Expr)
@@ -299,7 +325,7 @@ def module_rewrite_do (rewrite : List Nat -> Expr -> ResolveResult Expr)
             module_result_map (List Expr) (List Expr) (Cons Expr out) (go rest next_bound))
     end) items bound;
 
-def module_rewrite_handlers (refs : List (Pair Nat Nat)) (errors : List (Pair Nat Nat))
+def module_rewrite_handlers_using (resolve : Nat -> ResolveResult Nat)
     (pure_label : Nat) (markers : List Nat) (binders : List (Pair Nat Nat))
     (rewrite : List Nat -> Expr -> ResolveResult Expr) (bound : List Nat)
     : List (Pair Nat (Pair (List Nat) Expr)) -> ResolveResult (List (Pair Nat (Pair (List Nat) Expr))) :=
@@ -310,7 +336,7 @@ def module_rewrite_handlers (refs : List (Pair Nat Nat)) (errors : List (Pair Na
       let (MkPair vars body) := payload in
       module_result_bind Nat (List (Pair Nat (Pair (List Nat) Expr)))
         (if andb(notb(eqNat pure_label 0), eqNat op pure_label) then ROk Nat op
-         else module_ref_with_binders refs errors binders (Nil Nat) op)
+         else resolve op)
         (fun (qualified : Nat) => module_result_bind Expr (List (Pair Nat (Pair (List Nat) Expr)))
             (module_result_bind Unit Expr (module_check_names markers vars)
               (fun (_ : Unit) => rewrite (append Nat vars bound) body))
@@ -323,7 +349,7 @@ def module_rewrite_handlers (refs : List (Pair Nat Nat)) (errors : List (Pair Na
                 (go rest)))
     end;
 
-def module_rewrite_patterns (refs : List (Pair Nat Nat)) (errors : List (Pair Nat Nat))
+private def module_rewrite_patterns_using (resolve : Nat -> ResolveResult Nat)
     (markers : List Nat) (constructors : List Nat) (binders : List (Pair Nat Nat)) (bound : List Nat)
     : List (Pair Nat (List Nat)) -> ResolveResult (Pair (List (Pair Nat (List Nat))) (List Nat)) :=
   fix go (patterns : List (Pair Nat (List Nat)))
@@ -332,7 +358,7 @@ def module_rewrite_patterns (refs : List (Pair Nat Nat)) (errors : List (Pair Na
         (MkPair (List (Pair Nat (List Nat))) (List Nat) (Nil (Pair Nat (List Nat))) bound)
     | Cons pattern rest => let (MkPair head vars) := pattern in
       module_result_bind ModulePatternHeadView (Pair (List (Pair Nat (List Nat))) (List Nat))
-        (module_pattern_head_view refs errors markers constructors binders head vars)
+        (module_pattern_head_view resolve markers constructors head vars)
         (fun (rewritten : ModulePatternHeadView) =>
           let (MkModulePatternHeadView name new_bound known_ctor) := rewritten in
           module_result_map (Pair (List (Pair Nat (List Nat))) (List Nat))
@@ -347,7 +373,12 @@ def module_rewrite_patterns (refs : List (Pair Nat Nat)) (errors : List (Pair Na
             (go rest))
     end;
 
-def module_rewrite_rows (refs : List (Pair Nat Nat)) (errors : List (Pair Nat Nat))
+def module_rewrite_patterns (refs : List (Pair Nat Nat)) (errors : List (Pair Nat Nat))
+    (markers : List Nat) (constructors : List Nat) (binders : List (Pair Nat Nat)) (bound : List Nat)
+    : List (Pair Nat (List Nat)) -> ResolveResult (Pair (List (Pair Nat (List Nat))) (List Nat)) :=
+    module_rewrite_patterns_using (module_ref_with_binders refs errors binders []) markers constructors binders bound;
+
+def module_rewrite_rows_using (resolve : Nat -> ResolveResult Nat)
     (markers : List Nat) (constructors : List Nat) (binders : List (Pair Nat Nat))
     (rewrite : List Nat -> Expr -> ResolveResult Expr) (bound : List Nat)
     : List (Pair (List (Pair Nat (List Nat))) Expr) ->
@@ -359,7 +390,7 @@ def module_rewrite_rows (refs : List (Pair Nat Nat)) (errors : List (Pair Nat Na
     | Cons row rest => let (MkPair patterns body) := row in
       module_result_bind (Pair (List (Pair Nat (List Nat))) (List Nat))
         (List (Pair (List (Pair Nat (List Nat))) Expr))
-        (module_rewrite_patterns refs errors markers constructors binders bound patterns)
+        (module_rewrite_patterns_using resolve markers constructors binders bound patterns)
         (fun (rewritten : Pair (List (Pair Nat (List Nat))) (List Nat)) =>
           let (MkPair pats scope) := rewritten in
           module_result_bind Expr (List (Pair (List (Pair Nat (List Nat))) Expr)) (rewrite scope body)
@@ -370,6 +401,13 @@ def module_rewrite_rows (refs : List (Pair Nat Nat)) (errors : List (Pair Nat Na
                     (MkPair (List (Pair Nat (List Nat))) Expr pats out) tail)
                 (go rest)))
     end;
+
+def module_rewrite_rows (refs : List (Pair Nat Nat)) (errors : List (Pair Nat Nat))
+    (markers : List Nat) (constructors : List Nat) (binders : List (Pair Nat Nat))
+    (rewrite : List Nat -> Expr -> ResolveResult Expr) (bound : List Nat)
+    : List (Pair (List (Pair Nat (List Nat))) Expr) ->
+      ResolveResult (List (Pair (List (Pair Nat (List Nat))) Expr)) :=
+    module_rewrite_rows_using (module_ref_with_binders refs errors binders []) markers constructors binders rewrite bound;
 
 -- A telescope type sees preceding binders. The declared head is separate.
 def module_rewrite_params (markers : List Nat) (binders : List (Pair Nat Nat))

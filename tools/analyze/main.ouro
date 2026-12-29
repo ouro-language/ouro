@@ -2,7 +2,8 @@
 
 -- @entry main
 
-import "families.ouro", "model_types.ouro", "../../std/args.ouro", "../quality/source.ouro";
+import "families.ouro", "model_types.ouro", "../../std/args.ouro", "../../std/io.ouro",
+  "shared/source_inventory.ouro";
 
 -- Structured-family flags are parsed so the shared command line stays valid;
 -- ouro-analyze-drive acts on them.
@@ -75,7 +76,8 @@ def analyze_read_fail (path : String) (e : FsError) : IO Unit :=
   do eprintln (str_cat3 path ": " (fs_error_message e));
      exit 1
 
-def load_acc (path : String) : IO (Either QualityInputError FileAcc) := match! quality_read_file path with
+def load_acc (path : String) : IO (Either QualityInputError FileAcc) :=
+  match! quality_read_file_with prim_fs_kind prim_fs_read_file path with
   | Left e => io_pure (Either QualityInputError FileAcc) (Left QualityInputError FileAcc e)
   | Right text => match extract_file path text with
       | Right acc => io_pure (Either QualityInputError FileAcc) (Right QualityInputError FileAcc acc)
@@ -113,7 +115,7 @@ def enrich (accs : List FileAcc) (decls0 : List ADecl) : Pair (List ADecl) (List
       : Pair (List ADecl) (List ARef) := match as_ with
     | Nil => MkPair(List ADecl, List ARef, ds, rs)
     | Cons acc rest =>
-        let lines : List (List Nat) := split_on(ch_lf, source_mask_literals (str_codes (FileAcc_src acc))) in
+        let lines := analyze_masked_lines (str_codes (FileAcc_src acc)) in
         let md : ADecl := module_decl(i, AFile_path (FileAcc_file acc)) in
         let sh : List (Pair String Nat) := shadowed_in lines in
         let br : List ADecl := branch_decls i (owner_of_file i decls0) lines sh in
@@ -132,28 +134,8 @@ def enrich (accs : List FileAcc) (decls0 : List ADecl) : Pair (List ADecl) (List
 def extra_facts (o : AOpts) (accs : List FileAcc) (decls0 : List ADecl) : Pair (List ADecl) (List ARef) :=
   if orb(o_dead o, o_dump o) then enrich accs decls0 else MkPair(List ADecl, List ARef, Nil ADecl, Nil ARef);
 
-def diag_lt (files : List AFile) (a : ADiag) (b : ADiag) : Bool :=
-  let pa : String := AFile_path (file_at(ADiag_file a, files)) in
-  let pb : String := AFile_path (file_at(ADiag_file b, files)) in
-  if str_eq pa pb then
-    if eq_nat(ADiag_line a, ADiag_line b) then
-      if eq_nat(ADiag_col a, ADiag_col b) then str_lt(ADiag_code a, ADiag_code b)
-      else ltb_nat(ADiag_col a, ADiag_col b)
-    else ltb_nat(ADiag_line a, ADiag_line b)
-  else str_lt pa pb;
-
-def sort_diags (files : List AFile) : List ADiag -> List ADiag :=
-  fix sort_diags (xs : List ADiag) : List ADiag := match xs with
-    | Nil => Nil ADiag
-    | Cons x rest =>
-        (fix ins (ys : List ADiag) : List ADiag := match ys with
-          | Nil => ([x] : List ADiag)
-          | Cons y yr => if diag_lt files x y then Cons ADiag x ys else Cons ADiag y (ins yr)
-          end) (sort_diags rest)
-    end;
-
-def show_diag (files : List AFile) (d : ADiag) : String :=
-  let p : String := AFile_path (file_at(ADiag_file d, files)) in
+def show_diag (row : LocatedDiag) : String :=
+  let (MkLocatedDiag p d) := row in
   match ADiag_quality p d with
   | Just diagnostic => quality_text_analyzer(ADiag_severity d, diagnostic)
   | Nothing => str_cat4 p ": invalid diagnostic level for " (ADiag_code d)
@@ -252,11 +234,6 @@ def emit_ok (o : AOpts) (files : List AFile) (edges : List AEdge)
     (decls : List ADecl) (refs : List ARef) (supps : List ASupp) (okbase : Bool) : IO Unit :=
   println (banner o files edges decls refs supps okbase)
 
-def emit_diags (files : List AFile) : List ADiag -> IO Unit :=
-  io_foreach ADiag (fun (d : ADiag) => if ADiag_hidden d then io_unit else println (show_diag files d));
-
-def count_shown (xs : List ADiag) : Nat := count_if ADiag (fun (d : ADiag) => notb (ADiag_hidden d)) xs;
-
 def stamp_all (accs0 : List FileAcc) : List FileAcc := match accs0 with
   | Nil => Nil FileAcc
   | Cons first rest => Cons FileAcc first
@@ -273,21 +250,18 @@ def edges_of (files : List AFile) (accs : List FileAcc) : List AEdge :=
   resolve_edges(files, concat_map FileAcc AEdge FileAcc_edges accs);
 
 def decls_of (accs : List FileAcc) : List ADecl :=
-  concat_map FileAcc ADecl (fun (a : FileAcc) => reverse(ADecl, FileAcc_decls a)) accs;
+  foldr FileAcc (List ADecl)
+    (fun (a : FileAcc) (rest : List ADecl) => rev_append ADecl (FileAcc_decls a) rest)
+    (Nil ADecl) accs;
 
 def scan_acc_diags (accs : List FileAcc)
     (one : Nat -> FileAcc -> List ADiag) (acc : List ADiag) : List ADiag :=
-  (fix go (xs : List FileAcc) (i : Nat) (a : List ADiag) : List ADiag := match xs with
-    | Nil => a
-    | Cons file_acc rest => go(rest, S i, append ADiag a (one i file_acc))
-    end) accs Z acc;
+  let rows := flatten ADiag (map_indexed FileAcc (List ADiag) one accs) in
+  if nullb ADiag rows then acc else append ADiag acc rows;
 
 def scan_supps (accs : List FileAcc) : List ASupp :=
-  (fix go (xs : List FileAcc) (i : Nat) (acc : List ASupp) : List ASupp := match xs with
-    | Nil => acc
-    | Cons file_acc rest => go rest (S i)
-          (append ASupp acc (collect_supps i (reverse (Pair(Nat, List Nat)) (FileAcc_supp_lines file_acc))))
-    end) accs Z (Nil ASupp);
+  flatten ASupp (map_indexed FileAcc (List ASupp) (fun (i : Nat) (file_acc : FileAcc) =>
+    collect_supps i (reverse (Pair Nat (List Nat)) (FileAcc_supp_lines file_acc))) accs);
 
 def add_api (o : AOpts) (files : List AFile) (decls : List ADecl)
     (base : List ABase) (d0 : List ADiag) : List ADiag :=
@@ -325,23 +299,23 @@ def emit_ok_exit (o : AOpts) (files : List AFile) (edges : List AEdge)
      emit_ok o files edges decls refs supps okbase
 
 def emit_err_exit (o : AOpts) (files : List AFile) (decls : List ADecl)
-    (refs : List ARef) (ordered : List ADiag) : IO Unit :=
+    (refs : List ARef) (ordered : List LocatedDiag) : IO Unit :=
   do maybe_dump o files decls refs;
-     emit_diags files ordered;
+     io_foreach LocatedDiag (fun (row : LocatedDiag) => println (show_diag row)) ordered;
      exit_err
 
 def emit_result (o : AOpts) (files : List AFile) (edges : List AEdge)
     (decls : List ADecl) (refs : List ARef) (supps : List ASupp)
-    (ordered : List ADiag) (okbase : Bool) : IO Unit := match count_shown ordered with
-  | Z => emit_ok_exit o files edges decls refs supps okbase
-  | S _ => emit_err_exit o files decls refs ordered
+    (ordered : List LocatedDiag) (okbase : Bool) : IO Unit := match ordered with
+  | Nil => emit_ok_exit o files edges decls refs supps okbase
+  | Cons _ _ => emit_err_exit o files decls refs ordered
   end;
 
 def finish_pair (o : AOpts) (files : List AFile) (edges : List AEdge)
     (decls : List ADecl) (refs : List ARef) (okbase : Bool)
     (pair : Pair (List ASupp) (List ADiag)) : IO Unit := let (MkPair supps diags0) := pair in
   emit_result o files edges decls refs supps
-    (sort_diags(files, append ADiag diags0 (supp_diags files supps))) okbase;
+    (visible_diags(files, append ADiag diags0 (supp_diags files supps))) okbase;
 
 def emit_db (o : AOpts) (files : List AFile) (edges : List AEdge)
     (decls : List ADecl) (refs : List ARef) (accs : List FileAcc) (base : List ABase) : IO Unit :=
@@ -366,7 +340,8 @@ def accs_need_base (accs : List FileAcc) : Bool :=
   any FileAcc (fun (acc : FileAcc) => decls_need_base (FileAcc_decls acc)) accs;
 
 def gather_paths (o : AOpts) (scopes : List String) : IO (Either QualityInputError (List String)) :=
-  quality_inventory quality_skip_dir (keep_path o) scopes;
+  quality_inventory_with prim_fs_kind prim_fs_listable prim_fs_list_dir prim_fs_realpath
+    quality_skip_dir (keep_path o) scopes;
 
 def load_accs (paths : List String) (acc : List FileAcc) : IO (Either QualityInputError (List FileAcc)) :=
   (fix go (remaining : List String) (rev : List FileAcc) : IO (Either QualityInputError (List FileAcc)) :=

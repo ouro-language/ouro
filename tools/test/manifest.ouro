@@ -75,7 +75,7 @@ private def manifest_shared_length : List Nat -> List Nat -> Nat -> Nat :=
     | Cons byte left_rest => match right with
       | Nil => count
       | Cons other right_rest =>
-        -- The C host compares prefixes only up to NUL.
+        -- Older C hosts compared prefixes only up to NUL.
         if andb (eq_nat byte other) (notb (is_nul byte)) then
           shared left_rest right_rest (S count)
         else count
@@ -87,14 +87,12 @@ private def manifest_shared_prefix (prefixes : List String) : Maybe String :=
     match prefixes with
     | Nil => Nothing String
     | Cons first rest =>
-        if nullb String rest then Nothing String
-        else
-          let shared : String := foldl String String
-            (fun (common : String) (prefix : String) =>
-              if str_starts prefix common then common
-              else str_slice common Z (manifest_shared_length (str_codes common) (str_codes prefix) Z))
-            first rest in
-          if str_null shared then Nothing String else Just String shared
+        let shared : String := foldl String String
+          (fun (common : String) (prefix : String) =>
+            if str_starts prefix common then common
+            else str_slice common Z (manifest_shared_length (str_codes common) (str_codes prefix) Z))
+          first rest in
+        if str_null shared then Nothing String else Just String shared
     end;
 
 
@@ -102,7 +100,9 @@ def manifest_field (fields : List String) (index : Nat) : String :=
     str_trim (nth String "" index fields);
 
 
-private def manifest_ignored_line (line : String) : Bool :=
+-- Leading whitespace can include a column separator. A prefix match here
+-- still needs the ID from the original first column.
+private def manifest_skip_line (shared : Maybe String) (line : String) : Bool :=
     let trimmed : String := str_ltrim line in
     if str_null trimmed then True
     else
@@ -111,22 +111,22 @@ private def manifest_ignored_line (line : String) : Bool :=
       if is_nul first then
         let clean : String := str_trim (strip_cr line) in
         orb(str_null clean, str_starts clean "#")
-      else eq_nat first ch_hash;
+      else if eq_nat first ch_hash then True
+      else match shared with
+        | Nothing => False
+        | Just prefix => notb (str_starts trimmed prefix)
+        end;
 
 
 private def manifest_parse_row_with_prefix (prefixes : List String) (shared : Maybe String)
     (line_no : Nat) (line : String) : ManifestLine :=
-    if manifest_ignored_line line then ManifestSkip
+    if manifest_skip_line shared line then ManifestSkip
     else
       let id : String := match str_index line "\t" with
         | Just tab => str_trim (str_slice line Z tab)
         | Nothing => manifest_field (str_split line ch_tab) Z
         end in
-      let selected : Bool := match shared with
-        | Nothing => manifest_id_selected prefixes id
-        | Just prefix => str_starts id prefix && manifest_id_selected prefixes id
-        end in
-      if selected then
+      if manifest_id_selected prefixes id then
         let fields : List String := str_split line ch_tab in
         if eq_nat(length String fields, S (S (S (S (S (S Z)))))) then
           let path : String := str_trim (nth String "" (S Z) fields) in
@@ -228,13 +228,8 @@ def manifest_selected_issues (rows : List ManifestRow) : List String :=
 
 
 def manifest_row_pipe (row : ManifestRow) : String :=
-    str_join "|"
-      ([ manifest_row_id row
-      , manifest_row_path row
-      , manifest_row_tool row
-      , manifest_row_expect row
-      , manifest_row_diag row
-      ] : List String);
+    let (MkManifestRow id path tool expect _ diag) := row in
+    str_cat3 (str_cat3 id "|" path) "|" (str_cat3 tool "|" (str_cat3 expect "|" diag));
 
 
 def manifest_rows_text (rows : List ManifestRow) : String :=
@@ -298,14 +293,14 @@ def manifest_process_issue (row : ManifestRow) (result : ProcResult) (output : S
     else str_concat("expected ", manifest_row_expect row);
 
 
-def manifest_run_one (root : String) (out_dir : String)
+def manifest_run_one (check : String -> Bool -> IO (Either NativeTestProcessError ProcResult)) (root : String) (out_dir : String)
     (label : String) (row : ManifestRow) : IO ManifestResult :=
     let id : String := manifest_row_id row in
     let file_path : String := fs_child(root, manifest_row_path row) in
     let log_path : String := fs_child(out_dir, str_concat id ".out") in
     do let! present := fs_exists file_path;
        (if present then
-         do let! outcome := test_check_process file_path True;
+         do let! outcome := check file_path True;
             let output : String := test_process_output outcome in
             match! manifest_write_error log_path output with
             | Just message => manifest_log_write_failure label id log_path message
@@ -330,7 +325,7 @@ def manifest_run_one (root : String) (out_dir : String)
                          io_pure(ManifestResult, MkManifestResult id "fail" 127 log_path "missing file")
          end)
 
-def manifest_run_rows_go (root : String) (out_dir : String)
+def manifest_run_rows_go (check : TestCheck) (root : String) (out_dir : String)
     (label : String) (initial_rows : List ManifestRow) (initial_count : Nat)
     (initial_failures : Nat) (initial_results : List ManifestResult) : IO ManifestRun :=
   (fix go (rows : List ManifestRow) (count : Nat) (failures : Nat)
@@ -338,7 +333,7 @@ def manifest_run_rows_go (root : String) (out_dir : String)
     match rows with
     | Nil => io_pure(ManifestRun, MkManifestRun count failures (reverse_lin ManifestResult results_rev))
     | Cons row rest =>
-        do let! result := manifest_run_one root out_dir label row;
+        do let! result := manifest_run_one check root out_dir label row;
            let next_failures : Nat :=
              if manifest_result_ok result then failures else S failures in
            go(rest, S count, next_failures, Cons ManifestResult result results_rev)
@@ -412,10 +407,10 @@ def manifest_finish (label : String) (out_dir : String) (run : ManifestRun) : IO
                 exit 1)
 
 
-def manifest_run_and_report (manifest : String) (prefixes : List String)
+def manifest_run_and_report (check : TestCheck) (manifest : String) (prefixes : List String)
     (root : String) (label : String) (out_dir : String)
     (selected : List ManifestRow) : IO Unit :=
-    do let! run := manifest_run_rows_go root out_dir label selected
+    do let! run := manifest_run_rows_go check root out_dir label selected
          Z Z (Nil ManifestResult);
        match! fs_write_checked (fs_child out_dir "manifest-report.json")
          (manifest_report manifest root out_dir label prefixes run) with
@@ -425,7 +420,7 @@ def manifest_run_and_report (manifest : String) (prefixes : List String)
        end
 
 
-def manifest_write_rows_then_run (manifest : String) (prefixes : List String)
+def manifest_write_rows_then_run (check : TestCheck) (manifest : String) (prefixes : List String)
     (root : String) (label : String) (out_dir : String)
     (selected : List ManifestRow) : IO Unit :=
     match! fs_mkdir_p_checked out_dir with
@@ -438,19 +433,19 @@ def manifest_write_rows_then_run (manifest : String) (prefixes : List String)
         | Left rows_error =>
             do eprintln (str_concat("MANIFEST_ERROR ", fs_error_message rows_error));
                exit 2
-        | Right _ => manifest_run_and_report manifest prefixes root label out_dir selected
+        | Right _ => manifest_run_and_report check manifest prefixes root label out_dir selected
         end
     end
 
 
-def manifest_execute (args : Args) (manifest : String) (prefixes : List String)
+def manifest_execute (check : TestCheck) (args : Args) (manifest : String) (prefixes : List String)
     (root : String) (label : String) (selected : List ManifestRow) : IO Unit :=
     do let! env_out := load_out;
        let out_dir : String := args_opt_or args "out" env_out in
-       manifest_write_rows_then_run manifest prefixes root label out_dir selected
+       manifest_write_rows_then_run check manifest prefixes root label out_dir selected
 
 
-private def manifest_execute_selected (args : Args) (manifest : String)
+private def manifest_execute_selected (check : TestCheck) (args : Args) (manifest : String)
     (prefixes : List String) (root : String) (label : String)
     (selected : List ManifestRow) : IO Unit :=
     let selected_errors : List String := manifest_selected_issues selected in
@@ -459,14 +454,14 @@ private def manifest_execute_selected (args : Args) (manifest : String)
                  exit 2
     else
       if nullb String selected_errors then
-        manifest_execute args manifest prefixes root label selected
+        manifest_execute check args manifest prefixes root label selected
       else
         do manifest_print_errors selected_errors;
                     exit 2)
 
 
 
-def manifest_run_cli (args : Args) (manifest : String) : IO Unit :=
+def manifest_run_cli (check : TestCheck) (args : Args) (manifest : String) : IO Unit :=
     let prefixes : List String := manifest_prefixes (args_opt_or args "prefix" "") in
     let root : String := args_opt_or args "root" (path_dirname manifest) in
     let label : String := args_opt_or args "suite-label" "MANIFEST_SUITE" in
@@ -481,7 +476,7 @@ def manifest_run_cli (args : Args) (manifest : String) : IO Unit :=
       | Right text =>
           let (MkPair rows parse_errors) := manifest_parse prefixes text in
           if nullb String parse_errors then
-            manifest_execute_selected args manifest prefixes root label rows
+            manifest_execute_selected check args manifest prefixes root label rows
           else
             do manifest_print_errors parse_errors;
                         exit 2

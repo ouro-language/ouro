@@ -1201,7 +1201,7 @@ class CompilerShardTests(unittest.TestCase):
               patch("local_scheduler.available_memory_mb", return_value=32768),
               patch("frontend_regen.ouro1_usable", return_value=True),
               patch.object(native_tool_build, "configure_native_stack"),
-              patch.object(native_tool_build, "tool_inputs", return_value=([entry], {"sources": {}})),
+              patch.object(native_tool_build, "tool_inputs", return_value=([entry], {"entry": entry, "sources": {}})),
               patch.object(native_tool_build, "prepare_emission", side_effect=emission),
               patch("ouro_build.GCS.materialize_generated_c_shards", return_value=([], {})),
               patch("ouro_build.build_c_executable", side_effect=RuntimeError("recorded C worker count")) as compile_c):
@@ -1234,6 +1234,20 @@ class CompilerShardTests(unittest.TestCase):
                 partial = ["compiler_module_names", "compiler_primitive_registry", long_build, "quality_jsonrpc"]
                 self.assertEqual(compiler_shards.prewarm_fixture_order(partial),
                                  [long_build, "compiler_module_names", "compiler_primitive_registry", "quality_jsonrpc"])
+
+    def test_late_expensive_fixtures_start_early_without_reordering_the_suite(self):
+        from ci_gate import compiler_fixture_rows
+
+        names = {name for name, _ in compiler_fixture_rows(compiler_shards.ROOT)}
+        priority = ["compiler_nat_literals", "enum_list", "native_analyze_skeleton", "lsp_synthesis",
+                    "native_sibling_process", "native_linux_source", "compiler_file_copy_helpers",
+                    "compiler_directory_helpers", "native_parallel_worker_replay"]
+        self.assertTrue(set(priority) <= names)
+        native = ["quality_jsonrpc", *priority[:2], "compiler_module_names", *priority[2:]]
+        previous = native.copy()
+        self.assertEqual(compiler_shards.prewarm_fixture_order(native),
+                         [*priority, "quality_jsonrpc", "compiler_module_names"])
+        self.assertEqual(native, previous)
 
     def test_prewarm_cli_rejects_modes_that_own_the_runner_or_verdict(self):
         for extra in (["--verify-with", "ouro1"], ["--native"], ["--suite-probe-failure"], ["--jobs=2"]):

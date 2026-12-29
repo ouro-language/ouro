@@ -230,8 +230,7 @@ private def md_inline_inner_close (raw rest : String) : Bool :=
 -- Keep the existing path and definition checks on the original line. Only
 -- diagnose additional syntax errors in prose, including after a code span.
 private def md_inline_syntax (doc line : String) (prior : List GateIssue) : List GateIssue :=
-    if notb (str_contains line "](" || str_contains line "]:") then prior
-    else let prose := md_inline_prose line in
+    let prose := md_inline_prose line in
       -- Keep the original issue sequence before appending URI diagnostics.
       let finish (issues uris : List GateIssue) :=
         let checked := if nullb GateIssue uris then issues else append GateIssue issues uris in
@@ -307,15 +306,34 @@ private def md_line_target_issues (root : String) (doc : String)
     end) (S (str_len initial_line)) initial_line initial_issues;
 
 
-def markdown_line_link_issues (root : String) (doc : String)
+private def markdown_candidate_lines (candidate : String -> Bool)
+    (inspect : String -> List GateIssue -> IO (List GateIssue))
+    : List String -> List GateIssue -> IO (List GateIssue) :=
+  fix walk (lines : List String) (issues : List GateIssue) : IO (List GateIssue) :=
+    match lines with
+    | Nil => io_pure (List GateIssue) issues
+    | Cons line rest => if notb (candidate line) then walk rest issues
+      else do let! next := inspect line issues;
+              walk rest next
+    end;
+
+-- Removing a code span can join two bytes that were not a link marker.
+private def md_has_link_marker (line : String) : Bool :=
+    str_contains line "](" || str_contains line "]:";
+
+private def md_marked_line_issues (root doc : String)
     (initial_line : String) (initial_issues : List GateIssue) : IO (List GateIssue) :=
     do let! checked := md_line_target_issues root doc initial_line initial_issues;
        io_pure (List GateIssue) (md_inline_syntax doc initial_line checked);
 
+def markdown_line_link_issues (root : String) (doc : String)
+    (initial_line : String) (initial_issues : List GateIssue) : IO (List GateIssue) :=
+    if md_has_link_marker initial_line then md_marked_line_issues root doc initial_line initial_issues
+    else io_pure (List GateIssue) initial_issues;
+
 def markdown_lines_link_issues (root : String) (doc : String)
     (lines : List String) (issues : List GateIssue) : IO (List GateIssue) :=
-  io_fold String (List GateIssue)
-    (fun (acc : List GateIssue) (line : String) => markdown_line_link_issues root doc line acc) issues lines;
+    markdown_candidate_lines md_has_link_marker (md_marked_line_issues root doc) lines issues;
 
 
 def markdown_doc_link_issues (root : String) (doc : String) (issues : List GateIssue) : IO (List GateIssue) :=
@@ -345,7 +363,8 @@ def token_file_exts : List String :=
 
 
 def token_clean (token : String) : String :=
-    foldl String String (fun (acc : String) (mark : String) => str_replace acc mark "") token token_punct;
+    foldl String String (fun (acc mark : String) =>
+      if str_contains acc mark then str_replace acc mark "" else acc) token token_punct;
 
 
 def token_has_repo_prefix (token : String) : Bool :=
@@ -356,21 +375,25 @@ def token_has_file_ext (token : String) : Bool :=
     any String (fun (ext : String) => repo_path_has_ext token ext) token_file_exts;
 
 
-def token_has_glob (token : String) : Bool := orb(str_contains token "*", str_contains token "?");
+def token_has_glob (token : String) : Bool := str_contains token "*" || str_contains token "?";
+
+
+-- Every prefix contains '/' and every extension contains '.'.
+-- Splitting and punctuation removal cannot introduce either byte.
+private def documented_path_bytes (text : String) : Bool := str_contains text "/" && str_contains text ".";
 
 
 def documented_token_issue (root : String) (doc : String) (raw : String)
     (issues : List GateIssue) : IO (List GateIssue) :=
+    if notb (documented_path_bytes raw) then io_pure (List GateIssue) issues else
     let token : String := token_clean raw in
-    match andb (notb (token_has_glob token))
-          (andb(token_has_repo_prefix token, token_has_file_ext token)) with
-    | False => io_pure(List GateIssue, issues)
-    | True => match! fs_exists (repo_join root token) with
+    if notb (token_has_glob token) && token_has_repo_prefix token && token_has_file_ext token then
+      match! fs_exists (repo_join root token) with
         | True => io_pure(List GateIssue, issues)
         | False => io_pure (List GateIssue)
             (issue_add (str_concat "documented path does not exist: " token) doc issues)
-        end
-    end;
+      end
+    else io_pure (List GateIssue) issues;
 
 
 def documented_tokens_issues (root : String) (doc : String)
@@ -385,12 +408,12 @@ def documented_line_may_have_path (line : String) : Bool :=
 
 -- The extracted runtime keeps its arena for the process lifetime. Tokenize one
 -- candidate line at a time so long prose-only sections do not allocate tokens
--- that cannot satisfy the repository-prefix rule.
+-- that cannot pass the prefix and extension checks.
 def documented_lines_issues (root : String) (doc : String)
     (lines : List String) (issues : List GateIssue) : IO (List GateIssue) :=
-  io_fold String (List GateIssue) (fun (acc : List GateIssue) (line : String) =>
-    if documented_line_may_have_path line then documented_tokens_issues root doc (str_tokens line) acc
-    else io_pure(List GateIssue, acc)) issues lines;
+    markdown_candidate_lines
+      (fun (line : String) => documented_path_bytes line && documented_line_may_have_path line)
+      (fun (line : String) => documented_tokens_issues root doc (str_tokens line)) lines issues;
 
 
 def documented_doc_issues (root : String) (doc : String) (issues : List GateIssue) : IO (List GateIssue) :=

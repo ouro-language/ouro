@@ -3,7 +3,7 @@
 -- arrive already built over the structural worker protocol.
 
 import "core.ouro", "scan_types.ouro", "../../std/json_types.ouro", "../../std/char.ouro",
-  "../../std/natx.ouro", "../quality/input_error.ouro", "../../std/collections.ouro";
+  "../../std/natx.ouro", "../quality/input_error.ouro", "../analyze/suppression_command.ouro", "../../std/collections.ouro";
 
 def cg_rules_path (root : String) : String := qr_child root "quality/clippy_grade_rules.json";
 
@@ -11,43 +11,12 @@ def cg_load_rules (root : Json) : List (Pair String QrClippy) := qr_load_clip_ru
 
 def cg_disable_prefix : String := "ouro-clippy:disable";
 
-def cg_disable_id (raw : String) : String := match qt_find raw "disable=" with
-    | Nothing => ""
-    | Just i => let start : Nat := add i 8 in
-        let tok : String :=
-          (fix take (tf : Nat) (j : Nat) : String := match tf with
-            | Z => prim_string_slice raw start (j - start)
-            | S t2 => if j < prim_string_length raw then
-                if byte_is_space (prim_string_byte_at raw j) then prim_string_slice raw start (j - start)
-                else take(t2, j + 1)
-              else prim_string_slice raw start (j - start)
-            end) (add(prim_string_length raw, 1)) start in
-        let t : String := qt_strip tok in
-        let t2 : String := if prim_string_ends t "," then
-            prim_string_slice t 0 (sub(prim_string_length t, 1))
-          else t in
-        let t3 : String := if prim_string_ends t2 ")" then
-            prim_string_slice t2 0 (sub(prim_string_length t2, 1))
-          else t2 in
-        if prim_string_ends t3 ";" then prim_string_slice t3 0 (sub(prim_string_length t3, 1)) else t3
-    end;
-
 -- Only a directive at the start of an actual line comment can grant an
 -- exception. A string literal or explanatory prose is not policy authority.
 def cg_directive (raw : String) (code_line : String) : String :=
-    let start : Nat := prim_string_length (cg_code code_line) in
-    if start < prim_string_length raw then
-      qt_strip (prim_string_slice raw (start + 2) (prim_string_length raw - (start + 2)))
-    else "";
-
-def cg_has_reason (directive : String) : Bool := match qt_find directive "reason=" with
-    | Nothing => False
-    | Just start => let boundary : Bool := match start with
-          | Z => True | S previous => byte_is_space (prim_string_byte_at directive previous) end in
-        let reason : String := qt_strip (prim_string_slice directive (add start 7)
-          (sub(prim_string_length directive, add start 7))) in
-        let empty_reasons : List String := [ "", "\"\"", "''" ] in
-        andb(boundary, notb (elem String prim_string_eq reason empty_reasons))
+    match qt_comment_body_start raw code_line with
+    | Nothing => ""
+    | Just start => qt_strip (prim_string_slice raw start (prim_string_length raw - start))
     end;
 
 def cg_add_sup (xs : List (Pair Nat (List String))) (line : Nat)
@@ -62,38 +31,37 @@ def cg_add_sup (xs : List (Pair Nat (List String))) (line : Nat)
 def cg_scan_suppress (mp : List (Pair String QrClippy)) (profile : String)
     (path : String) (lines : List String) (code_lines : List String)
     (acc : List QrFinding) : Pair (List QrFinding) (List (Pair Nat (List String))) :=
-    (fix go (fuel : Nat) (xs : List String) (codes : List String) (n : Nat) (out : List QrFinding)
+    (fix go (xs : List String) (codes : List String) (n : Nat) (out : List QrFinding)
         (sup : List (Pair Nat (List String))) : Pair (List QrFinding) (List (Pair Nat (List String))) :=
-      match fuel with
-      | Z => MkPair(List QrFinding, List (Pair(Nat, List String)), out, sup)
-      | S fuel2 => match xs with
+      match xs with
         | Nil => MkPair(List QrFinding, List (Pair(Nat, List String)), out, sup)
         | Cons raw rest => match codes with
           | Nil => MkPair(List QrFinding, List (Pair(Nat, List String)), out, sup)
-          | Cons code_line remaining => let directive : String := cg_directive raw code_line in
-            if prim_string_starts directive cg_disable_prefix then
-              if orb (qt_contains directive "disable-all") (qt_contains directive "disable=*") then
-                go fuel2 rest remaining (n + 1)
-                  (cg_add out (cg_hit mp profile "OURO-CLIPPY-SUPPRESS-001" path n
-                    (cg_word_col raw "ouro-clippy") raw "")) sup
-              else
-                let rid : String := cg_disable_id directive in
+          | Cons code_line remaining => match qt_comment_body_start raw code_line with
+            | Nothing => go rest remaining (S n) out sup
+            | Just marker => if qt_starts_at raw marker cg_disable_prefix then
+                let command := qt_supp_command raw (marker + prim_string_length "ouro-clippy:") False in
+                let rid := QtSuppCommand_code command in
+                let hit (id : String) (col : Nat) (suffix : String) := cg_hit mp profile id path n col raw suffix in
+                let wide := prim_string_eq rid "*" || QtSuppCommand_wide command in
+                let checked := if wide then cg_add out (hit "OURO-CLIPPY-SUPPRESS-001" (S marker) "") else out in
+                if prim_string_eq rid "*" then go rest remaining (S n) checked sup else
                 match qr_lookup_clip mp rid with
-                | Nothing => go fuel2 rest remaining (n + 1)
-                      (cg_add out (cg_hit mp profile "OURO-CLIPPY-SUPPRESS-003" path n
-                        (cg_word_col raw rid) raw (qt_cat3 "Unknown rule: " rid "."))) sup
-                | Just _ => if cg_has_reason directive then
-                      go fuel2 rest remaining (n + 1) out (cg_add_sup(cg_add_sup sup n rid, n + 1, rid))
-                    else go fuel2 rest remaining (n + 1)
-                        (cg_add out (cg_hit mp profile "OURO-CLIPPY-SUPPRESS-002" path n
-                          (cg_word_col raw "ouro-clippy") raw (qt_cat3 "Rule: " rid
-                            ". Supply a nonempty reason; this directive does not suppress a finding.")))
-                        sup
+                | Nothing =>
+                    let col := if prim_string_length rid == 0 then S marker else S (QtSuppCommand_code_at command) in
+                    go rest remaining (S n) (cg_add checked (hit "OURO-CLIPPY-SUPPRESS-003" col
+                      (qt_cat3 "Unknown rule: " rid "."))) sup
+                | Just _ =>
+                    if notb (QtSuppCommand_has_reason command) then
+                      go rest remaining (S n) (cg_add checked (hit "OURO-CLIPPY-SUPPRESS-002" (S marker)
+                        (qt_cat3 "Rule: " rid ". Supply a nonempty reason; this directive does not suppress a finding."))) sup
+                    else if wide then go rest remaining (S n) checked sup
+                    else go rest remaining (S n) checked (cg_add_sup (cg_add_sup sup n rid) (S n) rid)
                 end
-            else go fuel2 rest remaining (n + 1) out sup
+              else go rest remaining (S n) out sup
+            end
           end
-        end
-      end) (add(length String lines, 1)) lines code_lines 1 acc (Nil (Pair(Nat, List String)));
+      end) lines code_lines 1 acc (Nil (Pair(Nat, List String)));
 
 def cg_line_rules (sup : List (Pair Nat (List String))) (line : Nat) : List String :=
     lookup Nat (List String) eq_nat line sup ?? Nil String;
@@ -363,10 +331,13 @@ def cg_s_incomplete (mp : List (Pair String QrClippy)) (profile : String)
 -- suppression or report a malformed directive.
 def cg_scan_file (mp : List (Pair String QrClippy)) (profile : String) (root : String) (_source_root : String)
   (abs_path : String) (text : String) (proofs : Either QualityInputError (List CgSProof)) : List QrFinding :=
-    let path : String := qr_rel root abs_path in
     match proofs with
-    | Left error => ([cg_s_incomplete mp profile path (quality_input_message error)] : List QrFinding)
-    | Right built => let has_prefix : Bool := prim_string_contains text cg_disable_prefix in
+    | Left error => [cg_s_incomplete mp profile (qr_rel root abs_path) (quality_input_message error)]
+    | Right built =>
+      let has_prefix : Bool := prim_string_contains text cg_disable_prefix in
+      if nullb CgSProof built && notb has_prefix then []
+      else
+        let path : String := qr_rel root abs_path in
         let source_size : Nat := prim_string_length text in
         let needs_anchors : Bool := any CgSProof (fun (proof : CgSProof) =>
           let (MkCgSProof _ _ _ range _) := proof in

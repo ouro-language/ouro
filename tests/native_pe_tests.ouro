@@ -437,6 +437,11 @@ def pe_test_byte_step_checks : List Test :=
          | Right packed => pe_bytes_equal (prim_string_to_char_codes packed) bytes end)
     , pe_test_error String "PE measured buffer reports the first invalid byte in the next chunk"
         (PeInvalidByte 257) (pe_checked_buffer (append Nat prefix [257, 256]))
+    , assert_true "PE instruction fragments preserve zero and high bytes"
+        (match pe_checked_fragment suffix with | Left _ => False
+         | Right packed => pe_bytes_equal (prim_string_to_char_codes packed) suffix end)
+    , pe_test_error String "PE instruction fragments reject the first invalid byte"
+        (PeInvalidByte 257) (pe_checked_fragment [0, 257, 256])
     , assert_true "PE byte equality accepts two empty lists"
         (pe_bytes_equal [] [])
     , assert_true "PE byte equality rejects a shorter left list with the same prefix"
@@ -464,6 +469,18 @@ private def pe_test_byte_values : Bool :=
           (andb (pe_bytes_equal (pe_le32 next) [next, 0, 0, 0]) (check next))
       end) 256;
 
+private def pe_test_map_label_padding : Test :=
+    let leaf : List Nat := [1,0,0,0] in
+    let functions : List PeFunctionInfo :=
+      [PeFunctionInfoData 1 16 17 [] leaf, PeFunctionInfoData 2 17 18 b"abc" leaf,
+       PeFunctionInfoData 3 18 19 b"defg" leaf, PeFunctionInfoData 4 19 20 b"hijkl" leaf] in
+    let (PeFunctionTablesData _ _ names _) := pe_encode_function_tables functions 96 in
+    pe_test_bytes "PE function map aligns adjacent entries to four-byte boundaries" names
+      [1,0,0,0, 16,0,0,0, 17,0,0,0, 0,0,0,0,
+       2,0,0,0, 17,0,0,0, 18,0,0,0, 3,0,0,0, 97,98,99,0,
+       3,0,0,0, 18,0,0,0, 19,0,0,0, 4,0,0,0, 100,101,102,103,
+       4,0,0,0, 19,0,0,0, 20,0,0,0, 5,0,0,0, 104,105,106,107,108,0,0,0];
+
 def pe_test_table_checks : List Test :=
     [ match pe_check_bytes pe_test_large_bytes with
       | Left error => test_fail("PE validates a full section with bounded byte recursion", pe_test_error_text error)
@@ -474,6 +491,7 @@ def pe_test_table_checks : List Test :=
         (pe_check_bytes (append(Nat, pe_zeros (mul 4 256), [300, 301] : List Nat)))
     , pe_test_error (List Nat) "PE checks the final partial byte chunk" (PeInvalidByte 511)
         (pe_check_bytes (append(Nat, pe_zeros (add(mul 8 256, 7)), [511] : List Nat)))
+    , pe_test_map_label_padding
     , assert_true "PE selects all 256 digit values and serializes every low byte" pe_test_byte_values
     , assert_true "PE digit extraction retains the excess after saturation"
         (pe_test_digit 65550 256 255 270)
@@ -619,12 +637,21 @@ def pe_test_program_rejections (program : PeProgram) : List PeTestRejection :=
         (PeProgramParts text ro data symbols libraries fixups functions 99)
     , PeRejectedProgram "unmapped entry function" (PeMissingEntry 1)
         (PeProgramParts text ro data symbols libraries fixups ([] : List PeFunction) entry)
+    , PeRejectedProgram "missing second function symbol precedes size and label checks" (PeMissingSymbol 99)
+        (PeProgramParts text ro data symbols libraries fixups
+          (append PeFunction functions [PeCodeFunction 99 0 [256] PeLeaf]) entry)
     , PeRejectedProgram "unknown image fixup symbol" (PeMissingSymbol 99)
         (PeProgramParts text ro data symbols libraries ([PeRel32 PeText 14 18 (PeSymbolTarget 99)] : List PeFixup) functions entry)
     , PeRejectedProgram "unknown IAT fixup" (PeMissingImport 99)
         (PeProgramParts text ro data symbols libraries ([PeRel32 PeText 14 18 (PeImportTarget 99)] : List PeFixup) functions entry)
     , PeRejectedProgram "fixup extends beyond section" (PeInvalidFixup 18)
         (PeProgramParts text ro data symbols libraries ([PeRva32 PeText 18 (PeSymbolTarget 1)] : List PeFixup) functions entry)
+    , PeRejectedProgram "truncated VA64 slot precedes missing target" (PeInvalidFixup 1)
+        (PeProgramParts (Cons Nat 195 (pe_zeros 7)) ro data symbols libraries
+          [PeVa64 PeText 1 (PeSymbolTarget 99)] [PeCodeFunction 1 1 b"entry" PeLeaf] entry)
+    , PeRejectedProgram "last byte of VA64 slot precedes missing target" (PeNonzeroFixup 1)
+        (PeProgramParts [195, 0, 0, 0, 0, 0, 0, 0, 255] ro data symbols libraries
+          [PeVa64 PeText 1 (PeSymbolTarget 99)] [PeCodeFunction 1 1 b"entry" PeLeaf] entry)
     , PeRejectedProgram "fixup origin before field end" (PeInvalidFixup 14)
         (PeProgramParts text ro data symbols libraries ([PeRel32 PeText 14 17 (PeImportTarget 1)] : List PeFixup) functions entry)
     , PeRejectedProgram "fixup origin beyond code" (PeInvalidFixup 14)
@@ -689,6 +716,16 @@ private def pe_test_segment_fixture (name : String) : Test :=
       end
     end;
 
+private def pe_test_patched_prolog : Test :=
+    let title := "segmented PE validates the patched prolog against the original text extent" in
+    let text := append Nat [72, 129, 236, 0, 0, 0, 0, 72, 129, 196, 40, 0, 0, 0, 195] (pe_zeros 33) in
+    let program := PeProgramParts text [] [] [PeNamedSymbol 1 PeText 0, PeNamedSymbol 2 PeText 47] []
+      [PeRel32 PeText 3 7 (PeSymbolTarget 2)] [PeCodeFunction 1 15 b"entry" (PeCallFrame [] 40)] 1 in
+    match pe_test_segmented program with
+    | Left error => test_fail title (pe_test_error_text error)
+    | Right image => pe_test_slice title (str_codes image) pe_header_size [72, 129, 236, 40, 0, 0, 0]
+    end;
+
 private def pe_test_patch_batches : List Test :=
     let target := PeSymbolTarget 1 in
     let program (last : PeFixup) :=
@@ -701,7 +738,8 @@ private def pe_test_patch_batches : List Test :=
         patches [PeCodeFunction 1 1 b"entry" PeLeaf] 1 in
     let image := program (PeVa64 PeText 4097 target) in
     let title := "segmented PE keeps all bytes and relocations across a fixup batch" in
-    [match pe_write_image image with
+    [pe_test_patched_prolog,
+     match pe_write_image image with
      | Left error => test_fail title (pe_test_error_text error)
      | Right original => let (PeImageFile bytes _) := original in
        match pe_test_segmented image with
@@ -878,6 +916,10 @@ def pe_test_fixup_step_checks : List Test :=
     let symbols : List PeSymbol := [PeNamedSymbol 1 PeText 0, PeNamedSymbol 1 PeText 4,
       PeNamedSymbol 2 PeReadOnly 0] in
     let index : PeSymbolIndex := pe_symbol_index_from_symbols symbols in
+    let mismatched : PeSymbolIndex := pe_symbol_index_node 99 (PeNamedSymbol 1 PeText 0)
+      PeSymbolIndexEmpty PeSymbolIndexEmpty in
+    let invalid : PeSymbolIndex := pe_symbol_index_node 99 (PeNamedSymbol 1 PeImports 0)
+      PeSymbolIndexEmpty PeSymbolIndexEmpty in
     let first : PeFixup := PeRva32 PeText 8 (PeSymbolTarget 1) in
     let work : Unit -> Either PeError PeFixupStep := pe_plan_fixup_step lookup index [] first
       0 4 True (append Nat (pe_zeros 8) [41,42,43,44]) in
@@ -896,6 +938,12 @@ def pe_test_fixup_step_checks : List Test :=
         (pe_plan_fixup_step lookup index [] (PeRel32 PeText 0 3 (PeSymbolTarget 99)) 0 12 True [] MkUnit)
     , pe_test_error PeFixupStep "PE fixup step retains missing target before order" (PeMissingSymbol 99)
         (pe_plan_fixup_step lookup index [] (PeRva32 PeText 0 (PeSymbolTarget 99)) 0 12 True [] MkUnit)
+    , pe_test_error PeFixupStep "PE rejects a symbol whose ID differs from its index key" (PeMissingSymbol 99)
+        (pe_plan_fixup_step lookup mismatched [] (PeRva32 PeText 0 (PeSymbolTarget 99)) 0 0 False [] MkUnit)
+    , pe_test_error PeFixupStep "PE checks the relative origin before a mismatched symbol ID" (PeInvalidFixup 4)
+        (pe_plan_fixup_step lookup mismatched [] (PeRel32 PeText 4 7 (PeSymbolTarget 99)) 0 12 True [] MkUnit)
+    , pe_test_error PeFixupStep "PE checks the symbol ID before its location and fixup order" (PeMissingSymbol 99)
+        (pe_plan_fixup_step lookup invalid [] (PeVa64 PeText 0 (PeSymbolTarget 99)) 0 12 True [] MkUnit)
     , pe_test_error PeFixupStep "PE fixup step rejects backward order after valid slot and target" (PeUnorderedFixup 0)
         (pe_plan_fixup_step lookup index [] (PeRva32 PeText 0 (PeSymbolTarget 1)) 0 12 True [] MkUnit)
     , pe_test_error (List PePatch) "PE fixup planner propagates complete runner error"

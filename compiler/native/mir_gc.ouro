@@ -3,64 +3,151 @@
 -- Call-site annotations are checked against this graph; they are not evidence
 -- from which the graph is inferred. Collector bodies and collector calls have
 -- deliberately different effects: their body must be NoGc, their call MayGc.
-import "mir_flow.ouro", "mir_model.ouro", "mir_managed.ouro", "x64.ouro";
+import "mir_flow.ouro", "mir_lookup.ouro", "mir_model.ouro", "mir_managed.ouro", "nat_index.ouro", "x64.ouro";
 
 def mir_gc_is_no_gc (gc : MirGc) : Bool := match gc with | MirNoGc => True | MirMayGc => False end;
 
 def mir_managed_collectors (program : MirProgram) : List Nat :=
     mir_managed_allocation_ids (fun (collector : Nat) (_ : Nat) => collector) program;
 
-private def mir_gc_target_with (libraries : List MirLibrary) (is_collector has_body : Nat -> Bool)
+private def mir_gc_external_no_gc (find_external : Nat -> Maybe MirExtern) (id : Nat) : Bool :=
+    match find_external id with | Nothing => False
+    | Just external => mir_gc_is_no_gc (mir_extern_gc external) end;
+
+private def mir_gc_direct_with (find_external : Nat -> Maybe MirExtern) (is_collector has_body : Nat -> Bool)
+    (id : Nat) : Bool :=
+    if is_collector id then False else if has_body id then True else mir_gc_external_no_gc find_external id;
+
+private def mir_gc_target_with (find_external : Nat -> Maybe MirExtern) (is_collector has_body : Nat -> Bool)
     (target : MirCallTarget) : Bool :=
     match target with | MirIndirect _ _ => False
-    | MirDirect id => match is_collector id with | True => False | False =>
-        match has_body id with | True => True | False =>
-          match mir_find_extern id libraries with | Nothing => False
-          | Just external => mir_gc_is_no_gc (mir_extern_gc external) end end end end;
+    | MirDirect id => mir_gc_direct_with find_external is_collector has_body id end;
 
 def mir_gc_target_no_gc (libraries : List MirLibrary) (collectors : List Nat)
     (bodies : List Nat) : MirCallTarget -> Bool :=
-    mir_gc_target_with libraries (mir_id_membership collectors) (mir_id_membership bodies);
+    mir_gc_target_with (mir_extern_lookup libraries) (mir_id_membership collectors) (mir_id_membership bodies);
 
--- Share one membership index within a round. A shrinking candidate list
--- needs a new index before the next round starts.
+-- Allocation and indirect calls make a body MayGc in the first round.
+-- Only direct calls can make it MayGc in a later round.
+private inductive MirGcSummary : Type :=
+  | MirGcMayCollect : Nat -> MirGcSummary
+  | MirGcCalls : Nat -> List Nat -> MirGcSummary;
+
+private def mir_gc_block_calls : List MirInstruction -> Nat -> List Nat -> MirGcSummary :=
+    fix scan (rows : List MirInstruction) (id : Nat) (targets : List Nat) : MirGcSummary :=
+      match rows with | Nil => MirGcCalls id targets
+      | Cons instruction tail => match instruction with
+        | MirManagedAlloc _ _ _ _ _ => MirGcMayCollect id
+        | MirCall _ _ target _ => match target with
+          | MirIndirect _ _ => MirGcMayCollect id
+          | MirDirect callee => scan tail id (Cons Nat callee targets) end
+        | MirMove _ _ | MirBinaryOp _ _ _ _ | MirCompare _ _ _ _ | MirConvert _ _ _ => scan tail id targets
+        | MirLoad _ _ _ | MirStore _ _ _ | MirLoadAt _ _ _ | MirStoreAt _ _ _ => scan tail id targets
+        | MirAddress _ _ | MirPointerAdd _ _ _ | MirManagedContext _ => scan tail id targets end end;
+
+private def mir_gc_summary (function : MirFunction) : MirGcSummary :=
+    let (MirFunctionDef id _ _ _ _ _ blocks) := function in
+    (fix visit (pending : List MirBlock) (calls : List Nat) : MirGcSummary :=
+      match pending with | Nil => MirGcCalls id calls
+      | Cons block rest => let (MirBlockDef _ instructions _) := block in
+        let summary := mir_gc_block_calls instructions id calls in
+        match summary with | MirGcMayCollect _ => summary
+        | MirGcCalls _ targets => if nullb MirBlock rest then summary else visit rest targets end
+      end) blocks [];
+
+private def mir_gc_summary_id (summary : MirGcSummary) : Nat :=
+    match summary with | MirGcMayCollect id => id | MirGcCalls id _ => id end;
+
+private def mir_gc_summary_no_gc (no_gc : Nat -> Bool) (summary : MirGcSummary) : Bool :=
+    match summary with | MirGcMayCollect _ => False | MirGcCalls _ calls => all Nat no_gc calls end;
+
 def mir_gc_body_no_gc (libraries : List MirLibrary) (collectors : List Nat)
     (bodies : List Nat) : MirFunction -> Bool :=
-    let no_gc : MirCallTarget -> Bool := mir_gc_target_no_gc libraries collectors bodies in
-    fun (function : MirFunction) => match function with | MirFunctionDef _ _ _ _ _ _ blocks =>
-      all MirBlock (fun (block : MirBlock) => match block with | MirBlockDef _ instructions _ =>
-        all MirInstruction (fun (instruction : MirInstruction) => match instruction with
-          | MirManagedAlloc _ _ _ _ _ => False
-          | MirCall _ _ target _ => no_gc target
-          | MirMove _ _ | MirBinaryOp _ _ _ _ | MirCompare _ _ _ _ | MirConvert _ _ _ => True
-          | MirLoad _ _ _ | MirStore _ _ _ | MirLoadAt _ _ _ | MirStoreAt _ _ _ => True
-          | MirAddress _ _ | MirPointerAdd _ _ _ | MirManagedContext _ => True end)
-          instructions end) blocks end;
+    let no_gc := mir_gc_direct_with (mir_extern_lookup libraries)
+      (mir_id_membership collectors) (mir_id_membership bodies) in
+    fun (function : MirFunction) => mir_gc_summary_no_gc no_gc (mir_gc_summary function);
 
--- Start with all bodies and remove any body whose outgoing call escapes the
--- set. A closed recursive SCC remains NoGc; a MayGc exit removes the complete
--- SCC. Each changed round strictly shrinks the set. The existing flow budget
--- bounds rounds and an unfinished classification is always a resource error.
+-- A repeated ID stays callable while any of its rows survives. Keep row order and multiplicity.
+private def mir_gc_infer_rows (find_external : Nat -> Maybe MirExtern) (is_collector : Nat -> Bool)
+    : Nat -> List MirGcSummary -> Either MirError (List Nat) :=
+  fix classify (remaining : Nat) (candidates : List MirGcSummary) : Either MirError (List Nat) :=
+    match remaining with | Z => Left MirError (List Nat) MirResourceExhausted
+    | S next => let lookup := nat_index_lookup_from MirGcSummary mir_gc_summary_id candidates in
+      let has_body (id : Nat) : Bool := match lookup id with | Nothing => False | Just _ => True end in
+      let no_gc := mir_gc_direct_with find_external is_collector has_body in
+      let kept := filter MirGcSummary (mir_gc_summary_no_gc no_gc) candidates in
+      match eq_nat(length MirGcSummary kept, length MirGcSummary candidates) with
+      | True => Right MirError (List Nat) (map MirGcSummary Nat mir_gc_summary_id candidates)
+      | False => classify next kept end end;
+
+private def mir_gc_unique_bodies : List Nat -> EntryIndex -> Maybe EntryIndex :=
+  fix index (ids : List Nat) (seen : EntryIndex) : Maybe EntryIndex :=
+    match ids with | Nil => Just EntryIndex seen
+    | Cons id rest => match entry_index_try_reserve id seen with
+      | Nothing => Nothing EntryIndex | Just updated => index rest updated end end;
+
+private def mir_gc_reverse_body (edges : NatIndex (List Nat)) (summary : MirGcSummary) : NatIndex (List Nat) :=
+    match summary with | MirGcMayCollect _ => edges
+    | MirGcCalls caller calls => foldl Nat (NatIndex (List Nat)) (fun (index : NatIndex (List Nat)) (callee : Nat) =>
+        let callers : List Nat := fromMaybe (List Nat) [] (nat_index_lookup (List Nat) index callee) in
+        -- All call sites for this caller are visited together.
+        let linked : Bool := match callers with | Nil => False | Cons latest _ => eq_nat latest caller end in
+        if linked then index else nat_index_set (List Nat) callee (Cons Nat caller callers) index) edges calls end;
+
+private inductive MirGcPlan : Type :=
+  | MirGcPlanOf : List MirGcSummary -> EntryIndex -> List Nat -> MirGcPlan;
+
+private def mir_gc_plan_body (no_gc : Nat -> Bool) (plan : MirGcPlan) (function : MirFunction) : MirGcPlan :=
+    let (MirGcPlanOf callers removed wave) := plan in
+    let seed (id : Nat) : MirGcPlan := MirGcPlanOf callers (entry_index_reserve id removed) (Cons Nat id wave) in
+    let summary := mir_gc_summary function in
+    match summary with | MirGcMayCollect id => seed id
+    | MirGcCalls id calls => match calls with | Nil => plan | Cons _ _ =>
+        if all Nat no_gc calls then MirGcPlanOf (Cons MirGcSummary summary callers) removed wave
+        else seed id end end;
+
+private def mir_gc_propagate (find_external : Nat -> Maybe MirExtern) (ids : List Nat)
+    (after_first : Nat) (plan : MirGcPlan) : Either MirError (List Nat) :=
+    let (MirGcPlanOf callers initial_removed first) := plan in
+    match first with | Nil => Right MirError (List Nat) ids | Cons _ _ =>
+    match after_first with | Z => Left MirError (List Nat) MirResourceExhausted | S budget =>
+      let edges := foldl MirGcSummary (NatIndex (List Nat)) mir_gc_reverse_body (NatIndexEmpty (List Nat)) callers in
+      let expand (state : Pair EntryIndex (List Nat)) (id : Nat) : Pair EntryIndex (List Nat) :=
+        -- A NoGc import with this ID keeps the call safe after the body leaves.
+        if mir_gc_external_no_gc find_external id then state else mir_expand_neighbors edges state id in
+      (fix visit (remaining : Nat) (removed : EntryIndex) (wave : List Nat) : Either MirError (List Nat) :=
+        match foldl Nat (Pair EntryIndex (List Nat)) expand (MkPair EntryIndex (List Nat) removed []) wave with
+        | MkPair updated pending => match pending with
+          | Nil => Right MirError (List Nat) (filter Nat (fun (id : Nat) =>
+              match entry_index_lookup id updated with | Nothing => True | Just _ => False end) ids)
+          -- Even the last removal needs another round to confirm convergence.
+          | Cons _ _ => match remaining with | Z => Left MirError (List Nat) MirResourceExhausted
+            | S next => visit next updated pending end end end) budget initial_removed first end end;
+
 def mir_gc_infer (fuel : Nat) (program : MirProgram) : Either MirError (List Nat) :=
-    match program with | MirProgramDef functions _ libraries _ =>
-      let collectors : List Nat := mir_managed_collectors program in
-      (fix classify (remaining : Nat) (candidates : List MirFunction) : Either MirError (List Nat) :=
-        match remaining with | Z => Left MirError (List Nat) MirResourceExhausted
-        | S next => let bodies : List Nat := map MirFunction Nat mir_function_id candidates in
-          let kept : List MirFunction := filter MirFunction
-            (mir_gc_body_no_gc libraries collectors bodies) candidates in
-          match eq_nat(length MirFunction kept, length MirFunction candidates) with
-          | True => Right MirError (List Nat) bodies
-          | False => classify next kept end end) fuel functions end;
+    match fuel with | Z => Left MirError (List Nat) MirResourceExhausted
+    | S after_first => let (MirProgramDef functions _ libraries _) := program in
+      let ids := map MirFunction Nat mir_function_id functions in
+      let is_collector := mir_id_membership (mir_managed_collectors program) in
+      let find_external := mir_extern_lookup libraries in
+      match mir_gc_unique_bodies ids EntryIndexEmpty with
+      | Nothing => mir_gc_infer_rows find_external is_collector fuel (map MirFunction MirGcSummary mir_gc_summary functions)
+      | Just bodies => let has_body (id : Nat) : Bool :=
+          match entry_index_lookup id bodies with | Nothing => False | Just _ => True end in
+        let no_gc := mir_gc_direct_with find_external is_collector has_body in
+        mir_gc_propagate find_external ids after_first (foldl MirFunction MirGcPlan (mir_gc_plan_body no_gc)
+          (MirGcPlanOf [] EntryIndexEmpty []) functions) end end;
 
 def mir_gc_check_instruction (libraries : List MirLibrary) (collectors : List Nat)
     (bodies : List Nat) : Nat -> MirInstruction -> Either MirError Unit :=
     let has_body : Nat -> Bool := mir_id_membership bodies in
-    let no_gc : MirCallTarget -> Bool := mir_gc_target_with libraries (mir_id_membership collectors) has_body in
+    let no_gc : MirCallTarget -> Bool :=
+      mir_gc_target_with (mir_extern_lookup libraries) (mir_id_membership collectors) has_body in
     fun (caller : Nat) (instruction : MirInstruction) => match instruction with
-    | MirCall gc _ target _ =>
-        mir_require (orb(notb (mir_gc_is_no_gc gc), no_gc target))
-          (MirGcCallMismatch(caller, match target with | MirDirect id => id | MirIndirect _ _ => 0 end))
+    | MirCall gc _ target _ => match gc with
+      | MirMayGc => Right MirError Unit MkUnit
+      | MirNoGc => mir_require (no_gc target)
+          (MirGcCallMismatch(caller, match target with | MirDirect id => id | MirIndirect _ _ => 0 end)) end
     | MirManagedAlloc _ allocator collector _ _ =>
         match mir_require(has_body allocator, MirGcUnsafeRuntime allocator) with
         | Left err => Left MirError Unit err

@@ -331,14 +331,17 @@ compares the two complete generated C files at p1 and p2 and builds
 `tools/native_build.ouro` with hosted fuel 60000. It retains the installed
 seed, C comparison inputs, P and their receipts.
 
-A separate Windows worker uses the same verified seed for the hosted
-regressions on syntax, module names, the compiler driver, incremental
+Four Windows jobs share the same verified seed. Each builds a batch of
+four or five regression suites and runs each executable separately.
+The suites cover syntax, module names, the compiler driver, incremental
 compilation, constructor lookup, compiler indexes, the primitive registry,
 lowering, runtime helper identities, managed phase boundaries and
 calls, arithmetic, string intrinsics, GC, MIR, liveness, code generation
 and PE emission.
-They run in parallel with N1. The final job requires these
-checks and the six native behavior runs. An additional Windows worker runs
+Up to two groups run at a time alongside the compiler stages. This limits
+competition for Windows runners when P finishes and N1 becomes ready.
+The final job requires all four groups and the six native behavior runs.
+An additional Windows worker runs
 the runtime suite with N1 alongside the N2 build. Its separate
 `pilot-N1-runtime` artifact records the bounded-file probe and GC fixtures.
 Only N2 and N3 supply behavior observations to the verifier.
@@ -368,25 +371,25 @@ Regenerate it from the repository root after reviewing any law changes.
 PYTHONPATH=scripts python -c "from test_native_selfhost import ROOT, cli_oracle; (ROOT / 'tests/native_stage/cli-check.golden').write_bytes(cli_oracle())"
 ```
 
-The [Windows x64 run](https://github.com/ouro-language/ouro/actions/runs/51720829219)
-at [`173ee08b`](https://github.com/ouro-language/ouro/commit/173ee08b479839a1d87a61e24818b2f0f0e8bde8)
-used 370 ordered source files. Each unsigned image had 42,118,144 bytes.
+The [Windows x64 run](https://github.com/ouro-language/ouro/actions/runs/52514173311)
+at [`48cc5912`](https://github.com/ouro-language/ouro/commit/48cc5912f29630db7bcd506a6e4ecdd72bdc7a77)
+used 378 ordered source files. Each unsigned image had 43,948,544 bytes.
 N1, N2 and N3 matched byte for byte. The six separate behavior suites
 compiled 20 programs and ran 28 checks across N2 and N3.
 
 | Image | Built by | Elapsed seconds | Peak committed bytes |
 | --- | --- | ---: | ---: |
-| N1 | C-hosted P | 1809.187 | 3,604,602,880 |
-| N2 | N1 | 9104.843 | 6,420,406,272 |
-| N3 | N2 | 9096.610 | 6,420,398,080 |
+| N1 | C-hosted P | 1160.657 | 3,690,209,280 |
+| N2 | N1 | 8324.015 | 6,751,264,768 |
+| N3 | N2 | 7346.938 | 6,751,268,864 |
 
 | Input or artifact | SHA-256 |
 | --- | --- |
-| Ordered compiler inputs | `59853cf108a3e2804bcc7dea06663369cbd30f2b1763924d4e7477575eb38561` |
-| Verified C bootstrap compiler | `6f0414bbb32a3f185e8c669b2924b08d5a3884b9ad427f9f6741d9ac01f8f6c4` |
-| Hosted producer P | `757bd324c074c1c7399116b12046341260b763b75dc7cc13cdba1042478bb1fb` |
-| N1, N2 and N3 | `717be72f44c7d0aa71a8915191aa8a68ce30bcaf1891e4e2b05e88460878ffbd` |
-| `evidence.json` | `e4079605bc59ab1ea0408985764cd4bae5d70b43079f8d6269e9ab7f5216f392` |
+| Ordered compiler inputs | `dd5c827ea6d056b937f0c9cd9de8236590a6a6d4f49138362138874b95e3f3be` |
+| Verified C bootstrap compiler | `e2b6b8db35b31c38e515f3464a868ed82d687165bdc69a5d8a6bf9bab155fc79` |
+| Hosted producer P | `3bda754fa3d0646752d8df4ee6ef99c7546b925f6b803c387b0d19ab38f6b4c6` |
+| N1, N2 and N3 | `9d47fd5a396e1b808aa1ad55f0e69d6000d1b115af829b187c1d267af131f35e` |
+| `evidence.json` | `d79fcbba4debb56e07b039424c06651ab41bdaf946f2964fc1aa8e892fcff745` |
 
 The [Windows tool workflow](ci.md#native-tool-acceptance) uses N3 from
 this run. To recover after the artifacts expire, check out the recorded
@@ -410,6 +413,190 @@ The verifier compares every byte of the unsigned N2 and N3 images.
 Acceptance of this chain does not promote a seed or certify an isolated
 release host. The bootstrap and external validation jobs still use host
 tools.
+
+### Measure native compiler phases
+
+For a separate diagnostic build, pass `--timings` first to the positional
+producer built from [native_build.ouro](../tools/native_build.ouro).
+Use `ouro-native-build --timings ROOT.ouro OUT.exe [UNIT.ouro ...]`.
+For a self-build, use the same producer, root and ordered unit list as
+the stage under study. Choose a separate output path and compare the
+complete image with the ordinary build. The P7 observer still requires
+the original command, empty stderr and all three emissions.
+
+The producer prints the output path on stdout after success. It writes one
+line per completed phase to stderr, such as
+`native-build: phase=codegen elapsed_ms=142`. A failed phase reports its
+time before the diagnostic. Later phases do not run.
+
+| Phase | Work included |
+| --- | --- |
+| `read` | Read the explicit units or collect the import closure |
+| `check` | Validate the request and check the source program |
+| `lower` | Resolve the entry, replay declarations, check erasure and lower to MIR |
+| `mir` | Validate MIR, optimize it and recheck rewrites |
+| `codegen` | Encode and place functions, prepare metadata and check byte buffers |
+| `pe` | Lay out the image, apply fixups and write PE bytes in memory |
+| `publish` | Stage, verify and rename the output file |
+
+These are elapsed wall times. The C host clock has one-second resolution.
+An invalid timestamp string or a clock that moves backward gives
+`elapsed_ms=unavailable`. Compare repeated runs on the same host.
+
+The Win64 backend encodes each body independently of its final address.
+It places functions in MIR order using the running sum of their sizes.
+Placement adjusts the probe call, fixup offsets and return addresses.
+The producer currently processes one function at a time.
+
+### Save and reuse the verified Windows compiler
+
+Download `N3.zip` and `evidence.zip` from the GitHub Actions run named
+in the [seed description](native_seed.json) before its artifacts expire.
+Keep both archives outside the source tree. The stage records in `N3.zip`
+are required even if you have already saved the executable.
+
+In a hosted checkout with the same compiler inputs, set `cache` to the
+directory containing both archives. Run the following in a shell with
+Python 3 from the repository root. Start with a fresh `_build/p7`.
+The check reads both expected hashes from the checkout and rechecks the
+ordered inputs, N3 stage records and executable without running the image.
+
+```sh
+set -eu
+test ! -e _build/p7
+python3 -m zipfile -e "$cache/N3.zip" _build/p7/N3
+python3 -m zipfile -e "$cache/evidence.zip" _build/p7
+PYTHONPATH=scripts python3 -B - <<'PY'
+from pathlib import Path
+import native_selfhost as p7
+
+pin = p7.evidence.native_json(Path("docs/native_seed.json"))
+p7.require(p7.sha256_file(p7.DIR / "evidence.json") == pin["evidence_sha256"], "wrong P7 report")
+p7.require(p7.sha256_file(p7.DIR / "N3/N3.exe") == pin["sha256"], "wrong N3 image")
+p7.verify_downloaded_seed(str(pin["run"]), pin["revision"])
+PY
+```
+
+Stop on any error. A verified copy supplies the starting compiler for
+the [native source tree](#native-source-tree). The rebuild still produces
+both successors from source and compares their full images.
+
+## Native source tree
+
+On Windows x86-64, keep an accepted unsigned compiler and its evidence
+together. The [seed description](native_seed.json) names the GitHub run,
+source revision, evidence hash and N3 image hash. Retrieve the `N3` and
+`evidence` artifacts from that run and verify the [P7 observations](#verify-native-self-hosting-on-windows-x64)
+before using the compiler. You can also [restore a saved copy](#save-and-reuse-the-verified-windows-compiler).
+Place the verified N3 executable at
+`seed/ouro-native-build.exe` in the checkout. The seed directory must
+contain only that image. No command below downloads or promotes a seed.
+
+With the [installed tools](tooling.md#standalone-native-tools) on hand,
+use PowerShell from the checkout root. Create `_build` first if needed.
+Choose fresh destinations and keep the sources and parent directories
+immutable for the duration of the checks.
+
+```powershell
+$coil = (Resolve-Path .\_build\native\coil.exe).Path
+& $coil toolchain sources --source . --out _build/standalone
+if ($LASTEXITCODE -ne 0) { throw "Source export failed" }
+& $coil toolchain release check --root _build/standalone
+if ($LASTEXITCODE -ne 0) { throw "Native input check failed" }
+Push-Location _build/standalone
+try {
+    & $coil toolchain check --profile source-native --out _build/check --quiet --echo-output
+    if ($LASTEXITCODE -ne 0) { throw "Source checks failed" }
+    & $coil toolchain rebuild --selfhost --source . --out _build/successors --stages 3 --no-cache
+    if ($LASTEXITCODE -ne 0) { throw "Native successor images differ or the build failed" }
+} finally { Pop-Location }
+```
+
+The [exporter](../tools/native_sources.ouro) reads the ordered source
+catalog, verifies the input digests, copies the files into a new directory
+and checks both trees again. It includes the compiler, installed tools,
+every standard library module and their transitive imports. It also copies
+the lint rule registries, the standard library API baseline and its
+[fingerprint fragments](../quality/api_surface/),
+`Ouro.seal`, the license, the trust description, the
+[manifest](native_source.tsv), the seed description and the seed itself.
+The separate seed copy is useful when moving the sources to a fresh host.
+The rebuild command always uses the compiler beside the loaded driver.
+To start from the exported tree alone, create `_build` there and run
+
+```powershell
+New-Item -ItemType Directory -Path _build/start
+Copy-Item seed/ouro-native-build.exe _build/start/
+.\_build\start\ouro-native-build.exe tools/native_tools.ouro _build/start/ouro-tools.exe
+if ($LASTEXITCODE -ne 0) { throw "Tool driver build failed" }
+.\_build\start\ouro-tools.exe --source . --out _build/native
+```
+
+The separate start directory preserves the single-file seed inventory.
+The [successor protocol](tooling.md#native-successor-rebuild) records the
+exact compiler inputs and compares the complete unsigned images. The
+[Windows checks](ci.md#native-tool-acceptance) also require the seed to
+match the same ordered compiler graph as the checkout.
+
+When the compiler changes, a successful export alone cannot establish
+convergence. The exporter checks the pinned seed and the source inventory.
+The rebuild compares the two successors. A change to code generation can
+make the first successor differ from the second even on identical inputs.
+
+For example, the seed from [`743ede3c`](https://github.com/ouro-language/ouro/commit/743ede3cd3bdb103ec73470f30b47d74dd5f00a8)
+built the 378 units at [`48cc5912`](https://github.com/ouro-language/ouro/commit/48cc5912f29630db7bcd506a6e4ecdd72bdc7a77)
+into a 43,949,056-byte N2. N3 had 43,948,544 bytes. The rebuild correctly
+returned exit code 1. Keep both images, the streams and `rebuild.sources`
+for diagnosis. Do not promote either image from a failed comparison.
+Use an [accepted P7 build](#verify-native-self-hosting-on-windows-x64)
+of the same compiler graph, [update the pins](ci.md#native-tool-acceptance)
+and repeat the full rebuild in a fresh directory.
+
+### Regenerate the native inventory
+
+After changing an installed entry point, import, source or required document,
+run the [generator](../tools/native_source_inventory.ouro) with a freshly
+built toolchain. It walks the import graph from the compiler, every
+catalog entry including the workers, and all `.ouro` files under `std/`.
+This includes modules used only by applications. Start with a clean
+standard library directory and review any new paths. The exporter checks
+the standard library inventory and the list of API fragments even in a
+larger checkout. When adding a fragment, update the [source policy](../tools/native_source_policy.ouro)
+and the [transfer](../scripts/native_selfhost.py) and [receiver](../.github/scripts/native-rebuild.ps1)
+checks before regenerating.
+
+The generator writes two files into a new directory. The path list uses ordinal sorting. Digest rows use lowercase
+SHA-256, two spaces, a relative path and LF. The digest list covers the
+newly generated path catalog and excludes the digest list itself.
+
+```powershell
+.\_build\native\coil.exe toolchain sources --inventory --source . --out _build/inventory
+if ($LASTEXITCODE -ne 0) { throw "Inventory generation failed" }
+Copy-Item _build/inventory/tools/native_source_catalog.ouro tools/native_source_catalog.ouro
+Copy-Item _build/inventory/docs/native_source.tsv docs/native_source.tsv
+```
+
+Rebuild the tools after a catalog change. Run the generator again into a
+different directory and compare both outputs byte for byte. Commit source
+changes together with their regenerated files. Full-checkout tests and
+the explicit Anvil C comparison remain outside the exported roots.
+
+### Recover the historical host
+
+The repository retains the [C bootstrap](#c-bootstrap), generated stage0
+and hosted regression suites for independent comparisons. They are absent
+from the exported tree. For a known pre-retirement source snapshot, use
+a separate directory in a Git clone containing the P8 merge.
+
+```sh
+git worktree add --detach ../ouro-p8 ecdd098353798bd7d44d9b7a110085bdfc3a8324
+cd ../ouro-p8
+python3 -B scripts/ouro_build.py build --no-cache
+```
+
+Use the [pinned recovery inputs](#pinned-recovery-inputs) and the build
+instructions from that revision. Keep its caches and build outputs outside
+the standalone tree.
 
 ## Host-bound build boundary
 
@@ -449,11 +636,11 @@ checking may still be required by release validation.
 | Current owner and callers | Role today | Replacement and removal condition |
 | --- | --- | --- |
 | Compiler checker and typed semantic suites | Program acceptance, retained laws, generated cases, scale and depth checks | OCaml/Dune/opam and independent Python Core replay are retired. Host supervision of these Ouro tests remains until the native control plane implements its required contracts. |
-| `compiler/backend.ouro`, `compiler/print_c.ouro`, `compiler/stage0/`; build/tool/stage drivers invoke a C compiler | Program builds, compiler bootstrap, and CI | Direct native code generation and executable writing for the retained slice, plus reproducible native successor stages, before C emission and generated C seed are removed in P9. |
-| Generated programs and the split frontend use [runtime](../runtime/) files `ouro_rt.c`, `ouro_rt.h`, `ouro_io.c`, `ouro_io.h`, `bootstrap.c` and `frontend_link.c` | Values, closures, primitive fast paths, allocation, process entry, IO, and frontend result lifetimes | Ouro runtime, working GC, platform/startup APIs, primitive implementations, and lifecycle tests before P5–P9 retirement. |
-| `scripts/ouro_build.py`, frontend regeneration and packing, [stage loop driver](../scripts/stage_loop.py), [stage loop launcher](../scripts/stage_loop.sh) and build and CLI launchers | Daily build orchestration, cache handling, regeneration, bootstrap comparison | Native module/build driver and rebuild-and-compare command, with matching errors, determinism, and cache-independent behavior in P7–P9. C sharding need not survive when C output disappears. |
-| Python/shell CI, quality, memory, and release scripts; native gate launchers still use host build machinery | Required repository and release validation | Implement the useful checks in Ouro, migrate every active caller, and preserve strict failures before P8–P9 removal. Existing native policy subsets do not establish full parity. |
-| `ccache`; C build/cache driver | Optional compilation accelerator | Remove C-specific discovery, flags, and configuration after the native cache owns retained cache behavior and there are no C consumers. |
+| `compiler/backend.ouro`, `compiler/print_c.ouro` and `compiler/stage0/` | C bootstrap, hosted builds and comparisons | The [Windows source tree](#native-source-tree) excludes the C emitter and generated seed. Its compiler writes PE images directly. Keep the [recovery path](#recover-the-historical-host) available. |
+| C-generated programs and the split frontend use [runtime](../runtime/) files `ouro_rt.c`, `ouro_rt.h`, `ouro_io.c`, `ouro_io.h`, `bootstrap.c` and `frontend_link.c` | Values, closures, primitive fast paths, allocation, process entry, IO and frontend result lifetimes | The native compiler uses the Ouro runtime and Windows platform APIs. Retain the C runtime for hosted consumers and compare [runtime behavior](ci.md#native-tool-acceptance) independently of compiler image equality. |
+| `scripts/ouro_build.py`, frontend regeneration and packing, [stage loop driver](../scripts/stage_loop.py), [stage loop launcher](../scripts/stage_loop.sh) and hosted launchers | Hosted build orchestration, caches, regeneration and bootstrap comparison | Native `coil toolchain rebuild` builds both successors from the exported tree with caching disabled. The hosted stage loop still checks generated C and bootstrap drift. |
+| Python and shell CI, quality, memory and release scripts | Repository validation, process supervision and evidence collection | Keep each hosted check until its callers have migrated and the replacement preserves strict failures. See the [gate inventory](native_repo_gates.md#compatibility-and-host-reference-boundaries) for the remaining boundaries. |
+| `ccache` and the C build driver | Optional accelerator for hosted builds | The Windows source export omits the C cache, its configuration and tool discovery. The [CI compiler cache](ci.md#caches) is for hosted jobs. |
 | WinHTTP from `std/http.ouro` | The native Windows backend supports experimental HTTP POST. The C host has no HTTP transport. | The [Windows probes](ci.md#native-tool-acceptance) exercise status codes, binary bodies, rejected requests and timeouts with an empty PATH. The release host needs separate isolation checks. |
 | Windows `Sleep` from `std/async.ouro` | Sequential native delays | Full `Nat` seconds are consumed as finite one-second OS waits. The [observer](../.github/scripts/native-platform.ps1) checks timing, sequencing and failures without a shell command for the delay. |
 | Git, CI runner, signing tools; Node for `site/` and editor extensions | Source/release environment and separate integrations | Remain external environment; they must not provide hidden compiler, runtime, or required native CLI/build semantics. |

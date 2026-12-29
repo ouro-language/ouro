@@ -75,12 +75,11 @@ def check_term_using (infer : CheckEnvironment -> List CoreTerm -> InferGoal -> 
           end
       end) fuel ctx Z (Nil CoreTerm) term expected;
 
-def infer_branch_expected_checked
+private def infer_branch_with_params
     (fuel : Nat) (sig : CheckEnvironment) (ind : Nat) (nparams : Nat) (nindices : Nat)
-    (args : List CoreTerm) (predicate : CoreTerm) (index : Nat) (arity : Nat)
+    (params : List CoreTerm) (predicate : CoreTerm) (index : Nat) (arity : Nat)
     (ctor : Ctor) : CheckResult CoreTerm :=
     let (MkCtor _ ctor_type) := ctor in
-    let params : List CoreTerm := take CoreTerm nparams args in
     check_bind CoreTerm CoreTerm (instantiate_params_checked_indexed fuel sig params ctor_type)
       (fun (instantiated : CoreTerm) =>
         check_bind PiList CoreTerm (peel_pis_checked_indexed sig fuel instantiated)
@@ -91,15 +90,22 @@ def infer_branch_expected_checked
                 let (MkSpine head result_args) := spine in
                 check_bind Nat CoreTerm
                   (check_from_maybe(Nat, CheckMalformedCore CheckCaseMetadata, asInd head))
-                  (fun (actual_ind : Nat) => check_bind Unit CoreTerm
-                      (check_require (andb (eqNat actual_ind ind)
+                  (fun (actual_ind : Nat) =>
+                    let depth : Nat := length CoreTerm domains in
+                    match check_require (andb (eqNat actual_ind ind)
                         (andb (eqNat(length CoreTerm result_args, add nparams nindices))
-                          (eqNat(length CoreTerm domains, arity))))
-                        (CheckMalformedCore CheckCaseMetadata))
-                      (fun (_shape : Unit) =>
-                        CheckOk CoreTerm (branch_expected ind nparams
-                          params predicate index domains
-                          (drop CoreTerm nparams result_args)))))));
+                          (eqNat depth arity)))
+                        (CheckMalformedCore CheckCaseMetadata) with
+                    | CheckErr failure => CheckErr CoreTerm failure
+                    | CheckOk _ => CheckOk CoreTerm (branch_expected_at_depth ind nparams
+                        params predicate index depth domains (drop CoreTerm nparams result_args))
+                    end))));
+
+def infer_branch_expected_checked
+    (fuel : Nat) (sig : CheckEnvironment) (ind : Nat) (nparams : Nat) (nindices : Nat)
+    (args : List CoreTerm) (predicate : CoreTerm) (index : Nat) (arity : Nat)
+    (ctor : Ctor) : CheckResult CoreTerm :=
+    infer_branch_with_params fuel sig ind nparams nindices (take CoreTerm nparams args) predicate index arity ctor;
 
 def infer_branch_expected (fuel : Nat) (sig : CheckEnvironment) (ind : Nat) (nparams : Nat) (nindices : Nat)
     (args : List CoreTerm) (predicate : CoreTerm) (index : Nat) (arity : Nat)
@@ -112,7 +118,11 @@ def infer_check_branches
     (fuel : Nat) (sig : CheckEnvironment) (ctx : List CoreTerm) (ind : Nat) (nparams : Nat) (nindices : Nat)
     (args : List CoreTerm) (predicate : CoreTerm)
     : List Ctor -> List Nat -> List CoreTerm -> Nat -> CheckResult Unit :=
-  fix branches (ctors : List Ctor) (arities : List Nat)
+  fun (all_ctors : List Ctor) (all_arities : List Nat) (all_bodies : List CoreTerm) (first_index : Nat) =>
+  let params : List CoreTerm :=
+    if let Nil := all_ctors then [] else if let Nil := all_arities then []
+    else if let Nil := all_bodies then [] else take CoreTerm nparams args in
+  (fix branches (ctors : List Ctor) (arities : List Nat)
       (bodies : List CoreTerm) (index : Nat) : CheckResult Unit :=
     match ctors with
     | Nil => match arities, bodies with
@@ -123,7 +133,7 @@ def infer_check_branches
         end
     | Cons ctor rest => match arities, bodies with
         | Cons arity arities', Cons body bodies' => check_bind CoreTerm Unit
-              (infer_branch_expected_checked fuel sig ind nparams nindices args predicate index arity ctor)
+              (infer_branch_with_params fuel sig ind nparams nindices params predicate index arity ctor)
               (fun (expected : CoreTerm) =>
                 check_bind Unit Unit (check_term_using infer sig fuel ctx body expected)
                   (fun (_branch : Unit) => branches rest arities' bodies' (S index)))
@@ -131,7 +141,7 @@ def infer_check_branches
         | Nil, Cons _ _ => CheckErr(Unit, CheckMalformedCore CheckCaseMetadata)
         | Cons _ _, Nil => CheckErr(Unit, CheckMalformedCore CheckCaseMetadata)
         end
-    end;
+    end) all_ctors all_arities all_bodies first_index;
 
 def infer_term (infer : CheckEnvironment -> List CoreTerm -> InferGoal -> CheckResult CoreTerm)
     (fuel : Nat) (sig : CheckEnvironment) (ctx : List CoreTerm) (term : CoreTerm) : CheckResult CoreTerm :=
@@ -223,18 +233,20 @@ def inference_application_input : Nat -> CoreTerm -> List ApplicationFrame -> Ch
 inductive ApplicationType : Type :=
   | MkApplicationType : Nat -> List CoreTerm -> CoreTerm -> CoreTerm -> ApplicationType;
 
+private def inference_substituted_application_type (fuel : Nat) (sig : CheckEnvironment)
+    (count : Nat) (values : List CoreTerm) (typ : CoreTerm) : CheckResult ApplicationType :=
+    match pi_view_checked_indexed fuel sig (subst_many count values typ) with
+    | CheckErr failure => CheckErr ApplicationType failure
+    | CheckOk parts => let (MkPi domain codomain) := parts in
+        CheckOk(ApplicationType, MkApplicationType Z (Nil CoreTerm) domain codomain)
+    end;
+
 def inference_application_type (fuel : Nat) (sig : CheckEnvironment)
     (count : Nat) (values : List CoreTerm) (typ : CoreTerm) : CheckResult ApplicationType :=
     match fuel with | Z => CheckErr ApplicationType CheckResourceLimit
-    | S _ => match piViewRaw typ with
-        | Just parts => let (MkPi domain codomain) := parts in
-          CheckOk(ApplicationType, MkApplicationType count values (subst_many count values domain) codomain)
-        | Nothing => check_map PiParts ApplicationType
-            (fun (parts : PiParts) =>
-              let (MkPi domain codomain) := parts in
-              MkApplicationType Z (Nil CoreTerm) domain codomain)
-            (pi_view_checked_indexed fuel sig (subst_many count values typ))
-        end
+    | S _ => if let CPi domain codomain := (typ : CoreTerm) then
+        CheckOk(ApplicationType, MkApplicationType count values (subst_many count values domain) codomain)
+      else inference_substituted_application_type fuel sig count values typ
     end;
 
 def infer_application_spine
@@ -250,14 +262,14 @@ def infer_application_spine
                 (values : List CoreTerm) (typ : CoreTerm) : CheckResult CoreTerm :=
               match remaining with | Nil => CheckOk(CoreTerm, subst_many count values typ)
               | Cons frame rest => let (MkApplicationFrame frame_fuel actual_argument) := frame in
-                check_bind ApplicationType CoreTerm
-                  (inference_application_type frame_fuel sig count values typ)
-                  (fun (parts : ApplicationType) =>
-                    let (MkApplicationType bindings replacements domain codomain) := parts in
-                    check_bind Unit CoreTerm
-                      (check_term_using (descend frame_fuel) sig frame_fuel ctx actual_argument domain)
-                      (fun (_argument : Unit) =>
-                        apply(rest, S bindings, Cons CoreTerm actual_argument replacements, codomain)))
+                match inference_application_type frame_fuel sig count values typ with
+                | CheckErr failure => CheckErr CoreTerm failure
+                | CheckOk parts => let (MkApplicationType bindings replacements domain codomain) := parts in
+                    match check_term_using (descend frame_fuel) sig frame_fuel ctx actual_argument domain with
+                    | CheckErr failure => CheckErr CoreTerm failure
+                    | CheckOk _ => apply(rest, S bindings, Cons CoreTerm actual_argument replacements, codomain)
+                    end
+                end
               end) frames Z (Nil CoreTerm) head_type));
 
 -- Argument applications also keep their pending cumulative checks in data.
@@ -271,8 +283,10 @@ def inference_finish_applications (sig : CheckEnvironment)
   fix finish (frames : List ApplicationCheckFrame) (actual_type : CoreTerm) : CheckResult CoreTerm :=
     match frames with | Nil => CheckOk CoreTerm actual_type
     | Cons frame rest => let (MkApplicationCheckFrame fuel domain argument codomain) := frame in
-        check_bind Unit CoreTerm (check_cumulative_indexed fuel sig actual_type domain)
-          (fun (_argument : Unit) => finish(rest, subst argument codomain))
+        match check_cumulative_indexed fuel sig actual_type domain with
+        | CheckErr failure => CheckErr CoreTerm failure
+        | CheckOk _ => finish(rest, subst argument codomain)
+        end
     end;
 
 def inference_check_last_argument
@@ -280,8 +294,10 @@ def inference_check_last_argument
     (fuel : Nat) (sig : CheckEnvironment) (ctx : List CoreTerm)
     (argument : CoreTerm) (domain : CoreTerm) (codomain : CoreTerm)
     (frames : List ApplicationCheckFrame) : CheckResult CoreTerm :=
-    check_bind Unit CoreTerm (check_term_using (descend fuel) sig fuel ctx argument domain)
-      (fun (_argument : Unit) => inference_finish_applications sig frames (subst argument codomain));
+    match check_term_using (descend fuel) sig fuel ctx argument domain with
+    | CheckErr failure => CheckErr CoreTerm failure
+    | CheckOk _ => inference_finish_applications sig frames (subst argument codomain)
+    end;
 
 def infer_single_application
     (descend : Nat -> CheckEnvironment -> List CoreTerm -> InferGoal -> CheckResult CoreTerm)
@@ -289,34 +305,40 @@ def infer_single_application
     (function : CoreTerm) (argument : CoreTerm) : CheckResult CoreTerm :=
     (fix collect (actual_argument : CoreTerm) (current_fuel : Nat) (head : CoreTerm)
         (frames : List ApplicationCheckFrame) : CheckResult CoreTerm :=
-      check_bind CoreTerm CoreTerm (descend current_fuel sig ctx (IGTerm head))
-        (fun (function_type : CoreTerm) =>
-          check_bind PiParts CoreTerm (pi_view_checked_indexed current_fuel sig function_type)
-            (fun (parts : PiParts) => match parts with
-              | MkPi domain codomain => match actual_argument with
-                  | CApp next_function next_argument => match current_fuel with
-                      | Z => CheckErr CoreTerm CheckResourceLimit
-                      | S checking_fuel => match checking_fuel with
-                          | Z => CheckErr CoreTerm CheckResourceLimit
-                          | S nested_fuel => collect next_argument nested_fuel next_function
-                                (Cons ApplicationCheckFrame
-                                  (MkApplicationCheckFrame checking_fuel domain actual_argument codomain) frames)
-                          end
-                      end
-                  | CRel _ => inference_check_last_argument descend current_fuel sig ctx actual_argument domain codomain frames
-                  | CSort _ => inference_check_last_argument descend current_fuel sig ctx actual_argument domain codomain frames
-                  | CPi _ _ => inference_check_last_argument descend current_fuel sig ctx actual_argument domain codomain frames
-                  | CLam _ _ => inference_check_last_argument descend current_fuel sig ctx actual_argument domain codomain frames
-                  | CLetIn _ _ _ => inference_check_last_argument descend current_fuel sig ctx actual_argument domain codomain frames
-                  | CConst _ => inference_check_last_argument descend current_fuel sig ctx actual_argument domain codomain frames
-                  | CInd _ => inference_check_last_argument descend current_fuel sig ctx actual_argument domain codomain frames
-                  | CConstruct _ _ _ => inference_check_last_argument descend current_fuel sig ctx actual_argument domain codomain frames
-                  | CStrBytes _ _ => inference_check_last_argument descend current_fuel sig ctx actual_argument domain codomain frames
-                  | CStrLit _ _ => inference_check_last_argument descend current_fuel sig ctx actual_argument domain codomain frames
-                  | CCase _ _ _ _ => inference_check_last_argument descend current_fuel sig ctx actual_argument domain codomain frames
-                  | CFix _ _ _ _ _ => inference_check_last_argument descend current_fuel sig ctx actual_argument domain codomain frames
+      match descend current_fuel sig ctx (IGTerm head) with
+      | CheckErr failure => CheckErr CoreTerm failure
+      | CheckOk function_type => match current_fuel with
+          | Z => CheckErr CoreTerm CheckResourceLimit
+          | S checking_fuel =>
+              let apply (domain : CoreTerm) (codomain : CoreTerm) : CheckResult CoreTerm :=
+                match actual_argument with
+                | CApp next_function next_argument =>
+                  match checking_fuel with
+                  | Z => CheckErr CoreTerm CheckResourceLimit
+                  | S nested_fuel => collect next_argument nested_fuel next_function
+                        (Cons ApplicationCheckFrame
+                          (MkApplicationCheckFrame checking_fuel domain actual_argument codomain) frames)
                   end
-              end))) argument fuel function (Nil ApplicationCheckFrame);
+                | CRel _ => inference_check_last_argument descend current_fuel sig ctx actual_argument domain codomain frames
+                | CSort _ => inference_check_last_argument descend current_fuel sig ctx actual_argument domain codomain frames
+                | CPi _ _ => inference_check_last_argument descend current_fuel sig ctx actual_argument domain codomain frames
+                | CLam _ _ => inference_check_last_argument descend current_fuel sig ctx actual_argument domain codomain frames
+                | CLetIn _ _ _ => inference_check_last_argument descend current_fuel sig ctx actual_argument domain codomain frames
+                | CConst _ => inference_check_last_argument descend current_fuel sig ctx actual_argument domain codomain frames
+                | CInd _ => inference_check_last_argument descend current_fuel sig ctx actual_argument domain codomain frames
+                | CConstruct _ _ _ => inference_check_last_argument descend current_fuel sig ctx actual_argument domain codomain frames
+                | CStrBytes _ _ => inference_check_last_argument descend current_fuel sig ctx actual_argument domain codomain frames
+                | CStrLit _ _ => inference_check_last_argument descend current_fuel sig ctx actual_argument domain codomain frames
+                | CCase _ _ _ _ => inference_check_last_argument descend current_fuel sig ctx actual_argument domain codomain frames
+                | CFix _ _ _ _ _ => inference_check_last_argument descend current_fuel sig ctx actual_argument domain codomain frames
+                end in
+              if let CPi domain codomain := (function_type : CoreTerm) then apply domain codomain
+              else match pi_view_reduced_checked_indexed current_fuel sig function_type with
+                | CheckErr failure => CheckErr CoreTerm failure
+                | CheckOk parts => let (MkPi domain codomain) := parts in apply domain codomain
+                end
+          end
+      end) argument fuel function (Nil ApplicationCheckFrame);
 
 def infer_application
     (descend : Nat -> CheckEnvironment -> List CoreTerm -> InferGoal -> CheckResult CoreTerm)
@@ -402,7 +424,8 @@ def infer_case_shape (infer : CheckEnvironment -> List CoreTerm -> InferGoal -> 
                                         (andb(eqNat actual_ind ind, eqNat(length CoreTerm args, add nparams nindices)))
                                         (CheckMalformedCore CheckCaseMetadata))
                                       (fun (_arguments : Unit) => check_bind Unit CoreTerm
-                                          (check_return_pred_checked_indexed fuel sig info (take CoreTerm nparams args) predicate_type)
+                                          (return_pred_from_decl fuel sig ind nparams decl
+                                            (take CoreTerm nparams args) predicate_type)
                                           (fun (_motive : Unit) => infer sig ctx
                                               (IGCaseBranches ind nparams nindices arities args predicate scrutinee bodies))))
                             end)))
@@ -419,7 +442,7 @@ def infer_case_branches (infer : CheckEnvironment -> List CoreTerm -> InferGoal 
       (fun (decl : IndDecl) =>
         let (MkIndDecl _ _ _ _ ctors) := decl in
         check_map Unit CoreTerm (fun (_branches : Unit) =>
-          mk_app(predicate, append(CoreTerm, drop CoreTerm nparams args, [scrutinee] : List CoreTerm)))
+          CApp (mk_app predicate (drop CoreTerm nparams args)) scrutinee)
           (infer_check_branches infer fuel sig ctx ind nparams nindices args predicate ctors arities bodies Z));
 
 -- Direct descent to an application head uses that goal's logical budget.
@@ -437,18 +460,59 @@ def infer_deferred : Nat -> Nat -> CheckEnvironment -> List CoreTerm -> Nat -> L
           let infer : CheckEnvironment -> List CoreTerm -> InferGoal -> CheckResult CoreTerm := descend fuel' in
           match goal with
           | IGTerm term =>
-              if let CLetIn value annotation body := (term : CoreTerm) then
-                infer_deferred next_guard fuel' sig ctx count values (IGLet value annotation body)
+              let materialize (input : CoreTerm) : CheckResult CoreTerm :=
+                let_bodies_result CoreTerm count
+                  (infer_term infer fuel' sig ctx (subst_many count values input)) in
+              match term with
+              | CLetIn value annotation body =>
+                  infer_deferred next_guard fuel' sig ctx count values (IGLet value annotation body)
+              -- The omitted IGApp dispatch still consumes both budgets.
+              | CApp function argument => match count with
+                  | S _ => materialize term
+                  | Z => let_bodies_result CoreTerm Z
+                      (match next_guard with
+                       | Z => CheckErr CoreTerm CheckResourceLimit
+                       | S app_guard => match fuel' with
+                           | Z => CheckErr CoreTerm CheckResourceLimit
+                           | S app_fuel => infer_application
+                               (fun (limit : Nat) (next_sig : CheckEnvironment) (next_ctx : List CoreTerm) (next_goal : InferGoal) =>
+                                 infer_deferred app_guard limit next_sig next_ctx Z (Nil CoreTerm) next_goal)
+                               app_fuel sig ctx function argument
+                           end
+                       end)
+                  end
               -- A constructor has no local references. Keep both budget checks from the IGCtor step.
-              else if let CConstruct ind index nparams := (term : CoreTerm) then match next_guard with
+              | CConstruct ind index nparams => match next_guard with
                 | Z => CheckErr CoreTerm CheckResourceLimit
                 | S _ => match fuel' with
                     | Z => CheckErr CoreTerm CheckResourceLimit
                     | S _ => infer_constructor_indexed sig ind index nparams
                     end
                 end
-              else let_bodies_result CoreTerm count
-                (infer_term infer fuel' sig ctx (subst_many count values term))
+              | CRel index => match count with
+                  | S _ => materialize term
+                  | Z => match lookup_ctx ctx index with
+                      | Just typ => CheckOk CoreTerm typ
+                      | Nothing => let_bodies_result CoreTerm Z
+                          (CheckErr CoreTerm (CheckMalformedCore (CheckUnboundVariable index)))
+                      end
+                  end
+              | CSort level => CheckOk CoreTerm (CSort (S level))
+              | CPi _ _ => materialize term | CLam _ _ => materialize term
+              | CConst name => match check_environment_type name sig with
+                  | Just typ => CheckOk CoreTerm typ
+                  | Nothing => CheckErr CoreTerm (CheckMalformedCore (CheckUnboundGlobal name))
+                  end
+              | CInd name => match next_guard with
+                  | Z => CheckErr CoreTerm CheckResourceLimit
+                  | S _ => match fuel' with
+                      | Z => CheckErr CoreTerm CheckResourceLimit
+                      | S _ => let_bodies_result CoreTerm count (infer_inductive_indexed sig name)
+                      end
+                  end
+              | CStrBytes _ _ => materialize term | CStrLit _ _ => materialize term
+              | CCase _ _ _ _ => materialize term | CFix _ _ _ _ _ => materialize term
+              end
           | IGPi domain codomain => infer_pi infer fuel' sig ctx domain codomain
           | IGLam annotation body => infer_lambda infer fuel' sig ctx annotation body
           | IGApp function argument => infer_application descend fuel' sig ctx function argument

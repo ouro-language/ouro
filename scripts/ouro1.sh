@@ -992,16 +992,12 @@ EOF
 			BIN=$(prepare_tool tools/lint.ouro "$BIN" native)
 		fi
 		BIN=$(installed_executable "$BIN")
+		if [ "$need_style" -eq 1 ]; then
+			# The bundled sibling supports series. An explicit override only promises single-file mode.
+			unset OURO_LINT_STYLE_EXE
+		fi
 		# MSYS may resolve a suffixless -e test to .exe. Native companion
 		# validation still needs the actual filename in its environment.
-		if [ "$need_style" -eq 1 ]; then
-			STYLE="$lint_dir/ouro-lint-style"
-			if [ -x "${STYLE}.exe" ]; then
-				STYLE="${STYLE}.exe"
-			fi
-			OURO_LINT_STYLE_EXE="$STYLE"
-			export OURO_LINT_STYLE_EXE
-		fi
 		if [ "$need_semantic" -eq 1 ]; then
 			SEMANTIC="$lint_dir/ouro-clippy-grade-firewall"
 			if [ -x "${SEMANTIC}.exe" ]; then
@@ -1011,7 +1007,7 @@ EOF
 			export OURO_LINT_SEMANTIC_EXE
 		fi
 		cd "$OLDPWD_OURO"
-		# Ouro owns selection, exclusions, import discovery and per-file child
+		# Ouro owns selection, exclusions, import discovery and bounded child
 		# execution. The host only supplies a memory cap and checks the quiet
 		# success protocol; it never chooses which source files to analyze.
 		out=$(mktemp)

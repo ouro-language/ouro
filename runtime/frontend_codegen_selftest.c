@@ -2111,6 +2111,89 @@ static ouro_v *test_u32_literal(unsigned long value)
 		ouro_ctor(0, 2, (ouro_v *[]){cgn_word32(value), cgn_word32(0)})});
 }
 
+static int test_wide_immediate_dispatch(ouro_v *wrapped, ouro_v **instructions, int type)
+{
+	static const struct {
+		unsigned long low, high;
+		int immediate;
+	} words[] = {
+		{0x7fffffffUL, 0, 1}, {0x80000000UL, 0xffffffffUL, 1}, {0xffffffffUL, 0xffffffffUL, 1},
+		{0x80000000UL, 0, 0}, {0, 1, 0}, {0x7fffffffUL, 0xffffffffUL, 0}
+	};
+	ouro_v *slots[] = {test_slot(0, type, 32), test_slot(1, type, 40), test_slot(2, CGN_U8, 48)};
+	ouro_v *args[] = {test_nil(), cgasm_list(slots, 3), ouro_nat(7), ouro_nat(0), 0};
+	size_t i;
+	int op;
+
+	for (i = 0; i < sizeof words / sizeof words[0]; i++) {
+		ouro_v *low = cgn_word32(words[i].low);
+		ouro_v *word = ouro_ctor(0, 2, (ouro_v *[]){low, cgn_word32(words[i].high)});
+		ouro_v *literal = ouro_ctor(1, 2, (ouro_v *[]){cgn_unit(type), word});
+		ouro_v *load = 0;
+		/* The left load comes first. A register operand adds a second load. */
+		int operation_index = words[i].immediate ? 1 : 2;
+
+		if (!words[i].immediate)
+			load = cgn_atom(ouro_ctor(words[i].high != 0, 2,
+				(ouro_v *[]){cgn_unit(10), words[i].high == 0 ? low : word}));
+		for (op = 0; op < 2; op++) {
+			int arithmetic = op == 0 ? 5 : 0;
+			ouro_v *expected = words[i].immediate ? cgn_arith_imm(1, arithmetic, 0, words[i].low)
+				: cgn_arith_reg(1, arithmetic, 0, 10);
+			ouro_v *selected, **atoms = 0;
+			unsigned long fast_count = g_cgi_count;
+			int count = 0, matches;
+
+			args[4] = test_replace_field(instructions[op], 3, literal);
+			selected = test_apply(wrapped, args, 5);
+			matches = g_cgi_count == fast_count + 1 && test_bytes_equal(selected, test_apply(g_raw_cgi, args, 5))
+				&& host_list_collect(OURO_F(selected, 0), &atoms, &count, 0) == 0 && count > operation_index
+				&& (load == 0 || test_pe_value_equal(atoms[1], load))
+				&& test_pe_value_equal(atoms[operation_index], expected);
+			free(atoms);
+			if (!matches) {
+				fprintf(stderr, "FRONTEND_CODEGEN_SELFTEST: FAIL %s %s literal 0x%08lx%08lx\n",
+					type == CGN_U64 ? "U64" : "USize", op == 0 ? "comparison" : "addition",
+					words[i].high, words[i].low);
+				return 1;
+			}
+		}
+	}
+	return 0;
+}
+
+static int test_u32_immediate_dispatch(void)
+{
+	ouro_v *literal = test_u32_literal(0x80000000UL);
+	ouro_v *backedge = ouro_ctor(0, 1, (ouro_v *[]){ouro_nat(1)});
+	ouro_v *update = ouro_ctor(1, 4, (ouro_v *[]){ouro_nat(1), cgn_unit(0), test_use(1), literal});
+	ouro_v *instructions[] = {
+		ouro_ctor(2, 4, (ouro_v *[]){ouro_nat(2), cgn_unit(2), test_use(0), literal}),
+		ouro_ctor(1, 4, (ouro_v *[]){ouro_nat(1), cgn_unit(0), test_use(0), literal})
+	};
+	ouro_v *slots[] = {test_slot(0, CGN_U32, 32), test_slot(1, CGN_U32, 36), test_slot(2, CGN_U8, 40)};
+	ouro_v *args[] = {test_nil(), cgasm_list(slots, 3), ouro_nat(7), ouro_nat(0), 0};
+	ouro_v *wrapped = FIND(lo, "codegen_instruction");
+	size_t i;
+
+	if (g_raw_cgi == 0)
+		return test_fail("instruction hook missing");
+	if (!cgb_may_select(&update, 1, backedge) || cgb_may_select(&instructions[1], 1, backedge))
+		return test_fail("single counter update dispatch");
+	for (i = 0; i < sizeof instructions / sizeof instructions[0]; i++) {
+		unsigned long fast_count = g_cgi_count;
+		ouro_v *selected;
+
+		args[4] = instructions[i];
+		selected = test_apply(wrapped, args, 5);
+		if (g_cgi_count != fast_count + 1 || !test_bytes_equal(selected, test_apply(g_raw_cgi, args, 5)))
+			return test_fail(i == 0 ? "fast U32 immediate comparison" : "fast U32 immediate addition");
+	}
+	if (test_wide_immediate_dispatch(wrapped, instructions, CGN_U64) != 0)
+		return 1;
+	return test_wide_immediate_dispatch(wrapped, instructions, CGN_USIZE);
+}
+
 static int test_scalar_body(void)
 {
 	ouro_v *slots = test_cons(test_slot(4, 2, 32),
@@ -3176,6 +3259,8 @@ int main(int argc, char **argv)
 			result = test_numeric_slot_dispatch();
 		if (result == 0)
 			result = test_literal_shift_dispatch();
+		if (result == 0)
+			result = test_u32_immediate_dispatch();
 	}
 	else if (strcmp(argv[1], "root-clear-context") == 0) {
 		result = test_root_clear_context();

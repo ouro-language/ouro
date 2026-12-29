@@ -24,6 +24,13 @@ def native_config_error_message (cause : NativeConfigError) : String := match ca
 inductive ConfigSetting : Type :=
   | ConfigSettingOf : String -> String -> String -> String -> List String -> ConfigSetting;
 
+inductive NativeConfigView : Type :=
+  | ConfigInspection : NativeConfigView
+  | ConfigNative : NativeConfigView;
+
+inductive NativeConfigRequest : Type :=
+  | NativeConfigRequestOf : NativeConfigView -> List (Pair String String) -> NativeConfigRequest;
+
 -- In wire order, with the longer seal spelling first when both are present.
 def config_settings : List ConfigSetting :=
     [ ConfigSettingOf "build_dir" "OURO_BUILD_DIR" "_build" "build" ["build_dir", "out"]
@@ -40,6 +47,16 @@ def config_settings : List ConfigSetting :=
     , ConfigSettingOf "reproducible" "OURO_REPRODUCIBLE" "false" "build" ["reproducible"]
     , ConfigSettingOf "verbosity" "OURO_VERBOSITY" "normal" "build" ["verbosity"]
     ];
+
+-- Select before parsing overrides, reading the environment or applying defaults.
+-- The seal schema below remains shared with the full inspection view.
+def config_view_settings (view : NativeConfigView) : List ConfigSetting := match view with
+    | ConfigInspection => config_settings
+    | ConfigNative => filter ConfigSetting (fun (item : ConfigSetting) =>
+        let (ConfigSettingOf key _ _ _ _) := item in
+        elem String str_eq key ["build_dir", "cache_cleanup_policy", "cache_dir", "cache_enabled",
+          "cache_size_mb", "jobs", "profile", "reproducible", "verbosity"]) config_settings
+    end;
 
 def config_env_name (setting : ConfigSetting) : String :=
     let (ConfigSettingOf _ name _ _ _) := setting in name;
@@ -130,15 +147,20 @@ def config_choices (key : String) : List String :=
     else if str_eq key "verbosity" then ["quiet", "normal", "verbose"]
     else [];
 
-private def config_row (key source value : String) : Either NativeConfigError String :=
+private def config_invalid_choice (key value : String) : Maybe NativeConfigError :=
     let choices : List String := config_choices key in
+    if orb (nullb String choices) (elem String str_eq value choices) then Nothing NativeConfigError
+    else Just NativeConfigError (ConfigInvalidChoice key choices);
+
+private def config_row (key source value : String) : Either NativeConfigError String :=
     let scalar : Bool := orb (elem String str_eq key ["cache_enabled", "reproducible", "cache_size_mb"])
         (andb (str_eq key "jobs") (notb (str_eq value "auto"))) in
-    if orb (nullb String choices) (elem String str_eq value choices) then
-      Right NativeConfigError String (str_join ""
+    match config_invalid_choice key value with
+    | Just cause => Left NativeConfigError String cause
+    | Nothing => Right NativeConfigError String (str_join ""
         ["  ", qt_py_escape key, ": {\n    \"source\": ", qt_py_escape source, ",\n    \"value\": ",
          if scalar then value else qt_py_escape value, "\n  }"])
-    else Left NativeConfigError String (ConfigInvalidChoice key choices);
+    end;
 
 private def config_resolve (doc : SealDoc) (path : String) (env cli : List (Pair String String))
     (setting : ConfigSetting) : Either NativeConfigError String :=
@@ -163,12 +185,29 @@ private def config_resolve (doc : SealDoc) (path : String) (env cli : List (Pair
       end
     end;
 
-def config_report (doc : SealDoc) (path : String) (env cli : List (Pair String String))
-    : Either NativeConfigError String :=
-    (fix collect (items : List ConfigSetting) (rows : List String) : Either NativeConfigError String := match items with
-    | Nil => Right NativeConfigError String (str_cat3 "{\n" (str_join ",\n" (reverse_lin String rows)) "\n}\n")
-    | Cons item rest => match config_resolve doc path env cli item with
-      | Left cause => Left NativeConfigError String cause
-      | Right row => collect rest (Cons String row rows)
+-- ccache is the only omitted field with a constrained value. Validate it in
+-- the seal without consulting any hosted defaults or environment overrides.
+private def config_hidden_error (view : NativeConfigView) (doc : SealDoc) : Maybe NativeConfigError :=
+    match view with
+    | ConfigInspection => Nothing NativeConfigError
+    | ConfigNative => match config_project_value (seal_block_named doc "cache") ["ccache"] with
+      | Nothing => Nothing NativeConfigError
+      | Just value => config_invalid_choice "ccache" value
       end
-    end) config_settings [];
+    end;
+
+def config_report (doc : SealDoc) (path : String) (env : List (Pair String String))
+    (request : NativeConfigRequest) : Either NativeConfigError String :=
+    let (NativeConfigRequestOf view cli) := request in
+    match config_hidden_error view doc with
+    | Just cause => Left NativeConfigError String cause
+    | Nothing =>
+      (fix collect (items : List ConfigSetting) (rows : List String) : Either NativeConfigError String :=
+        match items with
+        | Nil => Right NativeConfigError String (str_cat3 "{\n" (str_join ",\n" (reverse_lin String rows)) "\n}\n")
+        | Cons item rest => match config_resolve doc path env cli item with
+          | Left cause => Left NativeConfigError String cause
+          | Right row => collect rest (Cons String row rows)
+          end
+        end) (config_view_settings view) []
+    end;

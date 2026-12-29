@@ -2,7 +2,7 @@
 -- the function's locals and is linked only after all managed slots are zeroed
 -- and incoming arguments have been saved. All operations here are NoGc.
 import "codegen_model.ouro", "image_types.ouro", "mir_model.ouro", "x64.ouro",
-  "mir_managed.ouro", "pe_model.ouro", "nat_index.ouro";
+  "mir_managed.ouro", "pe_model.ouro", "nat_index.ouro", "mir_flow.ouro", "mir_lookup.ouro";
 import "../../std/collections.ouro" exposing (find_index);
 
 private def codegen_root_stores : Nat -> Nat -> List CodegenAtom -> List CodegenAtom :=
@@ -42,11 +42,13 @@ def codegen_clear_root_slots (roots : List NativeRootSlot) : List CodegenAtom :=
 
 -- This runs before argument loading. Every managed operand of a MayGc call
 -- is in the live set, including an old destination value read by that call.
-def codegen_clear_dead_roots (slots : List CodegenSlot) : List Nat -> List CodegenAtom :=
-    let roots : List NativeRootSlot := codegen_root_slots slots in
+private def codegen_clear_dead_root_slots (roots : List NativeRootSlot) : List Nat -> List CodegenAtom :=
     fun (live : List Nat) => codegen_clear_root_slots (match live with | Nil => roots
       | Cons _ _ => filter NativeRootSlot
           (fun (root : NativeRootSlot) => let (NativeRootAt id _) := root in notb (mir_has id live)) roots end);
+
+def codegen_clear_dead_roots (slots : List CodegenSlot) : List Nat -> List CodegenAtom :=
+    codegen_clear_dead_root_slots (codegen_root_slots slots);
 
 private def codegen_clear_gaps (base : Nat) : NatIndex Unit -> Nat -> Nat -> List CodegenAtom -> List CodegenAtom :=
   fix gaps (kept : NatIndex Unit) (first stop : Nat) (tail : List CodegenAtom) : List CodegenAtom :=
@@ -58,26 +60,28 @@ private def codegen_clear_gaps (base : Nat) : NatIndex Unit -> Nat -> Nat -> Lis
         gaps left first rank (gaps right (S rank) stop tail)
     end;
 
-private def codegen_root_ranks (roots : List NativeRootSlot) (base : Nat) : Maybe (NatIndex Nat) :=
-    (fix collect (items : List NativeRootSlot) (minimum rank : Nat) (tree : NatIndex Nat) : Maybe (NatIndex Nat) :=
+private def codegen_root_ranks (roots : List NativeRootSlot) (base : Nat) : Maybe (Pair Nat (NatIndex Nat)) :=
+    (fix collect (items : List NativeRootSlot) (minimum rank : Nat) (tree : NatIndex Nat)
+        : Maybe (Pair Nat (NatIndex Nat)) :=
       match items with
-      | Nil => Just (NatIndex Nat) tree
+      | Nil => Just (Pair Nat (NatIndex Nat)) (MkPair Nat (NatIndex Nat) rank tree)
       | Cons root rest => let (NativeRootAt id address) := root in
-        if id < minimum then Nothing (NatIndex Nat)
+        if id < minimum then Nothing (Pair Nat (NatIndex Nat))
         else if eq_nat address (base + 8 * rank) then
           collect rest (S id) (S rank) (nat_index_set Nat id rank tree)
-        else Nothing (NatIndex Nat)
+        else Nothing (Pair Nat (NatIndex Nat))
       end) roots 0 0 (NatIndexEmpty Nat);
 
 def codegen_clear_entry_roots (slots : List CodegenSlot) : List Nat -> List CodegenAtom :=
     let roots : List NativeRootSlot := codegen_root_slots slots in
     match roots with | Nil => fun (_ : List Nat) => ([] : List CodegenAtom)
-    | Cons first _ =>
-      let count : Nat := length NativeRootSlot roots in
+    | Cons first rest =>
       let (NativeRootAt _ base) := first in
-      match (if 8 <= count then codegen_root_ranks roots base else Nothing (NatIndex Nat)) with
-      | Nothing => codegen_clear_dead_roots slots
-      | Just ranks =>
+      match (if nullb NativeRootSlot (drop NativeRootSlot 6 rest) then Nothing (Pair Nat (NatIndex Nat))
+        else codegen_root_ranks roots base) with
+      | Nothing => codegen_clear_dead_root_slots roots
+      | Just indexed =>
+        let (MkPair count ranks) := indexed in
         let keep (tree : NatIndex Unit) (id : Nat) : NatIndex Unit :=
           match nat_index_lookup Nat ranks id with | Nothing => tree
           | Just rank => nat_index_set Unit rank MkUnit tree end in
@@ -88,21 +92,21 @@ def codegen_clear_entry_roots (slots : List CodegenSlot) : List Nat -> List Code
     end;
 
 inductive CodegenSymbols : Type :=
-  | CodegenSymbolsOf : MirProgram -> (Unit -> Nat) -> (Nat -> Maybe Nat) -> CodegenSymbols;
+  | CodegenSymbolsOf : (Nat -> Maybe MirExtern) -> (Unit -> Nat) -> (Nat -> Maybe Nat) -> CodegenSymbols;
 
 def codegen_list_symbols (program : MirProgram) : CodegenSymbols :=
-    let (MirProgramDef functions _ _ _) := program in
-    CodegenSymbolsOf program (fun (_ : Unit) => codegen_runtime_id program)
+    let (MirProgramDef functions _ libraries _) := program in
+    CodegenSymbolsOf (fun (id : Nat) => mir_find_extern id libraries) (fun (_ : Unit) => codegen_runtime_id program)
       (fun (id : Nat) => find_index MirFunction (fun (f : MirFunction) => eq_nat id (mir_function_id f)) functions);
 
 def codegen_index_symbols (program : MirProgram) (runtime_id : Nat) : CodegenSymbols :=
-    let (MirProgramDef functions _ _ _) := program in
+    let (MirProgramDef functions _ libraries _) := program in
     let tree : NatIndex Nat :=
       (fix collect (items : List MirFunction) (rank : Nat) (index : NatIndex Nat) : NatIndex Nat :=
         match items with | Nil => index
         | Cons f rest => collect rest (S rank) (nat_index_insert Nat False (mir_function_id f) rank index)
         end) functions 0 (NatIndexEmpty Nat) in
-    CodegenSymbolsOf program (fun (_ : Unit) => runtime_id) (nat_index_lookup Nat tree);
+    CodegenSymbolsOf (mir_extern_lookup libraries) (fun (_ : Unit) => runtime_id) (nat_index_lookup Nat tree);
 
 private def codegen_has_root_slot : List CodegenSlot -> Bool :=
     any CodegenSlot (fun (slot : CodegenSlot) => match slot with
@@ -134,9 +138,10 @@ def codegen_shadow_enter (program : MirProgram) (id : Nat) (allocation : Nat)
     (slots : List CodegenSlot) : Either NativeCodegenError (List CodegenAtom) :=
     codegen_shadow_enter_with (codegen_list_symbols program) id allocation slots;
 
-def codegen_shadow_leave_with (symbols : CodegenSymbols) (allocation : Nat) (slots : List CodegenSlot)
-    (block : Nat) (site : Nat) : List CodegenAtom :=
-    match codegen_has_root_slot slots with | False => ([] : List CodegenAtom) | True =>
+def codegen_shadow_epilog (symbols : CodegenSymbols) (allocation : Nat) (has_roots : Bool)
+    : Nat -> Nat -> List CodegenAtom :=
+    match has_roots with | False => fun (_ : Nat) (_ : Nat) => ([] : List CodegenAtom)
+    | True => fun (block site : Nat) =>
       let offset : Nat := allocation - 24 in
       let (CodegenSymbolsOf _ runtime _) := symbols in
       let valid : CodegenLabel := CodegenSiteLabel block site 16 in
@@ -149,6 +154,10 @@ def codegen_shadow_leave_with (symbols : CodegenSymbols) (allocation : Nat) (slo
         codegen_raw ([X64Load X64Bits64 X64R10 (X64Base(X64Rsp, codegen_disp offset)),
           X64Store X64Bits64 (X64Base(X64Rax, codegen_disp 8)) X64R10] : List X64Instruction)]
             : List (List CodegenAtom)) end;
+
+def codegen_shadow_leave_with (symbols : CodegenSymbols) (allocation : Nat) (slots : List CodegenSlot)
+    (block : Nat) (site : Nat) : List CodegenAtom :=
+    codegen_shadow_epilog symbols allocation (codegen_has_root_slot slots) block site;
 
 def codegen_shadow_leave (program : MirProgram) (allocation : Nat) (slots : List CodegenSlot)
     (block : Nat) (site : Nat) : List CodegenAtom :=
@@ -169,6 +178,7 @@ def codegen_runtime_descriptors (program : MirProgram) : List Nat :=
 -- ordinary symbol LEAs, so descriptor data needs no absolute-address fixups.
 private def codegen_initialize_descriptors (runtime_id count : Nat) (objects descriptors : List Nat)
     : List CodegenAtom :=
+    let is_object := mir_id_membership objects in
     append CodegenAtom ([CodegenSymbolAddress(runtime_id, False),
         CodegenInstruction (X64Mov X64Bits64 X64R10 X64Rax),
         CodegenInstruction (X64MovImm32(X64Rax, pe_word32 count)),
@@ -178,7 +188,7 @@ private def codegen_initialize_descriptors (runtime_id count : Nat) (objects des
           ([CodegenSymbolAddress symbol False,
             CodegenInstruction (X64Store X64Bits64 (X64Base(X64R10, codegen_disp offset)) X64Rax),
             CodegenInstruction (X64MovImm32 X64Rax (pe_word32
-              (match mir_has symbol objects with | True => 1 | False => 2 end))),
+              (match is_object symbol with | True => 1 | False => 2 end))),
             CodegenInstruction (X64Store X64Bits64 (X64Base(X64R10, codegen_disp (offset + 8))) X64Rax)]
                 : List CodegenAtom)
           (initialize(rest, offset + 16)) end) descriptors 40);
@@ -227,11 +237,11 @@ def codegen_runtime_budget_offset (program : MirProgram) : Nat :=
 def codegen_runtime_heap_offset (program : MirProgram) : Nat :=
     8 + codegen_runtime_budget_offset program;
 
+def codegen_managed_runtime_data (program : MirProgram) (runtime_id : Nat) : List MirData :=
+    let (MirProgramDef functions _ _ _) := program in
+    let shadow : List MirData := codegen_shadow_data functions (S runtime_id) in
+    let count : Nat := length Nat (mir_managed_descriptors program) + length MirData shadow in
+    Cons MirData (MirDataDef runtime_id True (pe_zeros (16 + codegen_budget_offset_for count))) shadow;
+
 def codegen_runtime_data (program : MirProgram) : List MirData :=
-    match mir_managed_enabled program with | False => ([] : List MirData) | True =>
-      match program with | MirProgramDef functions _ _ _ =>
-        let runtime_id : Nat := codegen_runtime_id program in
-        let descriptors : List Nat :=
-          codegen_runtime_descriptors_with program (mir_managed_descriptors program) runtime_id in
-        Cons MirData (MirDataDef runtime_id True (pe_zeros (16 + codegen_budget_offset_for (length Nat descriptors))))
-          (codegen_shadow_data(functions, S runtime_id)) end end;
+    if mir_managed_enabled program then codegen_managed_runtime_data program (codegen_runtime_id program) else [];

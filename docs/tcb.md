@@ -163,7 +163,7 @@ storage separately before using this nonlinear path on large inputs.
 
 ### Pure dependency closure
 
-The [checker module list](../tools/repo_gate/checker_boundary_paths.ouro) defines the
+The [checker module list](../tools/analyze/shared/checker_boundary_paths.ouro) defines the
 pure dependency closure for the repository gate and analyzer. Clients may call
 the public checker. The [boundary gate](../tools/repo_gate/compiler_boundary.ouro)
 also checks which compiler modules may construct a checked result.
@@ -372,6 +372,30 @@ requires an empty allocation list and zero object/requested-byte counters.
 An OS release failure preserves the remaining objects or heap handle.
 The private context gains one raw handle word after its allocation budget;
 native images and raw context clients must be rebuilt for that footer.
+
+### Development worker ABI
+
+The [development builder](../tools/native_dev_builder.ouro) trusts the
+checkout that supplies the host and probe. It checks and lowers one of two
+fixed roots. The [Win64 emitter](../compiler/native/codegen_thread_host.ouro)
+validates the managed entry shape, adds a returning worker adapter, validates
+the extended MIR and binds three exact NoGc imports from `ouro-worker-v1.dll`
+to local stubs. The DLL must be absent from the final import table.
+This private ABI is outside the release compiler and P7.
+
+The nonreturning process entry sets R15 to the main context. The thread
+thunk saves R15 and sets it to the private context after a 32-byte slot
+header. Generated code must preserve this register across calls. Each thread
+owns its shadow stack, descriptors, allocation list, collection budget and
+heap handle. The returning adapter checks the shadow chain and releases
+the heap before returning a status. The thunk restores R15.
+
+Only copied byte strings cross the [slot boundary](../runtime/platform/windows_codegen_slot.ouro).
+The parent retains the slots until every started thread has joined. A failed
+wait terminates the process before slot release. The OS, the thread stubs,
+the byte copies and the worker encoder are trusted for execution correctness.
+Protocol checks constrain IDs, frame size and relocation fields. They cannot
+prove that a returned instruction sequence implements its input.
 
 ### Frontend allocation lifetimes
 
@@ -1159,6 +1183,22 @@ authorize generated C or replace compiler-owned acceptance. The former OCaml
 and Python replay owners are retired;
 their historical schema and corpus are documented in
 [Core artifacts](kernel_core_artifact.md).
+
+The [native source inventory](build.md#native-source-tree) checks file
+identity before a build. Its roots are the compiler, the installed tool
+catalog and every standard library module. Admission requires the expected
+paths, their SHA-256 digests, the
+seed description and a separately pinned compiler image. The source manifest
+omits its own digest. The observer binds it separately, as does a saved
+native release report. Use a trusted revision and independent seed evidence.
+A modified checkout can supply matching changes to code and metadata.
+
+Source inventory and the compiler's declaration checks have different
+roles. The [shared pipeline](../compiler/pipeline_source.ouro) still checks
+all reached declarations. Native lowering still replays the checked
+program and verifies erasure. The [C emission plan](../compiler/checked_program_c.ouro)
+and [host adapter](../tools/hosted/native_build.ouro) serve the reference
+producer. Neither belongs to the standalone compiler closure.
 
 The [native release checker](tooling.md#native-release-checks) trusts the
 Windows CNG SHA-256 provider in `bcrypt.dll`. The release adapter opens

@@ -1,0 +1,116 @@
+import "codegen_assembly.ouro", "codegen_model.ouro", "x64.ouro", "pe_model.ouro",
+  "../../std/output_prims.ouro", "../../runtime/native_types.ouro",
+  "../../runtime/platform/windows_heap.ouro", "../../runtime/platform/windows_file_bounded.ouro";
+
+-- A worker may reserve up to four words per block label and 512 KiB per function.
+private def dev_label_shape (labels : List CodegenLabelAt) : Maybe (Pair Nat (List CodegenLabelAt)) :=
+    (fix scan (items : List CodegenLabelAt) (count slots : Nat) (sites : List CodegenLabelAt)
+        : Maybe (Pair Nat (List CodegenLabelAt)) :=
+      match items with
+      | Nil => if andb (96 < count) (andb (slots <= 4 * count) (slots <= 256 * 256)) then
+          Just (Pair Nat (List CodegenLabelAt)) (MkPair Nat (List CodegenLabelAt) slots
+            (reverse_lin CodegenLabelAt sites))
+        else Nothing (Pair Nat (List CodegenLabelAt))
+      | Cons item rest => let (CodegenLabelOffset label _) := item in
+        match label with
+        | CodegenBlockLabel id => scan rest (S count) (maxNat slots (S id)) sites
+        | CodegenSiteLabel _ _ _ => scan rest count slots (Cons CodegenLabelAt item sites)
+        end end) labels 0 0 [];
+
+private def dev_label_cell (slots id : Nat) : Maybe USize :=
+    if id < slots then usize_from_nat (8 * id) else Nothing USize;
+
+-- Zero means absent. Offset plus one preserves a label at zero. The first mark wins.
+private def dev_label_fill (table : RawPtr U8) (slots : Nat) : List CodegenLabelAt -> IO Bool :=
+    fix fill (items : List CodegenLabelAt) : IO Bool :=
+      match items with | Nil => io_pure Bool True
+      | Cons item rest => let (CodegenLabelOffset label target) := item in
+        match label with | CodegenSiteLabel _ _ _ => fill rest
+        | CodegenBlockLabel id => match dev_label_cell slots id, usize_from_nat (S target) with
+          | Just cell, Just encoded =>
+            do let! previous := raw_load_size_at table cell;
+               if usize_equal previous (usize_literal 0) then
+                 do raw_store_size_at table cell encoded; fill rest
+               else fill rest
+          | Just _, Nothing => io_pure Bool False
+          | Nothing, Just _ => io_pure Bool False
+          | Nothing, Nothing => io_pure Bool False end end end;
+
+private def dev_label_fallback : IO (Maybe (List CodegenMeasured)) :=
+    io_pure (Maybe (List CodegenMeasured)) (Nothing (List CodegenMeasured));
+
+private def dev_label_resolve (table : RawPtr U8) (slots : Nat)
+    : List CodegenMeasured -> Nat -> List CodegenMeasured -> IO (Maybe (List CodegenMeasured)) :=
+    fix resolve (items : List CodegenMeasured) (offset : Nat) (done : List CodegenMeasured)
+        : IO (Maybe (List CodegenMeasured)) :=
+      match items with
+      | Nil => io_pure (Maybe (List CodegenMeasured))
+          (Just (List CodegenMeasured) (reverse_lin CodegenMeasured done))
+      | Cons item rest => let (CodegenMeasuredAtom atom saved) := item in
+        let size := length Nat saved in
+        let next := offset + size in
+        let advance (value : CodegenMeasured) : IO (Maybe (List CodegenMeasured)) :=
+          resolve rest next (Cons CodegenMeasured value done) in
+        let jump (label : CodegenLabel) (make : X64Displacement -> X64Instruction)
+            : IO (Maybe (List CodegenMeasured)) :=
+          match label with | CodegenSiteLabel _ _ _ => advance item
+          | CodegenBlockLabel id => match dev_label_cell slots id with
+            | Nothing => dev_label_fallback
+            | Just cell =>
+              do let! word := raw_load_size_at table cell;
+                 match bounded_file_usize_to_nat word with | Z => dev_label_fallback
+                 | S target =>
+                   let row := CodegenLabelOffset label target in
+                   match codegen_encode_atom ([row] : List CodegenLabelAt) offset atom with
+                   | Left _ => dev_label_fallback
+                   | Right bytes => if eq_nat (length Nat bytes) size then
+                       advance (CodegenMeasuredAtom (CodegenInstruction (make (codegen_relative target next))) bytes)
+                     else dev_label_fallback end end end end in
+        match atom with | CodegenJump label => jump label X64JumpRelative
+        | CodegenJumpIf condition label => jump label (X64JumpIf condition)
+        | CodegenInstruction _ => advance item
+        | CodegenMark _ => advance item
+        | CodegenDirectCall _ => advance item
+        | CodegenImportCall _ => advance item
+        | CodegenSymbolAddress _ _ => advance item
+        | CodegenBoundary _ _ => advance item end end;
+
+private def dev_label_abort : IO (Maybe (List CodegenMeasured)) :=
+    do prim_exit 73; dev_label_fallback;
+
+-- Only measured instructions escape. Release the table before destroying its private heap.
+private def dev_label_patch (slots : Nat) (labels : List CodegenLabelAt) (measured : List CodegenMeasured)
+    (initial : Nat) : IO (Maybe (List CodegenMeasured)) :=
+    match usize_from_nat (8 * slots) with | Nothing => dev_label_fallback
+    | Just bytes =>
+      do let! heap := raw_heap_create bytes;
+         let! heap_address := raw_to_bits U8 heap;
+         if usize_equal heap_address (usize_literal 0) then dev_label_fallback else
+           do let! table := raw_heap_allocate heap bytes;
+              let! address := raw_to_bits U8 table;
+              if usize_equal address (usize_literal 0) then
+                do let! closed := raw_heap_destroy heap;
+                   if closed then dev_label_fallback else dev_label_abort
+              else
+                do let! filled := dev_label_fill table slots labels;
+                   let! patched := (if filled then dev_label_resolve table slots measured initial []
+                     else dev_label_fallback);
+                   let! freed := raw_heap_release heap table;
+                   if freed then
+                     do let! closed := raw_heap_destroy heap;
+                        if closed then io_pure (Maybe (List CodegenMeasured)) patched else dev_label_abort
+                   else dev_label_abort end;
+
+-- A failed block lookup retries the original layout so an earlier site error wins.
+def dev_assemble (atoms : List CodegenAtom) (initial : Nat) : IO (Either NativeCodegenError CodegenEncoded) :=
+    match codegen_measure atoms initial with
+    | Left error => io_pure (Either NativeCodegenError CodegenEncoded) (Left NativeCodegenError CodegenEncoded error)
+    | Right layout => let (CodegenLayoutOf labels measured) := layout in
+      let finish (remaining : List CodegenLabelAt) (items : List CodegenMeasured)
+          : IO (Either NativeCodegenError CodegenEncoded) :=
+        io_pure (Either NativeCodegenError CodegenEncoded) (codegen_emit_measured remaining 0 items initial) in
+      if orb (nullb CodegenLabelAt (drop CodegenLabelAt 96 labels)) (pe_max_rva < initial) then finish labels measured
+      else match dev_label_shape labels with | Nothing => finish labels measured | Just shape =>
+        let (MkPair slots sites) := shape in
+        match! dev_label_patch slots labels measured initial with
+        | Nothing => finish labels measured | Just resolved => finish sites resolved end end end;

@@ -4,9 +4,9 @@ import tempfile
 import unittest
 from functools import partial
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
-from fast_check_graph import affected_roots, declaration_fingerprints, plan_changes
+from fast_check_graph import _relative, affected_roots, declaration_fingerprints, plan_changes
 from repo_support import hash_json, sha256_bytes, write_source_fixture
 
 
@@ -29,6 +29,47 @@ class FastCheckGraphTests(unittest.TestCase):
         self.write("consumer.ouro", 'import "deleted.ouro";')
         selected = affected_roots(self.root, ["deleted.ouro"], ["consumer.ouro"], self.cache)
         self.assertEqual(selected, ["consumer.ouro"])
+
+    def test_shared_import_tracks_its_resolved_target_on_each_plan(self):
+        roots = [f"entry{i}.ouro" for i in range(8)]
+        for path in roots:
+            self.write(path, 'import "alias.ouro";')
+        self.write("lib/first.ouro", "def v : Nat := 1;")
+        self.write("lib/second.ouro", "def v : Nat := 1;")
+        target = self.root / "lib/first.ouro"
+        resolve = Path.resolve
+
+        def resolve_alias(path, *args, **kwargs):
+            return target if path == self.root / "alias.ouro" else resolve(path, *args, **kwargs)
+
+        args = (self.root, ["lib/first.ouro"], roots, self.cache)
+        with patch.object(Path, "resolve", resolve_alias):
+            self.assertEqual(affected_roots(*args, include_changed=False), roots)
+            target = self.root / "lib/second.ouro"
+            self.assertEqual(affected_roots(*args, include_changed=False), [])
+            target = self.root.parent / "outside.ouro"
+            with self.assertRaisesRegex(ValueError, r"alias\.ouro: link escapes workspace"):
+                affected_roots(*args, include_changed=False)
+
+    def test_import_spellings_are_shared_only_within_one_directory_and_plan(self):
+        sources = ["one/a.ouro", "one/b.ouro", "two/a.ouro"]
+        for path in sources:
+            self.write(path, 'import "base.ouro";')
+        for path in ("one/base.ouro", "two/base.ouro", "one/next.ouro"):
+            self.write(path, "def value : Nat := 1;")
+        args = (self.root, ["one/base.ouro"], sources, self.cache)
+        with patch("fast_check_graph._relative", wraps=_relative) as resolve:
+            first = plan_changes(*args, include_changed=False)
+            self.assertEqual(first.roots, ["one/a.ouro", "one/b.ouro"])
+            self.assertEqual(resolve.call_args_list.count(call("one", "base.ouro")), 1)
+            self.assertEqual(resolve.call_args_list.count(call("two", "base.ouro")), 1)
+
+            self.write("one/a.ouro", 'import "next.ouro";')
+            resolve.reset_mock()
+            second = plan_changes(*args, include_changed=False)
+            self.assertEqual(second.roots, ["one/b.ouro"])
+            self.assertEqual(second.reused_files, 1)
+            self.assertEqual(resolve.call_args_list.count(call("one", "base.ouro")), 1)
 
     def test_only_listed_roots_with_an_unlisted_change(self):
         self.write("test.ouro", 'import "helper.ouro", "removed.ouro";')

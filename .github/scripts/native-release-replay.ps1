@@ -17,7 +17,7 @@ $report = 'release-package-report.json'
 $locks = [Collections.Generic.List[IO.FileStream]]::new()
 
 function Confirm-Replay([string]$Root, [string]$Pin, [string]$Label, [string]$ErrorText) {
-    $words = 'toolchain','release-check','--verify-source',$Pin,'--git',$Git,'--out',$Root
+    $words = 'toolchain','release-check','--hosted','--verify-source',$Pin,'--git',$Git,'--out',$Root
     $ok = $ErrorText.Length -eq 0
     $status = if ($ok) { 0 } else { 1 }
     $outText = if ($ok) { "NATIVE_RELEASE_SOURCE_OK revision=$Pin files=$Count$lf" } else { '' }

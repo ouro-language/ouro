@@ -2,7 +2,7 @@
 
 Practical JSON object/array getters and schema-lite decoders.
 
-[Module index](README.md) · 29 declarations
+[Module index](README.md) · 34 declarations
 
 ## def jsonx_null
 
@@ -130,6 +130,32 @@ def jsonx_array_at (j : Json) (index : Nat) : Maybe Json
 def jsonx_path (j : Json) (path : List String) : Maybe Json
 ```
 
+Path segments are literal object keys or zero-based decimal array indices.
+
+## def jsonx_pointer_encode
+
+```ouro
+def jsonx_pointer_encode (path : List String) : String
+```
+
+The empty path selects the root. Each key adds a slash, even an empty key.
+
+## def jsonx_pointer_decode
+
+```ouro
+def jsonx_pointer_decode (pointer : String) : Maybe (List String)
+```
+
+Array index rules apply only during lookup. Any token can be an object key.
+
+## def jsonx_pointer
+
+```ouro
+def jsonx_pointer (j : Json) (pointer : String) : Maybe Json
+```
+
+An empty JSON Pointer selects the root. Invalid syntax, missing values and ambiguous object keys return Nothing.
+
 ## def jsonx_path_string
 
 ```ouro
@@ -146,6 +172,18 @@ def jsonx_path_bool (j : Json) (path : List String) : Maybe Bool
 
 ```ouro
 def jsonx_path_nat (j : Json) (path : List String) : Maybe Nat
+```
+
+## def jsonx_path_array
+
+```ouro
+def jsonx_path_array (j : Json) (path : List String) : Maybe (List Json)
+```
+
+## def jsonx_path_object
+
+```ouro
+def jsonx_path_object (j : Json) (path : List String) : Maybe (List (Pair String Json))
 ```
 
 ## def jsonx_object_keys

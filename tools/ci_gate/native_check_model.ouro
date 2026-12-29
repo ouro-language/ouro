@@ -54,10 +54,8 @@ def native_check_select (profile : String) (gate : Maybe String) : List CiGate :
       then select_ci_gates profile gate
     else Nil CiGate;
 
-def native_check_child_profile (gate : CiGate) : String := nth String "" 2 (ci_gate_args gate);
-
-def native_check_subdir (gate : CiGate) : String :=
-    str_after (nth String "" 6 (ci_gate_args gate)) "{out}/";
+inductive NativeRepoRoute : Type :=
+  | NativeRepoRouteOf : String -> String -> String -> NativeRepoRoute;
 
 -- Bind each CI gate name to its sole repository profile and output folder.
 -- Checking independent allowlists would also permit a fixture run in place
@@ -73,30 +71,29 @@ def native_check_route (name : String) : Maybe (Pair String String) :=
     else if str_eq name "repo-gate-fixture" then route "fixture" "fixture"
     else Nothing (Pair String String);
 
--- Only the metadata is reused. A changed launcher, new argument or
--- unsupported route must fail closed.
-def native_check_route_valid (gate : CiGate) : Bool :=
+-- Check the complete hosted contract. Only the native route reaches the child process.
+def native_check_resolve (gate : CiGate) : Maybe NativeRepoRoute :=
     match native_check_route (ci_gate_name gate) with
-    | Nothing => False
+    | Nothing => Nothing NativeRepoRoute
     | Just pair =>
         let (MkPair profile child) := pair in
         let available : Bool := match ci_gate_unavailable gate with | Just _ => False | Nothing => True end in
-        andb (andb available (andb (ci_gate_required gate) (ci_gate_blocking gate)))
-          (andb (str_eq (ci_gate_program gate) "sh")
-            (list_eq String str_eq (ci_gate_args gate)
-              ["scripts/ouro_repo_gate.sh", "--profile", profile, "--root", "{root}",
-               "--out", str_concat "{out}/" child]))
+        if available && ci_gate_required gate && ci_gate_blocking gate && str_eq (ci_gate_program gate) "sh" &&
+            list_eq String str_eq (ci_gate_args gate)
+              ["scripts/ouro_repo_gate.sh", "--profile", profile, "--root", "{root}", "--out", str_concat "{out}/" child]
+        then Just NativeRepoRoute (NativeRepoRouteOf (ci_gate_name gate) profile child)
+        else Nothing NativeRepoRoute
     end;
 
-def native_check_selection_valid (gates : List CiGate) : Bool :=
+def native_check_plan (gates : List CiGate) : Maybe (List NativeRepoRoute) :=
     let names : List String := map CiGate String ci_gate_name gates in
-    andb (notb (nullb CiGate gates))
-      (andb (eq_nat (length String names) (length String (nub String str_eq names)))
-        (all CiGate native_check_route_valid gates));
+    if nullb CiGate gates || notb (eq_nat (length String names) (length String (nub String str_eq names)))
+    then Nothing (List NativeRepoRoute)
+    else list_traverse_maybe CiGate NativeRepoRoute native_check_resolve gates;
 
-def native_check_child_argv (gate : CiGate) (root : String) (out : String) : List String :=
-    ["--profile", native_check_child_profile gate, "--root", root,
-     "--out", fs_child out (native_check_subdir gate)];
+def native_check_child_argv (route : NativeRepoRoute) (root : String) (out : String) : List String :=
+    let (NativeRepoRouteOf _ profile child) := route in
+    ["--profile", profile, "--root", root, "--out", fs_child out child];
 
 def native_check_names (requested : String) : List String :=
     let profile : String := if str_eq requested "pr-native" then "repo" else str_before requested "-native" in
@@ -170,13 +167,13 @@ def native_check_sample_partition : Bool :=
     let counts (cases : List SampleCase) : Nat := count_if SampleCase sample_case_run cases in
     let runs : Nat := counts left in
     let other : Nat := counts right in
-    let paths : List String := map SampleCase String sample_case_path sample_suite_cases in
+    let paths : List String := str_sort (map SampleCase String sample_case_path sample_suite_cases) in
     let slugs : List String := map SampleCase String sample_case_slug sample_suite_cases in
     andb (native_check_balanced runs other)
       (andb (native_check_balanced (sub (length SampleCase left) runs) (sub (length SampleCase right) other))
-        (andb (eq_nat (length String paths) (length String (nub String str_eq paths)))
-          (andb (eq_nat (length String slugs) (length String (nub String str_eq slugs)))
-            (list_eq String str_eq (str_sort paths)
+        (andb (eq_nat (length String paths) (length String (dedup_adjacent String str_eq paths)))
+          (andb (eq_nat (length String slugs) (length String (str_sort_uniq slugs)))
+            (list_eq String str_eq paths
               (str_sort (map SampleCase String sample_case_path (append SampleCase left right)))))));
 
 def native_parallel_shards : List String := ["1/4", "2/4", "3/4", "4/4"];
@@ -200,28 +197,35 @@ def native_check_parallel_partition : Bool :=
       list_eq String str_eq (str_sort (paths sample_suite_cases))
         (str_sort (concat_map (List SampleCase) String paths groups));
 
-def native_check_suite (profile : String) (shard : String) : Maybe NativeCheckSuite :=
+private def native_compiler_suite (inventory : List SuiteFixture) : String -> Maybe NativeCheckSuite :=
+    let partition := compiler_suite_shards inventory in
+    let select (shard : String) : Maybe NativeCheckSuite :=
+      match compiler_suite_selection_from_partition shard inventory partition with
+      | Nothing => Nothing NativeCheckSuite
+      | Just fixtures => if nullb SuiteFixture fixtures then Nothing NativeCheckSuite
+        else Just NativeCheckSuite (NativeCheckSuiteOf "COMPILER_CHECK"
+          (map SuiteFixture String suite_fixture_path fixtures)
+          (map SuiteFixture String (fun (item : SuiteFixture) =>
+            str_cat3 "COMPILER_CHECK_OK " (suite_fixture_name item) "-run") fixtures))
+      end in
+    if compiler_suite_partition_valid inventory partition then select else fun (_ : String) => Nothing NativeCheckSuite;
+
+-- Share the validated partition across selectors. Each shard still has its own expected output.
+def native_check_suite (profile : String) : String -> Maybe NativeCheckSuite :=
+    let invalid (_shard : String) : Maybe NativeCheckSuite := Nothing NativeCheckSuite in
     if elem String str_eq profile ["samples", "samples-parallel"] then
       let parallel := str_eq profile "samples-parallel" in
-      let cases := if parallel then native_check_parallel_samples shard else native_check_samples shard in
       let valid := if parallel then native_check_parallel_partition else native_check_sample_partition in
-      if orb (nullb SampleCase cases) (notb valid) then Nothing NativeCheckSuite
-      else Just NativeCheckSuite (NativeCheckSuiteOf "SAMPLES"
-        (map SampleCase String native_check_sample_listing cases)
-        (map SampleCase String native_check_sample_result cases))
+      let select (shard : String) : Maybe NativeCheckSuite :=
+        let cases := if parallel then native_check_parallel_samples shard else native_check_samples shard in
+        if nullb SampleCase cases then Nothing NativeCheckSuite
+        else Just NativeCheckSuite (NativeCheckSuiteOf "SAMPLES"
+          (map SampleCase String native_check_sample_listing cases)
+          (map SampleCase String native_check_sample_result cases)) in
+      if valid then select else invalid
     else if str_eq profile "compiler-checking" then
-      let partition : List (List SuiteFixture) := compiler_suite_shards compiler_check_suite_fixtures in
-      if compiler_suite_partition_valid compiler_check_suite_fixtures partition then
-        match compiler_suite_selection_from_partition shard compiler_check_suite_fixtures partition with
-        | Nothing => Nothing NativeCheckSuite
-        | Just fixtures => if nullb SuiteFixture fixtures then Nothing NativeCheckSuite
-          else Just NativeCheckSuite (NativeCheckSuiteOf "COMPILER_CHECK"
-            (map SuiteFixture String suite_fixture_path fixtures)
-            (map SuiteFixture String (fun (item : SuiteFixture) =>
-              str_cat3 "COMPILER_CHECK_OK " (suite_fixture_name item) "-run") fixtures))
-        end
-      else Nothing NativeCheckSuite
-    else Nothing NativeCheckSuite;
+      native_compiler_suite compiler_check_suite_fixtures
+    else invalid;
 
 def native_check_listing (suite : NativeCheckSuite) : String :=
     let (NativeCheckSuiteOf _ rows _) := suite in

@@ -3,32 +3,37 @@
 import "managed_nat_arithmetic.ouro", "../../std/types.ouro", "../core.ouro", "lower_model.ouro",
   "mir_model.ouro", "x64.ouro", "pe_model.ouro", "codegen_model.ouro", "../primitive_model.ouro",
   "../file_check_model.ouro", "../pipeline_abi.ouro", "../file_elab_term.ouro", "../file_elab_lookup.ouro",
-  "managed_model.ouro", "../erasure.ouro", "lower_types.ouro";
+  "managed_model.ouro", "../erasure.ouro", "lower_types.ouro", "lower_ops.ouro", "lower_case.ouro";
 
 -- Eta expansion uses the checked, normalized telescope. Its body retains the
 -- original global ID, so ordinary closure conversion reaches saturated lowering.
 def managed_eta_expand : Nat -> CoreTerm -> CoreTerm -> Either NativeLowerError CoreTerm :=
   fix expand (fuel : Nat) (annotation : CoreTerm) (applied : CoreTerm) : Either NativeLowerError CoreTerm :=
     match fuel with | Z => Left NativeLowerError CoreTerm LowerResourceExhausted
-    | S next => match piViewRaw annotation with | Nothing => Right NativeLowerError CoreTerm applied
-      | Just product => match product with | MkPi domain codomain =>
-          lower_map CoreTerm CoreTerm (fun (body : CoreTerm) => CLam domain body)
-            (expand next codomain (CApp(lift 1 applied, CRel 0))) end end end;
+    | S next => if let CPi domain codomain := (annotation : CoreTerm) then
+        lower_map CoreTerm CoreTerm (fun (body : CoreTerm) => CLam domain body)
+          (expand next codomain (CApp(lift 1 applied, CRel 0)))
+      else Right NativeLowerError CoreTerm applied end;
 
 def managed_compile_closure (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
     (body : CoreTerm) (recursive : Bool) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     let caller : LowerState := managed_flow state in
     lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_symbol state)
       (fun (fresh : Pair Nat ManagedState) => match fresh with | MkPair symbol reserved =>
+        let captures := managed_values scope in
+        let initial := managed_with_flow reserved (lower_empty_state 2) in
         lower_bind (Pair ManagedScope ManagedState) ManagedResult
-          (managed_source_capture compiler scope 0 (managed_with_flow(reserved, lower_empty_state 2)))
+          (match captures with
+           | Nil => Right NativeLowerError (Pair ManagedScope ManagedState)
+               (MkPair ManagedScope ManagedState scope initial)
+           | Cons _ _ => managed_source_capture compiler scope 0 initial end)
           (fun (captured : Pair ManagedScope ManagedState) => match captured with | MkPair environment entered =>
             managed_then (step (Cons(Maybe MirValue, Just(MirValue, MirUse 1), environment)) body entered)
               (fun value after =>
                 let function : MirFunction := managed_finish_function symbol
                   b"ouro_managed_lambda"
                   ([MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirManagedPtr] : List MirLocal) value after in
-                managed_source_callable compiler 3 symbol recursive (managed_values scope)
+                managed_source_callable compiler 3 symbol recursive captures
                   (managed_with_flow(managed_add_function function after, caller))) end) end);
 
 def managed_fix (compiler : ManagedCompiler) (step : ManagedStep)
@@ -36,7 +41,7 @@ def managed_fix (compiler : ManagedCompiler) (step : ManagedStep)
   fix find_argument (fuel : Nat) (scope : ManagedScope) (body : CoreTerm) (state : ManagedState)
       : Either NativeLowerError ManagedResult :=
     match fuel with | Z => Left NativeLowerError ManagedResult LowerResourceExhausted
-    | S next => if let LowerLambdaTerm annotation inner := (lower_term_view body : LowerTermView) then
+    | S next => if let CLam annotation inner := (body : CoreTerm) then
         match is_sort_ann annotation with
         | True => find_argument next (Cons(Maybe MirValue, Nothing MirValue, scope)) inner state
         | False => managed_compile_closure compiler step scope inner True state end
@@ -57,11 +62,26 @@ def managed_arguments (compiler : ManagedCompiler) (step : ManagedStep) (scope :
   fix arguments (terms : List CoreTerm) (state : ManagedState) : Either NativeLowerError ManagedFields :=
     match terms with | Nil => Right NativeLowerError ManagedFields (ManagedFieldsOf([] : List MirValue, state))
     | Cons term rest => match managed_erased_argument compiler scope term with | True => arguments rest state
-      | False => lower_bind ManagedResult ManagedFields (step scope term state)
-          (fun (first : ManagedResult) => match first with | ManagedResultOf value next =>
-            lower_map ManagedFields ManagedFields (fun (tail : ManagedFields) => match tail with
-              | ManagedFieldsOf values after => ManagedFieldsOf(Cons MirValue value values, after) end)
-              (arguments rest next) end) end end;
+      | False => match step scope term state with
+        | Left err => Left NativeLowerError ManagedFields err
+        | Right result => let (ManagedResultOf value next) := result in
+          match arguments rest next with
+          | Left err => Left NativeLowerError ManagedFields err
+          | Right fields => let (ManagedFieldsOf values after) := fields in
+              Right NativeLowerError ManagedFields (ManagedFieldsOf (Cons MirValue value values) after)
+          end end end end;
+
+private def managed_noescape_enum (info : CaseInfo) (branches : List CoreTerm) : Bool :=
+    let pair (shape : CaseInfo) (arms : List CoreTerm) : Bool :=
+      if let Right _ := lower_case_shape shape 0 0 0 then
+        if let Right _ := lower_pair CoreTerm arms then True else False
+      else False in
+    -- For three arms, remove the first constructor and its branch together.
+    if nullb CoreTerm (drop CoreTerm 2 branches) then pair info branches else
+    let (MkCaseInfo family parameters arities) := info in
+    if let Cons fields more := (arities : List Nat) then
+      eqNat fields 0 && pair (MkCaseInfo family parameters more) (tail CoreTerm branches)
+    else False;
 
 -- The probe recognizes a bounded fragment with no caller bindings.
 private def managed_noescape_closed : Nat -> List (Pair Nat CoreTerm) -> Bool :=
@@ -76,8 +96,17 @@ private def managed_noescape_closed : Nat -> List (Pair Nat CoreTerm) -> Bool :=
         | CPi domain codomain => scan next (push depth domain (push (S depth) codomain rest))
         | CLetIn value annotation body => scan next
             (push depth value (push depth annotation (push (S depth) body rest)))
+        -- Charge the motive lambda separately. Only its body binds the scrutinee.
+        | CCase info motive value branches => match next with | Z => False
+          | S remaining =>
+            if let CLam annotation body := (motive : CoreTerm) then
+            if managed_noescape_enum info branches then
+              let after := push depth annotation (push (S depth) body rest) in
+              let arms := foldr CoreTerm (List (Pair Nat CoreTerm)) (push depth) after branches in
+              scan remaining (push depth value arms)
+            else False else False end
         | CConst _ | CConstruct _ _ _ | CInd _ | CSort _ | CStrBytes _ _ => scan next rest
-        | CLam _ _ | CCase _ _ _ _ | CFix _ _ _ _ _ | CStrLit _ _ => False
+        | CLam _ _ | CFix _ _ _ _ _ | CStrLit _ _ => False
         end end end;
 
 def managed_noescape_body (compiler : ManagedCompiler) (scope : ManagedScope)
@@ -119,16 +148,22 @@ def managed_constructor_using (roles : List Entry)
     (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
     (fuel : Nat) (family : Nat) (index : Nat) (parameters : Nat) (arguments : List CoreTerm) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    lower_bind Unit ManagedResult
-      (lower_require(leb_nat(parameters, length CoreTerm arguments), LowerInvalidCall family))
-      (fun (_ : Unit) => match lower_is_role(roles, CInd family, PrimitiveNatRole) with
-        | True => managed_nat_constructor compiler step scope fuel family index parameters arguments state
-        | False => lower_bind ManagedFields ManagedResult (managed_arguments compiler step scope (drop CoreTerm parameters arguments) state)
-            (fun (fields : ManagedFields) => match fields with | ManagedFieldsOf values next =>
-              managed_constructor compiler family (managed_bits MirUSize index) values next end) end);
+    let fields : Maybe (List CoreTerm) := match parameters with
+      | Z => Just (List CoreTerm) arguments
+      | S previous => match drop CoreTerm previous arguments with
+        | Nil => Nothing (List CoreTerm)
+        | Cons _ rest => Just (List CoreTerm) rest end end in
+    match fields with
+    | Nothing => Left NativeLowerError ManagedResult (LowerInvalidCall family)
+    | Just terms => match lower_is_role roles (CInd family) PrimitiveNatRole with
+      | True => managed_nat_constructor compiler step scope fuel family index parameters arguments state
+      | False => match managed_arguments compiler step scope terms state with
+        | Left err => Left NativeLowerError ManagedResult err
+        | Right result => let (ManagedFieldsOf values next) := result in
+            managed_constructor compiler family (managed_bits MirUSize index) values next end end end;
 
 def managed_constructor_application (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
     (fuel : Nat) (family : Nat) (index : Nat) (parameters : Nat) (arguments : List CoreTerm) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    managed_constructor_using (managed_compiler_entries compiler) compiler step scope
+    managed_constructor_using (managed_compiler_roles compiler) compiler step scope
       fuel family index parameters arguments state;

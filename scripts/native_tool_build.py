@@ -41,6 +41,19 @@ ROOT = Path(__file__).resolve().parents[1]
 KIND = "ouro.native-tool-build.v1"
 BATCH_REPORT_KIND = "ouro.native-tool-prepare.v1"
 LINT_ENTRY = "tools/lint.ouro"
+# Only this C builder emits reference adapters. The requested source remains
+# the owner for strict checks, companion selection, manifests and receipts.
+HOSTED_ADAPTERS = MappingProxyType({
+    "tools/native_build.ouro": "tools/hosted/native_build.ouro",
+    LINT_ENTRY: "tools/hosted/lint.ouro",
+    "tools/clippy/main.ouro": "tools/hosted/clippy.ouro",
+    "tools/fix/main.ouro": "tools/hosted/fix.ouro",
+    "tools/fmt.ouro": "tools/hosted/fmt.ouro",
+    "tools/lsp.ouro": "tools/hosted/lsp.ouro",
+    "tools/pkg/main.ouro": "tools/hosted/pkg.ouro",
+    "tools/test/main.ouro": "tools/hosted/test.ouro",
+    "tests/compiler_property_tests.ouro": "tools/hosted/property.ouro",
+})
 LINT_COMPANIONS = {
     "none": (),
     "style": (("tools/lint_style.ouro", "ouro-lint-style"),),
@@ -208,7 +221,7 @@ def tool_roots(entry: str, *, lint_companions: str | None = None) -> list[str]:
         for companion, _name in _selected_companions(root, lint_companions):
             if companion not in roots:
                 roots.append(companion)
-    return roots
+    return roots + [HOSTED_ADAPTERS[root] for root in roots if root in HOSTED_ADAPTERS]
 
 
 def tool_inputs(entry: str, compiler: Path, fuel: int, cfg: build.ResolvedConfig, *,
@@ -232,16 +245,25 @@ def tool_inputs(entry: str, compiler: Path, fuel: int, cfg: build.ResolvedConfig
     # The shared reader must capture source bytes after the C version query.
     compiler_inputs = read_compiler_inputs() if read_source is not None else None
     groups, captured = frontend.capture_unit_inputs(roots, parse_bytes=parse_bytes, read_source=read_source)
-    units = groups[source.as_posix()]
-    if not units:
+    requested = groups[source.as_posix()]
+    if not requested:
         raise ValueError("empty source collection")
-    companion_units = [unit for root in roots[1:] for unit in groups[root]]
-    sources = dict.fromkeys([*units, *companion_units, *BUILD_INPUTS, *RUNTIME,
+    for root in roots:
+        adapter = HOSTED_ADAPTERS.get(root)
+        if adapter is not None:
+            if any(unit.startswith("tools/hosted/") for unit in groups[root]):
+                raise ValueError(f"native entry imports a hosted adapter: {root}")
+            if (groups[root][-1:] != [root] or groups[adapter][-1:] != [adapter]
+                    or not set(groups[root]).issubset(groups[adapter])):
+                raise ValueError(f"hosted adapter {adapter} must import the complete entry {root}")
+    units = groups[HOSTED_ADAPTERS.get(roots[0], roots[0])]
+    closure = [unit for root in roots for unit in groups[root]]
+    sources = dict.fromkeys([*closure, *BUILD_INPUTS, *RUNTIME,
                             *(path.relative_to(ROOT).as_posix() for path in sorted((ROOT / "runtime").glob("*.h")))])
     if compiler_inputs is None:
         compiler_inputs = read_compiler_inputs()
     inputs = {
-        "kind": KIND, "entry": units[-1], "fuel": fuel,
+        "kind": KIND, "entry": requested[-1], "fuel": fuel,
         **compiler_inputs,
         # platform.machine() is empty on Windows when the harness scrubs
         # PROCESSOR_ARCHITECTURE; Python's build platform remains stable.
@@ -432,6 +454,9 @@ def hook_named_getter(text: str, export_name: str, wrapper: str, *, installed: b
     return text
 
 
+_WRAPPER_DECL = re.compile(r"ouro_v \*ouro_wrap_[A-Za-z0-9_]+\(ouro_v \*raw\);\n")
+
+
 def _install_named_getters(text: str, hooks: list[tuple[str, str]]) -> str:
     view = installed_hook_view(text)
     index = view["static_index"]
@@ -464,8 +489,13 @@ def _install_named_getters(text: str, hooks: list[tuple[str, str]]) -> str:
     insertion = text.find(include)
     if insertion >= 0:
         insertion += len(include)
+        batched = len(declarations) > 2
+        if batched:
+            for match in _WRAPPER_DECL.finditer(text):
+                declarations.pop(match[0], None)
         # Repeated insertions at the same include reverse declaration order.
-        added = "".join(decl for decl in reversed(declarations) if decl not in text)
+        added = "".join(decl for decl in reversed(declarations)
+                        if (batched and _WRAPPER_DECL.fullmatch(decl)) or decl not in text)
         edits.append((insertion, insertion, added))
     return packer.replace_spans(text, edits)
 
@@ -901,7 +931,7 @@ def _verify_generated_tool_source_snapshot(source_snapshot: _GeneratedToolSource
     if text is None:
         return
     source_hashes = inputs["sources"]
-    entry = inputs["entry"]
+    entry = HOSTED_ADAPTERS.get(inputs["entry"], inputs["entry"])
     units = (frontend.collect_units(entry) if parse_bytes is None
              else frontend.collect_units_many([entry], parse_bytes=parse_bytes)[entry])
     if packer.LOWER_LOCAL_LOOKUP_OWNER not in units:
@@ -1109,6 +1139,20 @@ def _build_bootstrap_abi_tool(args: argparse.Namespace, emission: BootstrapAbiEm
     return report
 
 
+def _check_precision_source(compiler: Path, units: list[str], fuel: int) -> None:
+    argv = [*frontend.ouro1_cmd(compiler), "check", units[-1], str(fuel)]
+    for unit in units:
+        argv.extend(("--unit", unit))
+    env = dict(os.environ, **emission_environment())
+    try:
+        result = subprocess.run(argv, cwd=ROOT, env=env, capture_output=True, check=False)
+    except OSError as exc:
+        raise ValueError(f"{units[-1]}: compiler check failed: {exc}") from exc
+    if result.returncode != 0 or result.stdout != b"CHECK_OK\n":
+        raise ValueError(f"{units[-1]}: compiler check exit {result.returncode}: "
+                         f"{result.stdout[-160:]!r} {result.stderr[-320:]!r}")
+
+
 def _build_tool(args: argparse.Namespace, cfg: build.ResolvedConfig, *,
                 parse_bytes: frontend.ImportBytesParser | None = None,
                 locked_outputs: set[Path] | None = None,
@@ -1130,7 +1174,7 @@ def _build_tool(args: argparse.Namespace, cfg: build.ResolvedConfig, *,
                            lint_companions=lint_companions)
 
     units, inputs = read_inputs()
-    process_manifest = WINDOWS_UTF8_MANIFEST if os.name == "nt" and units[-1] in WINDOWS_UTF8_ENTRIES else None
+    process_manifest = WINDOWS_UTF8_MANIFEST if os.name == "nt" and inputs["entry"] in WINDOWS_UTF8_ENTRIES else None
     if process_manifest and sys.getwindowsversion().build < 18362:
         raise ValueError("Windows quality tools require Windows 10 version 1903 or later for UTF-8 argv")
     key = hash_json(inputs)
@@ -1142,7 +1186,16 @@ def _build_tool(args: argparse.Namespace, cfg: build.ResolvedConfig, *,
     if bootstrap_abi is not None and (enabled or args.check or isolated or units[-1] != "tests/compiler_abi_tests.ouro"):
         raise ValueError("checked bootstrap ABI C requires an uncached ABI build")
     cache_root = cfg.path("cache_dir") / "native-tools"
-    if isolated:
+    shared_precision = False
+    if enabled and isolated and inputs["entry"].startswith("tests/analyze/precision/"):
+        from quality_shadow import ANALYZER_CORES
+
+        shared_precision = (inputs["entry"] in {f"tests/analyze/precision/{core}.ouro" for core in ANALYZER_CORES}
+                            and not tool_companions(inputs["entry"]))
+    if shared_precision:
+        # Full and affected suites share artifacts but keep separate outputs and receipts.
+        cache_root /= "s-precision"
+    elif isolated:
         # The scheduler owns the output directory and its cache namespace.
         cache_root /= "s-" + hash_json(os.path.normcase(str(output.parent)))[:16]
     artifact_root = cache_root if enabled else companion_proofs
@@ -1163,9 +1216,18 @@ def _build_tool(args: argparse.Namespace, cfg: build.ResolvedConfig, *,
                                   parse_bytes=parse_bytes)
         return installed if installed is not None and installed_sources_current() else None
 
+    def check_precision_hit(evidence_current: Callable[[], bool]) -> None:
+        _check_precision_source(compiler, units, args.fuel)
+        changed = f"{units[-1]}: inputs or evidence changed during compiler check"
+        try:
+            if read_inputs() != (units, inputs) or not evidence_current():
+                raise ValueError(changed)
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(f"{changed}: {exc}") from exc
+
     with ExitStack() as locks:
         if locked_outputs is None and not args.check:
-            destinations = _tool_outputs(units[-1], logical_output, lint_companions=lint_companions)
+            destinations = _tool_outputs(inputs["entry"], logical_output, lint_companions=lint_companions)
             owners: dict[Path, tuple[str, Path]] = {}
             locked_outputs = set()
             for entry, logical, executable in destinations:
@@ -1182,10 +1244,11 @@ def _build_tool(args: argparse.Namespace, cfg: build.ResolvedConfig, *,
                         or any(logical.is_relative_to(cache_dir) or executable.is_relative_to(cache_dir)
                                for _entry, logical, executable in destinations)):
                     locks.enter_context(build.cache_access(cache_dir))
-            # A shared order prevents deadlocks between requests with common companions.
+            # Lock in the same order across builds. Prepared companions need only
+            # a read lock through publication because their recursive calls use check=True.
             lock_group: set[tuple[int, int]] | None = set() if os.name != "nt" and len(locked_outputs) > 1 else None
             for executable in sorted(locked_outputs, key=_output_lock_order):
-                locks.enter_context(build.cache_access(executable, exclusive=True,
+                locks.enter_context(build.cache_access(executable, exclusive=not isolated or executable == output,
                                                        lock_suffix=OUTPUT_LOCK_SUFFIX, resolve_target=False,
                                                        lock_group=lock_group))
         if locked_outputs is not None and output not in locked_outputs:
@@ -1194,7 +1257,7 @@ def _build_tool(args: argparse.Namespace, cfg: build.ResolvedConfig, *,
         installed = installed_tool() if args.check else None
         current = installed is not None
         cache_changed = False
-        for companion in _selected_companions(units[-1], lint_companions):
+        for companion in _selected_companions(inputs["entry"], lint_companions):
             # Validate companion source, compiler, configuration, and binary identity
             # even when OURO_REUSE_EXISTING_COMPANION is set.
             companion_args = argparse.Namespace(**{**vars(args), "entry": companion[0],
@@ -1220,6 +1283,8 @@ def _build_tool(args: argparse.Namespace, cfg: build.ResolvedConfig, *,
         if installed is None and enabled and artifact_directory is not None:
             locks.enter_context(build.cache_access(artifact_directory / "build", exclusive=True))
             installed = installed_tool()
+        if shared_precision and installed is not None:
+            check_precision_hit(lambda: installed_tool() == installed)
         output.parent.mkdir(parents=True, exist_ok=True)
         report = dict(installed) if installed is not None else {"kind": KIND, "key": key, "inputs": inputs}
         report["cache"] = "installed-hit"
@@ -1235,9 +1300,15 @@ def _build_tool(args: argparse.Namespace, cfg: build.ResolvedConfig, *,
                 directory.mkdir(parents=True, exist_ok=enabled or artifact_directory is None)
                 binary = directory / ("tool.exe" if os.name == "nt" else "tool")
                 metadata = directory / "tool.json"
-                cached = (complete_tool(binary, metadata, key, directory, cfg, inputs, isolated=isolated,
-                                        parse_bytes=parse_bytes) if enabled else None)
+
+                def cached_tool() -> dict | None:
+                    return complete_tool(binary, metadata, key, directory, cfg, inputs, isolated=isolated,
+                                         parse_bytes=parse_bytes)
+
+                cached = cached_tool() if enabled else None
                 if cached is not None:
+                    if shared_precision:
+                        check_precision_hit(lambda: cached_tool() == cached)
                     report = dict(cached)
                 report["cache"] = "hit" if cached is not None else "miss"
                 if report["cache"] == "miss":
@@ -1248,6 +1319,11 @@ def _build_tool(args: argparse.Namespace, cfg: build.ResolvedConfig, *,
                         compiler, units, args.fuel, generated, cfg, inputs, cache_enabled=enabled,
                         parse_bytes=parse_bytes, lint_companions=lint_companions, **emission_options)
                     generated_hash = sha256_file(generated)
+                    if shared_precision and report["emission_cache"] == "hit":
+                        emission_receipt = generated.with_suffix(".json")
+                        receipt_hash = sha256_file(emission_receipt)
+                        check_precision_hit(lambda: sha256_file(generated) == generated_hash
+                                            and sha256_file(emission_receipt) == receipt_hash)
                     shard_sources, shard_report = build.GCS.materialize_generated_c_shards(
                         frontend_c=None, backend_c=generated, out_dir=directory / "generated-c-shards",
                         label_prefix="native-tool", cache_enabled=enabled, backend_group_size=SHARD_GROUP_SIZE,

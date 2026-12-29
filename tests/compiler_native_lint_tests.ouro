@@ -253,6 +253,40 @@ private def native_lint_imported_pattern_slots : Bool :=
             (precision_strings (check ["Ctor", "Plain", "A.Ctor"]) [first, second]))
     end;
 
+private def native_lint_preparation : Bool :=
+    let unchanged (source : String) : Bool :=
+      let codes := ncodes source in
+      let (MkPair reg actual) := lint_prepare_source source in
+      let (MkImpReg entries rules) := reg in
+      let (MkPair names bindings) := entries in
+      quality_plain_source (S (prim_string_length source)) codes &&
+        nullb (List Nat) names && nullb (Pair (List Nat) (List Nat)) bindings && nullb ImpRule rules &&
+        (match actual with
+         | LintPrepErr _ => False
+         | LintPrepOk text => match prep_codes codes with
+           | LintPrepErr _ => False | LintPrepOk expected => eq_nat_list text expected end
+         end) in
+    let full (source : String) : Bool :=
+      notb (quality_plain_source (S (prim_string_length source)) (ncodes source)) in
+    all String unchanged
+      ["", "import \"a.ouro\";\r\ndef x := [..rest];",
+       "def record' := \"@ # record as open exposing x.y\"; -- x.y\n",
+       "def opening (exposingX : Nat) : NatRange := 0..=exposingX;",
+       "module M where\r\n\tdef x : Nat := 1;\r\nend;", "def module_name := 0;"] &&
+    all String full
+      ["import \"a\" as ;", "import \"a\" exposing (x);", "open Missing;",
+       "0record", "def x := v.field;", "record R : Type where a : Nat; end;",
+       "def x := A@B;", "-- #eval\n#derive Broken;", "r#\"raw\"#"] &&
+    notb (quality_plain_source 1 (ncodes "x y"));
+
+private def native_lint_record_probe : Bool :=
+    let plain := "def record_count := records record2 record';" in
+    let rejected (src : String) : Bool := match lint_import_symbols "bad.ouro" src with
+      | Left _ => True | Right _ => False end in
+    notb (lint_may_have_keyword plain w_record) && notb (src_has_record_keyword (ncodes plain)) &&
+      rejected "def record_count := records; record Bad : Type where" &&
+      rejected "1record Bad : Type where";
+
 private def native_lint_record_exports : Bool :=
     let source := prim_string_concat
       "private record Hidden : Type where secret : Nat; end;\nrecord Row : Type where id : Nat; end;\n"
@@ -282,6 +316,103 @@ private def native_lint_private_ctor_alias : Bool :=
               ["main.ouro:2:20: warning[OURO-LINT002] lint/unbound: unbound name: A.Make"]))
     end;
 
+private def native_lint_indexed_names : Bool :=
+    let check (args declarations : String) (names : List String) : Bool :=
+      let source := prim_string_concat "def ok (_unused : Type) : Hidden := Hidden"
+        (prim_string_concat args (prim_string_concat ";\ndef first : Missing := Other Missing;" declarations)) in
+      match prep_codes (ncodes source) with
+      | LintPrepErr _ => False
+      | LintPrepOk codes =>
+          let warning := "main.ouro:2:13: warning[OURO-LINT002] lint/unbound: unbound name: Missing" in
+          let other := "main.ouro:2:24: warning[OURO-LINT002] lint/unbound: unbound name: Other" in
+          precision_strings (lint_lines "main.ouro" source names [] codes) [warning, other, warning]
+      end in
+    let names : List String := ["Hidden", "MissingLong", "Another", "OtherX", "OthEr", "Hidden"] in
+    let extra := (fix build (n : Nat) : List String := match n with
+      | Z => []
+      | S rest => Cons String (prim_string_concat "item" (prim_string_of_nat n)) (build rest)
+      end) 64 in
+    let args := foldl String String (fun (acc name : String) =>
+      prim_string_concat acc (prim_string_concat " " name)) "" extra in
+    let declarations := foldr String String (fun (name acc : String) =>
+      prim_string_concat "\naxiom L" (prim_string_concat name (prim_string_concat " : Type;" acc)))
+      "\naxiom HIDDEN : Type;\naxiom Missing : Type;" extra in
+    let known := append String extra names in
+    check "" "" names && check args "" known &&
+      check args declarations (Cons String "Missing" known);
+
+private def native_lint_parameter_domains : Bool :=
+    let check (source : String) (names : List String) : Bool :=
+      let actual := lint_lines "main.ouro" source [] [] (ncodes source) in
+      list_eq String (fun (line name : String) =>
+        prim_string_ends line (prim_string_concat "warning[OURO-LINT002] lint/unbound: unbound name: " name)) actual names in
+    check "inductive Box (A : Missing) : Type := | Pack : A -> Box A;" ["Missing"] &&
+    check "inductive Box (A : B) (B : Type) : Type := | Pack : A -> Box A B;" ["B"] &&
+    check "inductive Box (A B : Missing) : Type := | Pack : A -> B -> Box A B;" ["Missing"] &&
+    check "inductive Box (A : Missing) (B : Missing) : Type := | Pack : Box A B;" ["Missing", "Missing"] &&
+    check "inductive Box (A : Type) (x : A) : A := | Pack : A -> Box A x;" [] &&
+    check "effect Get where (A : Type) (x : A) | get : A;" [] &&
+    check "effect Get where (A B : Missing) | get : A;" ["Missing"] &&
+    check "effect Get where (A : B) (B : Type) | get : A;" ["B"] &&
+    check "def use (A B : Missing) : A := B;" ["Missing"] &&
+    check "def use (A : Missing) (B : Missing) : A := B;" ["Missing", "Missing"];
+
+private def native_lint_iflet_sites : Bool :=
+    let nat := "inductive Nat : Type := | Z : Nat | S : Nat -> Nat;\n" in
+    let pair := "inductive P : Type := | Q : P | K : Nat -> Nat -> P;\n" in
+    let check (decl expression : String) (expected : List String) : Bool :=
+      let source := qt_cat4 nat decl "def test : Nat := " expression in
+      precision_strings (lint_lines "main.ouro" source [] [] (ncodes source)) expected in
+    let duplicate := ": warning[OURO-LINT009] lint/dup-binder: duplicate binder in the same telescope or pattern (first binding at main.ouro:3:28)" in
+    check "inductive M (A : Type) : Type := | N : M A | J : A -> M A;\n"
+      "if let J first _ := J Nat Z then first else Z;"
+      ["main.ouro:3:26: warning[OURO-LINT005] lint/ctor-arity: constructor pattern has the wrong arity"] &&
+    check pair "if let K same same := K Z Z then same else Z;" [prim_string_concat "main.ouro:3:33" duplicate] &&
+    check pair "if let K _item _item := K Z Z then Z else Z;" [prim_string_concat "main.ouro:3:34" duplicate] &&
+    check pair "if let K _ _ := K Z Z then Z else Z;" [] &&
+    check pair "if let K a b := K Z Z then a else b;"
+      ["main.ouro:3:30: warning[OURO-LINT003] lint/unused: unused local binder",
+       "main.ouro:3:30: warning[OURO-LINT002] lint/unbound: unbound name: b"];
+
+private def native_lint_dependent_shadow : Bool :=
+    let source := "def f (A : Type) (x : A) : A := let A := x in x;" in
+    let actual := lint_lines "main.ouro" source [] [] (ncodes source) in
+    list_eq String prim_string_ends actual
+      ["warning[OURO-LINT004] lint/shadow: binder shadows an outer name",
+       "warning[OURO-LINT003] lint/unused: unused local binder"];
+
+private def native_lint_literal_exports : Bool :=
+    let check (opening closing : String) : Bool :=
+      let contents := qt_cat4 "first\ndef fake : Type := Type;\ninductive Fake : Type :=\n"
+        "| Phantom : Fake;\nrecord Spoof : Type where\n" "  constructor MakeSpoof;\n" "  field : Type;\nend;\n" in
+      let source := qt_cat4 "def text : String := " opening contents
+        (prim_string_concat closing ";\naxiom after : Type;") in
+      match lint_import_symbols "literal.ouro" source with
+      | Left _ => False
+      | Right symbols => let (MkPair names ctors) := symbols in
+          precision_strings names ["after", "text"] && nullb String ctors
+      end in
+    let lines (source : String) (expected : Bool) : Bool :=
+      match scan_import_layout source True with
+      | Left _ => False
+      | Right layout => let (ImportLayoutOf _ multiline) := layout in
+          if expected then multiline else notb multiline
+      end in
+    let raw := "def msg : String := r#\"open\ndef fake : Nat := Z;\n\"#;\naxiom visible : Type;" in
+    check "r#\"" "\"#" && check "\"" "\"" &&
+      lines "import \"a.ouro\",\n  \"b.ouro\"; -- \"\ndef n' : Nat := Z;" False &&
+      lines "import r#\"a\ndef fake : Nat := Z;\nb\"#;" True &&
+      lines "def s : String := \"one\rtwo\";" True &&
+      match scan_import_layout raw True with
+      | Left _ => False
+      | Right layout => let (ImportLayoutOf _ multiline) := layout in
+          match lint_scanned_symbols "literal.ouro" raw multiline with
+          | Left _ => False
+          | Right symbols => let (MkPair names ctors) := symbols in
+              multiline && precision_strings names ["visible", "msg"] && nullb String ctors
+          end
+      end;
+
 def native_lint_laws : List (Pair String Bool) :=
     [ MkPair String Bool "native-lint/module-rewrite-retains-underscore-and-indent"
         (prim_string_eq (nstr (rewrite_mod_def (ncodes "Sample")
@@ -289,9 +420,15 @@ def native_lint_laws : List (Pair String Bool) :=
     , MkPair String Bool "native-lint/hole-name-is-underscore"
         (prim_string_eq(nstr (name_codes_of empty_intern Z), "_"))
     , MkPair String Bool "native-lint/underscore-prefix-is-discard"
-        (starts_uscore (ncodes "_unused"))
+        (starts_uscore (ncodes "_unused") && native_lint_indexed_names)
     , MkPair String Bool "native-lint/ordinary-prefix-is-not-discard"
         (notb (starts_uscore (ncodes "value")))
+    , MkPair String Bool "native-lint/declaration-domains-see-only-preceding-parameters"
+        native_lint_parameter_domains
+    , MkPair String Bool "native-lint/if-let-checks-point-at-authored-pattern-slots"
+        native_lint_iflet_sites
+    , MkPair String Bool "native-lint/dependent-parameter-does-not-exempt-an-inner-let"
+        native_lint_dependent_shadow
     , MkPair String Bool "native-lint/intrinsic-references-are-not-dropped"
         (native_lint_unbound (lint_decl empty_intern native_lint_scope []
           (DIntrinsic(10, EVar 1, 20, Just(Expr, EVar 2)))) [1, 2])
@@ -429,7 +566,7 @@ def native_lint_laws : List (Pair String Bool) :=
     , MkPair String Bool "native-lint/private-multiline-constructor-rejected-through-alias"
         native_lint_private_ctor_alias
     , MkPair String Bool "native-lint/imported-record-constructors-and-projections"
-        native_lint_record_exports
+        (native_lint_record_exports && native_lint_record_probe && native_lint_preparation && native_lint_literal_exports)
     , MkPair String Bool "native-lint/malformed-imported-record-rejected"
         (match lint_import_symbols "bad.ouro" "record Bad : Type where missing : Nat;" with
          | Left _ => True | Right _ => False end)

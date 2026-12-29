@@ -122,6 +122,7 @@ def republish(family: str, origin_id: str, digest: str, key: str) -> tuple[str, 
 
 def stage_marker(family: str, key: str, digest: str) -> Path:
     context()
+    prepared.workflow_origin()
     compiler, identity = prepared.compiler_origin()
     if not DIGEST.fullmatch(digest) or input_key(family, compiler, identity, cached_import_parser()) != key:
         raise ValueError("native tool inputs changed before cache publication")

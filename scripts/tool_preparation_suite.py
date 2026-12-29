@@ -428,6 +428,11 @@ class SourceContracts(unittest.TestCase):
         self.assertEqual(frontend.SMC.quoted_import_targets(source, "src/root.ouro"), ["src/real.ouro"])
         self.assertEqual(mismatches, [])
 
+    def test_import_word_boundaries_preserve_primes_and_projections(self):
+        source = ('_import "hidden"; x2import "name"; x\'import "prime"; import2 "suffix"; '
+                  'import\' "primed"; x.import "field"; 7import "digit"; éimport "utf8"; import "last";')
+        self.assertEqual(frontend.SMC.quoted_import_targets(source, "root.ouro"), ["digit", "utf8", "last"])
+
     def test_braced_unicode_imports_match_literal_paths(self):
         source = r'import "caf\u{e9}.ouro", "\u{1F600}.ouro";'
         self.assertEqual(frontend.SMC.quoted_import_targets(source, "root.ouro"),
@@ -642,6 +647,24 @@ class RepositorySourceContracts(unittest.TestCase):
                 self.assertIn(backend, closures[build_driver])
                 self.assertIn(backend, closures[host_probe])
 
+    def test_hosted_adapters_include_their_native_entry_without_reversing_the_dependency(self):
+        adapters = native.HOSTED_ADAPTERS
+        self.assertEqual(set(adapters), {
+            "tools/native_build.ouro",
+            "tools/test/main.ouro", "tools/pkg/main.ouro", "tools/lsp.ouro", "tools/lint.ouro",
+            "tools/clippy/main.ouro", "tools/fix/main.ouro", "tools/fmt.ouro", "tests/compiler_property_tests.ouro",
+        })
+        closures = frontend.collect_units_many([*adapters, *adapters.values()])
+        for entry, adapter in adapters.items():
+            with self.subTest(entry=entry):
+                self.assertTrue(adapter.startswith("tools/hosted/"))
+                self.assertEqual(closures[adapter][-1], adapter)
+                self.assertIn(entry, closures[adapter])
+                self.assertLessEqual(set(closures[entry]), set(closures[adapter]))
+                self.assertFalse(any(path.startswith("tools/hosted/") for path in closures[entry]))
+                self.assertNotIn("compiler/checked_program_c.ouro", closures[entry])
+        self.assertIn("compiler/checked_program_c.ouro", closures[adapters["tools/native_build.ouro"]])
+
     def test_analyzer_closures_have_unique_declaration_names(self):
         from selfhost_module_cache import declaration_names
 
@@ -716,7 +739,7 @@ class BuildContracts(unittest.TestCase):
 
     def emit(self, _compiler, units, _fuel, generated, **_kwargs):
         self.emissions.append(list(units))
-        exports = ("cg_load_inventory", "cg_scan_chunk_request") if units[-1] == "tools/clippy/main.ouro" else ()
+        exports = ("cg_load_inventory", "cg_scan_chunk_request") if "tools/clippy/main.ouro" in units else ()
         getters = [
             f"static ouro_v *ouro_c{index};\n"
             f"static ouro_v *ouro_f{index}_(ouro_env *env,ouro_v *arg){{return arg;}}\n"
@@ -759,8 +782,7 @@ class BuildContracts(unittest.TestCase):
         self.assertEqual(len(self.emissions), 1)
         self.assertEqual(len(self.links), 1)
 
-    def test_installed_hit_requires_no_artifact_cache_writes(self):
-        self.run_build()
+    def read_only_cache(self):
         cache_dir = self.cfg.path("cache_dir").resolve()
         open_path = Path.open
 
@@ -769,12 +791,152 @@ class BuildContracts(unittest.TestCase):
                 raise PermissionError(f"read-only artifact cache: {path}")
             return open_path(path, mode, *args, **kwargs)
 
-        with patch.object(Path, "open", open_read_only):
+        return patch.object(Path, "open", open_read_only)
+
+    def test_installed_hit_requires_no_artifact_cache_writes(self):
+        self.run_build()
+        with self.read_only_cache():
             self.assertEqual(self.run_build()["cache"], "installed-hit")
             self.output().write_bytes(b"corrupt")
             with self.assertRaisesRegex(PermissionError, "read-only artifact cache"):
                 self.run_build()
         self.assertEqual((len(self.emissions), len(self.links)), (1, 1))
+
+    def precision_core(self, name="imports"):
+        self.args.entry = f"tests/analyze/precision/{name}.ouro"
+        self.write(self.args.entry, b'import "../../../lib/base.ouro";\n')
+
+    def isolated_build(self, profile):
+        self.args.output = self.root / profile / Path(self.args.entry).stem
+        self.args.prepared_companions = self.args.output.parent / "proofs"
+        return self.run_build()
+
+    def test_precision_profiles_share_verified_artifacts_and_recheck_imports(self):
+        self.precision_core()
+        with patch.object(native, "_check_precision_source") as check:
+            first = self.isolated_build("extended")
+            check.assert_not_called()
+            second = self.isolated_build("contracts")
+            self.assertEqual((first["cache"], second["cache"]), ("miss", "hit"))
+            self.assertEqual(first["key"], second["key"])
+            with self.read_only_cache():
+                self.assertEqual(self.run_build()["cache"], "installed-hit")
+            self.assertEqual((len(self.emissions), len(self.links)), (1, 1))
+            self.args.check = True
+            self.assertTrue(self.run_build()["current"])
+            self.mutate(self.root / "lib/base.ouro")
+            self.assertFalse(self.run_build()["current"])
+            self.args.check = False
+            changed = self.run_build()
+            self.assertEqual(changed["cache"], "miss")
+            self.assertNotEqual(first["key"], changed["key"])
+            self.assertEqual(check.call_args_list, [call(self.compiler, ["lib/base.ouro", self.args.entry], 60000)] * 2)
+        self.assertEqual((len(self.emissions), len(self.links)), (2, 2))
+
+    def test_precision_rejection_prevents_install_refresh_and_cached_emission_link(self):
+        self.precision_core()
+        first = self.isolated_build("extended")
+        receipt = Path(str(self.args.output) + ".build.json")
+        previous = receipt.read_bytes()
+        cache = self.cfg.path("cache_dir") / "native-tools" / "s-precision" / first["key"]
+        with (patch.object(native, "_check_precision_source", side_effect=ValueError("rejected source")) as check,
+              patch.object(native, "publish", side_effect=AssertionError("published rejected tool"))):
+            with self.assertRaisesRegex(ValueError, "rejected source"):
+                self.run_build()
+            self.assertEqual(receipt.read_bytes(), previous)
+            with self.assertRaisesRegex(ValueError, "rejected source"):
+                self.isolated_build("contracts")
+            (cache / "tool.json").unlink()
+            with self.assertRaisesRegex(ValueError, "rejected source"):
+                self.run_build()
+            self.assertEqual(check.call_count, 3)
+        self.assertFalse(self.output().exists())
+        self.assertFalse(Path(str(self.args.output) + ".build.json").exists())
+        self.assertFalse(Path(str(self.args.output) + ".sources").exists())
+        self.assertEqual((len(self.emissions), len(self.links)), (1, 1))
+
+    def test_precision_rechecks_evidence_changed_during_successful_source_check(self):
+        for core, stage in (("imports", "installed"), ("host", "cached"), ("absint", "emission"),
+                            ("architecture", "receipt")):
+            with self.subTest(stage=stage):
+                self.precision_core(core)
+                first = self.isolated_build("extended")
+                self.assertEqual(first["cache"], "miss")
+                cache = self.cfg.path("cache_dir") / "native-tools" / "s-precision" / first["key"]
+                receipt = Path(str(self.args.output) + ".build.json")
+                previous = receipt.read_bytes()
+                counts = len(self.emissions), len(self.links)
+                if stage == "installed":
+                    target = Path(str(self.args.output) + ".sources")
+                elif stage == "cached":
+                    target = cache / ("tool.exe" if os.name == "nt" else "tool")
+                else:
+                    (cache / "tool.json").unlink()
+                    target = cache / ("tool.gen.json" if stage == "receipt" else "tool.gen.c")
+
+                def change_evidence(_compiler, _units, _fuel, path=target):
+                    if path.suffix == ".json":
+                        path.unlink()
+                    else:
+                        self.mutate(path)
+
+                with (patch.object(native, "_check_precision_source", side_effect=change_evidence) as check,
+                      patch.object(native, "publish", side_effect=AssertionError("published changed tool")),
+                      self.assertRaisesRegex(ValueError, "changed")):
+                    if stage == "installed":
+                        self.run_build()
+                    else:
+                        self.isolated_build("contracts")
+                check.assert_called_once()
+                self.assertEqual((len(self.emissions), len(self.links)), counts)
+                self.assertEqual(receipt.read_bytes(), previous)
+                if stage != "installed":
+                    self.assertFalse(self.output().exists())
+                    self.assertFalse(Path(str(self.args.output) + ".build.json").exists())
+
+    def test_precision_check_requires_exact_success_for_the_full_closure(self):
+        self.precision_core()
+        self.assertEqual(self.isolated_build("extended")["cache"], "miss")
+        units = ["lib/base.ouro", self.args.entry]
+        command = [str(self.compiler), "check", self.args.entry, "60000", "--unit", units[0], "--unit", units[1]]
+        for rc, stdout in ((0, b"CHECK_OK\n"), (1, b"CHECK_OK\n"), (0, b"CHECK_OK\nextra\n")):
+            result = subprocess.CompletedProcess(command, rc, stdout, b"")
+            with self.subTest(rc=rc, stdout=stdout), patch.object(native.subprocess, "run", return_value=result) as run:
+                if rc == 0 and stdout == b"CHECK_OK\n":
+                    self.assertEqual(self.run_build()["cache"], "installed-hit")
+                else:
+                    with self.assertRaisesRegex(ValueError, "compiler check"):
+                        self.run_build()
+                run.assert_called_once()
+                self.assertEqual(run.call_args.args[0], command)
+                self.assertEqual(run.call_args.kwargs["cwd"], self.root)
+        with patch.object(native.subprocess, "run", side_effect=OSError("cannot launch compiler")):
+            with self.assertRaisesRegex(ValueError, "cannot launch compiler"):
+                self.run_build()
+
+    def test_shared_precision_cache_excludes_other_entries_and_disabled_or_direct_builds(self):
+        shared = self.cfg.path("cache_dir") / "native-tools" / "s-precision"
+        self.precision_core("assertions")
+        with patch.object(native, "_check_precision_source", side_effect=AssertionError("unexpected shared reuse")):
+            for entry in ("tools/main.ouro", self.args.entry):
+                with self.subTest(entry=entry):
+                    self.args.entry = entry
+                    self.assertEqual(self.isolated_build("extended")["cache"], "miss")
+                    self.assertEqual(self.isolated_build("contracts")["cache"], "miss")
+            self.precision_core()
+            self.args.prepared_companions = None
+            self.assertEqual(self.run_build()["cache"], "miss")
+            core = self.args.entry
+            self.args.entry = "tools/companion.ouro"
+            self.isolated_build("extended")
+            self.args.entry = core
+            dependencies = {core: (("tools/companion.ouro", "companion"),)}
+            with patch.object(native, "tool_companions", side_effect=lambda name: dependencies.get(name, ())):
+                self.assertEqual(self.isolated_build("extended")["cache"], "miss")
+            self.enabled = False
+            self.assertEqual(self.isolated_build("extended")["cache"], "miss")
+            self.assertEqual(self.isolated_build("contracts")["cache"], "miss")
+        self.assertFalse(shared.exists())
 
     def test_shared_cache_prepares_same_key_once(self):
         emitting, waiting, release = Event(), Event(), Event()
@@ -923,6 +1085,38 @@ class BuildContracts(unittest.TestCase):
         self.assertEqual(parent_locks, [directory / (name + suffix) for name in ("companion", "leaf", "tool")])
         self.assertNotEqual(original_companion["key"], rewritten_companion["key"])
         self.assertEqual(rewritten_companion["inputs"]["fuel"], peer.fuel)
+
+    def test_prepared_companion_allows_readers_but_excludes_publication(self):
+        self.enabled = False
+        self.args.prepared_companions = self.root / "proofs"
+        companion = argparse.Namespace(**{**vars(self.args), "entry": "tools/companion.ouro",
+                                          "output": self.args.output.parent / "companion"})
+        dependencies = {self.args.entry: ((companion.entry, companion.output.name),)}
+        companion_binary = _tool_output_paths(companion.output)[1]
+        receipt = Path(str(self.args.output) + ".build.json")
+        write_json = native.write_json_atomic
+        observed = []
+
+        def verify_locks(path, data):
+            if path == receipt:
+                options = dict(wait=False, lock_suffix=native.OUTPUT_LOCK_SUFFIX, resolve_target=False)
+                with native.build.cache_access(companion_binary, **options) as reader:
+                    self.assertTrue(reader)
+                for target, exclusive in ((companion_binary, True), (self.output(), False)):
+                    with native.build.cache_access(target, exclusive=exclusive, **options) as acquired:
+                        self.assertFalse(acquired)
+                observed.append(path)
+            write_json(path, data)
+
+        with (patch.object(native, "tool_companions", side_effect=lambda entry: dependencies.get(entry, ())),
+              patch.object(native, "write_json_atomic", side_effect=verify_locks)):
+            native.build_tool(companion)
+            self.run_build()
+            self.assertEqual(observed, [receipt])
+            self.mutate(companion_binary)
+            with self.assertRaisesRegex(ValueError, "prepared companion evidence differs"):
+                self.run_build()
+            self.assertEqual(observed, [receipt])
 
     def test_uncached_output_inside_cache_holds_the_shared_cache_lock(self):
         self.enabled = False
@@ -1419,10 +1613,14 @@ class BuildContracts(unittest.TestCase):
                                  self.args.output.with_name(filename).read_bytes())
 
     def write_lint_sources(self):
-        self.stack.enter_context(patch.object(native, "embed_windows_manifest"))
+        self.embed_manifest = self.stack.enter_context(patch.object(native, "embed_windows_manifest"))
         for entry in native.tool_roots("tools/lint.ouro"):
             if entry == "tools/lint.ouro":
                 self.write(entry, b'import "../lib/base.ouro";\n')
+            elif entry == "tools/hosted/lint.ouro":
+                self.write(entry, b'import "../lint.ouro";\n')
+            elif entry == "tools/hosted/clippy.ouro":
+                self.write(entry, b'import "../clippy/main.ouro";\n')
             elif entry == "tools/clippy/main.ouro":
                 self.write(entry, b"def cg_load_inventory : Nat := 1;\ndef cg_scan_chunk_request : Nat := 1;\n")
             else:
@@ -1434,7 +1632,11 @@ class BuildContracts(unittest.TestCase):
         built = self.run_build()
         self.assertEqual([units[-1] for units in self.emissions],
                          ["tools/lint_style.ouro", "tools/clippy/structural_main.ouro",
-                          "tools/clippy/main.ouro", "tools/lint.ouro"])
+                          "tools/hosted/clippy.ouro", "tools/hosted/lint.ouro"])
+        self.assertIn("tools/clippy/main.ouro", self.emissions[-2])
+        self.assertIn("tools/lint.ouro", self.emissions[-1])
+        self.assertEqual(built["inputs"]["entry"], "tools/lint.ouro")
+        self.assertEqual(self.embed_manifest.call_count, 4 if os.name == "nt" else 0)
         for entry in native.tool_roots("tools/lint.ouro"):
             self.assertIn(entry, built["inputs"]["sources"])
         for name in ("ouro-lint-style", "ouro-clippy-grade-firewall", "ouro-clippy-structural"):
@@ -1451,6 +1653,53 @@ class BuildContracts(unittest.TestCase):
             self.assertFalse(self.run_build()["current"])
             self.assertEqual([call.args[4].stem for call in verify.call_args_list],
                              ["ouro-lint-style", "ouro-clippy-grade-firewall", "ouro-clippy-structural"])
+
+    def test_hosted_receipt_binds_adapter_and_imported_entry(self):
+        self.write_lint_sources()
+        self.args.lint_companions = "none"
+        built = self.run_build()
+        self.args.check = True
+        self.assertTrue(self.run_build()["current"])
+        for name in ("tools/hosted/lint.ouro", "tools/lint.ouro", "lib/base.ouro"):
+            with self.subTest(name=name):
+                path = self.root / name
+                original = path.read_bytes()
+                before = path.stat()
+                changed_bytes = original.replace(b"import ", b"import\t").replace(b"1;", b"2;")
+                self.assertNotEqual(changed_bytes, original)
+                path.write_bytes(changed_bytes)
+                os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+                self.assertEqual(path.stat().st_size, before.st_size)
+                changed = self.run_build()
+                self.assertFalse(changed["current"])
+                self.assertNotEqual(built["key"], changed["key"])
+                path.write_bytes(original)
+                self.assertTrue(self.run_build()["current"])
+
+    def test_hosted_sources_bind_the_same_entry_for_each_caller_spelling(self):
+        self.write_lint_sources()
+        expected = ["lib/base.ouro", "tools/lint.ouro", "tools/hosted/lint.ouro"]
+        for spelling in ("tools/lint.ouro", "./tools/lint.ouro", "tools\\lint.ouro", str(self.root / "tools/lint.ouro")):
+            with self.subTest(entry=spelling):
+                units, inputs = native.tool_inputs(spelling, self.compiler, self.args.fuel, self.cfg,
+                                                   lint_companions="none")
+                self.assertEqual(units, expected)
+                self.assertEqual(inputs["entry"], "tools/lint.ouro")
+                self.assertEqual(list(inputs["sources"])[:3], expected)
+
+    def test_hosted_builder_rejects_missing_or_misbound_adapter(self):
+        self.write_lint_sources()
+        adapter = self.root / "tools/hosted/lint.ouro"
+        adapter.unlink()
+        with self.assertRaisesRegex(SystemExit, "missing tools/hosted/lint.ouro"):
+            self.run_build()
+        self.write("tools/hosted/lint.ouro", b'import "../../lib/base.ouro";\n')
+        with self.assertRaisesRegex(ValueError, "must import the complete entry tools/lint.ouro"):
+            self.run_build()
+        self.write("tools/lint.ouro", b'import "hosted/lint.ouro";\n')
+        with self.assertRaisesRegex(ValueError, "native entry imports a hosted adapter"):
+            self.run_build()
+        self.assertEqual(self.emissions, [])
 
     def test_lint_selection_prepares_only_requested_tools(self):
         self.write_lint_sources()
@@ -1481,11 +1730,16 @@ class BuildContracts(unittest.TestCase):
                 roots_read = {item.args[0] for item in reads.call_args_list if item.args[0].startswith("tools/")}
                 locks = {item.args[0].stem for item in access.call_args_list
                          if item.kwargs.get("lock_suffix") == native.OUTPUT_LOCK_SUFFIX}
-                self.assertEqual(roots_read, set(entries))
+                adapters = {"tools/lint.ouro": "tools/hosted/lint.ouro",
+                            "tools/clippy/main.ouro": "tools/hosted/clippy.ouro"}
+                expected_emissions = [adapters.get(entry, entry) for entry in entries]
+                expected_sources = set(entries) | set(expected_emissions)
+                self.assertEqual(roots_read, expected_sources)
                 self.assertEqual({item.args[0].stem for item in paths.call_args_list}, outputs)
                 self.assertEqual(locks, outputs)
-                self.assertEqual([units[-1] for units in self.emissions], entries)
-                self.assertEqual({path for path in built["inputs"]["sources"] if path.startswith("tools/")}, set(entries))
+                self.assertEqual([units[-1] for units in self.emissions], expected_emissions)
+                self.assertEqual({path for path in built["inputs"]["sources"] if path.startswith("tools/")},
+                                 expected_sources)
                 keys.add(built["key"])
         self.assertEqual(len(keys), len(cases))
 

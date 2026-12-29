@@ -150,8 +150,9 @@ the base runner's facts for one file, use the following command.
 sh scripts/ouro1.sh analyze --dump-facts --scope std/args.ouro
 ```
 
-Both native runners use `tools/quality/source.ouro` for checked source discovery
-and reads. The base runner preserves repeated `--scope` and `--scope=PATH`
+Both native runners use [the shared inventory](shared/source_inventory.ouro)
+for checked source discovery. Their entry points supply the filesystem
+operations. The base runner preserves repeated `--scope` and `--scope=PATH`
 values, deduplicates canonical path aliases, rejects an empty final selection,
 and prunes build, cache, Git, and
 dependency directories. Explicit source files beneath those directories remain
@@ -471,6 +472,11 @@ analyzer policy, and samples are outer users. Fixture annotations such as
 declare additional test boundaries. The production checker paths keep their
 assigned layer and trust status.
 
+The analyzer and the outer tools share input, diagnostic and lexical
+code in `tools/analyze/shared/`. These modules belong to the analyzer
+layer. They cannot import the outer command adapters. Check both ends of
+these dependencies with `ouro-analyze --strict --scope tools`.
+
 ### Dead code
 
 - `OURO-DEAD001`: unreachable definition.
@@ -511,12 +517,24 @@ The base runner passes import edges to [trust.ouro](trust.ouro) for
 checker. An import from a checker module to a path outside its pure dependency
 closure raises `OURO-TRUST005`, including when the target is outside the
 analysis scope. Both runners compare repository-relative paths with the
-[checker module list](../repo_gate/checker_boundary_paths.ouro).
+[checker module list](shared/checker_boundary_paths.ouro).
 Explicitly marked trust boundaries keep their reviewed import policy.
 The [compiler boundary gate](../repo_gate/compiler_boundary.ouro) checks which
 compiler modules may construct a checked result. The drive passes per-definition effect
 and taint facts for `OURO-TRUST002` through `OURO-TRUST004`.
 Use `--enable-trust` on a bounded scope to run both checks.
+
+Put each policy directive on its own comment line. For example,
+`-- ouro-analyze:layer=3 trusted=false` sets two file fields. Repeating a
+field or adding an unknown field invalidates that directive. Text that
+merely mentions a marker grants no exception. Place
+`-- ouro-analyze:allow-trust-import` directly before the reviewed import.
+It cannot authorize a dependency outside the checker's pure closure.
+
+For a definition, attach a single `-- @trust-reviewed` comment with a
+reason in the annotation block above it. A bare tag, empty parentheses
+or a separate annotation supply no reason. The drive withholds this
+allowance if the definition name is ambiguous.
 
 ### Suppressions
 
@@ -527,7 +545,12 @@ Use `--enable-trust` on a bounded scope to run both checks.
 - `OURO-SUP005`: forbidden suppression for this rule.
 - `OURO-SUP006`: suppression scope is wider than the configured maximum.
 
-The native parser recognizes source suppressions in comments of the form `-- ouro-lint:disable=OURO-CODE reason=...`. The directive must begin the line comment after `--` and optional whitespace; later mentions in explanatory prose are not suppressions. Valid suppressions are narrow next-line suppressions only. `OURO-TRUST*` and `OURO-ARCH005` are forbidden to suppress in source.
+Use `-- ouro-lint:disable=OURO-CODE reason=...` on a comment line.
+The base analyzer also accepts `suppress=` in place of `disable=`.
+The command must follow `--` and optional whitespace. It can match a
+finding on the comment line or the next line. A malformed command leaves
+the finding visible. The [suppression policy](../../docs/quality.md#suppressions)
+requires one reason and forbids suppressing `OURO-TRUST*` and `OURO-ARCH005`.
 
 ## Fixture contract
 

@@ -11,6 +11,7 @@
 -- @entry dead_live
 
 import "../../std/data.ouro", "../../std/listx.ouro", "../../std/natx.ouro";
+import "../../compiler/native/nat_index.ouro" exposing (NatIndex, NatIndexEmpty, nat_index_lookup, nat_index_set);
 
 -- id, kind, public/API root, exported, entry root, span.
 inductive DeadDecl : Type :=
@@ -54,24 +55,59 @@ def dead_kind_module : Nat := S dead_kind_ctor;
 def dead_kind_branch : Nat := S dead_kind_module;
 
 def dead_roots (decls : List DeadDecl) : List Nat :=
-    map DeadDecl Nat dead_decl_id
-      (filter DeadDecl (fun (d : DeadDecl) => orb(dead_decl_entry d, dead_decl_public d)) decls);
+    (fix scan (pending : List DeadDecl) : List Nat := match pending with
+      | Nil => []
+      | Cons d rest => if dead_decl_entry d || dead_decl_public d then
+          Cons Nat (dead_decl_id d) (scan rest) else scan rest
+      end) decls;
 
 -- Targets of the references leaving `src`, in edge order.
 def dead_targets (src : Nat) (edges : List DeadRef) : List Nat :=
     map DeadRef Nat dead_ref_dst (filter DeadRef (fun (e : DeadRef) => eq_nat(dead_ref_src e, src)) edges);
 
--- Each root starts in the worklist, and each visited declaration enqueues its
--- outgoing references once. Their counts bound the number of worklist pops.
-def dead_live (fuel : Nat) (edges : List DeadRef) (roots : List Nat) : List Nat :=
-  (fix go (left : Nat) (work : List Nat) (seen : List Nat) : List Nat := match left with
-    | Z => seen
+private def dead_reversed_targets (graph : NatIndex (List Nat)) (src : Nat) : List Nat :=
+    fromMaybe (List Nat) [] (nat_index_lookup (List Nat) graph src);
+
+-- A source may appear in several runs. Each run extends its reversed target list.
+private def dead_graph (edges : List DeadRef) : NatIndex (List Nat) :=
+    let empty := NatIndexEmpty (List Nat) in
+    if let Cons first rest := edges then
+      let (MkDeadRef src dst) := first in
+      (fix go (xs : List DeadRef) (owner : Nat) (targets : List Nat) (graph : NatIndex (List Nat))
+          : NatIndex (List Nat) := match xs with
+        | Nil => nat_index_set (List Nat) owner targets graph
+        | Cons edge more => let (MkDeadRef next target) := edge in
+            if eq_nat owner next then go more owner (Cons Nat target targets) graph
+            else let updated := nat_index_set (List Nat) owner targets graph in
+              go more next (Cons Nat target (dead_reversed_targets updated next)) updated
+        end) rest src [dst] empty
+    else empty;
+
+private def dead_visited (seen : NatIndex Unit) (id : Nat) : Bool :=
+    match nat_index_lookup Unit seen id with | Nothing => False | Just _ => True end;
+
+-- Each root starts in the worklist. Each visited declaration enqueues its
+-- outgoing references at most once. These counts bound the number of pops.
+-- rev_append restores edge order. Each duplicate still costs one pop.
+private def dead_walk (keep_live : Bool) (fuel : Nat) (edges : List DeadRef) (roots : List Nat)
+    : Pair (List Nat) (NatIndex Unit) :=
+  let need_graph : Bool := if nullb Nat roots then False else ltb_nat 1 fuel in
+  let graph := if need_graph then dead_graph edges else NatIndexEmpty (List Nat) in
+  (fix go (left : Nat) (work live : List Nat) (seen : NatIndex Unit)
+      : Pair (List Nat) (NatIndex Unit) := match left with
+    | Z => MkPair (List Nat) (NatIndex Unit) live seen
     | S left' => match work with
-        | Nil => seen
-        | Cons id rest => if mem Nat eq_nat id seen then go left' rest seen
-            else go(left', append Nat (dead_targets id edges) rest, Cons Nat id seen)
+        | Nil => MkPair (List Nat) (NatIndex Unit) live seen
+        | Cons id rest => if dead_visited seen id then go left' rest live seen
+            else let next := if keep_live then Cons Nat id live else live in
+              let updated := nat_index_set Unit id MkUnit seen in
+              if let Z := left' then MkPair (List Nat) (NatIndex Unit) next updated
+              else go left' (rev_append Nat (dead_reversed_targets graph id) rest) next updated
         end
-    end) fuel roots (Nil Nat);
+    end) fuel roots [] (NatIndexEmpty Unit);
+
+def dead_live (fuel : Nat) (edges : List DeadRef) (roots : List Nat) : List Nat :=
+    fst (List Nat) (NatIndex Unit) (dead_walk True fuel edges roots);
 
 def dead_issue_for (d : DeadDecl) : DeadIssue :=
     if eq_nat(dead_decl_kind d, dead_kind_branch) then IDeadBranch (dead_decl_span d)
@@ -81,7 +117,11 @@ def dead_issue_for (d : DeadDecl) : DeadIssue :=
     else IDeadDef (dead_decl_span d);
 
 def analyze_deadcode (fuel : Nat) (decls : List DeadDecl) (edges : List DeadRef) : List DeadIssue :=
-    let live : List Nat := dead_live fuel edges (dead_roots decls) in
-    concat_map DeadDecl DeadIssue (fun (d : DeadDecl) =>
-        if mem Nat eq_nat (dead_decl_id d) live then Nil DeadIssue
-        else ([dead_issue_for d] : List DeadIssue)) decls;
+    let roots : List Nat := if let Z := fuel then [] else dead_roots decls in
+    if nullb Nat roots then map DeadDecl DeadIssue dead_issue_for decls else
+    let seen := snd (List Nat) (NatIndex Unit) (dead_walk False fuel edges roots) in
+    (fix scan (pending : List DeadDecl) : List DeadIssue := match pending with
+      | Nil => []
+      | Cons d rest => if dead_visited seen (dead_decl_id d) then scan rest
+          else Cons DeadIssue (dead_issue_for d) (scan rest)
+      end) decls;

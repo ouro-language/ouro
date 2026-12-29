@@ -5,9 +5,24 @@ import "parser_min.ouro", "token.ouro", "parse_b.ouro", "parse_operators.ouro", 
 -- Postfix where binds after the complete expression, with ordinary lets.
 def parse_a_expr (parse : ParserStep)
     (fuel : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
-  bindValue Expr asExpr (parse fuel MCoalesce toks pos extra)
-    (fun (body : Expr) (tail : List Token) (past : Nat) =>
-      parse_b_where_tail parse fuel body tail past extra);
+  let parsed := parse fuel MCoalesce toks pos extra in
+  match parsed with
+  | PErr _ => parsed
+  | POk value tail past =>
+      if let VExpr body := (value : Value) then
+        if let TKeyword keyword := (peek tail : Token) then
+          if eqNat keyword kwWhere then parse_b_where_tail parse fuel body tail past extra else parsed
+        else parsed
+      else PErr Value past
+  end;
+
+def parse_a_continue_expr (parse : ParserStep) (fuel : Nat) (mode : Mode)
+    (parsed : ParseResult Value) : ParseResult Value :=
+  match parsed with
+  | PErr _ => parsed
+  | POk value tail past =>
+      if let VExpr _ := (value : Value) then parse fuel mode tail past value else PErr Value past
+  end;
 
 def parse_a_coalesce (parse : ParserStep)
   (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
@@ -30,22 +45,53 @@ def parse_a_coalesce (parse : ParserStep)
 -- One arm per Mode, so the branch count is the size of the mode table.
 -- @bound(cyclo <= 132)
 def parse_a_pipetail (parse : ParserStep)
-  (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value := match asExpr extra with
-    | Nothing => PErr Value pos
-    | Just lhs =>
-        if is_pipe (peek toks) then match toks with
-          | Nil => PErr Value pos
-          | Cons _ rest => bindValue Expr asExpr (parse_operator_expr parse fuel' rest (S pos) extra)
-                (fun (rhs : Expr) (toks3 : List Token) (pos3 : Nat) =>
-                  parse fuel' MPipeTail toks3 pos3 (VExpr (EApp rhs lhs)))
-          end
-        else okExpr lhs toks pos
+  (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
+    if let VExpr lhs := (extra : Value) then
+      if is_pipe (peek toks) then match toks with
+        | Nil => PErr Value pos
+        | Cons _ rest => bindValue Expr asExpr (parse_operator_expr parse fuel' rest (S pos) extra)
+              (fun (rhs : Expr) (toks3 : List Token) (pos3 : Nat) =>
+                parse fuel' MPipeTail toks3 pos3 (VExpr (EApp rhs lhs)))
+        end
+      else POk Value extra toks pos
+    else PErr Value pos;
+
+private def ascription_closes : Nat -> List Token -> Bool :=
+  fix close (depth : Nat) (tokens : List Token) : Bool := match depth with
+    | Z => let next := peek tokens in notb (orb (is_lparen next) (is_arrow next))
+    | S outer => match tokens with
+      | Nil => False
+      | Cons token rest => if eqNat (token_tag token) tagRparen then close outer rest else False
+      end
     end;
+
+-- A single-name binder followed by another group or an arrow may still form a Pi.
+-- Skip the trial only for closed chains of (name : T). Each level needs eight
+-- steps from MExpr through MParen. Keep the trial's error position at low fuel.
+private def simple_ascription (fuel : Nat) (tokens : List Token) : Bool :=
+  (fix scan (pending : List Token) (depth budget : Nat) : Bool := match pending with
+    | Nil => False
+    | Cons first rest =>
+        if is_lparen first then match rest with
+          | Nil => False
+          | Cons name after => match after with
+            | Nil => False
+            | Cons colon body =>
+                if andb (eqNat (token_tag name) tagIdent) (is_colon colon) then
+                  match sub budget 7 with
+                  | Z => False
+                  | S left => scan body (S depth) left end
+                else False
+            end
+          end
+        else let tag := token_tag first in
+          if orb (eqNat tag tagIdent) (eqNat tag tagType) then ascription_closes depth rest else False
+    end) tokens Z fuel;
 
 def parse_a_pi (parse : ParserStep)
   (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
-    -- (x y : A) is Pi only if '->' follows; else reparse as app/ascribe.
     if is_binder_ahead toks then
+      if simple_ascription fuel' toks then parse fuel' MPiFromApp toks pos extra else
       let cont12 (group : List (Pair Nat Expr)) (toks2 : List Token) (pos2 : Nat) : ParseResult Value :=
         bindValue (List (Pair Nat Expr)) asListPairNatExpr (parse fuel' MTypedBinders toks2 pos2 extra)
           (fun (bs : List (Pair Nat Expr)) (toks3 : List Token) (pos3 : Nat) =>
@@ -55,7 +101,7 @@ def parse_a_pi (parse : ParserStep)
                     (fun (rhs : Expr) (toks5 : List Token) (pos5 : Nat) =>
                       bindValue Expr asExpr (parse fuel' MEffectAnnotation toks5 pos5 (VExpr rhs))
                         (fun (rhs' : Expr) (toks6 : List Token) (pos6 : Nat) =>
-                          okExpr (mk_pi_chain(append (Pair Nat Expr) group bs, rhs')) toks6 pos6)))
+                          okExpr (mk_pi_chain group (mk_pi_chain bs rhs')) toks6 pos6)))
             else parse fuel' MPiFromApp toks pos extra)
       in bindValue (List (Pair Nat Expr)) asListPairNatExpr (parse fuel' MTypedBinderGroup toks pos extra)
         cont12
@@ -63,44 +109,58 @@ def parse_a_pi (parse : ParserStep)
 
 def parse_a_pifromapp (parse : ParserStep)
   (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
-    let cont10 (head : Expr) (toks2 : List Token) (pos2 : Nat) : ParseResult Value :=
-      let tag : Nat := token_tag (peek toks2) in
-      if eqNat tag tagArrow then bindParseResult Unit Value (expect_arrow toks2 pos2)
-          (fun (_u : Unit) (toks3 : List Token) (pos3 : Nat) =>
-            bindValue Expr asExpr (parse fuel' MPi toks3 pos3 extra)
-              (fun (rhs : Expr) (toks4 : List Token) (pos4 : Nat) =>
-                bindValue Expr asExpr (parse fuel' MEffectAnnotation toks4 pos4 (VExpr rhs))
-                  (fun (rhs' : Expr) (toks5 : List Token) (pos5 : Nat) =>
-                    okExpr (EPi Z head rhs') toks5 pos5)))
-      else
-        if eqNat tag tagExclam then
-          bindValue Expr asExpr (parse fuel' MEffectAnnotation toks2 pos2 (VExpr head))
-            (fun (head' : Expr) (toks3 : List Token) (pos3 : Nat) => okExpr head' toks3 pos3)
-        else okExpr head toks2 pos2
-    in bindValue Expr asExpr (parse_operator_expr parse fuel' toks pos extra) cont10;
+    let parsed : ParseResult Value := parse_operator_expr parse fuel' toks pos extra in
+    match parsed with
+    | PErr _ => parsed
+    | POk value toks2 pos2 =>
+        if let VExpr head := (value : Value) then
+          let tag : Nat := token_tag (peek toks2) in
+          if eqNat tag tagArrow then bindParseResult Unit Value (expect_arrow toks2 pos2)
+              (fun (_u : Unit) (toks3 : List Token) (pos3 : Nat) =>
+                bindValue Expr asExpr (parse fuel' MPi toks3 pos3 extra)
+                  (fun (rhs : Expr) (toks4 : List Token) (pos4 : Nat) =>
+                    bindValue Expr asExpr (parse fuel' MEffectAnnotation toks4 pos4 (VExpr rhs))
+                      (fun (rhs' : Expr) (toks5 : List Token) (pos5 : Nat) =>
+                        okExpr (EPi Z head rhs') toks5 pos5)))
+          else if eqNat tag tagExclam then
+            bindValue Expr asExpr (parse fuel' MEffectAnnotation toks2 pos2 value)
+              (fun (head' : Expr) (toks3 : List Token) (pos3 : Nat) => okExpr head' toks3 pos3)
+          else parsed
+        else PErr Value pos2
+    end;
 
 -- A call group is a sequence of ordinary applications, never a tuple or a
 -- receiver lookup. Parse each argument with the shared expression callback.
 def parse_a_call_argument (parse : ParserStep)
   (fuel : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
-    bindValue Expr asExpr (parse fuel MExpr toks pos extra)
-      (fun (arg : Expr) (tail : List Token) (position : Nat) =>
-        if is_colon (peek tail) then bindParseResult Unit Value (expect_colon tail position)
-            (fun (_u : Unit) (after : List Token) (next : Nat) =>
-              bindValue Expr asExpr (parse fuel MExpr after next extra)
-                (fun (ty : Expr) (rest : List Token) (end_pos : Nat) =>
-                  okExpr (EAscribe arg ty) rest end_pos))
-        else okExpr arg tail position);
+    let parsed := parse fuel MExpr toks pos extra in
+    match parsed with
+    | PErr _ => parsed
+    | POk value tail position =>
+        if let VExpr arg := (value : Value) then match tail with
+          | Nil => parsed
+          | Cons token after =>
+              if is_colon token then
+                bindValue Expr asExpr (parse fuel MExpr after (S position) extra)
+                  (fun (ty : Expr) (rest : List Token) (end_pos : Nat) =>
+                    okExpr (EAscribe arg ty) rest end_pos)
+              else parsed
+          end
+        else PErr Value position
+    end;
+
+private def parse_a_call_row (parse : ParserStep) (fuel label : Nat)
+    (toks : List Token) (pos : Nat) (extra : Value) : ParseResult (Pair Nat Expr) :=
+    match parse_a_call_argument parse fuel toks pos extra with
+    | PErr p => PErr (Pair Nat Expr) p
+    | POk value rest past =>
+        if let VExpr arg := (value : Value) then
+          POk (Pair Nat Expr) (MkPair Nat Expr label arg) rest past
+        else PErr (Pair Nat Expr) past
+    end;
 
 def parse_a_call_arguments (parse : ParserStep)
   (fuel : Nat) (head : Expr) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
-  let finish (applied_head : Expr) (rows_rev : List (Pair Nat Expr)) (named : Bool) : Expr :=
-    if named then ENamedCall applied_head (reverse_lin (Pair Nat Expr) rows_rev)
-    else
-      (fix apply (items : List (Pair Nat Expr)) : Expr := match items with
-        | Nil => applied_head
-        | Cons pair rest => let (MkPair _ argument) := pair in EApp (apply rest) argument
-        end) rows_rev in
   (fix arguments (step_fuel : Nat) (step_head : Expr) (rows_rev : List (Pair Nat Expr)) (named : Bool)
       (step_tokens : List Token) (step_pos : Nat) (step_extra : Value) : ParseResult Value :=
     match step_fuel with | Z => PErr Value step_pos
@@ -108,51 +168,35 @@ def parse_a_call_arguments (parse : ParserStep)
         let parsed : ParseResult (Pair Nat Expr) := match step_tokens with
           | Nil => PErr (Pair Nat Expr) step_pos
           | Cons first after_first => match tokenIsIdent first with
-              | Nothing => match parse_a_call_argument parse remaining step_tokens step_pos step_extra with
-                  | PErr p => PErr (Pair Nat Expr) p
-                  | POk value rest end_pos => match asExpr value with
-                      | Nothing => PErr (Pair Nat Expr) end_pos
-                      | Just argument => POk (Pair Nat Expr) (MkPair Nat Expr Z argument) rest end_pos end
-                  end
+              | Nothing => parse_a_call_row parse remaining Z step_tokens step_pos step_extra
               | Just label =>
                   if eqNat(token_tag(peek after_first), tagColonEq) then
                     let (MkPair after_assign rhs_pos) := bump after_first (S step_pos) in
-                    if orb(is_comma(peek after_assign),
-                        eqNat(token_tag(peek after_assign), tagRparen)) then
+                    let tag := token_tag (peek after_assign) in
+                    if orb (eqNat tag tagComma) (eqNat tag tagRparen) then
                       POk (Pair Nat Expr) (MkPair Nat Expr label (EVar label)) after_assign rhs_pos
-                    else match parse_a_call_argument parse remaining
-                        after_assign rhs_pos step_extra with
-                    | PErr p => PErr (Pair Nat Expr) p
-                    | POk value rest end_pos => match asExpr value with
-                        | Nothing => PErr (Pair Nat Expr) end_pos
-                        | Just argument => POk (Pair Nat Expr) (MkPair Nat Expr label argument) rest end_pos
-                        end
-                    end
-                  else match parse_a_call_argument parse remaining step_tokens step_pos step_extra with
-                  | PErr p => PErr (Pair Nat Expr) p
-                  | POk value rest end_pos => match asExpr value with
-                      | Nothing => PErr (Pair Nat Expr) end_pos
-                      | Just argument => POk (Pair Nat Expr) (MkPair Nat Expr Z argument) rest end_pos end
-                  end
+                    else parse_a_call_row parse remaining label after_assign rhs_pos step_extra
+                  else parse_a_call_row parse remaining Z step_tokens step_pos step_extra
               end
           end in
         bindParseResult (Pair Nat Expr) Value parsed
           (fun (row : Pair Nat Expr) (tail : List Token) (position : Nat) =>
-            let (MkPair label _) := row in
-            if andb named (eqNat label Z) then PErr Value step_pos
+            let (MkPair label argument) := row in
+            let positional : Bool := eqNat label Z in
+            if andb named positional then PErr Value step_pos
             else
-              let next_rows_rev : List (Pair Nat Expr) := Cons (Pair Nat Expr) row rows_rev in
-              let any_named : Bool := orb named (notb (eqNat label Z)) in
+              -- A later label needs the original callee and every preceding row.
+              let applied : Expr := if positional then EApp step_head argument else head in
+              let finish (_u : Unit) (after : List Token) (past : Nat) : ParseResult Value :=
+                if positional then okExpr applied after past
+                else okExpr (ENamedCall head (rev_append (Pair Nat Expr) rows_rev [row])) after past in
               if is_comma (peek tail) then
                 let (MkPair after next) := bump tail position in
                 if eqNat(token_tag (peek after), tagRparen) then
-                  bindParseResult Unit Value (expect_rparen after next)
-                    (fun (_u : Unit) (rest : List Token) (end_pos : Nat) =>
-                      okExpr (finish step_head next_rows_rev any_named) rest end_pos)
-                else arguments remaining step_head next_rows_rev any_named after next step_extra
-              else bindParseResult Unit Value (expect_rparen tail position)
-                  (fun (_u : Unit) (after : List Token) (next : Nat) =>
-                    okExpr (finish step_head next_rows_rev any_named) after next))
+                  bindParseResult Unit Value (expect_rparen after next) finish
+                else arguments remaining applied (Cons (Pair Nat Expr) row rows_rev)
+                  (notb positional) after next step_extra
+              else bindParseResult Unit Value (expect_rparen tail position) finish)
     end) fuel head (Nil (Pair Nat Expr)) False toks pos extra;
 
 def parse_a_trailing_lambda (parse : ParserStep)
@@ -241,16 +285,16 @@ def parse_a_atom (parse : ParserStep)
 
 def parse_a_paren (parse : ParserStep)
   (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
-    let cont8 (e : Expr) (toks2 : List Token) (pos2 : Nat) : ParseResult Value :=
-      if is_colon (peek toks2) then bindParseResult Unit Value (expect_colon toks2 pos2)
-          (fun (_u : Unit) (toks3 : List Token) (pos3 : Nat) =>
-            bindValue Expr asExpr (parse fuel' MExpr toks3 pos3 extra)
-              (fun (ty : Expr) (toks4 : List Token) (pos4 : Nat) =>
-                bindParseResult Unit Value (expect_rparen toks4 pos4)
-                  (fun (_u2 : Unit) (toks5 : List Token) (pos5 : Nat) => okExpr (EAscribe e ty) toks5 pos5)))
-      else bindParseResult Unit Value (expect_rparen toks2 pos2)
-          (fun (_u : Unit) (toks3 : List Token) (pos3 : Nat) => okExpr e toks3 pos3)
-    in bindValue Expr asExpr (parse fuel' MExpr toks pos extra) cont8;
+    let parsed := parse_a_call_argument parse fuel' toks pos extra in
+    match parsed with
+    | PErr _ => parsed
+    | POk value tail past => match tail with
+        | Nil => PErr Value past
+        | Cons token rest =>
+            if eqNat (token_tag token) tagRparen then POk Value value rest (S past)
+            else PErr Value past
+        end
+    end;
 
 def parse_a_keywordatom (parse : ParserStep)
   (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value := match asNat extra with
@@ -303,7 +347,8 @@ def parse_a_typedbinders (parse : ParserStep)
         (fun (group : List (Pair Nat Expr)) (toks2 : List Token) (pos2 : Nat) =>
           bindValue (List (Pair Nat Expr)) asListPairNatExpr (parse fuel' MTypedBinders toks2 pos2 extra)
             (fun (bs : List (Pair Nat Expr)) (toks3 : List Token) (pos3 : Nat) =>
-              okListPairNatExpr (append (Pair Nat Expr) group bs) toks3 pos3))
+              okListPairNatExpr (match bs with | Nil => group
+                | Cons _ _ => append (Pair Nat Expr) group bs end) toks3 pos3))
     else okListPairNatExpr (Nil (Pair Nat Expr)) toks pos;
 
 def parse_a_funbinders (parse : ParserStep)
@@ -313,8 +358,10 @@ def parse_a_funbinders (parse : ParserStep)
         bindValue (List (Pair(Nat, Maybe Expr))) asListPairNatMaybeExpr
           (parse fuel' MFunBinders toks2 pos2 extra)
           (fun (bs : List (Pair Nat (Maybe Expr))) (toks3 : List Token) (pos3 : Nat) =>
-            okListPairNatMaybeExpr
-              (append(Pair(Nat, Maybe Expr), mk_typed_maybe_binders group, bs)) toks3 pos3)
+            let binders := match bs with
+              | Nil => mk_typed_maybe_binders group
+              | Cons _ _ => mk_typed_maybe_binders_into group bs end in
+            okListPairNatMaybeExpr binders toks3 pos3)
       in bindValue (List (Pair Nat Expr)) asListPairNatExpr (parse fuel' MTypedBinderGroup toks pos extra)
         cont2
     else match tokenIsIdent (peek toks) with
@@ -438,15 +485,11 @@ def parse_a (parse : ParserStep) : ParserStep :=
     | Z => PErr Value pos
     | S fuel' => match mode with | MExpr => parse_a_expr parse fuel' toks pos extra
         | MCoalesce => parse_a_coalesce parse fuel' toks pos extra
-        | MPipe => bindValue Expr asExpr (parse fuel' MPi toks pos extra)
-              (fun (lhs : Expr) (toks2 : List Token) (pos2 : Nat) =>
-                parse fuel' MPipeTail toks2 pos2 (VExpr lhs))
+        | MPipe => parse_a_continue_expr parse fuel' MPipeTail (parse fuel' MPi toks pos extra)
         | MPipeTail => parse_a_pipetail parse fuel' toks pos extra
         | MPi => parse_a_pi parse fuel' toks pos extra
         | MPiFromApp => parse_a_pifromapp parse fuel' toks pos extra
-        | MApp => bindValue Expr asExpr (parse fuel' MAtom toks pos extra)
-              (fun (head : Expr) (toks2 : List Token) (pos2 : Nat) =>
-                parse fuel' MAppTail toks2 pos2 (VExpr head))
+        | MApp => parse_a_continue_expr parse fuel' MAppTail (parse fuel' MAtom toks pos extra)
         | MAppTail => parse_a_apptail parse fuel' toks pos extra
         | MAtom => parse_a_atom parse fuel' toks pos extra
         | MParen => parse_a_paren parse fuel' toks pos extra

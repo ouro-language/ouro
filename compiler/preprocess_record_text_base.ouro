@@ -170,26 +170,38 @@ def record_take_atom (src : List Nat) : Pair (List Nat) (List Nat) :=
     end
   | Nil => MkPair (List Nat) (List Nat) id after end;
 
-private def record_decl_keyword (name : List Nat) : Bool :=
-    if source_bytes_equal name w_def then True
-    else if source_bytes_equal name w_axiom then True
-    else if source_bytes_equal name w_inductive then True
-    else if source_bytes_equal name w_effect then True
-    else if source_bytes_equal name w_record then True
-    else if source_bytes_equal name w_intrinsic_p then True
-    else source_bytes_equal name w_extern_p;
+-- The shortest keywords in both scans are three bytes long.
+private def record_keyword_candidate (name : List Nat) : Bool := match name with
+  | Nil => False
+  | Cons _ rest => match rest with | Nil => False | Cons _ tail => notb (nullb Nat tail) end
+  end;
+
+private def record_initial_d : Nat := head Nat Z w_def;
+private def record_initial_e : Nat := head Nat Z w_effect;
+private def record_initial_i : Nat := head Nat Z w_inductive;
+
+private def record_other_decl_keyword (first : Nat) (name : List Nat) : Bool :=
+    match compareNat first record_initial_e with
+    | LT => if eqNat first record_initial_d then source_bytes_equal name w_def
+        else if eqNat first source_ch_lower_a then source_bytes_equal name w_axiom else False
+    | EQ => if source_bytes_equal name w_effect then True else source_bytes_equal name w_extern_p
+    | GT => if eqNat first record_initial_i then
+        if source_bytes_equal name w_inductive then True else source_bytes_equal name w_intrinsic_p
+      else False
+    end;
 
 private def record_name_lists (decls atoms : List (List Nat))
     : Pair (List (List Nat)) (List (List Nat)) :=
     MkPair (List (List Nat)) (List (List Nat)) (reverse_lin (List Nat) decls) atoms;
 
 -- Declaration names use source order. Bare names use reverse order and keep duplicates.
+-- The extra budget node allows the readers to split once at the same byte.
 def record_source_names (want_decls want_atoms : Bool) (src : List Nat)
     : Pair (List (List Nat)) (List (List Nat)) :=
-  (fix go (fuel : Nat) (xs : List Nat) (decls_on atoms_on prior expect_name skip_atom in_record : Bool)
+  (fix go (budget xs : List Nat) (decls_on atoms_on prior expect_name skip_atom in_record : Bool)
       (decls atoms : List (List Nat)) : Pair (List (List Nat)) (List (List Nat)) :=
-    match fuel with | Z => record_name_lists decls atoms
-    | S remaining => match xs with | Nil => record_name_lists decls atoms
+    match budget with | Nil => record_name_lists decls atoms
+    | Cons _ remaining => match xs with | Nil => record_name_lists decls atoms
       | Cons byte rest =>
           if source_is_ws byte then
             go remaining (skip_ws_p rest) decls_on atoms_on False expect_name skip_atom in_record decls atoms
@@ -210,14 +222,20 @@ def record_source_names (want_decls want_atoms : Bool) (src : List Nat)
             else if orb word forced then
               let (MkPair name after) := source_take_ident xs in
               let names : List (List Nat) := if expect_name then Cons (List Nat) name decls else decls in
-              let next_decl : Bool := if decls_on then if expect_name then False else record_decl_keyword name else False in
+              let candidate := record_keyword_candidate name in
+              let opens := if andb candidate (eqNat byte source_ch_raw_r) then
+                  source_bytes_equal name w_record else False in
+              let next_decl := if andb candidate decls_on then
+                  if expect_name then False else if opens then True else record_other_decl_keyword byte name
+                else False in
               if orb skip_atom (notb atoms_on) then
                 go remaining after decls_on atoms_on True next_decl False in_record names atoms
               else
                 let bare (tail : List Nat) : Pair (List (List Nat)) (List (List Nat)) :=
-                  let inside : Bool := if source_bytes_equal name w_record then True
-                    else if source_bytes_equal name w_end then False else in_record in
-                  let constructor : Bool := if in_record then source_bytes_equal name w_constructor else False in
+                  let check_body := andb candidate in_record in
+                  let inside := if opens then True else if check_body then notb (source_bytes_equal name w_end)
+                    else in_record in
+                  let constructor := if check_body then source_bytes_equal name w_constructor else False in
                   go remaining tail decls_on atoms_on True next_decl constructor inside names (Cons (List Nat) name atoms) in
                 match after with | Nil => bare after
                   | Cons mark suffix => if eqNat mark 64 then
@@ -230,7 +248,7 @@ def record_source_names (want_decls want_atoms : Bool) (src : List Nat)
               go remaining (source_skip_literal xs) decls_on atoms_on False False False in_record decls atoms
             else go remaining rest decls_on atoms_on (source_is_ident_char byte) False False in_record decls atoms
       end
-    end) (S (length Nat src)) src want_decls want_atoms False False False False (Nil (List Nat)) (Nil (List Nat));
+    end) (Cons Nat Z src) src want_decls want_atoms False False False False (Nil (List Nat)) (Nil (List Nat));
 
 def record_bare_atoms (src : List Nat) : List (List Nat) :=
     snd (List (List Nat)) (List (List Nat)) (record_source_names False True src);
@@ -278,16 +296,22 @@ def record_internal_alias (index suffix : Nat) : List Nat := record_alias_with_k
 
 def record_type_alias (index suffix : Nat) : List Nat := record_alias_with_kind 116 index suffix;
 
+-- Allow one attempt per bare atom and import name, plus a final attempt.
 def record_choose_alias (make_alias : Nat -> List Nat) (bare_atoms : List (List Nat))
     (aliases : ImpReg) : Maybe (List Nat) :=
-  let (MkImpReg _ _) := aliases in
   let names : List (List Nat) := imp_reg_names aliases in
-  (fix choose (fuel : Nat) (suffix : Nat) : Maybe (List Nat) := match fuel with
-    | Z => Nothing (List Nat)
-    | S remaining => let candidate : List Nat := make_alias suffix in
-        if orb(name_in candidate bare_atoms, name_in candidate names) then choose remaining (S suffix)
+  let taken (candidate : List Nat) : Bool :=
+    if name_in candidate bare_atoms then True else name_in candidate names in
+  (fix choose (budget : List (List Nat)) (suffix : Nat) : Maybe (List Nat) := match budget with
+    | Cons _ remaining => let candidate : List Nat := make_alias suffix in
+        if taken candidate then choose remaining (S suffix) else Just (List Nat) candidate
+    | Nil => (fix extra (left : List (List Nat)) (n : Nat) : Maybe (List Nat) := match left with
+      | Nil => Nothing (List Nat)
+      | Cons _ rest => let candidate : List Nat := make_alias n in
+        if taken candidate then extra rest (S n)
         else Just (List Nat) candidate
-    end) (S (add (length (List Nat) bare_atoms) (length (List Nat) names))) Z;
+      end) (Cons (List Nat) (Nil Nat) names) suffix
+    end) bare_atoms Z;
 
 def record_fresh_alias (index : Nat) (bare_atoms : List (List Nat)) (aliases : ImpReg) : Maybe (List Nat) :=
   record_choose_alias (record_internal_alias index) bare_atoms aliases;
@@ -310,21 +334,25 @@ def record_field_type_index (fields : List RecField) (ty : List Nat) : Maybe Nat
         if source_bytes_equal candidate ty then Just Nat index else go tail (S index)
     end) fields Z;
 
+private def record_type_fields (reg : RecReg) (index : Nat) : List RecField :=
+  let (MkRecReg _ recs _ _) := reg in
+  match nth_rec recs index with | Nothing => Nil RecField
+  | Just info => let (MkRecInfo _ _ _ fields _) := info in fields end;
+
+private def record_field_marker (alias : List Nat) (field_index : Nat) : List Nat :=
+  append Nat alias (Cons Nat 64 (Cons Nat 116
+    (map Nat Nat (fun (digit : Nat) => add 48 digit) (to_digits field_index))));
+
 def record_type_marker (reg : RecReg) (aliases : ImpReg)
     (bare_atoms : List (List Nat)) (index : Nat) (ty : List Nat) : Maybe (List Nat) :=
   match record_atomic_type ty with | Nothing => Nothing (List Nat)
-  | Just _ => let (MkRecReg _ recs _ _) := reg in
-      match nth_rec recs index with | Nothing => Nothing (List Nat)
-      | Just info => let (MkRecInfo _ _ _ fields _) := info in
-          match record_field_type_index fields ty with | Nothing => Nothing (List Nat)
-          | Just field_index => match record_fresh_type_alias index bare_atoms aliases with
-            | Nothing => Nothing (List Nat)
-            | Just alias => Just (List Nat)
-                (append Nat alias (Cons Nat 64 (Cons Nat 116
-                    (map Nat Nat (fun (digit : Nat) => add 48 digit) (to_digits field_index)))))
-            end
-          end
+  | Just _ => match record_field_type_index (record_type_fields reg index) ty with
+    | Nothing => Nothing (List Nat)
+    | Just field_index => match record_fresh_type_alias index bare_atoms aliases with
+      | Nothing => Nothing (List Nat)
+      | Just alias => Just (List Nat) (record_field_marker alias field_index)
       end
+    end
   end;
 
 def record_path_suffix (dirs : List (List Nat)) (target : List (List Nat))
@@ -350,9 +378,9 @@ def record_relative_path (current : List Nat) (target : List Nat) : List Nat :=
 -- and grant discovery. A lookup can stop at the first matching atom.
 private def record_fold_atoms (A : Type) (step : A -> List Nat -> A) (done : A -> Bool)
     (initial : A) (src : List Nat) : A :=
-  (fix go (fuel : Nat) (xs : List Nat) (literal_prior : Bool) (acc : A) : A := match fuel with
-    | Z => acc
-    | S remaining => match xs with | Nil => acc
+  (fix go (budget xs : List Nat) (literal_prior : Bool) (acc : A) : A := match budget with
+    | Nil => acc
+    | Cons _ remaining => match xs with | Nil => acc
       | Cons c rest => if source_is_comment xs then go remaining (source_skip_line rest) False acc
         else if source_is_literal_start literal_prior xs then go remaining (source_skip_literal xs) False acc
         else match source_is_ident_start c with | False => go remaining rest (source_is_ident_char c) acc
@@ -361,7 +389,7 @@ private def record_fold_atoms (A : Type) (step : A -> List Nat -> A) (done : A -
               if done next then next else go remaining after True next
           end
       end
-    end) (S (length Nat src)) src False initial;
+    end) (Cons Nat Z src) src False initial;
 
 private def record_atom_satisfies (test : List Nat -> Bool) (src : List Nat) : Bool :=
   record_fold_atoms Bool (fun (_ : Bool) => test)
@@ -407,17 +435,25 @@ private def record_field_grants_with (reg : RecReg) (aliases : ImpReg)
     (bare_atoms : List (List Nat)) (index : Nat) (info : RecInfo)
     (present : List Nat -> Bool) : List ImpRule :=
   let (MkRecInfo owner _ _ fields _) := info in
-  (fix go (remaining : List RecField) : List ImpRule := match remaining with
+  let declared : List RecField := record_type_fields reg index in
+  (fix go (remaining : List RecField) (known : Maybe (List Nat)) : List ImpRule := match remaining with
     | Nil => Nil ImpRule
     | Cons field rest => let (MkRecField _ ty) := field in
-        let tail : List ImpRule := go rest in
-        match record_type_marker reg aliases bare_atoms index ty with | Nothing => tail
-        | Just marker => match present marker with | False => tail
-          | True => match record_atomic_type ty with | Nothing => tail
-            | Just atom => Cons ImpRule (ImpFieldTypeGrant marker owner atom) tail end
+        match record_atomic_type ty with | Nothing => go rest known
+        | Just atom => match record_field_type_index declared ty with | Nothing => go rest known
+          | Just field_index =>
+              let chosen : Maybe (List Nat) := match known with
+                | Nothing => record_fresh_type_alias index bare_atoms aliases
+                | Just _ => known end in
+              match chosen with | Nothing => Nil ImpRule
+              | Just alias =>
+                  let marker := record_field_marker alias field_index in
+                  let tail := go rest chosen in
+                  if present marker then Cons ImpRule (ImpFieldTypeGrant marker owner atom) tail else tail
+              end
           end
         end
-    end) fields;
+    end) fields (Nothing (List Nat));
 
 -- Scan once per rewritten source. Record grants precede the field grants in
 -- each group, while field grants retain declaration order and multiplicity.

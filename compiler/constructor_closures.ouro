@@ -46,15 +46,14 @@ def constructor_result_head (ind : Nat) (head : CoreTerm) : Bool := match head w
 
 def constructor_result_type (fuel : Nat) (ind : Nat) (index : Nat)
     (family_arity : Nat) (typ : CoreTerm) : Either ConstructorClosureError Unit :=
-    match constructor_normal_result Spine ind index (app_spine_checked fuel typ) with
-    | Left err => Left ConstructorClosureError Unit err
-    | Right spine => match spine with
-        | MkSpine head arguments =>
-            match andb(constructor_result_head ind head, eqNat(length CoreTerm arguments, family_arity)) with
-            | True => Right ConstructorClosureError Unit MkUnit
-            | False => Left ConstructorClosureError Unit (ConstructorClosureMalformed ind index) end
-        end
-    end;
+  (fix inspect (remaining : Nat) (current : CoreTerm) (arity : Nat) : Either ConstructorClosureError Unit :=
+    match remaining with
+    | Z => Left ConstructorClosureError Unit ConstructorClosureExhausted
+    | S next => if let CApp function _ := current then inspect next function (S arity)
+        else if andb (constructor_result_head ind current) (eqNat arity family_arity)
+          then Right ConstructorClosureError Unit MkUnit
+          else Left ConstructorClosureError Unit (ConstructorClosureMalformed ind index)
+    end) fuel typ Z;
 
 -- Instantiate supplied arguments first. A residual Pi requires a closure;
 -- a saturated constructor keeps its original application shape.
@@ -66,44 +65,35 @@ def constructor_applied_type_indexed : Nat -> CheckEnvironment -> Nat -> Nat -> 
     | Z => Left ConstructorClosureError CoreTerm ConstructorClosureExhausted
     | S fuel' => match constructor_normal_result CoreTerm ind index (whnf_checked_indexed fuel' sig typ) with
         | Left err => Left ConstructorClosureError CoreTerm err
-        | Right normalized => match piViewRaw normalized with
-            | Just product => match arguments with | Nil => Right ConstructorClosureError CoreTerm normalized
-                | Cons argument rest => match product with
-                    | MkPi _ codomain => constructor_applied_type_indexed fuel' sig ind index family_arity
-                          (subst argument codomain) rest
-                    end
-                end
-            | Nothing => match constructor_result_type fuel' ind index family_arity normalized with
-                | Left err => Left ConstructorClosureError CoreTerm err
-                | Right _ => match arguments with | Nil => Right ConstructorClosureError CoreTerm normalized
-                    | Cons _ _ => Left ConstructorClosureError CoreTerm (ConstructorClosureOverapplied ind index)
-                    end
+        | Right normalized => if let CPi _ codomain := (normalized : CoreTerm) then
+            match arguments with | Nil => Right ConstructorClosureError CoreTerm normalized
+            | Cons argument rest => constructor_applied_type_indexed fuel' sig ind index family_arity
+                (subst argument codomain) rest end
+          else match constructor_result_type fuel' ind index family_arity normalized with
+            | Left err => Left ConstructorClosureError CoreTerm err
+            | Right _ => match arguments with | Nil => Right ConstructorClosureError CoreTerm normalized
+                | Cons _ _ => Left ConstructorClosureError CoreTerm (ConstructorClosureOverapplied ind index)
                 end
             end
         end
     end;
 
-def constructor_expand_indexed : Nat -> CheckEnvironment -> Nat -> Nat -> Nat
-    -> CoreTerm -> CoreTerm -> Either ConstructorClosureError CoreTerm :=
-  fix constructor_expand_indexed (fuel : Nat) (sig : CheckEnvironment) (ind : Nat) (index : Nat)
-      (family_arity : Nat) (typ : CoreTerm) (applied : CoreTerm) : Either ConstructorClosureError CoreTerm :=
-    match fuel with
+def constructor_expand_indexed (fuel : Nat) (sig : CheckEnvironment) (ind : Nat) (index : Nat)
+    (family_arity : Nat) (typ : CoreTerm) (applied : CoreTerm) : Either ConstructorClosureError CoreTerm :=
+  (fix expand (remaining : Nat) (current : CoreTerm) (depth : Nat) : Either ConstructorClosureError CoreTerm :=
+    match remaining with
     | Z => Left ConstructorClosureError CoreTerm ConstructorClosureExhausted
-    | S fuel' => match constructor_normal_result CoreTerm ind index (whnf_checked_indexed fuel' sig typ) with
+    | S fuel' => match constructor_normal_result CoreTerm ind index (whnf_checked_indexed fuel' sig current) with
         | Left err => Left ConstructorClosureError CoreTerm err
-        | Right normalized => match piViewRaw normalized with
-            | Just product => match product with
-                | MkPi domain codomain => mapRight ConstructorClosureError CoreTerm CoreTerm
-                      (fun (body : CoreTerm) => CLam domain body)
-                      (constructor_expand_indexed fuel' sig ind index family_arity codomain
-                        (CApp(lift 1 applied, CRel 0)))
-                end
-            | Nothing => match constructor_result_type fuel' ind index family_arity normalized with
-                | Left err => Left ConstructorClosureError CoreTerm err
-                | Right _ => Right ConstructorClosureError CoreTerm applied end
+        | Right normalized => if let CPi domain codomain := (normalized : CoreTerm) then
+            mapRight ConstructorClosureError CoreTerm CoreTerm (fun (body : CoreTerm) => CLam domain body)
+              (expand fuel' codomain (S depth))
+          else match constructor_result_type fuel' ind index family_arity normalized with
+            | Left err => Left ConstructorClosureError CoreTerm err
+            | Right _ => Right ConstructorClosureError CoreTerm (apply_case_rels depth (lift depth applied))
             end
         end
-    end;
+    end) fuel typ Z;
 
 def constructor_domain_erased_indexed (fuel : Nat) (sig : CheckEnvironment) (ind : Nat)
     (index : Nat) (remaining_params : Nat) (domain : CoreTerm) : Either ConstructorClosureError Bool :=
@@ -118,39 +108,35 @@ def constructor_domain_erased_indexed (fuel : Nat) (sig : CheckEnvironment) (ind
 -- Capture supplied runtime fields outside new lambdas. Reusing the partial
 -- constructor therefore does not evaluate those fields again. Inductive
 -- parameters and sort-valued fields retain the extractor's erasure convention.
+-- Pending arguments use the caller's context. Their shift is the number of
+-- let binders introduced by earlier runtime fields.
 def constructor_capture_indexed : Nat -> CheckEnvironment -> Nat -> Nat -> Nat -> Nat
     -> CoreTerm -> CoreTerm -> List CoreTerm -> Either ConstructorClosureError CoreTerm :=
-  fix constructor_capture_indexed (fuel : Nat) (sig : CheckEnvironment) (ind : Nat) (index : Nat)
-      (family_arity : Nat) (remaining_params : Nat) (typ : CoreTerm)
-      (applied : CoreTerm) (arguments : List CoreTerm) : Either ConstructorClosureError CoreTerm :=
-    match fuel with
+  fun (fuel : Nat) (sig : CheckEnvironment) (ind index family_arity remaining_params : Nat)
+      (typ applied : CoreTerm) (arguments : List CoreTerm) =>
+  (fix capture (remaining params : Nat) (current head : CoreTerm) (pending : List CoreTerm)
+      (depth : Nat) : Either ConstructorClosureError CoreTerm := match remaining with
     | Z => Left ConstructorClosureError CoreTerm ConstructorClosureExhausted
-    | S fuel' => match arguments with
-        | Nil => constructor_expand_indexed fuel' sig ind index family_arity typ applied
-        | Cons argument rest =>
-            match constructor_normal_result CoreTerm ind index (whnf_checked_indexed fuel' sig typ) with
+    | S fuel' => match pending with
+        | Nil => constructor_expand_indexed fuel' sig ind index family_arity current head
+        | Cons original rest =>
+            match constructor_normal_result CoreTerm ind index (whnf_checked_indexed fuel' sig current) with
             | Left err => Left ConstructorClosureError CoreTerm err
-            | Right normalized => match piViewRaw normalized with
-                | Nothing => Left ConstructorClosureError CoreTerm (ConstructorClosureOverapplied ind index)
-                | Just product => match product with
-                    | MkPi domain codomain => let next_params : Nat := core_pred remaining_params in
-                        match constructor_domain_erased_indexed fuel' sig ind index remaining_params domain with
-                        | Left err => Left ConstructorClosureError CoreTerm err
-                        | Right erased => match erased with
-                            | True => constructor_capture_indexed fuel' sig ind index family_arity next_params
-                                (subst argument codomain) (CApp applied argument) rest
-                            | False => mapRight ConstructorClosureError CoreTerm CoreTerm
-                                (fun (body : CoreTerm) => CLetIn argument domain body)
-                                (constructor_capture_indexed fuel' sig ind index family_arity next_params
-                                  codomain (CApp(lift 1 applied, CRel 0))
-                                  (map CoreTerm CoreTerm (fun (value : CoreTerm) => lift 1 value) rest))
-                            end
-                        end
+            | Right normalized => if let CPi domain codomain := (normalized : CoreTerm) then
+                let next_params : Nat := core_pred params in
+                match constructor_domain_erased_indexed fuel' sig ind index params domain with
+                | Left err => Left ConstructorClosureError CoreTerm err
+                | Right erased => let argument := lift depth original in match erased with
+                    | True => capture fuel' next_params (subst argument codomain) (CApp head argument) rest depth
+                    | False => mapRight ConstructorClosureError CoreTerm CoreTerm
+                        (fun (body : CoreTerm) => CLetIn argument domain body)
+                        (capture fuel' next_params codomain (CApp(lift 1 head, CRel 0)) rest (S depth))
                     end
                 end
+              else Left ConstructorClosureError CoreTerm (ConstructorClosureOverapplied ind index)
             end
         end
-    end;
+    end) fuel remaining_params typ applied arguments Z;
 
 def constructor_close_spine_indexed (fuel : Nat) (sig : CheckEnvironment) (ind : Nat) (index : Nat)
     (nparams : Nat) (arguments : List CoreTerm) : Either ConstructorClosureError CoreTerm :=
@@ -160,11 +146,10 @@ def constructor_close_spine_indexed (fuel : Nat) (sig : CheckEnvironment) (ind :
         | MkPair family_arity typ =>
             match constructor_applied_type_indexed fuel sig ind index family_arity typ arguments with
             | Left err => Left ConstructorClosureError CoreTerm err
-            | Right remaining => match piViewRaw remaining with
-                | Nothing => Right ConstructorClosureError CoreTerm (mk_app(CConstruct ind index nparams, arguments))
-                | Just _ => constructor_capture_indexed fuel sig ind index family_arity nparams typ
-                    (CConstruct ind index nparams) arguments
-                end
+            | Right remaining => if let CPi _ _ := (remaining : CoreTerm) then
+                constructor_capture_indexed fuel sig ind index family_arity nparams typ
+                  (CConstruct ind index nparams) arguments
+              else Right ConstructorClosureError CoreTerm (mk_app(CConstruct ind index nparams, arguments))
             end
         end
     end;
@@ -174,9 +159,19 @@ def constructor_close_list (close : CoreTerm -> Either ConstructorClosureError C
   fix constructor_close_list (terms : List CoreTerm) : Either ConstructorClosureError (List CoreTerm) :=
     match terms with
     | Nil => Right(ConstructorClosureError, List CoreTerm, Nil CoreTerm)
-    | Cons term rest => match close term with | Left err => Left ConstructorClosureError (List CoreTerm) err
-        | Right head => mapRight ConstructorClosureError (List CoreTerm) (List CoreTerm)
-              (fun (tail : List CoreTerm) => Cons CoreTerm head tail) (constructor_close_list rest)
+    | Cons term rest => match close term with
+        | Left err => Left ConstructorClosureError (List CoreTerm) err
+        | Right first => match rest with
+            | Nil => Right ConstructorClosureError (List CoreTerm) [first]
+            | Cons next tail => match close next with
+                | Left err => Left ConstructorClosureError (List CoreTerm) err
+                | Right second => match constructor_close_list tail with
+                    | Left err => Left ConstructorClosureError (List CoreTerm) err
+                    | Right args => Right ConstructorClosureError (List CoreTerm)
+                        (Cons CoreTerm first (Cons CoreTerm second args))
+                    end
+                end
+            end
         end
     end;
 
@@ -187,10 +182,12 @@ def constructor_close_application_indexed (close : CoreTerm -> Either Constructo
     | Right spine => match spine with
         | MkSpine head arguments => match constructor_close_list close arguments with
             | Left err => Left ConstructorClosureError CoreTerm err
-            | Right args => match asCtorHead head with
-                | YesCtor ind index nparams => constructor_close_spine_indexed fuel sig ind index nparams args
-                | NotCtor => mapRight ConstructorClosureError CoreTerm CoreTerm
-                      (fun (closed_head : CoreTerm) => mk_app closed_head args) (close head)
+            | Right args =>
+                if let CConstruct ind index nparams := (head : CoreTerm) then
+                  constructor_close_spine_indexed fuel sig ind index nparams args
+                else match close head with
+                | Left err => Left ConstructorClosureError CoreTerm err
+                | Right closed_head => Right ConstructorClosureError CoreTerm (mk_app closed_head args)
                 end
             end
         end

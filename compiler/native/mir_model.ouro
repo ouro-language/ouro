@@ -216,13 +216,6 @@ def mir_function_signature (function : MirFunction) : MirSignature :=
     match function with | MirFunctionDef _ _ args _ result _ _ =>
       MirSignatureOf(map MirLocal MirType mir_local_type args, result) end;
 
-def mir_symbol_signature (program : MirProgram) (id : Nat) : Either MirError MirSignature :=
-    match program with | MirProgramDef functions _ libraries _ => match mir_find_function id functions with
-      | Just function => Right MirError MirSignature (mir_function_signature function)
-      | Nothing => match mir_find_extern id libraries with
-        | Just external => Right MirError MirSignature (mir_extern_signature external)
-        | Nothing => Left MirError MirSignature (MirInvalidCall id) end end end;
-
 def mir_require (condition : Bool) (err : MirError) : Either MirError Unit :=
     match condition with | True => Right MirError Unit MkUnit | False => Left MirError Unit err end;
 
@@ -235,19 +228,32 @@ def mir_each (A : Type) (check : A -> Either MirError Unit) : List A -> Either M
 def mir_has (id : Nat) (ids : List Nat) : Bool := memNat id ids;
 def mir_add (id : Nat) (ids : List Nat) : List Nat :=
     match mir_has id ids with | True => ids | False => Cons Nat id ids end;
-def mir_union (a : List Nat) (b : List Nat) : List Nat := foldr Nat (List Nat) mir_add b a;
 
-private def mir_id_subsequence : List Nat -> List Nat -> Bool :=
-  fix search (available : List Nat) (needed : List Nat) : Bool :=
-    match needed with | Nil => True
-    | Cons id more => match available with | Nil => False
+private def mir_index_ids : List Nat -> EntryIndex -> EntryIndex :=
+  fix collect (remaining : List Nat) (tree : EntryIndex) : EntryIndex :=
+    match remaining with | Nil => tree
+    | Cons id rest => collect rest (entry_index_reserve id tree) end;
+
+-- Keep the last left occurrence and the complete right list, including duplicates.
+private def mir_indexed_union (a b : List Nat) : List Nat :=
+    (fix prepend (remaining : List Nat) (seen : EntryIndex) (result : List Nat) : List Nat :=
+      match remaining with | Nil => result
+      | Cons id rest => match entry_index_try_reserve id seen with
+        | Nothing => prepend rest seen result
+        | Just updated => prepend rest updated (Cons Nat id result) end
+      end) (reverse_lin Nat a) (mir_index_ids b EntryIndexEmpty) b;
+
+private def mir_unmatched_ids : List Nat -> List Nat -> List Nat :=
+  fix search (available : List Nat) (needed : List Nat) : List Nat :=
+    match needed with | Nil => needed
+    | Cons id more => match available with | Nil => needed
       | Cons candidate rest => match eqNat id candidate with
         | True => search rest more | False => search rest needed end
     end end;
 
 -- An initial fact can contain all locals numbered from zero. Later
 -- backedges often prepend destinations to the same incoming IDs.
--- Either proof permits reusing the left list with its order and duplicates.
+-- Either proof suffices for membership. The result still takes its order from the requested operation.
 private def mir_ids_covered (a : List Nat) (b : List Nat) : Bool :=
     let limit : Nat :=
       (fix dense (ids : List Nat) (next : Nat) : Nat :=
@@ -255,26 +261,46 @@ private def mir_ids_covered (a : List Nat) (b : List Nat) : Bool :=
         | Cons id rest => match eqNat next id with
           | True => dense rest (next + 1) | False => next end
         end) b 0 in
-    match limit with | Z => mir_id_subsequence b a
+    match limit with | Z => nullb Nat (mir_unmatched_ids b a)
     | S _ => all Nat (fun (id : Nat) => id < limit) a end;
 
-private def mir_indexed_intersection (a : List Nat) (b : List Nat) : List Nat :=
-    let index : EntryIndex :=
-      (fix collect (remaining : List Nat) (tree : EntryIndex) : EntryIndex :=
-        match remaining with | Nil => tree
-        | Cons id rest => collect(rest, entry_index_insert id EntryIndexReserved tree)
-        end) b EntryIndexEmpty in
-    filter Nat (fun (id : Nat) => match entry_index_lookup id index with
-      | Nothing => False | Just _ => True end) a;
+def mir_union (a : List Nat) (b : List Nat) : List Nat :=
+    match a with | Nil => b
+    | Cons first rest => match rest with
+      | Nil => mir_add first b
+      | Cons second tail => match tail with
+        | Nil => mir_add first (mir_add second b)
+        | Cons _ _ => if nullb Nat (drop Nat 32 a) then foldr Nat (List Nat) mir_add b a
+            else if mir_ids_covered a b then b else mir_indexed_union a b end end end;
+
+private def mir_indexed_membership (index : EntryIndex) : Nat -> Bool :=
+    fun (id : Nat) => match entry_index_lookup id index with | Nothing => False | Just _ => True end;
 
 def mir_intersection (a : List Nat) (b : List Nat) : List Nat :=
-    match mir_ids_covered a b with | True => a | False => mir_indexed_intersection a b end;
+    if mir_ids_covered a b then a else filter Nat (mir_indexed_membership (mir_index_ids b EntryIndexEmpty)) a;
 
--- Fixed-point facts commonly have identical order. Check that linear case
--- first; differently ordered sets retain the full membership comparison.
+-- Only membership matters on the right. Keep the order and duplicates in common.
+def mir_intersect_available (common incoming outputs : List Nat) : List Nat :=
+    match outputs with
+    | Nil => mir_intersection common incoming
+    | Cons _ _ => match incoming with
+      | Nil => mir_intersection common outputs
+      | Cons _ _ => if mir_ids_covered (mir_unmatched_ids outputs common) incoming then common else
+          let index : EntryIndex := mir_index_ids outputs (mir_index_ids incoming EntryIndexEmpty) in
+          filter Nat (mir_indexed_membership index) common
+      end
+    end;
+
+private def mir_indexed_subset (a b : List Nat) : Bool :=
+    mir_ids_covered a b || all Nat (mir_indexed_membership (mir_index_ids b EntryIndexEmpty)) a;
+
+-- Stable facts usually keep their order. A short list bounds the cost of
+-- both membership scans. Duplicate IDs rule out a length check.
 def mir_set_equal (a : List Nat) (b : List Nat) : Bool :=
     match pe_bytes_equal a b with | True => True | False =>
-      andb(all Nat (fun (id : Nat) => mir_has id b) a, all Nat (fun (id : Nat) => mir_has id a) b) end;
+      if nullb Nat (drop Nat 32 a) || nullb Nat (drop Nat 32 b) then
+        all Nat (fun (id : Nat) => mir_has id b) a && all Nat (fun (id : Nat) => mir_has id a) b
+      else mir_indexed_subset a b && mir_indexed_subset b a end;
 
 def mir_successors (block : MirBlock) : List Nat :=
     match block with | MirBlockDef _ _ term => match term with

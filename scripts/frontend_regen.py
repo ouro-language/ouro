@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 from dataclasses import dataclass, asdict
+from functools import lru_cache
 from itertools import islice
 from pathlib import Path
 from typing import Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
@@ -164,6 +165,19 @@ def _frontend_runtime(digests: Mapping[str, FileDigest], label: str) -> tuple[Fi
     return current, _read_bound_text(ROOT / "runtime/frontend_link.c", current, changed, "frontend runtime")
 
 
+# Both constructor sources are read and hash-checked before compaction.
+@lru_cache(maxsize=2)
+def _compact_lower_source(raw: bytes) -> str:
+    return compact_source.compact_source(raw).decode("utf-8")
+
+
+@lru_cache(maxsize=len(LOWER_CTOR_LOOKUP_SOURCE_SHAPES))
+def _lower_source_matches(text: str, pattern: str, expected: str) -> bool:
+    matches = re.findall(pattern, text)
+    lexeme_pattern = r"[A-Za-z_][A-Za-z0-9_']*|:=|->|[^\s]"
+    return len(matches) == 1 and re.findall(lexeme_pattern, matches[0]) == re.findall(lexeme_pattern, expected)
+
+
 def lower_ctor_lookup_contract(digests: Mapping[str, "FileDigest"]) -> dict:
     current, runtime_text = _frontend_runtime(digests, "lower ctor lookup")
     available = lower_ctor_lookup_capability(runtime_text)
@@ -177,12 +191,9 @@ def lower_ctor_lookup_contract(digests: Mapping[str, "FileDigest"]) -> dict:
             if path not in compacted:
                 raw = _read_bound_bytes(ROOT / path, digests.get(path),
                                         "lower ctor lookup source input changed or is missing: " + path)
-                compacted[path] = compact_source.compact_source(raw).decode("utf-8")
+                compacted[path] = _compact_lower_source(raw)
                 sources.append(asdict(digests[path]))
-            matches = re.findall(pattern, compacted[path])
-            def tokens(value):
-                return re.findall(r"[A-Za-z_][A-Za-z0-9_']*|:=|->|[^\s]", value)
-            if len(matches) != 1 or tokens(matches[0]) != tokens(expected):
+            if not _lower_source_matches(compacted[path], pattern, expected):
                 raise RuntimeError("lower ctor lookup source shape changed: " + path)
     return {"capability": available, "def_info": def_info, "runtime": asdict(current), "sources": sources}
 
@@ -478,8 +489,9 @@ def _read_bound_text(path: Path, expected: FileDigest | None, changed: str, labe
     return _decode_bound_text(path, _read_bound_bytes(path, expected, changed), label)
 
 
-def _source_scope_contracts(digests: Mapping[str, FileDigest]) -> dict:
-    token_cache = {}
+def _source_scope_contracts(digests: Mapping[str, FileDigest], *, token_cache=None) -> dict:
+    if token_cache is None:
+        token_cache = {}
     return {
         "module_lookup": module_lookup_contract(digests, token_cache=token_cache),
         "lower_local_lookup": lower_local_lookup_contract(digests, token_cache=token_cache),
@@ -489,7 +501,7 @@ def _source_scope_contracts(digests: Mapping[str, FileDigest]) -> dict:
 
 
 def all_frontend_inputs(ouro1: Path, fuel: str, *, historical_bridge: bool = False, bridge2: bool = False,
-                        parse_bytes: ImportBytesParser | None = None
+                        parse_bytes: ImportBytesParser | None = None, _shape_tokens: dict | None = None
                         ) -> Tuple[Dict[str, List[str]], Dict[str, FileDigest], str]:
     unit_graph, captured = capture_unit_inputs([root for _tag, _mod, root, _file in FRONTEND_TUS],
                                                 parse_bytes=parse_bytes)
@@ -549,7 +561,7 @@ def all_frontend_inputs(ouro1: Path, fuel: str, *, historical_bridge: bool = Fal
             "digests": {name: asdict(file_digest) for name, file_digest in digests.items()},
             "lower_ctor_lookup": lower_ctor_lookup_binding(
                 *LOWER_CTOR_LOOKUP_TU, unit_graph[LOWER_CTOR_LOOKUP_TU[2]], digests),
-            **_source_scope_contracts(digests),
+            **_source_scope_contracts(digests, token_cache=_shape_tokens),
         }
     )
     return unit_graph, digests, signature
@@ -650,8 +662,8 @@ class _ScopeBindingChecks:
 
 def _tu_scope_bindings(root: str, units: Sequence[str], digests: Mapping[str, FileDigest], *,
                        module_lookup: dict | None = None, historical_bridge: bool,
-                       parse_bytes: ImportBytesParser | None) -> dict:
-    checks = _ScopeBindingChecks(root, units, digests, parse_bytes, {})
+                       parse_bytes: ImportBytesParser | None, token_cache=None) -> dict:
+    checks = _ScopeBindingChecks(root, units, digests, parse_bytes, {} if token_cache is None else token_cache)
     return {
         "module_lookup": checks.module_lookup() if module_lookup is None else module_lookup,
         "lower_local_lookup": checks.lower_local_lookup(),
@@ -787,14 +799,17 @@ def emit_one(
     parse_bytes: ImportBytesParser | None = None,
     stdin: int | None = None,
     _checked_c: bytes | None = None,
+    _shape_tokens: dict | None = None,
 ) -> TuReport:
     if bridge2 and (historical_bridge or cache_enabled or _checked_c is not None):
         raise RuntimeError("bridge2 requires uncached emission by the first bridge")
     t = Timer()
     if parse_bytes is None:
         parse_bytes = SMC.cached_import_parser()
+    # Shape checks replace entries when source text changes. Keep replacements local to each worker.
+    shape_tokens = {} if _shape_tokens is None else _shape_tokens.copy()
     bindings = _tu_scope_bindings(root, units, digests, historical_bridge=historical_bridge,
-                                  parse_bytes=parse_bytes)
+                                  parse_bytes=parse_bytes, token_cache=shape_tokens)
     inputs = _tu_key_inputs(tag, mod, root, units, digests, fuel, historical_bridge=historical_bridge,
                             bridge2=bridge2, close_exports=close_exports)
     key = hash_json({**inputs, **bindings})
@@ -838,7 +853,7 @@ def emit_one(
         scoped = has_packed_scopes(cached_text, export_index)
         original = (current_packed_scoped_original(cached_text, units, canonical_units, root, packed_sources(), mod,
                                                   export_index=export_index) if scoped else cached_text)
-        static_index = packer.StaticSymbolIndex(original, export_index=export_index)
+        static_index = packer.StaticSymbolIndex(original, export_index=export_index, shape_tokens=shape_tokens)
         if not historical_bridge:
             packer.hook_prelude_arithmetic(original,
                                           units, canonical_units, root, lookup_sources, mod, installed=True,
@@ -905,7 +920,7 @@ def emit_one(
         del raw_output
         export_index = ScopedExportIndex()
         scoped = has_packed_scopes(text, export_index)
-        static_index = packer.StaticSymbolIndex(text, export_index=export_index)
+        static_index = packer.StaticSymbolIndex(text, export_index=export_index, shape_tokens=shape_tokens)
 
         def current_static_index() -> packer.StaticSymbolIndex:
             nonlocal static_index
@@ -952,7 +967,7 @@ def emit_one(
 
 
 def pack_key(pieces: Sequence[Tuple[str, Path]], digests: Mapping[str, FileDigest], *,
-             parser_min_ordinal: int | None = None) -> str:
+             parser_min_ordinal: int | None = None, _shape_tokens: dict | None = None) -> str:
     piece_meta = []
     for tag, path in pieces:
         piece_meta.append({"tag": tag, "path": rel(path), "sha256": sha256_file(path), "bytes": path.stat().st_size})
@@ -965,7 +980,7 @@ def pack_key(pieces: Sequence[Tuple[str, Path]], digests: Mapping[str, FileDiges
             "strict": True,
             "parser_min_ordinal": parser_min_ordinal,
             "lower_ctor_lookup": lower_ctor_lookup_contract(digests),
-            **_source_scope_contracts(digests),
+            **_source_scope_contracts(digests, token_cache=_shape_tokens),
         }
     )
 
@@ -1063,8 +1078,10 @@ def regenerate(
         (cache_root / "gen/frontend-final").mkdir(parents=True, exist_ok=True)
     if parse_bytes is None:
         parse_bytes = SMC.cached_import_parser()
+    shape_tokens = {}
     unit_graph, digests, signature = all_frontend_inputs(ouro1, fuel, historical_bridge=historical_bridge,
-                                                         bridge2=bridge2, parse_bytes=parse_bytes)
+                                                         bridge2=bridge2, parse_bytes=parse_bytes,
+                                                         _shape_tokens=shape_tokens)
     pipeline_units = unit_graph.get(PIPELINE_TU[2], ())
     checked_c = (_checked_pipeline_bytes(checked_pipeline, pipeline_units, digests, fuel)
                  if checked_pipeline is not None else None)
@@ -1199,7 +1216,7 @@ def regenerate(
         return emit_one(ouro1=ouro1, fuel=fuel, work=work, cache_enabled=cache_enabled, tu_cache=tu_cache,
                         tag=tag, mod=mod, root=root, file_name=file_name, units=unit_graph[root],
                         digests=digests, historical_bridge=historical_bridge, bridge2=bridge2, close_exports=True,
-                        parse_bytes=parse_bytes, stdin=child_stdin, **checked)
+                        parse_bytes=parse_bytes, stdin=child_stdin, _shape_tokens=shape_tokens, **checked)
 
     scheduled = specs
     if jobs > 1:
@@ -1220,7 +1237,7 @@ def regenerate(
     pieces = [(tag, work / file_name) for tag, _mod, _root, file_name in specs]
     parser_min_ordinal = (pipeline_units.index(packer.PARSER_UNIT_OWNER)
                           if packer.PARSER_UNIT_OWNER in pipeline_units else None)
-    pkey = pack_key(pieces, digests, parser_min_ordinal=parser_min_ordinal)
+    pkey = pack_key(pieces, digests, parser_min_ordinal=parser_min_ordinal, _shape_tokens=shape_tokens)
     pack_cache = cache_root / "gen/frontend-pack" / f"driver_{pkey}.c"
     pack_timer = Timer()
     pack_status = "disabled"

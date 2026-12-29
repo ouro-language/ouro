@@ -3,28 +3,48 @@
 import "mir_lookup.ouro", "mir_gc.ouro", "../../std/types.ouro", "mir_model.ouro",
   "x64.ouro", "pe_model.ouro", "mir_types.ouro", "mir_flow.ouro";
 import "pe_imports.ouro" exposing (pe_validate_named_rows);
-import "mir_reachable.ouro" exposing (mir_referenced_functions);
+import "mir_reachable.ouro" exposing (mir_referenced_functions, mir_referenced_program);
 
 def mir_spend (A : Type) : Nat -> List A -> Either MirError Nat :=
   fix mir_spend (fuel : Nat) (items : List A) : Either MirError Nat :=
     match items with | Nil => Right MirError Nat fuel | Cons _ rest =>
       match fuel with | Z => Left MirError Nat MirResourceExhausted | S next => mir_spend next rest end end;
 
+private def mir_spend_fixed (fuel cost : Nat) : Either MirError Nat :=
+    if cost <= fuel then Right MirError Nat (fuel - cost) else Left MirError Nat MirResourceExhausted;
+
+-- Charge the instruction and each read from mir_reads in one subtraction.
+-- Indirect calls also charge the signature, even if the arity is invalid.
+private def mir_spend_instruction (fuel : Nat) (instruction : MirInstruction) : Either MirError Nat :=
+    match instruction with
+    | MirMove _ _ => mir_spend_fixed fuel 2
+    | MirBinaryOp _ _ _ _ => mir_spend_fixed fuel 3
+    | MirCompare _ _ _ _ => mir_spend_fixed fuel 3
+    | MirConvert _ _ _ => mir_spend_fixed fuel 2
+    | MirLoad _ _ _ => mir_spend_fixed fuel 2
+    | MirStore _ _ _ => mir_spend_fixed fuel 3
+    | MirLoadAt _ _ _ => mir_spend_fixed fuel 3
+    | MirStoreAt _ _ _ => mir_spend_fixed fuel 4
+    | MirAddress _ _ => mir_spend_fixed fuel 1
+    | MirPointerAdd _ _ _ => mir_spend_fixed fuel 3
+    | MirManagedAlloc _ _ _ _ _ => mir_spend_fixed fuel 2
+    | MirManagedContext _ => mir_spend_fixed fuel 1
+    | MirCall _ _ target args => match fuel with
+      | Z => Left MirError Nat MirResourceExhausted
+      | S available => match target with
+        | MirDirect _ => mir_spend MirValue available args
+        | MirIndirect signature _ => match available with
+          | Z => Left MirError Nat MirResourceExhausted
+          | S next => match mir_spend MirValue next args with
+            | Left err => Left MirError Nat err
+            | Right left => let (MirSignatureOf types _) := signature in mir_spend MirType left types end end end end end;
+
 def mir_count_instructions : List MirInstruction -> Nat -> Either MirError Nat :=
   fix mir_count_instructions (instructions : List MirInstruction) (fuel : Nat) : Either MirError Nat :=
     match instructions with | Nil => Right MirError Nat fuel | Cons instruction rest =>
-      match fuel with | Z => Left MirError Nat MirResourceExhausted | S next =>
-        match mir_spend MirValue next (mir_reads instruction) with
-        | Left err => Left MirError Nat err | Right left =>
-          let after_signature : Either MirError Nat := match instruction with
-            | MirCall _ _ target _ => match target with | MirDirect _ => Right MirError Nat left
-              | MirIndirect signature _ => match signature with | MirSignatureOf types _ => mir_spend MirType left types end end
-            | MirMove _ _ | MirBinaryOp _ _ _ _ | MirCompare _ _ _ _ | MirConvert _ _ _ => Right MirError Nat left
-            | MirLoad _ _ _ | MirStore _ _ _ | MirLoadAt _ _ _ | MirStoreAt _ _ _ => Right MirError Nat left
-            | MirAddress _ _ | MirPointerAdd _ _ _ => Right MirError Nat left
-            | MirManagedAlloc _ _ _ _ _ | MirManagedContext _ => Right MirError Nat left end in
-          match after_signature with | Left err => Left MirError Nat err
-          | Right available => mir_count_instructions rest available end end end end;
+      match mir_spend_instruction fuel instruction with
+      | Left err => Left MirError Nat err
+      | Right available => mir_count_instructions rest available end end;
 
 def mir_count_blocks : List MirBlock -> Nat -> Either MirError Nat :=
   fix mir_count_blocks (blocks : List MirBlock) (fuel : Nat) : Either MirError Nat :=
@@ -216,13 +236,12 @@ def mir_check_program_with (check_function : MirProgram -> Nat -> MirFunction ->
     (limits : MirLimits) (program : MirProgram) : Either MirError Unit :=
     mir_check_program_for MirProcessEntry check_function limits program;
 
--- Only instruction lookup uses the referenced functions. Global checks,
+-- Only instruction lookup uses the referenced functions and data. Global checks,
 -- caller-supplied callbacks and the traversal retain the complete program.
 private def mir_check_program_function (program : MirProgram) : Nat -> MirFunction -> Either MirError Unit :=
-    let (MirProgramDef functions objects libraries entry) := program in
-    let referenced : MirFunction -> List MirFunction := mir_referenced_functions functions in
+    let referenced := mir_referenced_program program in
     fun (flow : Nat) (function : MirFunction) =>
-      mir_check_function (MirProgramDef (referenced function) objects libraries entry) flow function;
+      mir_check_function (referenced function) flow function;
 
 def mir_check_program (limits : MirLimits) (program : MirProgram) : Either MirError Unit :=
     mir_check_program_with mir_check_program_function limits program;

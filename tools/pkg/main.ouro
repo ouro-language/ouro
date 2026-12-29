@@ -329,39 +329,41 @@ def verify_process_result (path : String) (result : Either NativeSiblingError Pr
            io_pure Bool False
     end;
 
-def verify_check (path : String) : IO Bool :=
-    do let! result := native_sibling_run pkg_verify_process_limits "coil.exe" (native_sibling_check_args path);
+def PkgChecker : Type := List String -> IO (Either NativeSiblingError ProcResult);
+
+def verify_check (checker : List String -> IO (Either NativeSiblingError ProcResult)) (path : String) : IO Bool :=
+    do let! result := checker (native_sibling_check_args path);
        verify_process_result path result
 
-def verify_and_path (ok : Bool) (path : String) : IO Bool :=
-    do let! one := verify_check path; io_pure(Bool, andb ok one)
+def verify_and_path (checker : PkgChecker) (ok : Bool) (path : String) : IO Bool :=
+    do let! one := verify_check checker path; io_pure(Bool, andb ok one)
 
-def verify_walked_files (walked : FsWalkResult) : IO Bool :=
-    (if let FsWalkComplete files := walked then io_fold String Bool verify_and_path True (str_sort files)
+def verify_walked_files (checker : PkgChecker) (walked : FsWalkResult) : IO Bool :=
+    (if let FsWalkComplete files := walked then io_fold String Bool (verify_and_path checker) True (str_sort files)
     else do eprintln (fs_walk_message walked); io_pure Bool False);
 
-def verify_shown (l : Locked) (shown : String) : IO Bool :=
+def verify_shown (checker : PkgChecker) (l : Locked) (shown : String) : IO Bool :=
     (if str_eq(shown, locked_digest l) then
-      io_bind FsWalkResult Bool (fs_walk_ouro_checked (pkg_vendor_path (locked_name l))) verify_walked_files
+      io_bind FsWalkResult Bool (fs_walk_ouro_checked (pkg_vendor_path (locked_name l))) (verify_walked_files checker)
     else
       do eprintln (str_cat4 "digest mismatch for " (locked_name l)
                      (str_concat(": locked ", locked_digest l)) (str_concat ", found " shown));
          io_pure Bool False);
 
-def verify_got (l : Locked) (got : Either FsError String) : IO Bool :=
+def verify_got (checker : PkgChecker) (l : Locked) (got : Either FsError String) : IO Bool :=
     match got with
     | Left e => do eprintln (fs_error_message e); io_pure Bool False
-    | Right shown => verify_shown l shown
+    | Right shown => verify_shown checker l shown
     end;
 
-def verify_one (l : Locked) : IO Bool :=
+def verify_one (checker : PkgChecker) (l : Locked) : IO Bool :=
     let root : String := pkg_vendor_path (locked_name l) in
     do let! walked := fs_walk_checked root;
        let! found := pkg_tree_walked (pkg_locked_digest_is_sha256 l) root root (Nothing String) walked;
-       verify_got l found
+       verify_got checker l found
 
-def verify_and_lock (ok : Bool) (l : Locked) : IO Bool :=
-    do let! one := verify_one l; io_pure(Bool, andb ok one)
+def verify_and_lock (checker : PkgChecker) (ok : Bool) (l : Locked) : IO Bool :=
+    do let! one := verify_one checker l; io_pure(Bool, andb ok one)
 
 private def pkg_readable (action : IO Unit) : IO Unit :=
     match! pkg_readable_publication with
@@ -379,15 +381,15 @@ private def pkg_verify_finish (expected : String) (names : List String) : IO Uni
         end
     end;
 
-private def pkg_verify_locked (text : String) (entries : List Locked) : IO Unit :=
+private def pkg_verify_locked (checker : PkgChecker) (text : String) (entries : List Locked) : IO Unit :=
     let names : List String := map Locked String locked_name entries in
     match! pkg_verify_vendor_names names with
     | Left message => do eprintln message; exit 1
-    | Right _ => do let! ok := io_fold Locked Bool verify_and_lock True entries;
+    | Right _ => do let! ok := io_fold Locked Bool (verify_and_lock checker) True entries;
          if ok then pkg_verify_finish text names else do eprintln "verify: failed"; exit 1
     end;
 
-def verify_run (require_sha : Bool) : IO Unit :=
+def verify_run (checker : PkgChecker) (require_sha : Bool) : IO Unit :=
     match! read_opt pkg_lock_name with
     | Left e => pkg_fail e
     | Right m => match m with
@@ -396,7 +398,7 @@ def verify_run (require_sha : Bool) : IO Unit :=
             | Nothing => do eprintln (str_concat "verify: invalid " pkg_lock_name); exit 1
             | Just lock => let (MkPair is_v2 entries) := lock in
               if andb require_sha (notb is_v2) then do eprintln "verify: expected Ouro.lock version 2"; exit 1
-              else pkg_verify_locked text entries
+              else pkg_verify_locked checker text entries
             end
         end
     end
@@ -487,10 +489,10 @@ private def pkg_argument_error (a : Args) (command : PkgCmd) : Maybe String :=
     | PkgInstall | PkgLock | PkgUpdate | PkgVerify => check (Nil String) pkg_switches 1
     end;
 
-def dispatch (a : Args) : IO Unit :=
+def dispatch (checker : PkgChecker) (a : Args) : IO Unit :=
     match pkg_cmd_of (args_cmd a) with
     | PkgInit => init_run a
-    | PkgVerify => pkg_readable (verify_run (args_flag a "sha256"))
+    | PkgVerify => pkg_readable (verify_run checker (args_flag a "sha256"))
     | PkgAdd => with_seal (add_run a)
     | PkgRemove => with_seal (remove_run a)
     | PkgInstall | PkgLock | PkgUpdate => pkg_readable (with_manifest (install_run a))
@@ -500,7 +502,7 @@ def dispatch (a : Args) : IO Unit :=
 
 def pkg_wants_help (a : Args) : Bool := orb(args_flag a "help", str_eq(args_cmd a, "help"));
 
-def pkg_run (argv : List String) : IO Unit :=
+def pkg_run (checker : PkgChecker) (argv : List String) : IO Unit :=
     (if args_argv_options_complete pkg_switches argv then
       let a : Args := args_of_argv_bools pkg_switches argv in
       let cmd : String := args_cmd a in
@@ -510,11 +512,15 @@ def pkg_run (argv : List String) : IO Unit :=
         end in
       match error with
       | Just message => do eprintln (str_cat3 (if str_null cmd then "pkg" else cmd) ": " message); exit 2
-      | Nothing => if pkg_wants_help a then do println pkg_usage; exit 0 else dispatch a
+      | Nothing => if pkg_wants_help a then do println pkg_usage; exit 0 else dispatch checker a
       end
     else
       do eprintln "pkg: missing option value";
          eprintln pkg_usage; exit 2);
 
+def pkg_cli (checker : PkgChecker) : IO Unit :=
+    do let! argv := prim_argv; pkg_run checker argv
+
 def main : IO Unit :=
-    do let! argv := prim_argv; pkg_run argv
+    native_sibling_guard native_check_overrides "ouro-pkg: native pkg refuses hosted override: "
+      (pkg_cli (native_sibling_run pkg_verify_process_limits "coil.exe"))

@@ -1,0 +1,99 @@
+import "mir_model.ouro", "pe_model.ouro", "errors_model.ouro";
+import "../../std/collections.ouro" exposing (list_eq, nth_maybe);
+import "../../std/data.ouro" exposing (mapLeft, mapRight);
+import "codegen.ouro" exposing (codegen_optimize_with);
+import "codegen_dependencies.ouro" exposing (dev_function_words);
+import "codegen_model.ouro" exposing (codegen_probe_id);
+import "lower_boundary.ouro" exposing (lower_exit_symbol, lower_kernel_library);
+import "managed_model.ouro" exposing (managed_source_spelling);
+import "managed_source.ouro" exposing (managed_process_entry_from_symbols);
+import "mir.ouro" exposing (mir_validate);
+
+private def thread_unary_call (position : Nat) (blocks : List MirBlock) : Maybe (Pair Nat MirValue) :=
+    let miss := Nothing (Pair Nat MirValue) in
+    if let Just block := nth_maybe MirBlock position blocks then
+      let (MirBlockDef _ instructions _) := block in
+      if let Cons instruction rest := instructions then
+        if let MirCall _ _ target arguments := (instruction : MirInstruction) then
+          if let MirDirect id := (target : MirCallTarget) then
+            if let Cons argument tail := arguments then
+              if nullb MirInstruction rest && nullb MirValue tail then Just (Pair Nat MirValue) (MkPair Nat MirValue id argument)
+              else miss
+            else miss
+          else miss
+        else miss
+      else miss
+    else miss;
+
+-- Validation checks each NoGc call against its target. The process entry
+-- template predates those annotations. The worker keeps the original calls.
+private def thread_call_shape (function : MirFunction) : MirFunction :=
+    let (MirFunctionDef id name args locals result first blocks) := function in
+    let shape (instruction : MirInstruction) : MirInstruction :=
+      if let MirCall _ dest target values := instruction then MirCall MirMayGc dest target values else instruction in
+    MirFunctionDef id name args locals result first (map MirBlock MirBlock (fun (block : MirBlock) =>
+      let (MirBlockDef label instructions term) := block in
+      MirBlockDef label (map MirInstruction MirInstruction shape instructions) term) blocks);
+
+private def thread_named_function (id : Nat) (matches : List Nat -> Bool) (functions : List MirFunction) : Bool :=
+    if let Just function := mir_find_function id functions then
+      let (MirFunctionDef _ name _ _ _ _ _) := function in matches name
+    else False;
+
+private def thread_exit_import (id : Nat) (libraries : List MirLibrary) : Bool :=
+    any MirLibrary (fun (library : MirLibrary) =>
+      let (MirLibraryDef name imports) := library in
+      if pe_bytes_equal name lower_kernel_library then any MirExtern (fun (external : MirExtern) =>
+        if let MirExternDef gc candidate symbol _ := external then
+          if let MirNoGc := (gc : MirGc) then eq_nat candidate id && pe_bytes_equal symbol lower_exit_symbol
+          else False
+        else False) imports
+      else False) libraries;
+
+private def thread_worker (functions : List MirFunction) (libraries : List MirLibrary) (worker : Nat)
+    (function : MirFunction) : Maybe MirFunction :=
+    let (MirFunctionDef entry _ args locals _ first blocks) := function in
+    let miss := Nothing MirFunction in
+    if let Just release_call := thread_unary_call 1 blocks then
+      if let Just normal_exit := thread_unary_call 3 blocks then
+        if let Just failed_exit := thread_unary_call 4 blocks then
+          let (MkPair release _) := release_call in
+          let (MkPair exit status) := normal_exit in
+          let (MkPair _ failure) := failed_exit in
+          let adapter := S entry in
+          let expected := managed_process_entry_from_symbols entry adapter release exit in
+          if list_eq Nat eq_nat (dev_function_words (thread_call_shape function)) (dev_function_words expected) &&
+              thread_named_function adapter (pe_bytes_equal b"ouro_managed_entry_value") functions &&
+              thread_named_function release (managed_source_spelling b"managed_release_all") functions &&
+              thread_exit_import exit libraries then
+            let returns := ([MirBlockDef 3 [] (MirReturn (Just MirValue status)),
+              MirBlockDef 4 [] (MirReturn (Just MirValue failure))] : List MirBlock) in
+            Just MirFunction (MirFunctionDef worker b"ouro_managed_thread" args locals (Just MirType MirU32) first
+              (append MirBlock (take MirBlock 3 blocks) returns))
+          else miss
+        else miss
+      else miss
+    else miss;
+
+private def thread_add_worker (limits : MirLimits) (checked : MirCheckedProgram) : Either MirError (Pair Nat MirProgram) :=
+    let (MirChecked original) := checked in
+    let (MirProgramDef functions objects libraries entry) := original in
+    let invalid := Left MirError (Pair Nat MirProgram) (MirInvalidEntry entry) in
+    if let Just function := mir_find_function entry functions then
+      let id := codegen_probe_id original in
+      if let Just worker := thread_worker functions libraries id function then
+        let extended := MirProgramDef (append MirFunction functions ([worker] : List MirFunction)) objects libraries entry in
+        match mir_validate limits extended with
+        | Left error => Left MirError (Pair Nat MirProgram) error
+        | Right validated => mapRight MirError MirProgram (Pair Nat MirProgram) (MkPair Nat MirProgram id)
+            (codegen_optimize_with ([id] : List Nat) limits validated) end
+      else invalid
+    else invalid;
+
+-- The caller supplies fresh MIR from checked lowering. A shape match alone
+-- cannot establish the source of the adapter or the release function.
+def codegen_thread_program (limits : MirLimits) (program : MirProgram) : Either NativeCodegenError (Pair Nat MirProgram) :=
+    match mir_validate limits program with
+    | Left error => Left NativeCodegenError (Pair Nat MirProgram) (NativeMirError error)
+    | Right checked => mapLeft MirError (Pair Nat MirProgram) NativeCodegenError NativeMirError (thread_add_worker limits checked)
+    end;

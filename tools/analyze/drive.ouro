@@ -9,7 +9,7 @@
 -- @entry layer_name
 
 import "../../std/data.ouro", "../../std/listx.ouro", "../../std/natx.ouro", "../../std/string_prims.ouro",
-  "../../compiler/pipeline_abi.ouro", "policy_ids.ouro", "unit.ouro", "finding.ouro",
+  "../../compiler/pipeline_abi.ouro", "policy_ids.ouro", "unit.ouro", "finding.ouro", "directives.ouro",
   "drive_env.ouro", "drive_smells_run.ouro", "drive_light_run.ouro", "drive_heavy_run.ouro";
 
 inductive DriveResult : Type :=
@@ -55,10 +55,12 @@ def family_runners : List (Pair String (DriveEnv -> DriveDefInfo -> List Finding
 def unit_runners (fams : List String) (profile : Bool) (e : DriveEnv) (defs : List UnitDef)
     : List (DriveDefInfo -> List Finding) :=
     let audit : Bool := elem String prim_string_eq "redundant-work" fams in
+    let bind_runner := heavy_bind_unit_runner fams e in
     map (Pair(String, DriveEnv -> DriveDefInfo -> List Finding)) (DriveDefInfo -> List Finding)
       (fun (r : Pair String (DriveEnv -> DriveDefInfo -> List Finding)) => match r with
         | MkPair family run =>
-            if andb audit (prim_string_eq family fam_perf) then smell_redundant_work profile e defs else run e
+            if andb audit (prim_string_eq family fam_perf) then smell_redundant_work profile e defs
+            else bind_runner family run
         end)
       (filter (Pair(String, DriveEnv -> DriveDefInfo -> List Finding))
         (fun (r : Pair String (DriveEnv -> DriveDefInfo -> List Finding)) =>
@@ -70,25 +72,65 @@ def def_findings (runs : List (DriveDefInfo -> List Finding)) (e : DriveEnv) (d 
     concat_map (DriveDefInfo -> List Finding) Finding
       (fun (run : DriveDefInfo -> List Finding) => run info) runs;
 
--- The kernel layer is trusted. Fixture trust annotations use the same
--- policy parser as the base runner; analyzer implementation is not TCB.
-def trusted_note (note : Pair Nat String) : Bool := match note with
-    | MkPair _ text => andb (prim_string_contains text "ouro-analyze:")
-          (prim_string_contains text "trusted=true")
-    end;
+-- UnitDef shares the first note block across equal names. Such a name cannot identify one reviewed body.
+private def drive_duplicate_names (defs : List UnitDef) : SourceNameIndex :=
+    let (MkPair _ duplicates) := foldl UnitDef (Pair SourceNameIndex SourceNameIndex)
+      (fun state d => let (MkPair seen repeated) := state in
+        let key : List Nat := [unit_def_name d] in
+        let next := source_name_index_insert_fresh key Z seen in
+        if let SourceNameIndexEmpty := next then
+          MkPair SourceNameIndex SourceNameIndex seen (source_name_index_insert key Z repeated)
+        else MkPair SourceNameIndex SourceNameIndex next repeated)
+      (MkPair SourceNameIndex SourceNameIndex SourceNameIndexEmpty SourceNameIndexEmpty) defs in
+    duplicates;
 
-def trusted_marks (marks : UnitMarks) (defs : List UnitDef) : Bool :=
-    orb (any(Pair Nat String, trusted_note, marks_loose marks))
-      (any UnitDef (fun (d : UnitDef) => any(Pair Nat String, trusted_note, unit_def_notes d)) defs);
+private def drive_file_layer (fields : List (Pair String String)) (current : Layer) : Layer :=
+    if let Just value := lookup String String prim_string_eq "layer" fields then
+      if prim_string_eq value "std" then LyStd
+      else if prim_string_eq value "samples" then LySamples
+      else if prim_string_eq value "io" then LyStdIo else current
+    else current;
 
-def unit_trusted (ly : Layer) (marks : UnitMarks) (defs : List UnitDef) : Bool :=
-    if let LyKernel := ly then True else trusted_marks marks defs;
+private def drive_file_policy (src : String) (fallback : Layer) (defs : List UnitDef) : Pair Layer DriveTrust :=
+    let kernel := if let LyKernel := fallback then True else False in
+    let has_policy := notb kernel && prim_string_contains src "ouro-analyze:" in
+    let has_review := prim_string_contains src "@trust-reviewed" in
+    let duplicates := if has_review then drive_duplicate_names defs else SourceNameIndexEmpty in
+    let initial := MkPair Layer DriveTrust fallback (MkDriveTrust kernel duplicates SourceNameIndexEmpty) in
+    if has_policy || has_review then
+      let apply (line : Nat) (note : List Nat) (state : Pair Layer DriveTrust) : Pair Layer DriveTrust :=
+        let (MkPair layer policy) := state in
+        let (MkDriveTrust trusted _ sites) := policy in
+        if has_review && source_starts b"@" note &&
+            prim_string_contains (prim_string_of_char_codes note) "@trust-reviewed" then
+          MkPair Layer DriveTrust layer (MkDriveTrust trusted duplicates (source_name_index_insert [line] Z sites))
+        else if has_policy then
+          if let AnalyzeFilePolicy fields := analyze_note_directive note then
+            MkPair Layer DriveTrust (drive_file_layer fields layer)
+              (MkDriveTrust (analyze_policy_bool fields "trusted" trusted) duplicates sites)
+          else state
+        else state in
+      let bytes := prim_string_to_char_codes src in
+      let rows := unit_split_lines bytes in
+      let masked := if prim_string_contains src "\"" || prim_string_contains src "'" then
+          unit_split_lines (source_mask_literals bytes) else rows in
+      (fix scan (source code : List (List Nat)) (line : Nat) (state : Pair Layer DriveTrust) : Pair Layer DriveTrust :=
+        match source with
+        | Nil => state
+        | Cons raw rest => match code with
+            | Nil => state
+            | Cons row more => let next := if let Just note := analyze_standalone_note raw row then
+                  apply line note state else state in
+                scan rest more (S line) next
+            end
+        end) rows masked 1 initial
+    else initial;
 
 def drive_env (path : String) (src : String) (st : InternState) (ids : CapIds)
     (types : UnitTypes) (marks : UnitMarks) (defs : List UnitDef) : DriveEnv :=
-    let ly : Layer := layer_override(src, layer_of_path path) in
+    let (MkPair ly trust) := drive_file_policy src (layer_of_path path) defs in
     MkDriveEnv st ids types (unit_ctor_like_ids st) (unit_discard_ids st) marks
-      ly (ctr_parse_annos (marks_loose marks)) (unit_trusted ly marks defs);
+      ly (ctr_parse_annos (marks_loose marks)) trust;
 
 -- The naming view changes only the discard convention. Every other family
 -- runs on the original analysis unit, including dataflow and error handling.
@@ -112,7 +154,7 @@ private def drive_local (fams : List String) (profile : Bool) (unit : AnalysisUn
         | UnitRejected _ => run fams e defs
         | MkAnalysisUnit st ids types marks rows =>
             let named := MkDriveEnv st ids types (unit_ctor_like_ids st) discards marks
-              (env_layer e) (ctr_parse_annos (marks_loose marks)) (env_trusted e) in
+              (env_layer e) (ctr_parse_annos (marks_loose marks)) (env_trust e) in
             let others := filter String (fun (name : String) => notb (prim_string_eq name fam_naming)) fams in
             append Finding (run others e defs) (run [fam_naming] named rows)
         end

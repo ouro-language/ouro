@@ -24,8 +24,8 @@ def _literal_prefix_matches(pattern: str, text: str, prefix: str) -> list[re.Mat
     return matches
 
 
-def _unique(pattern: str, text: str, label: str, *, prefix: str | None = None) -> re.Match[str]:
-    matches = (list(re.finditer(pattern, text)) if prefix is None
+def _unique(pattern: str, text: str, label: str, *, prefix: str | None = None, start: int = 0) -> re.Match[str]:
+    matches = (list(re.compile(pattern).finditer(text, start)) if prefix is None
                else _literal_prefix_matches(pattern, text, prefix))
     if len(matches) != 1:
         raise RuntimeError(f"missing or duplicate {label}")
@@ -140,11 +140,13 @@ _EXPORT_LABEL = r'[^"\\]*(?:\\.[^"\\]*)*'
 
 
 def _read_export_tables(text: str, module: str) -> _ExportTables:
-    _unique(rf"\bouro_export_count{re.escape(module)}\s*\(void\)\s*\{{",
-            text, "count table declaration", prefix="ouro_export_count" + module)
+    # Each strict table starts one return type before its declaration.
+    # Search through the end of the C text to retain duplicate checks.
+    declaration = _unique(rf"\bouro_export_count{re.escape(module)}\s*\(void\)\s*\{{",
+                          text, "count table declaration", prefix="ouro_export_count" + module)
     count_match = _unique(
         rf"int ouro_export_count{re.escape(module)}\(void\)\{{return (0|[1-9][0-9]*);\}}",
-        text, "export count table")
+        text, "export count table", start=max(0, declaration.start() - len("int ")))
     count = int(count_match.group(1))
     tables = []
     for kind, result, item, zero in (
@@ -152,11 +154,12 @@ def _read_export_tables(text: str, module: str) -> _ExportTables:
         ("value", "ouro_v *", r"ouro_g(?:0|[1-9][0-9]*)\(\)", "0"),
     ):
         header = f"{result}ouro_export_{kind}{module}(int i){{switch(i){{"
-        _unique(rf"\bouro_export_{kind}{re.escape(module)}\s*\(int\s+i\)\s*\{{",
-                text, f"{kind} table declaration", prefix=f"ouro_export_{kind}{module}")
+        declaration = _unique(rf"\bouro_export_{kind}{re.escape(module)}\s*\(int\s+i\)\s*\{{",
+                              text, f"{kind} table declaration", prefix=f"ouro_export_{kind}{module}")
         rows = rf"(?P<rows>(?:\s*case (?:0|[1-9][0-9]*):\s*return {item};)*)\s*"
         tail = rf"(?:\}}\s*return {re.escape(zero)};\s*\}}|default:\s*return {re.escape(zero)};\s*\}}\s*\}})"
-        tables.append(_unique(re.escape(header) + rows + tail, text, f"{kind} table"))
+        tables.append(_unique(re.escape(header) + rows + tail, text, f"{kind} table",
+                              start=max(0, declaration.start() - len(result))))
     names = [(int(index), _cstring(label)) for index, label in re.findall(
         rf'case (0|[1-9][0-9]*):\s*return "({_EXPORT_LABEL})";', tables[0].group("rows"))]
     values = [(int(index), getter) for index, getter in re.findall(

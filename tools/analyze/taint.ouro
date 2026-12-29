@@ -51,11 +51,13 @@ def flow_join (a : TaintFlow) (b : TaintFlow) : TaintFlow :=
 
 def flow_issues_only (a : TaintFlow) : TaintFlow := MkFlow False False (flow_issues a);
 
-def taint_bind_if_source (t : TaintIds) (id : Nat) (env : List Nat) : List Nat :=
-    if mem Nat eq_nat id (taint_sources t) then Cons Nat id env else env;
+private def TaintScope : Type := List (Pair Nat Bool);
 
-def taint_bind_sources (t : TaintIds) (ids : List Nat) (env : List Nat) : List Nat :=
-    foldl Nat (List Nat) (fun (acc : List Nat) (id : Nat) => taint_bind_if_source t id acc) env ids;
+private def taint_bind (id : Nat) (tainted : Bool) (env : TaintScope) : TaintScope :=
+    Cons (Pair Nat Bool) (MkPair Nat Bool id tainted) env;
+
+private def taint_bind_clean (ids : List Nat) (env : TaintScope) : TaintScope :=
+    foldl Nat TaintScope (fun (scope : TaintScope) (id : Nat) => taint_bind id False scope) env ids;
 
 def taint_sink_issues (hid : Nat) (x : Ast) : List TaintIssue :=
     if ast_is tag_hole x then taint_icons(ITaintHoleSink hid, taint_icons(ITaintToSink hid, taint_inil))
@@ -64,16 +66,15 @@ def taint_sink_issues (hid : Nat) (x : Ast) : List TaintIssue :=
 def taint_fold (go : Ast -> TaintFlow) (xs : List Ast) : TaintFlow :=
     foldl Ast TaintFlow (fun (acc : TaintFlow) (x : Ast) => flow_join(acc, go x)) flow_clean xs;
 
--- env: tainted binder ids in scope.
 def taint_expr (t : TaintIds) : Ast -> List Nat -> TaintFlow := fun root initial_env =>
-    (fix taint_expr (fuel : Nat) (a : Ast) (env : List Nat) : TaintFlow := match fuel with
+    (fix taint_expr (fuel : Nat) (a : Ast) (env : TaintScope) : TaintFlow := match fuel with
       | Z => flow_clean
-      | S remaining => let descend (child : Ast) (next_env : List Nat) : TaintFlow :=
+      | S remaining => let descend (child : Ast) (next_env : TaintScope) : TaintFlow :=
             taint_expr remaining child next_env in
           match a with
           | AHole _ => flow_tainted_value
           | AVar id =>
-              if orb(mem Nat eq_nat id env, mem Nat eq_nat id (taint_sources t)) then flow_tainted_value
+              if mem Nat eq_nat id (taint_sources t) || (lookup Nat Bool eq_nat id env ?? False) then flow_tainted_value
               else flow_clean
           | ASort _ | ANatLit _ | ARange _ _ _ | AStr _ => flow_clean
           | ANoBinder | ANoBranch | ANoClause | AOperator _ | ANumeric _ _ _ => flow_clean
@@ -105,41 +106,36 @@ def taint_expr (t : TaintIds) : Ast -> List Nat -> TaintFlow := fun root initial
                 else taint_inil in
               MkFlow (orb(flow_tainted rf, flow_tainted rx)) (orb(hit, flow_reported rf))
                 (taint_append(flow_issues rf, taint_append(flow_issues rx, sink_issues)))
-          | ALam id ann body => let env2 : List Nat := taint_bind_if_source t id env in
-              flow_issues_only (flow_join(descend ann env2, descend body env2))
-          | APi id dom cod => let env2 : List Nat := taint_bind_if_source t id env in
-              flow_issues_only (flow_join(descend dom env, descend cod env2))
+          | ALam id ann body => flow_issues_only (flow_join(descend ann env, descend body (taint_bind id False env)))
+          | APi id dom cod => flow_issues_only (flow_join(descend dom env, descend cod (taint_bind id False env)))
           | ALet id ann v body => let rann : TaintFlow := descend ann env in
               let rv : TaintFlow := descend v env in
-              let env2 : List Nat :=
-                if orb(flow_tainted rv, mem Nat eq_nat id (taint_sources t)) then Cons Nat id env else env in
-              let rbody : TaintFlow := descend body env2 in
+              let rbody : TaintFlow := descend body (taint_bind id (flow_tainted rv) env) in
               flow_of (flow_tainted rbody)
                 (taint_append (flow_issues rann) (taint_append(flow_issues rv, flow_issues rbody)))
-          | ABinder id ty rest => let env2 : List Nat := taint_bind_if_source t id env in
-              flow_issues_only (flow_join(descend ty env, descend rest env2))
-          | AFix r binders ret body => let env1 : List Nat := taint_bind_if_source t r env in
-              let env2 : List Nat := taint_bind_sources t (ast_binder_ids binders) env1 in
+          | ABinder id ty rest => flow_issues_only (flow_join(descend ty env, descend rest (taint_bind id False env)))
+          | AFix r binders ret body => let env1 := taint_bind r False env in
+              let env2 := taint_bind_clean (ast_binder_ids binders) env1 in
               flow_issues_only (flow_join (descend binders env1)
                 (flow_join(descend ret env2, descend body env2)))
           | AMatch scrut branches => flow_join(descend scrut env, descend branches env)
           | AIf condition yes no =>
               flow_join (descend condition env) (flow_join (descend yes env) (descend no env))
           | AIfLet _ names subject yes no => flow_join (descend subject env)
-                (flow_join (descend yes (taint_bind_sources t names env)) (descend no env))
+                (flow_join (descend yes (taint_bind_clean names env)) (descend no env))
           | ACoalesce operand fallback => flow_join(descend operand env, descend fallback env)
           | ABranch _ ids body rest =>
-              flow_join(descend(body, taint_bind_sources t ids env), descend rest env)
+              flow_join(descend(body, taint_bind_clean ids env), descend rest env)
           | APerform _ args => taint_fold(fun (x : Ast) => descend x env, args)
           | AHandle inner cls => flow_join(descend inner env, descend cls env)
           | AClause _ ids body rest =>
-              flow_join(descend(body, taint_bind_sources t ids env), descend rest env)
+              flow_join(descend(body, taint_bind_clean ids env), descend rest env)
           | ADo xs => taint_fold(fun (x : Ast) => descend x env, xs)
           | AList xs => taint_fold(fun (x : Ast) => descend x env, xs)
           | AInterpolate xs => taint_fold(fun (x : Ast) => descend x env, xs)
           | AListSpread _ _ => taint_fold(fun (x : Ast) => descend x env, ast_children a)
           end
-      end) (ast_size root) root initial_env;
+      end) (ast_size root) root (map Nat (Pair Nat Bool) (fun (id : Nat) => MkPair Nat Bool id True) initial_env);
 
 def taint_vars : Ast -> List Nat :=
     ast_collect Nat (fun (a : Ast) => if let AVar id := a then [id] else Nil Nat);

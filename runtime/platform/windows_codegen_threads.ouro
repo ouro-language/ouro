@@ -1,0 +1,102 @@
+import "windows_codegen_slot.ouro", "windows_process_base.ouro", "windows_ticks.ouro",
+  "../managed_memory.ouro", "../../std/output.ouro", "../../std/string.ouro";
+
+private extern dev_codegen_create_thread : RawPtr U8 -> USize -> RawPtr U8 ->
+    RawPtr U8 -> U32 -> RawPtr U32 -> Runtime (RawPtr U8) :=
+    "windows-x86_64" "win64" "kernel32.dll" "CreateThread" "nogc";
+
+private extern dev_codegen_get_exit_code : RawPtr U8 -> RawPtr U32 -> Runtime U32 :=
+    "windows-x86_64" "win64" "kernel32.dll" "GetExitCodeThread" "nogc";
+
+private def DevThreadResult : Type := Either String (Pair String String);
+
+private def dev_thread_error (cause : String) : IO DevThreadResult :=
+    io_pure DevThreadResult (Left String (Pair String String) cause);
+
+private def dev_thread_stop (message : String) (code : U32) : IO Unit :=
+    do eprintln message;
+       raw_windows_panic_code code;
+
+-- STACK_SIZE_PARAM_IS_A_RESERVATION reserves 128 MiB and keeps the initial commit small.
+private def dev_thread_start (entry slot : RawPtr U8) : IO (RawPtr U8) :=
+    let stack_bytes := usize_shift_left (usize_literal 1) (u32_literal 27) in
+    let reserve_stack := u32_shift_left (u32_literal 1) (u32_literal 16) in
+    dev_codegen_create_thread (raw_null U8) stack_bytes entry slot reserve_stack (raw_null U32);
+
+private def dev_thread_join (worker : String) (thread : RawPtr U8) (start : U64) (timeout : U32) : IO Unit :=
+    do let! now := windows_capture_ticks;
+       let elapsed := usize_sub (u64_to_usize now) (u64_to_usize start);
+       let budget := raw_u32_to_size timeout;
+       let remaining := if usize_less elapsed budget then usize_sub budget elapsed else usize_literal 0;
+       let! status := windows_wait_process thread (raw_size_to_u32 remaining);
+       if u32_equal status (u32_literal 0) then io_unit
+       else dev_thread_stop (str_concat worker " codegen thread did not join") status;
+
+private def dev_thread_exit_and_close (thread : RawPtr U8) (cell : RawPtr U32) : IO (Either String U32) :=
+    do let! queried := dev_codegen_get_exit_code thread cell;
+       let! closed := raw_windows_file_close thread;
+       if notb (u32_equal closed (u32_literal 0)) then
+         io_pure (Either String U32) (Left String U32 "could not close its handle")
+       else if u32_equal queried (u32_literal 0) then
+         io_pure (Either String U32) (Left String U32 "has no verified exit code")
+       else do let! code := raw_load_u32 cell;
+               io_pure (Either String U32) (Right String U32 code);
+
+-- A failed worker may still own its heap. End the host before the slot scopes unwind.
+private def dev_thread_require_success (worker : String) (result : Either String U32) : IO Unit :=
+    match result with
+    | Left cause => dev_thread_stop (str_cat3 worker " codegen thread " cause) (u32_literal 73)
+    | Right code => if u32_equal code (u32_literal 0) then io_unit
+        else dev_thread_stop (str_concat worker " codegen thread failed") code
+    end;
+
+private def dev_thread_results (first second : RawPtr U8) : IO DevThreadResult :=
+    match! dev_slot_read first with
+    | Nothing => dev_thread_error "first codegen thread returned an invalid result"
+    | Just left => match! dev_slot_read second with
+      | Nothing => dev_thread_error "second codegen thread returned an invalid result"
+      | Just right => io_pure DevThreadResult (Right String (Pair String String) (MkPair String String left right))
+      end
+    end;
+
+private def dev_thread_launch_pair (entry first second : RawPtr U8) (cell : RawPtr U32) (timeout : U32)
+    : IO DevThreadResult :=
+    do let! start := windows_capture_ticks;
+       let! left := dev_thread_start entry first;
+       let! left_missing := managed_pointer_is_null left;
+       if left_missing then dev_thread_error "could not start first codegen thread"
+       else do let! right := dev_thread_start entry second;
+               let! right_missing := managed_pointer_is_null right;
+               dev_thread_join "first" left start timeout;
+               if right_missing then
+                 do let! status := dev_thread_exit_and_close left cell;
+                    dev_thread_require_success "first" status;
+                    dev_thread_error "could not start second codegen thread"
+               else do dev_thread_join "second" right start timeout;
+                       let! first_status := dev_thread_exit_and_close left cell;
+                       let! second_status := dev_thread_exit_and_close right cell;
+                       dev_thread_require_success "first" first_status;
+                       dev_thread_require_success "second" second_status;
+                       dev_thread_results first second;
+
+private def dev_thread_run (entry first second : RawPtr U8) (timeout : U32) : IO DevThreadResult :=
+    do let! storage := raw_pages_allocate (usize_literal 4) (usize_literal 4);
+       let! missing := managed_pointer_is_null storage;
+       if missing then dev_thread_error "could not allocate codegen thread exit storage"
+       else do let! cell := raw_cast U8 U32 storage;
+               let! result := dev_thread_launch_pair entry first second cell timeout;
+               raw_process_release storage (usize_literal 1);
+               io_pure DevThreadResult result;
+
+def dev_worker_pair (first second : String) : IO (Either String (Pair String String)) :=
+    match u32_from_nat ((2 * 60) * (60 * (10 * 100))) with
+    | Nothing => dev_thread_error "invalid codegen thread timeout"
+    | Just timeout => do let! entry := dev_thread_entry;
+                         let! missing := managed_pointer_is_null entry;
+                         if missing then dev_thread_error "missing codegen thread entry"
+                         else do let! size := dev_thread_context_size;
+                                 if usize_equal size (usize_literal 0) then dev_thread_error "empty codegen thread context"
+                                 else dev_with_slot size first (fun (left : RawPtr U8) =>
+                                   dev_with_slot size second (fun (right : RawPtr U8) =>
+                                     dev_thread_run entry left right timeout))
+    end;

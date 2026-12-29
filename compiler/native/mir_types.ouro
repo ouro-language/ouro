@@ -5,6 +5,12 @@ import "mir_lookup.ouro", "mir_managed.ouro", "../../std/types.ouro", "mir_model
 def mir_checks (checks : List (Either MirError Unit)) : Either MirError Unit :=
     mir_each(Either MirError Unit, fun (check : Either MirError Unit) => check, checks);
 
+private def mir_check_two (first second : Either MirError Unit) : Either MirError Unit :=
+    match first with | Left _ => first | Right _ => second end;
+
+private def mir_check_three (first second third : Either MirError Unit) : Either MirError Unit :=
+    match first with | Left _ => first | Right _ => mir_check_two second third end;
+
 private def MirLocalLookup : Type := Nat -> Either MirError MirType;
 
 private def mir_local_lookup_result (id : Nat) (found : Maybe MirLocal) : Either MirError MirType :=
@@ -14,13 +20,24 @@ private def mir_local_lookup_result (id : Nat) (found : Maybe MirLocal) : Either
 def mir_type_of_local (locals : List MirLocal) (id : Nat) : Either MirError MirType :=
     mir_local_lookup_result id (mir_find_local id locals);
 
+private def mir_word32_below (word : X64Word32) (limit : Nat) : Bool :=
+    let (X64Bytes32 a b c d) := word in
+    ltb_nat a limit && ltb_nat b limit && ltb_nat c limit && ltb_nat d limit;
+
+private def mir_literal_valid (ty : MirType) (word : X64Word64) : Bool :=
+    let (X64Words64 low high) := word in
+    let (X64Bytes32 a b c d) := low in
+    let used := if mir_pointer ty then 0 else mir_type_bytes ty in
+    -- MIR widths are 1, 2, 4 or 8 bytes. A limit of 1 admits only zero padding.
+    let limit (width : Nat) : Nat := if ltb_nat used width then 1 else native_byte_base in
+    let upper := limit 4 in
+    ltb_nat a (limit 1) && ltb_nat b (limit 2) && ltb_nat c upper && ltb_nat d upper &&
+      mir_word32_below high (limit 8);
+
 private def mir_type_of_value_with (lookup : MirLocalLookup) (value : MirValue) : Either MirError MirType :=
     match value with | MirUse id => lookup id
-    | MirBits ty word => match x64_word64_bytes word with | Left _ => Left MirError MirType MirInvalidLiteral
-      | Right bytes =>
-        let used : Nat := match mir_pointer ty with | True => 0 | False => mir_type_bytes ty end in
-        match all(Nat, fun (byte : Nat) => eq_nat byte 0, drop Nat used bytes) with
-        | True => Right MirError MirType ty | False => Left MirError MirType MirInvalidLiteral end end end;
+    | MirBits ty word => if mir_literal_valid ty word then Right MirError MirType ty
+        else Left MirError MirType MirInvalidLiteral end;
 
 def mir_type_of_value (locals : List MirLocal) (value : MirValue) : Either MirError MirType :=
     mir_type_of_value_with (mir_type_of_local locals) value;
@@ -38,8 +55,8 @@ private def mir_check_pointer_with (lookup : MirLocalLookup) (value : MirValue) 
     | Right ty => mir_require(mir_pointer ty, MirTypeMismatch 0) end;
 
 def mir_check_displacement (disp : X64Displacement) : Either MirError Unit :=
-    match x64_displacement_bytes disp with
-    | Left _ => Left MirError Unit MirInvalidDisplacement | Right _ => Right MirError Unit MkUnit end;
+    mir_require (mir_word32_below (x64_displacement_word disp) native_byte_base && x64_displacement_fits disp)
+      MirInvalidDisplacement;
 
 private def mir_check_args_with (lookup : MirLocalLookup) (id : Nat)
     : List MirType -> List MirValue -> Either MirError Unit :=
@@ -61,20 +78,39 @@ private def mir_check_call_result_with (lookup : MirLocalLookup) (id : Nat)
     | Nothing, Just _ => Left MirError Unit (MirInvalidCall id)
     | Just _, Nothing => Left MirError Unit (MirInvalidCall id) end;
 
-private def mir_call_signature_with (program : MirProgram) (lookup : MirLocalLookup) (caller : Nat) (target : MirCallTarget)
-    : Either MirError MirSignature :=
-    match target with | MirDirect id => mir_symbol_signature program id
-    | MirIndirect signature address => match mir_expect_value_with lookup 0 MirRawPtr address with
-      | Left err => Left MirError MirSignature err
-      | Right _ => if mir_signature_uses_float signature then Left MirError MirSignature (MirInvalidCall caller)
-                   else Right MirError MirSignature signature end end;
+private def mir_check_signature_with (lookup : MirLocalLookup) (id : Nat) (dest : Maybe Nat)
+    (args : List MirValue) (signature : MirSignature) : Either MirError Unit :=
+    let (MirSignatureOf parameters result) := signature in
+    mir_check_two (mir_check_args_with lookup id parameters args)
+      (mir_check_call_result_with lookup id dest result);
+
+-- Read parameter types in place. A bad argument takes priority over a later arity or result error.
+private def mir_check_internal_call (lookup : MirLocalLookup) (id : Nat) (dest : Maybe Nat)
+    (args : List MirValue) (function : MirFunction) : Either MirError Unit :=
+    let (MirFunctionDef _ _ parameters _ result _ _) := function in
+    (fix check (locals : List MirLocal) (values : List MirValue) : Either MirError Unit :=
+      match locals, values with
+      | Nil, Nil => mir_check_call_result_with lookup id dest result
+      | Cons local rest, Cons value tail =>
+        match mir_expect_value_with lookup id (mir_local_type local) value with
+        | Left err => Left MirError Unit err | Right _ => check rest tail end
+      | Nil, Cons _ _ => Left MirError Unit (MirInvalidCall id)
+      | Cons _ _, Nil => Left MirError Unit (MirInvalidCall id) end) parameters args;
 
 private def mir_check_call_with (program : MirProgram) (lookup : MirLocalLookup) (id : Nat)
     (dest : Maybe Nat) (target : MirCallTarget) (args : List MirValue) : Either MirError Unit :=
-    match mir_call_signature_with program lookup id target with | Left err => Left MirError Unit err
-    | Right signature => match signature with | MirSignatureOf parameters result =>
-      mir_checks ([mir_check_args_with lookup id parameters args, mir_check_call_result_with lookup id dest result]
-        : List (Either MirError Unit)) end end;
+    match target with
+    | MirDirect symbol =>
+      let (MirProgramDef functions _ libraries _) := program in
+      match mir_find_function symbol functions with
+      | Just function => mir_check_internal_call lookup id dest args function
+      | Nothing => match mir_find_extern symbol libraries with
+        | Just external => mir_check_signature_with lookup id dest args (mir_extern_signature external)
+        | Nothing => Left MirError Unit (MirInvalidCall symbol) end end
+    | MirIndirect signature address => match mir_expect_value_with lookup 0 MirRawPtr address with
+      | Left err => Left MirError Unit err
+      | Right _ => if mir_signature_uses_float signature then Left MirError Unit (MirInvalidCall id)
+                   else mir_check_signature_with lookup id dest args signature end end;
 
 private def mir_float_bits_pair (float_type : MirType) (bits_type : MirType) : Bool :=
     if let MirF32 := float_type then mir_type_equal bits_type MirU32
@@ -112,9 +148,8 @@ private def mir_check_binary_with (lookup : MirLocalLookup) (id : Nat) (operatio
       let valid : Bool := mir_integer ty || (match operation with
         | MirAdd | MirSub | MirMul | MirDiv => mir_type_float ty
         | MirAnd | MirOr | MirXor | MirRem | MirShl | MirShr => False end) in
-      mir_checks ([mir_require(valid, MirTypeMismatch id),
-        mir_expect_value_with lookup id ty left, mir_expect_value_with lookup id right_type right]
-        : List (Either MirError Unit)) end;
+      mir_check_three (mir_require valid (MirTypeMismatch id))
+        (mir_expect_value_with lookup id ty left) (mir_expect_value_with lookup id right_type right) end;
 
 def mir_check_binary (locals : List MirLocal) (id : Nat) (operation : MirBinary)
     (left : MirValue) (right : MirValue) : Either MirError Unit :=
@@ -126,20 +161,32 @@ private def mir_check_compare_with (lookup : MirLocalLookup) (id : Nat) (operati
       match mir_type_of_value_with lookup left with | Left err => Left MirError Unit err | Right ty =>
         let equality : Bool := match operation with | MirEqual | MirNotEqual => True
           | MirLess | MirLessEqual | MirGreater | MirGreaterEqual => False end in
-        mir_checks ([mir_require(mir_type_equal dest MirU8, MirTypeMismatch id),
-          mir_require(orb(equality, orb(mir_integer ty, mir_type_float ty)), MirTypeMismatch id),
-          mir_expect_value_with lookup id ty right] : List (Either MirError Unit)) end end;
+        mir_check_three (mir_require (mir_type_equal dest MirU8) (MirTypeMismatch id))
+          (mir_require (orb equality (orb (mir_integer ty) (mir_type_float ty))) (MirTypeMismatch id))
+          (mir_expect_value_with lookup id ty right) end end;
+
+private def mir_runtime_parameters : List MirLocal -> List MirType -> Bool :=
+    fix check (locals : List MirLocal) (types : List MirType) : Bool :=
+      match locals, types with
+      | Nil, Nil => True
+      | Cons local rest, Cons ty tail =>
+          if mir_type_equal (mir_local_type local) ty then check rest tail else False
+      | Nil, Cons _ _ => False
+      | Cons _ _, Nil => False end;
+
+private def mir_check_runtime_function (program : MirProgram) (id : Nat) (parameters : List MirType)
+    (expected : MirType) : Either MirError Unit :=
+    let (MirProgramDef functions _ _ _) := program in
+    match mir_find_function id functions with
+    | Nothing => Left MirError Unit (MirInvalidCall id)
+    | Just function => let (MirFunctionDef _ _ args _ result _ _) := function in
+        match result with
+        | Nothing => Left MirError Unit (MirInvalidCall id)
+        | Just ty => mir_require (andb (mir_type_equal ty expected) (mir_runtime_parameters args parameters))
+            (MirInvalidCall id) end end;
 
 def mir_check_managed_allocator (program : MirProgram) (allocator : Nat) : Either MirError Unit :=
-    match program with | MirProgramDef functions _ _ _ => match mir_find_function allocator functions with
-      | Nothing => Left MirError Unit (MirInvalidCall allocator)
-      | Just function => match mir_function_signature function with | MirSignatureOf args result =>
-        let expected : List MirType := [MirRawPtr, MirRawPtr, MirUSize] in
-        mir_require (andb (eq_nat(length MirType args, 3))
-          (andb (all (Pair MirType MirType) (fun (pair : Pair MirType MirType) => match pair with
-            | MkPair actual wanted => mir_type_equal actual wanted end) (zip MirType MirType args expected))
-            (match result with | Nothing => False | Just ty => mir_type_equal ty MirRawPtr end)))
-          (MirInvalidCall allocator) end end end;
+    mir_check_runtime_function program allocator [MirRawPtr, MirRawPtr, MirUSize] MirRawPtr;
 
 def mir_check_managed_descriptor (program : MirProgram) (descriptor : Nat) : Either MirError Unit :=
     match program with | MirProgramDef _ objects _ _ =>
@@ -149,13 +196,7 @@ def mir_check_managed_descriptor (program : MirProgram) (descriptor : Nat) : Eit
         mir_require(andb(notb writable, mir_managed_descriptor_valid bytes), MirInvalidData descriptor) end end end;
 
 def mir_check_managed_collector (program : MirProgram) (collector : Nat) : Either MirError Unit :=
-    match program with | MirProgramDef functions _ _ _ => match mir_find_function collector functions with
-      | Nothing => Left MirError Unit (MirInvalidCall collector)
-      | Just function => match mir_function_signature function with | MirSignatureOf args result =>
-        mir_require (andb (match args with | Nil => False | Cons arg rest =>
-          andb(mir_type_equal arg MirRawPtr, nullb MirType rest) end)
-          (match result with | Nothing => False | Just ty => mir_type_equal ty MirU8 end))
-          (MirInvalidCall collector) end end end;
+    mir_check_runtime_function program collector [MirRawPtr] MirU8;
 
 def mir_check_instruction_with (program : MirProgram) (lookup : MirLocalLookup) (function : Nat)
     (instruction : MirInstruction) : Either MirError Unit :=
@@ -170,33 +211,30 @@ def mir_check_instruction_with (program : MirProgram) (lookup : MirLocalLookup) 
         | Right source => mir_require(mir_conversion_valid conversion source dest, MirInvalidConversion id) end end
     | MirLoad id address disp => match lookup id with
       | Left err => Left MirError Unit err | Right _ =>
-        mir_checks ([mir_check_pointer_with lookup address, mir_check_displacement disp] : List (Either MirError Unit)) end
+        mir_check_two (mir_check_pointer_with lookup address) (mir_check_displacement disp) end
     | MirStore address disp value => match mir_type_of_value_with lookup value with
       | Left err => Left MirError Unit err | Right _ =>
-        mir_checks ([mir_check_pointer_with lookup address, mir_check_displacement disp] : List (Either MirError Unit)) end
+        mir_check_two (mir_check_pointer_with lookup address) (mir_check_displacement disp) end
     | MirLoadAt id address offset => match lookup id with
       | Left err => Left MirError Unit err | Right _ =>
-        mir_checks ([mir_check_pointer_with lookup address, mir_expect_value_with lookup id MirUSize offset]
-          : List (Either MirError Unit)) end
+        mir_check_two (mir_check_pointer_with lookup address) (mir_expect_value_with lookup id MirUSize offset) end
     | MirStoreAt address offset value => match mir_type_of_value_with lookup value with
       | Left err => Left MirError Unit err | Right _ =>
-        mir_checks ([mir_check_pointer_with lookup address, mir_expect_value_with lookup 0 MirUSize offset]
-          : List (Either MirError Unit)) end
+        mir_check_two (mir_check_pointer_with lookup address) (mir_expect_value_with lookup 0 MirUSize offset) end
     | MirAddress id symbol => match lookup id with
       | Left err => Left MirError Unit err | Right ty =>
-        mir_checks ([mir_require(mir_type_equal ty MirRawPtr, MirInvalidAddress id),
-          mir_check_symbol_address program id symbol] : List (Either MirError Unit)) end
+        mir_check_two (mir_require (mir_type_equal ty MirRawPtr) (MirInvalidAddress id))
+          (mir_check_symbol_address program id symbol) end
     | MirPointerAdd id address offset => match lookup id with
       | Left err => Left MirError Unit err | Right ty =>
-        mir_checks ([mir_require(mir_type_equal ty MirRawPtr, MirInvalidAddress id),
-          mir_expect_value_with lookup id MirRawPtr address, mir_expect_value_with lookup id MirUSize offset]
-          : List (Either MirError Unit)) end
+        mir_check_three (mir_require (mir_type_equal ty MirRawPtr) (MirInvalidAddress id))
+          (mir_expect_value_with lookup id MirRawPtr address) (mir_expect_value_with lookup id MirUSize offset) end
     | MirCall _ dest target args => mir_check_call_with program lookup function dest target args
     | MirManagedAlloc id allocator collector descriptor bytes =>
-        mir_checks ([mir_check_call_result_with(lookup, function, Just Nat id, Just MirType MirManagedPtr),
-          mir_check_managed_allocator program allocator, mir_check_managed_collector program collector,
-          mir_check_managed_descriptor program descriptor,
-          mir_expect_value_with lookup id MirUSize bytes] : List (Either MirError Unit))
+        mir_check_three (mir_check_call_result_with lookup function (Just Nat id) (Just MirType MirManagedPtr))
+          (mir_check_managed_allocator program allocator)
+          (mir_check_three (mir_check_managed_collector program collector)
+            (mir_check_managed_descriptor program descriptor) (mir_expect_value_with lookup id MirUSize bytes))
     | MirManagedContext id => mir_check_call_result_with(lookup, function, Just Nat id, Just MirType MirRawPtr) end;
 
 private def mir_check_return_with (lookup : MirLocalLookup) (id : Nat) (expected : Maybe MirType)
@@ -208,13 +246,18 @@ private def mir_check_return_with (lookup : MirLocalLookup) (id : Nat) (expected
 
 private def mir_check_block_types_with (program : MirProgram) (lookup : MirLocalLookup) (function : Nat)
     (result : Maybe MirType) (has_block : Nat -> Bool) (block : MirBlock) : Either MirError Unit :=
-    match block with | MirBlockDef _ instructions term =>
-      mir_checks ([mir_each MirInstruction (mir_check_instruction_with program lookup function) instructions,
-        mir_each(Nat, fun (id : Nat) => mir_require(has_block id, MirUnknownBlock id), mir_successors block),
-        match term with | MirBranch condition _ _ => mir_expect_value_with lookup function MirU8 condition
-        | MirReturn value => mir_check_return_with lookup function result value
-        | MirJump _ | MirTrap => Right MirError Unit MkUnit end]
-        : List (Either MirError Unit)) end;
+    let (MirBlockDef _ instructions term) := block in
+    match mir_each MirInstruction (mir_check_instruction_with program lookup function) instructions with
+    | Left err => Left MirError Unit err
+    | Right _ => match term with
+      | MirJump target => mir_require (has_block target) (MirUnknownBlock target)
+      | MirBranch condition yes no =>
+        if has_block yes then
+          if has_block no then mir_expect_value_with lookup function MirU8 condition
+          else Left MirError Unit (MirUnknownBlock no)
+        else Left MirError Unit (MirUnknownBlock yes)
+      | MirReturn value => mir_check_return_with lookup function result value
+      | MirTrap => Right MirError Unit MkUnit end end;
 
 def mir_check_block_types (program : MirProgram) (locals : List MirLocal) (function : Nat)
     (result : Maybe MirType) (ids : List Nat) (block : MirBlock) : Either MirError Unit :=

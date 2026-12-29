@@ -143,13 +143,13 @@ def managed_global_value_with (host : ManagedIntrinsicValue)
       | MkBoundEntry _ annotation binding => managed_bound_value_with host compiler step fuel id annotation binding state
       | MkIndEntry _ _ | MkRoleEntry _ => Left NativeLowerError ManagedResult (LowerUnsupportedTerm 7) end end;
 
-def managed_spine_global_with (invoke : ManagedPrimitiveCall)
+private def managed_spine_global_using (selected : Maybe Entry) (invoke : ManagedPrimitiveCall)
     (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope) (fuel : Nat)
     (global : Pair Nat (List CoreTerm)) (ordinary : Unit -> Either NativeLowerError ManagedResult)
     (state : ManagedState) : Either NativeLowerError ManagedResult :=
     let id : Nat := fst Nat (List CoreTerm) global in
     let arguments : List CoreTerm := snd Nat (List CoreTerm) global in
-    match check_environment_lookup id (managed_compiler_environment compiler) with
+    match selected with
       | Nothing => Left NativeLowerError ManagedResult (LowerUnknownGlobal id)
       | Just entry => match lower_entry_primitive entry with
         | Nothing => match managed_compiler_contract compiler id with
@@ -171,11 +171,20 @@ def managed_spine_global_with (invoke : ManagedPrimitiveCall)
               lower_bind Bool ManagedResult partial (fun (pending : Bool) => match pending with
                 | True => ordinary MkUnit
                 | False => invoke compiler step scope fuel primitive specialization arguments state end)
-          | PrimitiveExternBinding _ => match lookup_type(id, managed_compiler_entries compiler) with
-            | Nothing => Left NativeLowerError ManagedResult (LowerUnknownGlobal id)
-            | Just annotation => managed_external compiler step scope fuel id annotation binding arguments state end end end end;
+          | PrimitiveExternBinding _ =>
+            if let MkBoundEntry _ annotation _ := (entry : Entry) then
+              managed_external compiler step scope fuel id annotation binding arguments state
+            else Left NativeLowerError ManagedResult (LowerUnknownGlobal id) end end end;
 
-private def managed_apply_spine_using (roles : List Entry) (invoke : ManagedPrimitiveCall)
+def managed_spine_global_with (invoke : ManagedPrimitiveCall)
+    (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope) (fuel : Nat)
+    (global : Pair Nat (List CoreTerm)) (ordinary : Unit -> Either NativeLowerError ManagedResult)
+    (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    let id := fst Nat (List CoreTerm) global in
+    let selected := check_environment_lookup id (managed_compiler_environment compiler) in
+    managed_spine_global_using selected invoke compiler step scope fuel global ordinary state;
+
+private def managed_apply_spine_using (selected : Maybe Entry) (roles : List Entry) (invoke : ManagedPrimitiveCall)
     (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope) (fuel : Nat)
     (spine : Pair CoreTerm (List CoreTerm)) (application : Pair CoreTerm CoreTerm)
     (state : ManagedState) : Either NativeLowerError ManagedResult :=
@@ -184,21 +193,23 @@ private def managed_apply_spine_using (roles : List Entry) (invoke : ManagedPrim
     let ordinary (_ : Unit) : Either NativeLowerError ManagedResult :=
       match managed_erased_argument compiler scope argument with | True => step scope function state
       | False => managed_application compiler step scope function argument state end in
-    match spine with | MkPair head arguments => match lower_term_view head with
-    | LowerConstructorTerm family index parameters =>
+    match spine with | MkPair head arguments => match (head : CoreTerm) with
+    | CConstruct family index parameters =>
         managed_constructor_using roles compiler step scope fuel family index parameters arguments state
-    | LowerGlobalTerm id => managed_spine_global_with invoke compiler step scope fuel
+    | CConst id => managed_spine_global_using selected invoke compiler step scope fuel
         (MkPair Nat (List CoreTerm) id arguments) ordinary state
-    | LowerLambdaTerm _ _ => managed_binary_nat_application compiler fuel function argument
+    | CLam _ _ => managed_binary_nat_application compiler fuel function argument
         (fun (_ : Unit) => managed_noescape_application compiler step scope fuel head arguments ordinary state) state
-    | LowerLocalTerm _ | LowerApplyTerm _ _ | LowerLetTerm _ _ _ | LowerCaseTerm _ _ _ _ => ordinary MkUnit
-    | LowerOtherTerm _ => managed_for_application compiler step scope fuel head arguments ordinary state end end;
+    | CRel _ | CApp _ _ | CLetIn _ _ _ | CCase _ _ _ _ => ordinary MkUnit
+    | CSort _ | CPi _ _ | CInd _ | CFix _ _ _ _ _ | CStrLit _ _ | CStrBytes _ _ =>
+        managed_for_application compiler step scope fuel head arguments ordinary state end end;
 
 def managed_apply_spine_with (invoke : ManagedPrimitiveCall)
     (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope) (fuel : Nat)
     (spine : Pair CoreTerm (List CoreTerm)) (application : Pair CoreTerm CoreTerm)
     (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    managed_apply_spine_using (managed_compiler_entries compiler) invoke compiler step scope fuel spine application state;
+    managed_apply_spine_using (managed_spine_entry compiler spine) (managed_compiler_roles compiler)
+      invoke compiler step scope fuel spine application state;
 
 -- Uncurry only two literal value binders returning a Bool-valued case.
 -- No meaning is inferred from its scrutinee, arm order or name. The entire
@@ -264,12 +275,12 @@ private def managed_order_case (merge : Bool) (compiler : ManagedCompiler) (role
 -- inductive binder types and non-erased operands, so preparation preserves them.
 -- For literal binary fixpoints, the role list and one indexed
 -- enum declaration suffice for the recognizer, even on a large program.
-private def managed_direct_target (compiler : ManagedCompiler) (roles : List Entry)
+private def managed_direct_target (selected : Maybe Entry) (compiler : ManagedCompiler) (roles : List Entry)
     (fuel id : Nat) : Bool :=
     let environment := managed_compiler_environment compiler in
     let available (_ : Unit) : Bool :=
       if let Just _ := managed_compiler_contract compiler id then False else True in
-    if let Just entry := check_environment_lookup id environment then
+    if let Just entry := selected then
       if let MkEntry _ annotation value := (entry : Entry) then
         if let Just body := (value : Maybe CoreTerm) then
           if let CFix _ _ _ _ _ := (body : CoreTerm) then
@@ -302,40 +313,46 @@ private def managed_expression_mode (merge direct : Bool) (roles : List Entry)
       | CLetIn value annotation body => match is_sort_ann annotation with
         | True => step (Cons(Maybe MirValue, Nothing MirValue, scope)) body state
         | False => managed_array_fold_let compiler step scope next value annotation body
-            (fun (_ : Unit) => lower_bind ManagedResult ManagedResult (step scope value state)
-              (fun (bound : ManagedResult) => match bound with | ManagedResultOf actual after =>
-                step (Cons(Maybe MirValue, Just MirValue actual, scope)) body after end)) state end
-      | CApp function argument => lower_bind (Pair(CoreTerm, List CoreTerm)) ManagedResult
-          (lower_spine next term ([] : List CoreTerm)) (fun (spine : Pair CoreTerm (List CoreTerm)) =>
+            (fun (_ : Unit) => match step scope value state with
+              | Left err => Left NativeLowerError ManagedResult err
+              | Right bound => let (ManagedResultOf actual after) := bound in
+                  step (Cons(Maybe MirValue, Just MirValue actual, scope)) body after end) state end
+      | CApp function argument => match lower_spine next term ([] : List CoreTerm) with
+          | Left err => Left NativeLowerError ManagedResult err
+          | Right spine =>
+            let selected := managed_spine_entry compiler spine in
             let ordinary (_ : Unit) : Either NativeLowerError ManagedResult :=
-              managed_apply_spine_using roles invoke compiler step scope next spine
+              managed_apply_spine_using selected roles invoke compiler step scope next spine
                 (MkPair CoreTerm CoreTerm function argument) state in
-            let worker (_ : Unit) : Either NativeLowerError ManagedResult :=
-              match next with | Z => ordinary MkUnit | S one =>
-                match one with | Z => ordinary MkUnit | S two =>
-                  match two with | Z => ordinary MkUnit | S three =>
-                    let operand (offset : Nat) (bindings : ManagedScope) (value : CoreTerm) (before : ManagedState)
-                        : Either NativeLowerError ManagedResult :=
-                      if eqNat offset 0 then step bindings value before
-                      else if eqNat offset 1 then expression one bindings value before
-                      else if eqNat offset 2 then expression two bindings value before
-                      else if eqNat offset 3 then expression three bindings value before
-                      else let exhausted := Left NativeLowerError ManagedResult LowerResourceExhausted in
-                        match three with | Z => exhausted | S four =>
-                          if eqNat offset 4 then expression four bindings value before else
-                          match four with | Z => exhausted | S five =>
-                            if eqNat offset 5 then expression five bindings value before else
-                            match five with | Z => exhausted | S six =>
-                              if eqNat offset 6 then expression six bindings value before else
-                              match six with | Z => exhausted | S seven =>
-                                if eqNat offset 7 then expression seven bindings value before else exhausted
-                              end end end end in
-                    if direct then
-                      managed_arity_apply compiler scope next operand spine ordinary state
-                    else ordinary MkUnit end end end in
+            let worker : Unit -> Either NativeLowerError ManagedResult :=
+              if direct then match selected with
+              | Nothing => ordinary
+              | Just _ => fun (_ : Unit) =>
+                match next with | Z => ordinary MkUnit | S one =>
+                  match one with | Z => ordinary MkUnit | S two =>
+                    match two with | Z => ordinary MkUnit | S three =>
+                      let operand (offset : Nat) (bindings : ManagedScope) (value : CoreTerm) (before : ManagedState)
+                          : Either NativeLowerError ManagedResult :=
+                        if eqNat offset 0 then step bindings value before
+                        else if eqNat offset 1 then expression one bindings value before
+                        else if eqNat offset 2 then expression two bindings value before
+                        else if eqNat offset 3 then expression three bindings value before
+                        else let exhausted := Left NativeLowerError ManagedResult LowerResourceExhausted in
+                          match three with | Z => exhausted | S four =>
+                            if eqNat offset 4 then expression four bindings value before else
+                            match four with | Z => exhausted | S five =>
+                              if eqNat offset 5 then expression five bindings value before else
+                              match five with | Z => exhausted | S six =>
+                                if eqNat offset 6 then expression six bindings value before else
+                                match six with | Z => exhausted | S seven =>
+                                  if eqNat offset 7 then expression seven bindings value before else exhausted
+                                end end end end in
+                      managed_arity_apply_using selected compiler scope next operand spine ordinary state
+                    end end end
+              end else ordinary in
             if let CApp head left := (function : CoreTerm) then
               if let CConst id := (head : CoreTerm) then
-                if managed_direct_target compiler roles next id then
+                if managed_direct_target selected compiler roles next id then
                   if orb (managed_erased_argument compiler scope left) (managed_erased_argument compiler scope argument)
                   then ordinary MkUnit
                   else match next with | Z => ordinary MkUnit
@@ -347,7 +364,7 @@ private def managed_expression_mode (merge direct : Bool) (roles : List Entry)
                             MirCall MirMayGc (Just Nat local) (MirDirect id) [first, second]) ready)) end
                 else worker MkUnit
               else if merge then managed_byte_list_application roles compiler next spine worker state else worker MkUnit
-            else worker MkUnit)
+            else worker MkUnit end
       | CConst id => managed_global_value_with host compiler step next id state
       | CConstruct family index parameters => managed_constructor_using roles compiler step scope next family index parameters ([] : List CoreTerm) state
       | CCase info _ scrutinee branches =>
@@ -392,7 +409,7 @@ def managed_expression_using (merge : Bool) (roles : List Entry)
 
 def managed_expression_with (host : ManagedIntrinsicValue) (invoke : ManagedPrimitiveCall)
     (compiler : ManagedCompiler) : Nat -> ManagedStep :=
-    managed_expression_mode False True (managed_compiler_entries compiler) host invoke compiler;
+    managed_expression_mode False True (managed_compiler_roles compiler) host invoke compiler;
 
 -- The multiplication leaf specializes exact checked bodies. Division and
 -- remainder use ordinary lowering in this path.
@@ -412,14 +429,14 @@ def managed_global_expression_with (expression : ManagedCompiler -> Nat -> Manag
       else if managed_byte_copy_recognize compiler fuel annotation body then
         managed_fast_nat_binary_value compiler (managed_byte_copy_value compiler) 2 ([] : List MirValue) state
       else lower_bind (Maybe ManagedNatOperation) ManagedResult
-        (managed_nat_recognize (managed_compiler_entries compiler) fuel id annotation body)
+        (managed_nat_recognize_indexed compiler fuel id annotation body)
         (fun (operation : Maybe ManagedNatOperation) => match operation with
           | Nothing =>
               let ordinary (_ : Unit) : Either NativeLowerError ManagedResult :=
                 managed_fast_nat_mul_global compiler (expression compiler fuel) fuel id annotation body state in
               -- The Bool result excludes all guarded Nat arithmetic templates.
               -- Each removed lambda consumes one unit of expression depth.
-              if let Just inner := managed_direct_predicate (managed_compiler_entries compiler) annotation body then
+              if let Just inner := managed_direct_predicate (managed_compiler_roles compiler) annotation body then
                 if let Just _ := managed_compiler_contract compiler id then ordinary MkUnit
                 else managed_binary_worker compiler id
                   (fun left right entered =>
@@ -458,6 +475,7 @@ def managed_compile_globals
     match state with | ManagedStateOf symbol functions data pending known flow origins => match pending with
       | Nil => Right NativeLowerError ManagedState state
       | Cons id rest => match fuel with | Z => Left NativeLowerError ManagedState LowerResourceExhausted
-        | S next => lower_bind ManagedState ManagedState (run_global (fun (_ : Unit) =>
-              lower_global compiler body_fuel id (ManagedStateOf symbol functions data rest known flow origins)))
-            (fun (after : ManagedState) => compile_globals next after) end end end;
+        | S next => match run_global (fun (_ : Unit) =>
+              lower_global compiler body_fuel id (ManagedStateOf symbol functions data rest known flow origins)) with
+            | Left err => Left NativeLowerError ManagedState err
+            | Right after => compile_globals next after end end end end;

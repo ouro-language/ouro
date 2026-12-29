@@ -14,12 +14,13 @@
 
 import "../../std/data.ouro", "../../std/listx.ouro", "../../std/string_prims.ouro",
   "../../compiler/pipeline_abi.ouro", "../../compiler/base.ouro", "../../compiler/token.ouro",
+  "../../compiler/semantic_scope.ouro",
   "../../compiler/lexer.ouro", "../../compiler/lexer_intern.ouro", "../../compiler/source_name_index.ouro",
   "../../compiler/parser.ouro", "../../compiler/parser_file.ouro", "../../compiler/parser_parse.ouro",
   "../../compiler/parser_min.ouro",
-  "../../compiler/preprocess_import.ouro", "../../compiler/preprocess_record.ouro", "../quality/order.ouro",
+  "../../compiler/preprocess_import.ouro", "../../compiler/preprocess_record.ouro",
   "ast.ouro", "policy_ids.ouro", "expr_adapt.ouro", "extract_tokens.ouro", "../../std/collections.ouro",
-  "../repo_gate/checker_boundary_paths.ouro";
+  "shared/checker_boundary_paths.ouro";
 
 -- name id, source line (1-based; Z when the scan found no `def name` line),
 -- comment lines of the block directly above the definition (line, text after
@@ -36,12 +37,14 @@ inductive UnitMarks : Type :=
 
 -- Inductive shapes of the unit: constructor/owner pairs, constructors of
 -- indexed families (`Eq (A : Type) (x : A) : A -> Type`), inductives with no
--- constructors (`Empty`), and the source line of each inductive (Z when the
--- scan found no `inductive name` line). Matching on the second and third
+-- constructors (`Empty`), the source line of each inductive (Z when the
+-- scan found no `inductive name` line), and local constructor field counts.
+-- Matching on the second and third
 -- eliminates, so a one-arm or branchless match there is a proof step, not a
 -- shape smell.
 inductive UnitTypes : Type :=
-  | MkUnitTypes : List (Pair Nat Nat) -> List Nat -> List Nat -> List (Pair Nat Nat) -> UnitTypes;
+  | MkUnitTypes : List (Pair Nat Nat) -> List Nat -> List Nat -> List (Pair Nat Nat)
+      -> List (Pair Nat Nat) -> UnitTypes;
 
 -- intern table, capability ids, inductive shapes, marks, definitions.
 inductive AnalysisUnit : Type :=
@@ -78,13 +81,16 @@ def marks_effect_ops (m : UnitMarks) : List Nat := match m with | MkUnitMarks _ 
 def marks_loose (m : UnitMarks) : List (Pair Nat String) :=
     match m with | MkUnitMarks _ _ _ _ _ loose => loose end;
 
-def types_ctors (t : UnitTypes) : List (Pair Nat Nat) := match t with | MkUnitTypes cs _ _ _ => cs end;
+def types_ctors (t : UnitTypes) : List (Pair Nat Nat) := match t with | MkUnitTypes cs _ _ _ _ => cs end;
 
-def types_dependent (t : UnitTypes) : List Nat := match t with | MkUnitTypes _ dep _ _ => dep end;
+def types_dependent (t : UnitTypes) : List Nat := match t with | MkUnitTypes _ dep _ _ _ => dep end;
 
-def types_uninhabited (t : UnitTypes) : List Nat := match t with | MkUnitTypes _ _ empty _ => empty end;
+def types_uninhabited (t : UnitTypes) : List Nat := match t with | MkUnitTypes _ _ empty _ _ => empty end;
 
-def types_lines (t : UnitTypes) : List (Pair Nat Nat) := match t with | MkUnitTypes _ _ _ lines => lines end;
+def types_lines (t : UnitTypes) : List (Pair Nat Nat) := match t with | MkUnitTypes _ _ _ lines _ => lines end;
+
+def types_ctor_fields (t : UnitTypes) : List (Pair Nat Nat) :=
+    match t with | MkUnitTypes _ _ _ _ fields => fields end;
 
 -- Source line of an inductive; Z when unknown.
 def types_line_of (t : UnitTypes) (ind : Nat) : Nat := lookup Nat Nat eqNat ind (types_lines t) ?? Z;
@@ -109,6 +115,26 @@ def unit_ids_of_with (lookup_name : List Nat -> Maybe Nat) (names : List String)
 
 def unit_ids_of (st : InternState) (names : List String) : List Nat :=
     unit_ids_of_with (source_lookup_id (unit_intern_ids st)) names;
+
+-- Keep the first matching ID for duplicate spellings. Names without the
+-- prefix still use the full intern table.
+def unit_primitive_ids (st : InternState) : List String -> List Nat :=
+    let entries := unit_intern_ids st in
+    let prefix := b"prim_" in
+    let candidates := (fix collect (rows : List (Pair (List Nat) Nat)) : List (Pair (List Nat) Nat) :=
+      match rows with | Nil => []
+      | Cons row rest => let (MkPair name id) := row in
+          if source_starts prefix name then
+            Cons (Pair (List Nat) Nat) (MkPair (List Nat) Nat (source_drop_prefix prefix name) id) (collect rest)
+          else collect rest
+      end) entries in
+    match candidates with
+    | Nil => fun (names : List String) =>
+        unit_ids_of st (filter String (fun (name : String) => notb (prim_string_starts name "prim_")) names)
+    | Cons _ _ => unit_ids_of_with (fun (name : List Nat) =>
+        if source_starts prefix name then source_lookup_id candidates (source_drop_prefix prefix name)
+        else source_lookup_id entries name)
+    end;
 
 def fs_prim_names : List String :=
   [ "prim_fs_read_file", "prim_fs_write_file", "prim_fs_exists",
@@ -159,11 +185,26 @@ def unit_discard_ids (st : InternState) : List Nat :=
     (Nil Nat) (unit_intern_ids st);
 
 -- Anonymous `_` binders are id Z in the parser, so the underscore slot is Z.
-def unit_cap_ids_with (lookup_name : List Nat -> Maybe Nat) : CapIds :=
-    MkCap Z (unit_id_of_with lookup_name "pure") (unit_ids_of_with lookup_name proc_prim_names)
-      (unit_ids_of_with lookup_name http_prim_names) (unit_ids_of_with lookup_name fs_prim_names)
+private def unit_cap_ids_using (lookup_name : List Nat -> Maybe Nat) (primitive_ids : List String -> List Nat) : CapIds :=
+    MkCap Z (unit_id_of_with lookup_name "pure") (primitive_ids proc_prim_names)
+      (primitive_ids http_prim_names) (primitive_ids fs_prim_names)
       (unit_ids_of_with lookup_name host_fast_names) (unit_id_of_with lookup_name "IO")
       (unit_ids_of_with lookup_name kernel_names);
+
+def unit_cap_ids_with (lookup_name : List Nat -> Maybe Nat) : CapIds :=
+    unit_cap_ids_using lookup_name (unit_ids_of_with lookup_name);
+
+-- The process, HTTP and file names all start with prim_. In lexical order,
+-- the first matching subtree contains every name with that prefix.
+private def unit_indexed_primitive_ids : SourceNameIndex -> List String -> List Nat :=
+    let prefix := b"prim_" in
+    fix narrow (tree : SourceNameIndex) : List String -> List Nat := match tree with
+      | SourceNameIndexEmpty => fun (_ : List String) => Nil Nat
+      | SourceNameIndexNode _ name _ left right =>
+          if source_starts prefix name then
+            unit_ids_of_with (fun (key : List Nat) => source_name_index_lookup key tree)
+          else if let LT := source_name_compare name prefix then narrow right else narrow left
+      end;
 
 def unit_ctor_pairs (ds : List Decl) : List (Pair Nat Nat) :=
   concat_map Decl (Pair Nat Nat) (fun (d : Decl) => if let DInductive ind _ _ cs _ := d then
@@ -213,8 +254,15 @@ private def unit_inductive_line_lookup (lookup_name : List Nat -> Maybe Nat)
         end) SourceNameIndexEmpty lines in
     fun (id : Nat) => source_name_index_lookup [id] index ?? Z;
 
+-- Each parsed inductive has a row, even when its source line is unknown.
 private def unit_types_with_lines (ds : List Decl) (lines : List (Pair Nat Nat)) : UnitTypes :=
-    MkUnitTypes (unit_ctor_pairs ds) (unit_dependent_ctors ds) (unit_uninhabited ds) lines;
+    if nullb (Pair Nat Nat) lines then MkUnitTypes [] [] [] [] []
+    else let fields := concat_map Decl (Pair Nat Nat) (fun (d : Decl) =>
+        if let DInductive _ _ _ ctors _ := d then
+          map (Pair Nat Expr) (Pair Nat Nat) (fun (ctor : Pair Nat Expr) =>
+            let (MkPair id ty) := ctor in MkPair Nat Nat id (sc_pi_arity ty)) ctors
+        else Nil (Pair Nat Nat)) ds in
+      MkUnitTypes (unit_ctor_pairs ds) (unit_dependent_ctors ds) (unit_uninhabited ds) lines fields;
 
 def unit_is_blank (c : Nat) : Bool := orb(eqNat c ch_space, orb(eqNat c ch_tab, eqNat c ch_cr));
 
@@ -249,21 +297,21 @@ def unit_comment_note (line : Nat) (t : List Nat) : Pair Nat String :=
 -- `inductive name`. A blank or code line between the comment and the
 -- definition breaks the association; an inductive is a code line for that
 -- purpose. Blocks are accumulated newest-first and reversed once at the end.
-def unit_scan_lines (src : List Nat) : UnitScan :=
+private def unit_scan_rows (masked raw_lines : List (List Nat)) : UnitScan :=
   (fix go (ls : List (Pair (List Nat) (List Nat))) (line : Nat) (block : List (Pair Nat String))
       (defs : List DefLine) (loose : List (Pair Nat String)) (inds : List (Pair (List Nat) Nat))
       (previous : AnalyzeDeclContext) : UnitScan :=
     match ls with
     | Nil => MkUnitScan (reverse DefLine defs)
-          (reverse(Pair Nat String, append (Pair Nat String) block loose))
+          (rev_append (Pair Nat String) loose (reverse (Pair Nat String) block))
           (reverse(Pair(List Nat, Nat), inds))
     | Cons row rest => let (MkPair code raw) := row in
         let t := drop_while Nat unit_is_blank code in
-        let (MkPair context declaration) := analyze_line_head previous code raw rest in
         let after := analyze_context_after previous code raw in
         if source_is_comment t then
           go rest (S line) (Cons(Pair Nat String, unit_comment_note line t, block)) defs loose inds after
-        else if unit_starts_kw token_kw_chars_def declaration then
+        else let (MkPair context declaration) := analyze_line_head previous code raw rest in
+          if unit_starts_kw token_kw_chars_def declaration then
             go rest (S line) (Nil (Pair Nat String))
               (Cons DefLine (MkDefLine (unit_name_after token_kw_chars_def declaration) line
                   (reverse(Pair Nat String, block))) defs) loose inds after
@@ -275,8 +323,11 @@ def unit_scan_lines (src : List Nat) : UnitScan :=
                   (MkPair(List Nat, Nat, unit_name_after token_kw_chars_inductive declaration, line)) inds
               else inds in
             go rest (S line) (Nil (Pair Nat String)) defs (append (Pair Nat String) block loose) inds2 after
-    end) (zip (List Nat) (List Nat) (unit_split_lines (source_mask_literals src)) (unit_split_lines src)) (S Z)
+    end) (zip (List Nat) (List Nat) masked raw_lines) (S Z)
       (Nil (Pair Nat String)) (Nil DefLine) (Nil (Pair Nat String)) (Nil (Pair(List Nat, Nat))) AnalyzeBoundary;
+
+def unit_scan_lines (src : List Nat) : UnitScan :=
+    unit_scan_rows (unit_split_lines (source_mask_literals src)) (unit_split_lines src);
 
 def unit_scan_defs (s : UnitScan) : List DefLine := match s with | MkUnitScan defs _ _ => defs end;
 
@@ -331,7 +382,7 @@ private def unit_def_line_lookup (lookup_name : List Nat -> Maybe Nat) (lines : 
         | Just id => Just (Pair Nat DefLine) (MkPair Nat DefLine id line)
         end
       end) lines in
-    let ordered : List (Pair Nat DefLine) := quality_sort (Pair Nat DefLine)
+    let ordered : List (Pair Nat DefLine) := stable_sort (Pair Nat DefLine)
       (fun (left : Pair Nat DefLine) (right : Pair Nat DefLine) =>
         leb_nat (fst Nat DefLine left) (fst Nat DefLine right)) rows in
     let count : Nat := length (Pair Nat DefLine) ordered in
@@ -363,18 +414,18 @@ def unit_marked_name (key : List Nat) (note : Pair Nat String) : List (List Nat)
 def unit_marked_ids_with (lookup_name : List Nat -> Maybe Nat) (key : String)
     (notes : List (Pair Nat String)) : List Nat :=
   let key_codes : List Nat := prim_string_to_char_codes key in
-  concat_map (List Nat) Nat (fun (name : List Nat) =>
-      match lookup_name name with | Nothing => Nil Nat | Just n => ([n] : List Nat) end)
-    (concat_map (Pair Nat String) (List Nat) (fun (note : Pair Nat String) => let (MkPair _ text) := note in
-        if prim_string_contains text key then unit_marked_name key_codes note else Nil (List Nat)) notes);
+  filter_map (Pair Nat String) Nat (fun (note : Pair Nat String) => let (MkPair _ text) := note in
+    if prim_string_contains text key then
+      if let Cons name _ := unit_marked_name key_codes note then lookup_name name else Nothing Nat
+    else Nothing Nat) notes;
 
 def unit_marked_ids (st : InternState) (key : String) (notes : List (Pair Nat String)) : List Nat :=
     unit_marked_ids_with (source_lookup_id (unit_intern_ids st)) key notes;
 
 def unit_all_notes (s : UnitScan) : List (Pair Nat String) :=
-    append (Pair Nat String) (concat_map DefLine (Pair Nat String)
-        (fun (d : DefLine) => match d with | MkDefLine _ _ notes => notes end) (unit_scan_defs s))
-      (unit_scan_loose s);
+    foldr DefLine (List (Pair Nat String))
+      (fun (d : DefLine) (rest : List (Pair Nat String)) => let (MkDefLine _ _ notes) := d in
+        append (Pair Nat String) notes rest) (unit_scan_loose s) (unit_scan_defs s);
 
 def unit_effect_ops (ds : List Decl) : List Nat :=
   concat_map Decl Nat (fun (d : Decl) =>
@@ -406,8 +457,9 @@ private def unit_blocks_match_profile (token : Token) : Bool :=
     | Nothing => if let Just _ := token_hole_payload token then True else False
     end;
 
-private def unit_parse_with_profile (profile : Bool) (fuel : Nat)
+private def unit_parse_with_profile (profile : Bool) (src : String)
     (codes : List Nat) (expanded : List Nat) : Pair AnalysisUnit Bool :=
+    let fuel := unit_fuel (prim_string_length src) in
     match lex_go_carried_with next_import_token_indexed fuel expanded
       (lexer_intern_from empty_intern) (Nil Token) with
     | IndexedLexMalformed _ => MkPair AnalysisUnit Bool (UnitRejected "lex-malformed") False
@@ -415,12 +467,16 @@ private def unit_parse_with_profile (profile : Bool) (fuel : Nat)
     | IndexedLexOk toks indexed => match parse_file parse fuel toks Z with
         | PErr _ => MkPair AnalysisUnit Bool (UnitRejected "parse-fail") False
         | POk ds _ _ => let (LexerInternOf st identifiers _) := indexed in
-            let scan : UnitScan := unit_scan_lines codes in
+            -- Every literal opener contains a quote. The mask preserves comments.
+            let scan : UnitScan :=
+              if prim_string_contains src "\"" || prim_string_contains src "'" then unit_scan_lines codes
+              else let lines := unit_split_lines codes in unit_scan_rows lines lines in
             let lookup_name (name : List Nat) : Maybe Nat := source_name_index_lookup name identifiers in
             let def_line_at : Nat -> DefLine := unit_def_line_lookup lookup_name (unit_scan_defs scan) in
             let type_line_at : Nat -> Nat := unit_inductive_line_lookup lookup_name (unit_scan_inductives scan) in
             let types : UnitTypes := unit_types_with_lines ds (unit_inductive_lines_with type_line_at ds) in
-            let unit : AnalysisUnit := MkAnalysisUnit st (unit_cap_ids_with lookup_name) types
+            let caps := unit_cap_ids_using lookup_name (unit_indexed_primitive_ids identifiers) in
+            let unit : AnalysisUnit := MkAnalysisUnit st caps types
               (unit_marks_with lookup_name scan ds) (unit_defs_with def_line_at ds) in
             MkPair AnalysisUnit Bool unit (profile && notb (any Token unit_blocks_match_profile toks))
         end
@@ -437,7 +493,7 @@ private def unit_parse_reserving (reserved : RecReg) (profile : Bool) (src : Str
         match result with
         | PrepErr _ _ => MkPair AnalysisUnit Bool (UnitRejected "preprocess-record") False
         | PrepOk expanded =>
-            unit_parse_with_profile profile (unit_fuel (prim_string_length src)) codes expanded
+            unit_parse_with_profile profile src codes expanded
         end
       end;
 

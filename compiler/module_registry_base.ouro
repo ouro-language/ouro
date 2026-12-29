@@ -30,13 +30,17 @@ inductive ModuleExports : Type :=
 
 def module_path_id : InternState -> List Nat -> Maybe Nat := lexer_intern_literal_id;
 
-def module_alias_bindings (st : InternState) (base : List Nat)
+private def module_alias_bindings_using (path_id : List Nat -> Maybe Nat) (base : List Nat)
     (bindings : List (Pair (List Nat) (List Nat))) : ResolveResult (List (Pair (List Nat) Nat)) :=
   module_result_list (Pair (List Nat) (List Nat)) (Pair (List Nat) Nat)
     (fun (item : Pair (List Nat) (List Nat)) => let (MkPair alias spelling) := item in
-      match module_path_id st (canon_path base spelling) with
+      match path_id (canon_path base spelling) with
       | Nothing => RErr (Pair (List Nat) Nat) 8 Z
       | Just target => ROk (Pair (List Nat) Nat) (MkPair (List Nat) Nat alias target) end) bindings;
+
+def module_alias_bindings (st : InternState) (base : List Nat)
+    (bindings : List (Pair (List Nat) (List Nat))) : ResolveResult (List (Pair (List Nat) Nat)) :=
+  module_alias_bindings_using (module_path_id st) base bindings;
 
 def module_find_alias_target (alias : List Nat) : List (Pair (List Nat) Nat) -> Maybe Nat :=
   lookup (List Nat) Nat source_bytes_equal alias;
@@ -91,9 +95,10 @@ def module_add_rule (rule : ModuleRule) (existing : List ModuleRule) : ResolveRe
         end) existing
   end;
 
-def module_resolve_rule (st : InternState) (base : List Nat) (rule : ImpRule) : ResolveResult ModuleRule :=
+private def module_resolve_rule_using (path_id : List Nat -> Maybe Nat)
+    (base : List Nat) (rule : ImpRule) : ResolveResult ModuleRule :=
   let resolve (relative_to spelling : List Nat) (make : Nat -> ModuleRule) : ResolveResult ModuleRule :=
-    if let Just target := module_path_id st (canon_path relative_to spelling) then
+    if let Just target := path_id (canon_path relative_to spelling) then
       ROk ModuleRule (make target)
     else RErr ModuleRule 8 0 in
   match rule with
@@ -103,11 +108,14 @@ def module_resolve_rule (st : InternState) (base : List Nat) (rule : ImpRule) : 
   | ImpFieldTypeGrant marker owner atom => resolve [] owner (fun (target : Nat) => ModuleFieldGrant marker target atom)
   end;
 
-def module_resolve_rules (st : InternState) (base : List Nat)
+def module_resolve_rule (st : InternState) (base : List Nat) (rule : ImpRule) : ResolveResult ModuleRule :=
+  module_resolve_rule_using (module_path_id st) base rule;
+
+private def module_resolve_rules_using (resolve_rule : ImpRule -> ResolveResult ModuleRule)
     (rules : List ImpRule) : ResolveResult (List ModuleRule) :=
   (fix go (items : List ImpRule) (resolved : List ModuleRule) : ResolveResult (List ModuleRule) :=
     match items with | Nil => ROk (List ModuleRule) resolved
-    | Cons rule rest => match module_resolve_rule st base rule with
+    | Cons rule rest => match resolve_rule rule with
       | RErr code detail => RErr (List ModuleRule) code detail
       | ROk converted => match module_add_rule converted resolved with
         | RErr code detail => RErr (List ModuleRule) code detail
@@ -115,18 +123,35 @@ def module_resolve_rules (st : InternState) (base : List Nat)
       end
     end) rules (Nil ModuleRule);
 
-def module_alias_units (st : InternState) (files : List (Pair (List Nat) ImpReg))
+def module_resolve_rules (st : InternState) (base : List Nat)
+    (rules : List ImpRule) : ResolveResult (List ModuleRule) :=
+  module_resolve_rules_using (module_resolve_rule st base) rules;
+
+private def module_alias_units_using (path_id : List Nat -> Maybe Nat)
+    (bind : List Nat -> List (Pair (List Nat) (List Nat)) -> ResolveResult (List (Pair (List Nat) Nat)))
+    (resolve : List Nat -> List ImpRule -> ResolveResult (List ModuleRule)) (files : List (Pair (List Nat) ImpReg))
     : ResolveResult (List ModuleAliasUnit) :=
   module_result_list (Pair (List Nat) ImpReg) ModuleAliasUnit (fun (item : Pair (List Nat) ImpReg) =>
     let (MkPair path reg) := item in
     let canonical : List Nat := canon_path (Nil Nat) path in
-    match module_path_id st canonical with | Nothing => RErr ModuleAliasUnit 8 Z
+    match path_id canonical with | Nothing => RErr ModuleAliasUnit 8 Z
     | Just owner => let (MkImpReg _ rules) := reg in
       module_result_bind (List (Pair (List Nat) Nat)) ModuleAliasUnit
-        (module_alias_bindings st canonical (imp_reg_bindings reg))
+        (bind canonical (imp_reg_bindings reg))
         (fun (aliases : List (Pair (List Nat) Nat)) => module_result_map (List ModuleRule) ModuleAliasUnit
-          (MkModuleAliasUnit owner aliases) (module_resolve_rules st canonical rules))
+          (MkModuleAliasUnit owner aliases) (resolve canonical rules))
     end) files;
+
+def module_alias_units (st : InternState) (files : List (Pair (List Nat) ImpReg))
+    : ResolveResult (List ModuleAliasUnit) :=
+  if nullb (Pair (List Nat) ImpReg) (tail (Pair (List Nat) ImpReg) files) then
+    module_alias_units_using (module_path_id st) (module_alias_bindings st) (module_resolve_rules st) files
+  else
+    let (MkIntern _ _ strings _) := st in
+    let index := source_name_index_from strings in
+    let path_id (path : List Nat) : Maybe Nat := source_name_index_lookup path index in
+    module_alias_units_using path_id (module_alias_bindings_using path_id)
+      (fun (base : List Nat) => module_resolve_rules_using (module_resolve_rule_using path_id base)) files;
 
 private def module_prepend_field_names (fields : List (Pair Nat Expr)) (tail : List Nat) : List Nat :=
   foldr (Pair Nat Expr) (List Nat)
@@ -152,28 +177,12 @@ def module_ctor_names : List Decl -> List Nat :=
         else go rest
     end;
 
--- A fresh key always produces a node. Empty signals a duplicate so the
--- caller can keep the original index without rebuilding the search path.
-private def module_insert_fresh_key (key : List Nat) : SourceNameIndex -> SourceNameIndex :=
-  fix insert (tree : SourceNameIndex) : SourceNameIndex := match tree with
-    | SourceNameIndexEmpty => source_name_index_node key Z SourceNameIndexEmpty SourceNameIndexEmpty
-    | SourceNameIndexNode _ current stored left right => match source_name_compare key current with
-      | EQ => SourceNameIndexEmpty
-      | LT => let updated : SourceNameIndex := insert left in
-          match updated with | SourceNameIndexEmpty => SourceNameIndexEmpty
-          | SourceNameIndexNode _ _ _ _ _ => source_name_index_balance current stored updated right end
-      | GT => let updated : SourceNameIndex := insert right in
-          match updated with | SourceNameIndexEmpty => SourceNameIndexEmpty
-          | SourceNameIndexNode _ _ _ _ _ => source_name_index_balance current stored left updated end
-      end
-    end;
-
 def module_collect_unique_names : List Nat -> List Nat -> SourceNameIndex
     -> Pair (List Nat) SourceNameIndex :=
   fix go (remaining : List Nat) (names : List Nat)
       (index : SourceNameIndex) : Pair (List Nat) SourceNameIndex :=
     match remaining with | Nil => MkPair (List Nat) SourceNameIndex names index
-    | Cons name rest => let updated : SourceNameIndex := module_insert_fresh_key [name] index in
+    | Cons name rest => let updated : SourceNameIndex := source_name_index_insert_fresh [name] Z index in
       match updated with | SourceNameIndexEmpty => go rest names index
       | SourceNameIndexNode _ _ _ _ _ => go rest (Cons Nat name names) updated end
     end;
@@ -191,7 +200,7 @@ def module_seed_names (owner : Nat) (names : List Nat)
     (initial : List (Pair Nat Nat)) : List (Pair Nat Nat) :=
   (fix go (xs : List Nat) (seen : SourceNameIndex) (acc : List (Pair Nat Nat)) : List (Pair Nat Nat) :=
     match xs with | Nil => acc
-    | Cons name rest => let updated : SourceNameIndex := module_insert_fresh_key [name] seen in
+    | Cons name rest => let updated : SourceNameIndex := source_name_index_insert_fresh [name] Z seen in
       match updated with | SourceNameIndexEmpty => go rest seen acc
       | SourceNameIndexNode _ _ _ _ _ => go rest updated (Cons (Pair Nat Nat) (MkPair Nat Nat owner name) acc)
       end
@@ -323,25 +332,42 @@ def module_conflict_index_lookup (key : Nat) : ModuleConflictIndex -> Maybe Modu
       | EQ => Just ModuleConflictValue value | LT => lookup left | GT => lookup right end
     end;
 
-def module_conflict_index_from (seeds : List (Pair Nat Nat)) : ModuleConflictIndex :=
-  (fix collect (rows : List (Pair Nat Nat)) (tree : ModuleConflictIndex) : ModuleConflictIndex :=
-    match rows with | Nil => tree
-    | Cons row rest => let (MkPair owner name) := row in
-      let key : Nat := add name Z in
-      match module_conflict_index_lookup key tree with
-      | Nothing => collect rest (module_conflict_index_insert key (ModuleConflictOwner (add owner Z)) tree)
-      | Just state => match state with
-        | ModuleConflictOwner first_owner =>
-            if eq_nat first_owner owner then collect rest tree
-            else collect rest (module_conflict_index_insert key ModuleConflictPending tree)
-        | ModuleConflictPending => collect rest tree | ModuleConflictReported => collect rest tree end
+-- Empty means the claim left the tree unchanged. Keep the original search path.
+private def module_conflict_record (key owner : Nat) : ModuleConflictIndex -> ModuleConflictIndex :=
+  fix claim (tree : ModuleConflictIndex) : ModuleConflictIndex := match tree with
+    | ModuleConflictIndexEmpty => ModuleConflictIndexNode 1 key (ModuleConflictOwner (add owner Z)) tree tree
+    | ModuleConflictIndexNode height current stored left right => match compareNat key current with
+      | EQ => match stored with
+        | ModuleConflictOwner first =>
+            if eq_nat first owner then ModuleConflictIndexEmpty
+            else ModuleConflictIndexNode height current ModuleConflictPending left right
+        | ModuleConflictPending => ModuleConflictIndexEmpty
+        | ModuleConflictReported => ModuleConflictIndexEmpty end
+      | LT => let updated := claim left in match updated with
+        | ModuleConflictIndexEmpty => updated
+        | ModuleConflictIndexNode _ _ _ _ _ => module_conflict_index_balance current stored updated right end
+      | GT => let updated := claim right in match updated with
+        | ModuleConflictIndexEmpty => updated
+        | ModuleConflictIndexNode _ _ _ _ _ => module_conflict_index_balance current stored left updated end
       end
-    end) seeds ModuleConflictIndexEmpty;
+    end;
+
+def module_conflict_index_from (seeds : List (Pair Nat Nat)) : ModuleConflictIndex :=
+  foldl (Pair Nat Nat) ModuleConflictIndex (fun (tree : ModuleConflictIndex) (row : Pair Nat Nat) =>
+    let (MkPair owner name) := row in
+    let updated := module_conflict_record (add name Z) owner tree in
+    match updated with | ModuleConflictIndexEmpty => tree
+    | ModuleConflictIndexNode _ _ _ _ _ => updated end) ModuleConflictIndexEmpty seeds;
 
 def module_public_collision (seeds : List (Pair Nat Nat)) (units : List SrcUnit) : Maybe Nat :=
+  if nullb (Pair Nat Nat) seeds then Nothing Nat else
+  let find_owner : Nat -> Maybe SrcUnit := nat_index_lookup_from SrcUnit
+    (fun (unit : SrcUnit) => let (MkSrcUnit path _) := unit in path) units in
   let public_rows : List (Pair Nat Nat) :=
     filter (Pair Nat Nat) (fun (row : Pair Nat Nat) =>
-        let (MkPair owner name) := row in notb(module_is_private owner name units)) seeds in
+      let (MkPair owner name) := row in
+      match find_owner owner with | Nothing => True
+      | Just unit => notb (memNat name (src_unit_private_names unit)) end) seeds in
   let index : ModuleConflictIndex := module_conflict_index_from public_rows in
   (fix go (rows : List (Pair Nat Nat)) : Maybe Nat := match rows with | Nil => Nothing Nat
     | Cons row rest => let (MkPair _ name) := row in
@@ -371,6 +397,7 @@ def module_conflict_names (seeds : List (Pair Nat Nat)) : List Nat :=
 -- those forms have per-module operation metadata, a colliding wrapper cannot
 -- be selected from an unrelated file by its bare spelling.
 def module_legacy_special_collision (st : InternState) (conflicts : List Nat) : Maybe Nat :=
+  if nullb Nat conflicts then Nothing Nat else
   let (MkIntern identifiers _ _ _) := st in
   (fix find (names : List (List Nat)) : Maybe Nat := match names with | Nil => Nothing Nat
     | Cons spelling rest => match source_lookup_id identifiers spelling with | Nothing => find rest
@@ -391,9 +418,8 @@ def module_has_aliases : List (Pair (List Nat) ImpReg) -> Bool :=
 
 def module_has_reached_aliases (reached : List Nat) : List ModuleAliasUnit -> Bool :=
   any ModuleAliasUnit (fun (item : ModuleAliasUnit) => let (MkModuleAliasUnit owner bindings rules) := item in
-    if memNat owner reached then
-      if nullb (Pair (List Nat) Nat) bindings then module_has_rules rules else True
-    else False);
+    let scoped := if nullb (Pair (List Nat) Nat) bindings then module_has_rules rules else True in
+    if scoped then memNat owner reached else False);
 
 -- Every supplied source unit must have one canonical owner. Otherwise
 -- findUnit's first-match behavior could silently select one of two bodies.
@@ -401,7 +427,7 @@ def module_duplicate_units (units : List SrcUnit) : Maybe Nat :=
   (fix go (remaining : List SrcUnit) (seen : SourceNameIndex) : Maybe Nat := match remaining with
     | Nil => Nothing Nat
     | Cons unit rest => let (MkSrcUnit path _) := unit in
-      let updated : SourceNameIndex := module_insert_fresh_key [path] seen in
+      let updated : SourceNameIndex := source_name_index_insert_fresh [path] Z seen in
       match updated with | SourceNameIndexEmpty => Just Nat path
       | SourceNameIndexNode _ _ _ _ _ => go rest updated end
     end) units SourceNameIndexEmpty;
@@ -419,14 +445,19 @@ def module_binder_bytes (name suffix : Nat) : List Nat :=
       (Cons Nat 95
         (map Nat Nat (fun (digit : Nat) => add 48 digit) (to_digits suffix))));
 
+-- Only a new spelling advances the counter. Each collision consumes one
+-- row of the budget, leaving one final attempt when the list is empty.
 def module_fresh_binder (st : InternState) (name : Nat) : ResolveResult (Pair Nat InternState) :=
-  let (MkIntern identifiers _ _ _) := st in
-  (fix go (remaining : Nat) (suffix : Nat) : ResolveResult (Pair Nat InternState) := match remaining with
-    | Z => RErr (Pair Nat InternState) 8 name
-    | S next => let spelling : List Nat := module_binder_bytes name suffix in
-      match source_lookup_id identifiers spelling with | Just _ => go next (S suffix)
-      | Nothing => ROk (Pair Nat InternState) (intern_ident st spelling) end
-    end) (S (length (Pair(List Nat, Nat)) identifiers)) Z;
+  let (MkIntern identifiers next_id _ _) := st in
+  (fix go (remaining : List (Pair (List Nat) Nat)) (suffix : Nat) : ResolveResult (Pair Nat InternState) :=
+    let result := intern_ident st (module_binder_bytes name suffix) in
+    let (MkPair _ updated) := result in
+    let (MkIntern _ after _ _) := updated in
+    if eqNat after next_id then match remaining with
+      | Nil => RErr (Pair Nat InternState) 8 name
+      | Cons _ rest => go rest (S suffix)
+      end
+    else ROk (Pair Nat InternState) result) identifiers Z;
 
 -- Only global identities reached through a qualified marker need a distinct
 -- lexical ID. This keeps ordinary unqualified names and declaration heads
@@ -447,7 +478,10 @@ def module_binder_maps (st : InternState) (markers : List Nat) (refs : List (Pai
           end
         end
       end
-    end) refs st (Nil (Pair Nat Nat));
+    end) (if nullb Nat markers then [] else refs) st (Nil (Pair Nat Nat));
+
+private inductive ModuleMemberIndexes : Type :=
+  | ModuleMemberIndexesOf : SourceNameIndex -> SourceNameIndex -> Bool -> ModuleMemberIndexes;
 
 def module_members (st0 : InternState) (root : Nat) (reached : List Nat)
     (conflicts : List Nat) (seeds : List (Pair Nat Nat)) (units : List SrcUnit) (isolate : Bool)
@@ -456,7 +490,7 @@ def module_members (st0 : InternState) (root : Nat) (reached : List Nat)
   let put_name (overwrite : Bool) (spelling : List Nat) (id : Nat) : SourceNameIndex -> SourceNameIndex :=
     let key : Nat := add id Z in
     fix put (tree : SourceNameIndex) : SourceNameIndex := match tree with
-      | SourceNameIndexEmpty => source_name_index_node spelling key SourceNameIndexEmpty SourceNameIndexEmpty
+      | SourceNameIndexEmpty => SourceNameIndexNode 1 spelling key SourceNameIndexEmpty SourceNameIndexEmpty
       | SourceNameIndexNode height current stored left right => match compareNat key stored with
         | EQ => match overwrite with | False => tree
           | True => SourceNameIndexNode height spelling stored left right end
@@ -484,7 +518,7 @@ def module_members (st0 : InternState) (root : Nat) (reached : List Nat)
       end in
     MkPair (Maybe Nat) (List Nat) (Just Nat owner) names in
   (fix go (rows : List (Pair Nat Nat)) (st : InternState)
-      (indexes : Maybe (Pair SourceNameIndex SourceNameIndex))
+      (indexes : Maybe ModuleMemberIndexes)
       (prior_owner : Nat) (prior_ordinal : Maybe Nat) (private_names_cache : Pair (Maybe Nat) (List Nat))
       : ResolveResult (Pair (List ModuleMember) InternState) := match rows with
     | Nil => ROk (Pair (List ModuleMember) InternState)
@@ -512,26 +546,31 @@ def module_members (st0 : InternState) (root : Nat) (reached : List Nat)
             end in
           match selected_ordinal with | Nothing => RErr (Pair (List ModuleMember) InternState) 8 owner
           | Just ordinal =>
-              let prepared : Pair SourceNameIndex SourceNameIndex := match indexes with
+              let prepared : ModuleMemberIndexes := match indexes with
                 | Just current => current
-                | Nothing => let (MkIntern ids _ _ _) := st in
-                  MkPair SourceNameIndex SourceNameIndex
-                    (source_name_index_from ids) (names_from ids SourceNameIndexEmpty)
+                | Nothing => let (MkIntern ids first_id _ _) := st in
+                  -- Fresh IDs only increase. Outside isolation only conflicts reach lookup_name.
+                  let reads_fresh : Bool := if isolate then
+                    any (Pair Nat Nat) (fun (seed : Pair Nat Nat) =>
+                      let (MkPair _ key) := seed in leb_nat first_id key) rest
+                    else any Nat (leb_nat first_id) conflicts in
+                  ModuleMemberIndexesOf (source_name_index_from ids) (names_from ids SourceNameIndexEmpty) reads_fresh
                 end in
-              let (MkPair spellings names) := prepared in
+              let (ModuleMemberIndexesOf spellings names reads_fresh) := prepared in
               let generated : List Nat := module_symbol_bytes ordinal
                   (match lookup_name name names with | Nothing => Nil Nat | Just spelling => spelling end) in
-              match source_name_index_lookup generated spellings with
-              | Just existing => RErr (Pair (List ModuleMember) InternState) 8 existing
-              | Nothing => let (MkIntern ids nextId strs nextStr) := st in
+              let (MkIntern ids nextId strs nextStr) := st in
+              let updated : SourceNameIndex := source_name_index_insert_fresh generated nextId spellings in
+              -- Empty proves the old index contains this spelling and its diagnostic ID.
+              match updated with
+              | SourceNameIndexEmpty => RErr (Pair (List ModuleMember) InternState) 8
+                  (fromMaybe Nat 0 (source_name_index_lookup generated spellings))
+              | SourceNameIndexNode _ _ _ _ _ =>
                 let next_st : InternState :=
                   MkIntern (Cons (Pair(List Nat, Nat)) (MkPair (List Nat) Nat generated nextId) ids)
                     (add(nextId, S Z)) strs nextStr in
-                let next_indexes : Maybe (Pair SourceNameIndex SourceNameIndex) :=
-                  Just (Pair SourceNameIndex SourceNameIndex)
-                    (MkPair SourceNameIndex SourceNameIndex
-                      (source_name_index_insert generated nextId spellings)
-                      (put_name True generated nextId names)) in
+                let next_names := if reads_fresh then put_name True generated nextId names else names in
+                let next_indexes := Just ModuleMemberIndexes (ModuleMemberIndexesOf updated next_names reads_fresh) in
                 match go rest next_st next_indexes owner selected_ordinal owner_privacy with
                 | RErr code detail => RErr (Pair (List ModuleMember) InternState) code detail
                 | ROk result => let (MkPair tail final_st) := result in
@@ -542,7 +581,7 @@ def module_members (st0 : InternState) (root : Nat) (reached : List Nat)
               end
           end
       end
-    end) seeds st0 (Nothing (Pair SourceNameIndex SourceNameIndex))
+    end) seeds st0 (Nothing ModuleMemberIndexes)
       root (Nothing Nat) (MkPair (Maybe Nat) (List Nat) (Nothing Nat) (Nil Nat));
 
 def module_member (owner name : Nat) : List ModuleMember -> Maybe Nat :=
@@ -563,12 +602,37 @@ def module_member_bytes (st : InternState) (owner : Nat)
 
 def module_public_member_bytes (st : InternState) (owner : Nat)
     (spelling : List Nat) : List ModuleMember -> Maybe Nat :=
-  fix go (members : List ModuleMember) : Maybe Nat := match members with | Nil => Nothing Nat
+  let lookup (accept : Nat -> Bool) : List ModuleMember -> Maybe Nat :=
+    fix go (members : List ModuleMember) : Maybe Nat := match members with | Nil => Nothing Nat
+      | Cons item rest => let (MkModuleMember path name symbol public) := item in
+        let matches : Bool := if andb public (eqNat path owner) then accept name else False in
+        if matches then Just Nat symbol else go rest
+      end in
+  let exact (name : Nat) : Bool := source_bytes_equal (lexer_intern_name_bytes st name) spelling in
+  -- Unknown IDs read as empty. Even a unique spelling may follow an earlier row for its ID.
+  if nullb Nat spelling then lookup exact else
+  let (MkIntern ids _ _ _) := st in
+  let fallback (members : List ModuleMember) : Maybe Nat :=
+    match filter (Pair (List Nat) Nat) (fun (row : Pair (List Nat) Nat) =>
+        let (MkPair bytes _) := row in source_bytes_equal bytes spelling) ids with
+    | Nil => Nothing Nat
+    | Cons row rest => match rest with
+      | Cons _ _ => lookup exact members
+      | Nil => let (MkPair _ id) := row in if exact id then lookup (eqNat id) members else Nothing Nat
+      end
+    end in
+  -- The first ID match is final. A miss needs the full table and the current member.
+  let recent := take (Pair (List Nat) Nat) 8 ids in
+  fix search (members : List ModuleMember) : Maybe Nat := match members with | Nil => Nothing Nat
     | Cons item rest => let (MkModuleMember path name symbol public) := item in
-      let matches : Bool :=
-        if andb public (eqNat path owner) then source_bytes_equal (lexer_intern_name_bytes st name) spelling
-        else False in
-      if matches then Just Nat symbol else go rest
+      if andb public (eqNat path owner) then
+        match find (Pair (List Nat) Nat) (fun (row : Pair (List Nat) Nat) =>
+            let (MkPair _ id) := row in eqNat id name) recent with
+        | Nothing => fallback members
+        | Just row => let (MkPair bytes _) := row in
+            if source_bytes_equal bytes spelling then Just Nat symbol else search rest
+        end
+      else search rest
     end;
 
 def module_ident_id (st : InternState) (spelling : List Nat) : Maybe Nat :=
@@ -609,6 +673,25 @@ def module_field_grant_for (marker : List Nat) : List ModuleRule -> Maybe (Pair 
       | ModulePlain _ => go rest | ModuleSelected _ _ => go rest | ModuleGrant _ _ _ => go rest end
     end;
 
+-- The first field grant is a fallback. Only an ordinary grant can override it.
+def module_marker_grants (marker : List Nat) : List ModuleRule ->
+    Pair (Maybe (Pair Nat (List Nat))) (Maybe (Pair Nat (List Nat))) :=
+  let candidates := MkPair (Maybe (Pair Nat (List Nat))) (Maybe (Pair Nat (List Nat))) in
+  let missing := Nothing (Pair Nat (List Nat)) in
+  let found (owner : Nat) (atom : List Nat) : Maybe (Pair Nat (List Nat)) :=
+    Just (Pair Nat (List Nat)) (MkPair Nat (List Nat) owner atom) in
+  fix go (rules : List ModuleRule) : Pair (Maybe (Pair Nat (List Nat))) (Maybe (Pair Nat (List Nat))) :=
+    match rules with
+    | Nil => candidates missing missing
+    | Cons rule rest => match rule with
+      | ModuleGrant spelling owner member =>
+          if source_bytes_equal spelling marker then candidates (found owner member) missing else go rest
+      | ModuleFieldGrant spelling owner atom =>
+          if source_bytes_equal spelling marker then candidates (module_grant_for marker rest) (found owner atom)
+          else go rest
+      | ModulePlain _ => go rest | ModuleSelected _ _ => go rest end
+    end;
+
 def module_validate_selected (st : InternState)
     (members : List ModuleMember) (rules : List ModuleRule) : ResolveResult Unit :=
   (fix go (remaining : List ModuleRule) : ResolveResult Unit := match remaining with
@@ -643,8 +726,9 @@ def module_qualified_decision (all_aliases : List ModuleAliasUnit)
     (st : InternState) (owner : Nat) (parts : Pair (List Nat) (List Nat))
     (members : List ModuleMember) : ModuleDecision :=
   let (MkPair alias member) := parts in
-  match module_find_alias_target alias (module_aliases_for owner all_aliases) with | Nothing => ModuleAbsent
-  | Just target => match module_edge_allows target member (module_rules_for owner all_aliases) with
+  let (MkModuleAliasUnit _ bindings rules) := module_alias_unit_for owner all_aliases in
+  match module_find_alias_target alias bindings with | Nothing => ModuleAbsent
+  | Just target => match module_edge_allows target member rules with
     | False => ModuleAbsent
     | True => match module_public_member_bytes st target member members with
       | Nothing => ModuleAbsent | Just symbol => ModuleFound symbol end
@@ -702,7 +786,8 @@ def module_import_exports (st : InternState) (members : List ModuleMember) (rule
                 (append (Pair Nat Nat) (module_selected_exports st target selectors members) tail)
             | Nothing => match module_exports_for target cache with
               | Nothing => RErr (List (Pair Nat Nat)) 2 target
-              | Just inherited => ROk (List (Pair Nat Nat)) (append (Pair Nat Nat) inherited tail) end
+              | Just inherited => ROk (List (Pair Nat Nat))
+                  (if nullb (Pair Nat Nat) tail then inherited else append (Pair Nat Nat) inherited tail) end
             end
           end
         else go rest
@@ -713,28 +798,87 @@ def module_shadow_exports (owned : List (Pair Nat Nat))
   | Nil => imports
   | Cons _ _ => match owned with | Nil => imports
     | Cons _ _ =>
-        let owned_names : SourceNameIndex := foldl (Pair Nat Nat) SourceNameIndex
-          (fun (index : SourceNameIndex) (row : Pair Nat Nat) =>
-            let (MkPair short _) := row in source_name_index_insert [add short Z] Z index)
-          SourceNameIndexEmpty owned in
+        let lookup := nat_index_lookup_from (Pair Nat Nat) (fst Nat Nat) owned in
         filter (Pair Nat Nat) (fun (row : Pair Nat Nat) =>
-          let (MkPair short _) := row in
-          match source_name_index_lookup [add short Z] owned_names with
+          match lookup (fst Nat Nat row) with
           | Nothing => True | Just _ => False
           end) imports
     end
   end;
 
+-- A re-export can repeat a run in either direction. Keep the earlier
+-- distinct rows in reverse order and the original suffix in forward order.
+private inductive ModuleExportRun : Type :=
+  | MkModuleExportRun : Nat -> List (Pair Nat Nat) -> List (Pair Nat Nat) -> ModuleExportRun;
+
+-- Order exports by both name and symbol. Plain nat_index_lookup compares only names.
+-- Insertion grows a child by at most one level. Only a child reaching the
+-- old parent height can change that height or require a rotation.
+private def module_export_insert_fresh (short symbol : Nat) (previous following : List (Pair Nat Nat))
+    : NatIndex ModuleExportRun -> NatIndex ModuleExportRun :=
+  fix insert (tree : NatIndex ModuleExportRun) : NatIndex ModuleExportRun := match tree with
+    | NatIndexEmpty => NatIndexNode ModuleExportRun (S Z) short (MkModuleExportRun symbol previous following) tree tree
+    | NatIndexNode height current stored left right =>
+        let order : Ordering := match compareNat short current with
+          | EQ => let (MkModuleExportRun prior _ _) := stored in compareNat symbol prior
+          | LT => LT | GT => GT end in
+        match order with
+        | EQ => NatIndexEmpty ModuleExportRun
+        | LT => let updated := insert left in match updated with
+          | NatIndexEmpty => updated
+          | NatIndexNode h _ _ _ _ =>
+              if eqNat h height then
+                if compiler_lt_nat (S (nat_index_height ModuleExportRun right)) h then
+                  nat_index_left_heavy ModuleExportRun current stored updated right
+                else NatIndexNode ModuleExportRun (S h) current stored updated right
+              else NatIndexNode ModuleExportRun height current stored updated right end
+        | GT => let updated := insert right in match updated with
+          | NatIndexEmpty => updated
+          | NatIndexNode h _ _ _ _ =>
+              if eqNat h height then
+                if compiler_lt_nat (S (nat_index_height ModuleExportRun left)) h then
+                  nat_index_right_heavy ModuleExportRun current stored left updated
+                else NatIndexNode ModuleExportRun (S h) current stored left updated
+              else NatIndexNode ModuleExportRun height current stored left updated end
+        end
+    end;
+
+-- A lookup by name can return a different symbol. Check both fields
+-- for each skipped row. Even for overlapping runs, the older cursor
+-- always refers to an earlier occurrence.
+private def module_skip_export_run : List (Pair Nat Nat) -> List (Pair Nat Nat) -> List (Pair Nat Nat) :=
+  fix go (older newer : List (Pair Nat Nat)) : List (Pair Nat Nat) :=
+    match newer with
+    | Nil => newer
+    | Cons row rows => match older with
+      | Nil => newer
+      | Cons first pending =>
+          let (MkPair short symbol) := row in
+          let (MkPair key prior) := first in
+          if eqNat key short then (if eqNat prior symbol then go pending rows else newer) else newer
+      end
+    end;
+
 -- A shared dependency can be reached through many plain-import diamonds.
 -- Collapse only identical bindings; distinct symbols for one name must still
 -- reach the ambiguity decision.
 def module_unique_exports (rows : List (Pair Nat Nat)) : List (Pair Nat Nat) :=
-  (fix go (pending_rows : List (Pair Nat Nat)) (seen : List (Pair Nat Nat))
-      (index : SourceNameIndex) : List (Pair Nat Nat) :=
-    match pending_rows with | Nil => seen
-    | Cons item rest => let (MkPair short symbol) := item in
-      let updated : SourceNameIndex := module_insert_fresh_key [short, symbol] index in
-      match updated with | SourceNameIndexEmpty => go rest seen index
-      | SourceNameIndexNode _ _ _ _ _ => go rest (Cons (Pair Nat Nat) item seen) updated
+  -- Each iteration consumes at least one row. The original list bounds the recursion.
+  (fix go (budget pending_rows : List (Pair Nat Nat)) (seen : List (Pair Nat Nat))
+      (index : NatIndex ModuleExportRun) : List (Pair Nat Nat) :=
+    match budget with | Nil => seen | Cons _ smaller =>
+      match pending_rows with | Nil => seen
+      | Cons item rest => let (MkPair short symbol) := item in
+        let updated := module_export_insert_fresh (add short Z) symbol seen rest index in
+        match updated with
+        | NatIndexEmpty =>
+            match nat_index_lookup ModuleExportRun index short with
+            | Nothing => go smaller rest seen index
+            | Just saved =>
+                let (MkModuleExportRun _ previous following) := saved in
+                go smaller (module_skip_export_run previous (module_skip_export_run following rest)) seen index
+            end
+        | NatIndexNode _ _ _ _ _ => go smaller rest (Cons (Pair Nat Nat) item seen) updated
+        end
       end
-    end) rows (Nil (Pair Nat Nat)) SourceNameIndexEmpty;
+    end) rows rows (Nil (Pair Nat Nat)) (NatIndexEmpty ModuleExportRun);

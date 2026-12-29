@@ -1,4 +1,4 @@
-import "../tools/lsp_model.ouro",
+import "../tools/lsp_model.ouro", "lsp_assist_tests.ouro", "lsp_reference_tests.ouro",
   "../std/collections.ouro",
   "../std/test.ouro";
 
@@ -54,14 +54,34 @@ private def quality_lsp_format_wire : Bool :=
         "{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":5,\"character\":0}},"
         "\"newText\":\"def label : String := \\\"雪😀\\\";\\r\\n\\r\\n-- value\\n\"}]");
 
-private def quality_lsp_rename_not_advertised : Bool :=
+private def quality_lsp_edit_capabilities : Bool :=
     let capabilities : Json := json_field lsp_initialize_result "capabilities" in
-    if let JObj _ := capabilities then
-      match json_obj_get capabilities "renameProvider" with
-      | Nothing => True
-      | Just _ => False
-      end
-    else False;
+    let enabled (key : String) := str_eq (json_print (json_field capabilities key)) "true" in
+    let triggers := json_field (json_field capabilities "signatureHelpProvider") "triggerCharacters" in
+    enabled "referencesProvider" && enabled "codeActionProvider" &&
+      str_eq (json_print (json_field capabilities "renameProvider")) "{\"prepareProvider\":true}" &&
+      str_eq (json_print triggers) (json_print (JArr [JStr "(", JStr ","]));
+
+private def quality_lsp_imported_constructors : Bool :=
+    let source := "inductive Color : Type := | Red : Color | Blue : Color | Wrap : Color -> Color;" in
+    let use := "import \"color.ouro\";\ndef value : Color := R" in
+    let all_names := Nothing (List (Pair String String)) in
+    let selected := Just (List (Pair String String)) [MkPair String String "Blue" "Royal"] in
+    let labels (items : Json) := map Json String (fun (item : Json) => json_field_str item "label" "")
+      (json_items items) in
+    match completion_plan use 1 99 [] with
+    | CompletionReady _ => False
+    | CompletionImport family prefix ordinary =>
+        let render := completion_finish family prefix ordinary in
+        let names := completion_imported_ctors source family all_names in
+        let owner := "private axiom Red : Type;\naxiom Blue : Type;" in
+        list_eq String str_eq names ["Red", "Blue"] &&
+          nullb String (completion_unshadowed "a" owner (syms_of_module "a" owner) names) &&
+          list_eq String str_eq (labels (render names)) ["Red"] &&
+          list_eq String str_eq (labels (render (completion_imported_ctors source family selected))) ["Royal"] &&
+          nullb String (completion_imported_ctors (str_concat "private\n" source) family all_names) &&
+          nullb String (completion_imported_ctors (str_cat3 source "\n" source) family all_names)
+    end;
 
 private def quality_lsp_notification_params : Bool :=
     let method : String := "initialized" in
@@ -126,7 +146,7 @@ private def quality_lsp_scoped_names : Bool :=
     let missing (row column : Nat) : Bool :=
       if let Just _ := lsp_symbol_at path text row column "choice" symbols then False else True in
     let imported (owner : String) : Sym := MkSym owner (MkDecl "def" "choice" "" [] 1) in
-    let candidates := [imported "left.ouro", imported "right.ouro"] in
+    let candidates : List Sym := [imported "left.ouro", imported "right.ouro"] in
     missing 1 40 && missing 3 25 && missing 5 4 &&
       nullb Sym (filter Sym (fun (symbol : Sym) => str_eq (decl_name (sym_decl symbol)) "phantom") symbols) &&
       (if let Just _ := lsp_symbol_at path text 6 25 "choice" candidates then False else True) &&
@@ -142,6 +162,31 @@ private def quality_lsp_static_names : Bool :=
       quality_lsp_declaration_at "table" 3 (sym_find "table" symbols) &&
       (if let Just _ := sym_find "hidden" symbols then False else True) &&
       (if let Just _ := lsp_symbol_at path text 4 22 "hidden" (Cons Sym imported symbols) then False else True);
+
+private def quality_lsp_private_completions : Bool :=
+    let text := str_join "\n" ["import \"other.ouro\";", "private def hide := 1;",
+      "private static def hidden := 2;", "private def hide := 3;", "private def spare := 4;", "hidden"] in
+    let imported (name detail : String) := MkSym "other.ouro" (MkDecl "def" name detail [] 1) in
+    let symbols : List Sym := [imported "hide" "a", imported "hiding" "first", imported "spare" "b",
+      imported "Hide" "c", imported "hidden" "d", imported "visible" "e", imported "hiding" "second"] in
+    let name (symbol : Sym) := decl_name (sym_decl symbol) in
+    let hidden : List String := ["hide", "hidden", "hide", "spare"] in
+    let same (prefix : String) : Bool :=
+      let expected := filter Sym (fun symbol => completion_matches prefix symbol &&
+        notb (str_set_mem (name symbol) hidden)) symbols in
+      str_eq (json_print (completion_result text 5 (str_len prefix) symbols))
+        (json_print (JArr (map Sym Json completion_item expected))) in
+    let local := MkSym "a" (MkDecl "def" "visible" "" [] 1) in
+    let locals := map_indexed String Sym (fun (i : Nat) (base : String) =>
+      MkSym "a" (MkDecl "def" (str_concat base (prim_string_of_nat i)) "" [] 1)) (replicate String "local" 64) in
+    let unshadowed := completion_unshadowed "a" text (append Sym locals (Cons Sym local symbols)) in
+    same "" && same "hid" && same "hidden" &&
+      list_eq String str_eq (completion_unshadowed "a" text (Cons Sym local symbols) (map Sym String name symbols))
+        ["hiding", "Hide", "hiding"] &&
+      list_eq String str_eq (unshadowed ["local0", "hiding", "hidden", "local63"]) ["hiding"] &&
+      list_eq String str_eq
+        (unshadowed ["local0", "hiding", "local31", "Hide", "local63", "local64", "hiding", "hide", "visible"])
+        ["hiding", "Hide", "local64", "hiding"];
 
 private def quality_lsp_static_boundaries : Bool :=
     let path := "computed.ouro" in
@@ -408,7 +453,11 @@ def quality_lsp_regression_laws : List Test :=
         (let text : String := str_of_codes [116, 97, 114, 103, 101, 116, 0, 120] in
           word_at (lsp_line_at (str_lines text) 0) 0 99)
     , assert_true "formatting wire bytes keep the original range and line endings" quality_lsp_format_wire
-    , assert_true "initialize omits the rename capability" quality_lsp_rename_not_advertised
+    , assert_true "initialize advertises editing and signature help" quality_lsp_edit_capabilities
+    , assert_true "imported constructors respect visibility, arity, aliases and ambiguity"
+        quality_lsp_imported_constructors
+    , assert_true "rename and references respect lexical bindings and UTF-16 ranges" reference_regressions
+    , assert_true "signature help and diagnostic quick fixes" assist_regressions
     , assert_true "LSP accepts notifications with omitted or structured params" quality_lsp_notification_params
     , assert_true "LSP accepts a request with omitted params and a null ID" quality_lsp_request_without_params
     , assert_true "LSP rejects scalar params and retains the error reply ID" quality_lsp_invalid_params
@@ -418,7 +467,7 @@ def quality_lsp_regression_laws : List Test :=
     , assert_true "navigation excludes shadowed names, literal bodies and comments" quality_lsp_scoped_names
     , assert_true "public static definitions resolve and private values hide imported names" quality_lsp_static_names
     , assert_true "a trailing static identifier preserves declaration positions and private visibility"
-        quality_lsp_static_boundaries
+        (quality_lsp_static_boundaries && quality_lsp_private_completions)
     , assert_true "macro use and declaration resolve to the file-local macro"
         (quality_lsp_meta_definition 5 19 "#twice" 2 && quality_lsp_meta_definition 1 8 "#twice" 2)
     , assert_true "a bare name beside its macro resolves to the ordinary definition"

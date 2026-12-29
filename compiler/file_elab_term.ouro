@@ -58,27 +58,33 @@ def cumul_checked_indexed : Nat -> CheckEnvironment -> CoreTerm -> CoreTerm -> C
   fix cumul_checked_indexed (fuel : Nat) (sig : CheckEnvironment) (t1 : CoreTerm) (t2 : CoreTerm)
       : CheckResult Bool := match fuel with
     | Z => CheckErr Bool CheckResourceLimit
-    | S fuel' => check_bind Bool Bool (check_from_normalize(Bool, conv_checked_worker fuel' sig t1 t2))
-          (fun (equal : Bool) => match equal with | True => CheckOk Bool True
-            | False => check_bind CoreTerm Bool
-                  (check_from_normalize(CoreTerm, whnf_checked_worker fuel' sig t1))
-                  (fun (n1 : CoreTerm) => check_bind CoreTerm Bool
-                      (check_from_normalize(CoreTerm, whnf_checked_worker fuel' sig t2))
-                      (fun (n2 : CoreTerm) => match core_sort_level n1, core_sort_level n2 with
-                        | Just u, Just v => CheckOk(Bool, compiler_le_nat u v)
-                        | Just _, Nothing => CheckOk Bool False | Nothing, Just _ => CheckOk Bool False
-                        | Nothing, Nothing => match piViewRaw n1, piViewRaw n2 with
-                            | Just left, Just right => match left, right with
-                                | MkPi a b, MkPi c d => check_bind Bool Bool
-                                      (check_from_normalize(Bool, conv_checked_worker fuel' sig a c))
-                                      (fun (same_domain : Bool) => match same_domain with
-                                        | False => CheckOk Bool False
-                                        | True => cumul_checked_indexed fuel' sig b d end)
-                                end
-                            | Just _, Nothing => CheckOk Bool False | Nothing, Just _ => CheckOk Bool False
-                            | Nothing, Nothing => CheckOk Bool False end
-                        end))
-            end)
+    | S fuel' =>
+        let converted := check_from_normalize Bool (conv_checked_worker fuel' sig t1 t2) in
+        match converted with
+        | CheckErr _ => converted
+        | CheckOk equal => if equal then converted else
+          match check_from_normalize CoreTerm (whnf_checked_worker fuel' sig t1) with
+          | CheckErr failure => CheckErr Bool failure
+          | CheckOk n1 => match check_from_normalize CoreTerm (whnf_checked_worker fuel' sig t2) with
+            | CheckErr failure => CheckErr Bool failure
+            | CheckOk n2 => match core_sort_level n1, core_sort_level n2 with
+              | Just u, Just v => CheckOk(Bool, compiler_le_nat u v)
+              | Just _, Nothing => CheckOk Bool False | Nothing, Just _ => CheckOk Bool False
+              | Nothing, Nothing => match piViewRaw n1, piViewRaw n2 with
+                | Just left, Just right => match left, right with
+                  | MkPi a b, MkPi c d =>
+                      let domains := check_from_normalize Bool (conv_checked_worker fuel' sig a c) in
+                      match domains with
+                      | CheckErr _ => domains
+                      | CheckOk same_domain => if same_domain then cumul_checked_indexed fuel' sig b d else domains
+                      end
+                  end
+                | Just _, Nothing => CheckOk Bool False | Nothing, Just _ => CheckOk Bool False
+                | Nothing, Nothing => CheckOk Bool False end
+              end
+            end
+          end
+        end
     end;
 
 def check_convertible_indexed (fuel : Nat) (sig : CheckEnvironment) (left : CoreTerm)
@@ -88,8 +94,10 @@ def check_convertible_indexed (fuel : Nat) (sig : CheckEnvironment) (left : Core
 
 def check_cumulative_indexed (fuel : Nat) (sig : CheckEnvironment) (actual : CoreTerm)
     (expected : CoreTerm) : CheckResult Unit :=
-    check_require_result (cumul_checked_indexed fuel sig actual expected)
-      (CheckTypeFailure CheckTypeMismatch);
+    match cumul_checked_indexed fuel sig actual expected with
+    | CheckErr failure => CheckErr Unit failure
+    | CheckOk accepted => check_require accepted (CheckTypeFailure CheckTypeMismatch)
+    end;
 
 def mk_pis (doms : List CoreTerm) (body : CoreTerm) : CoreTerm :=
     (fix mk_pis (xs : List CoreTerm) : CoreTerm :=
@@ -136,23 +144,38 @@ def instantiate_params_checked_indexed (fuel : Nat) (sig : CheckEnvironment)
     | Nil => CheckOk CoreTerm typ
     | Cons argument rest => check_bind PiParts CoreTerm (pi_view_checked_indexed fuel sig typ)
           (fun (parts : PiParts) =>
-            match parts with | MkPi _ codomain => instantiate(rest, subst argument codomain) end)
+            let (MkPi _ codomain) := parts in
+            match rest with
+            | Nil => CheckOk CoreTerm (subst argument codomain)
+            -- The first view proves that fuel is positive. Substitution preserves
+            -- an explicit Pi, so the second view succeeds with the same fuel.
+            | Cons next tail => if let CPi _ body := (codomain : CoreTerm) then
+                instantiate(tail, subst_many 2 [next, argument] body)
+              else instantiate(rest, subst argument codomain)
+            end)
     end;
 
+private def prepend_pi_domain (domain : CoreTerm) (tail : CheckResult PiList) : CheckResult PiList :=
+    match tail with
+    | CheckErr _ => tail
+    | CheckOk parts => let (MkPiList domains body) := parts in
+        CheckOk(PiList, MkPiList(Cons CoreTerm domain domains, body))
+    end;
+
+-- Each step needs positive WHNF fuel, even for an explicit Pi.
+-- The first head that is not a Pi is the result type.
 def peel_pis_checked_indexed (sig : CheckEnvironment) : Nat -> CoreTerm -> CheckResult PiList :=
   fix peel (fuel : Nat) (typ : CoreTerm) : CheckResult PiList := match fuel with
     | Z => CheckErr PiList CheckResourceLimit
-    | S fuel' => check_bind CoreTerm PiList
-          (check_from_normalize(CoreTerm, whnf_checked_worker fuel' sig typ))
-          (fun (head : CoreTerm) => match piViewRaw head with
-            | Nothing => CheckOk(PiList, MkPiList(Nil CoreTerm, head))
-            | Just parts => match parts with | MkPi domain codomain =>
-                    check_map PiList PiList (fun (tail : PiList) =>
-                        match tail with
-                        | MkPiList domains body => MkPiList(Cons CoreTerm domain domains, body)
-                        end) (peel fuel' codomain)
-                end
-            end)
+    | S fuel' => if let Z := (fuel' : Nat) then CheckErr PiList CheckResourceLimit else
+        let resolved : CheckResult CoreTerm := if let CPi _ _ := (typ : CoreTerm) then CheckOk CoreTerm typ
+          else check_from_normalize CoreTerm (whnf_checked_worker fuel' sig typ) in
+        match resolved with
+        | CheckErr failure => CheckErr PiList failure
+        | CheckOk head => if let CPi domain codomain := (head : CoreTerm) then
+            prepend_pi_domain domain (peel fuel' codomain)
+          else CheckOk(PiList, MkPiList(Nil CoreTerm, head))
+        end
     end;
 
 def pi_arity : CoreTerm -> Nat :=
@@ -175,10 +198,14 @@ def apply_case_arguments (head : CoreTerm) (params : List CoreTerm) (depth : Nat
       | Cons param rest => apply_params rest (CApp term (lift depth param))
       end) params head;
 
-def branch_expected (ind : Nat) (nparams : Nat) (params : List CoreTerm) (p : CoreTerm) (j : Nat) (arg_types : List CoreTerm) (index_args : List CoreTerm) : CoreTerm :=
-    let k : Nat := length CoreTerm arg_types in
+-- Use the length of arg_types as the depth. The declared arity can be wrong.
+def branch_expected_at_depth (ind nparams : Nat) (params : List CoreTerm) (p : CoreTerm)
+    (j depth : Nat) (arg_types index_args : List CoreTerm) : CoreTerm :=
     mk_pis arg_types
-      (CApp (mk_app(lift k p, index_args)) (apply_case_arguments (CConstruct ind j nparams) params k));
+      (CApp (mk_app(lift depth p, index_args)) (apply_case_arguments (CConstruct ind j nparams) params depth));
+
+def branch_expected (ind : Nat) (nparams : Nat) (params : List CoreTerm) (p : CoreTerm) (j : Nat) (arg_types : List CoreTerm) (index_args : List CoreTerm) : CoreTerm :=
+    branch_expected_at_depth ind nparams params p j (length CoreTerm arg_types) arg_types index_args;
 
 def return_pred_indices_indexed (sig : CheckEnvironment) (ind : Nat) (nindices : Nat)
     (params : List CoreTerm) : Nat -> Nat -> CoreTerm -> CoreTerm -> CheckResult Unit :=
@@ -202,25 +229,26 @@ def return_pred_indices_indexed (sig : CheckEnvironment) (ind : Nat) (nindices :
             end)
     end;
 
+-- Both callers resolve ind in sig before passing its declaration.
+def return_pred_from_decl (fuel : Nat) (sig : CheckEnvironment) (ind : Nat) (nparams : Nat)
+    (decl : IndDecl) (params : List CoreTerm) (p_ty : CoreTerm) : CheckResult Unit :=
+    let (MkIndDecl _ declared_params indices sort _) := decl in
+    let nindices : Nat := length CoreTerm indices in
+    let index_telescope : CoreTerm := match indices with | Nil => CSort sort
+      | Cons _ _ => instantiate_params
+          (mk_pis(params_types declared_params, mk_pis(indices, CSort sort))) params
+      end in
+    check_bind Unit Unit
+      (check_require (eqNat(nparams, length Param declared_params)) (CheckMalformedCore CheckCaseMetadata))
+      (fun (_shape : Unit) =>
+        return_pred_indices_indexed sig ind nindices params fuel nindices index_telescope p_ty);
+
 def check_return_pred_checked_indexed (fuel : Nat) (sig : CheckEnvironment) (ci : CaseInfo)
-    (params : List CoreTerm) (p_ty : CoreTerm) : CheckResult Unit := match ci with
-    | MkCaseInfo ind nparams _ => check_bind IndDecl Unit
-          (check_from_maybe IndDecl (CheckMalformedCore (CheckUnknownInductive ind))
-            (check_environment_ind ind sig))
-          (fun (idecl : IndDecl) => match idecl with
-            | MkIndDecl _ declared_params indices sort _ctors =>
-                let nindices : Nat := length CoreTerm indices in
-                let index_telescope : CoreTerm := match indices with | Nil => CSort sort
-                  | Cons _ _ => instantiate_params
-                      (mk_pis(params_types declared_params, mk_pis(indices, CSort sort))) params
-                  end in
-                check_bind Unit Unit
-                  (check_require (eqNat(nparams, length Param declared_params))
-                    (CheckMalformedCore CheckCaseMetadata))
-                  (fun (_shape : Unit) =>
-                    return_pred_indices_indexed sig ind nindices params fuel nindices index_telescope p_ty)
-            end)
-    end;
+    (params : List CoreTerm) (p_ty : CoreTerm) : CheckResult Unit :=
+    let (MkCaseInfo ind nparams _) := ci in
+    check_bind IndDecl Unit
+      (check_from_maybe IndDecl (CheckMalformedCore (CheckUnknownInductive ind)) (check_environment_ind ind sig))
+      (fun (decl : IndDecl) => return_pred_from_decl fuel sig ind nparams decl params p_ty);
 
 def asInd (t : CoreTerm) : Maybe Nat := match t with
     | CInd n => Just Nat n

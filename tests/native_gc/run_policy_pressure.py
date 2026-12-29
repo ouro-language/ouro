@@ -17,8 +17,8 @@ ROOT = Path(__file__).resolve().parents[2]
 
 ENTRY = "tests/native_gc/policy_pressure.ouro"
 COLLECTOR = "runtime/managed_collect.ouro"
-REFERENCE_FLOOR = b"let minimum : USize := usize_shift_left(one, raw_size_to_u32 (usize_add(eight, usize_add eight four))) in"
-LARGER_FLOOR = b"let minimum : USize := usize_shift_left(one, raw_size_to_u32 (usize_add(usize_add eight eight, usize_add four (usize_add one one)))) in"
+REFERENCE_FLOOR = b"let minimum : USize := usize_shift_left (usize_literal 1) (u32_literal 20) in"
+LARGER_FLOOR = b"let minimum : USize := usize_shift_left (usize_literal 1) (u32_literal 22) in"
 POLICIES = {"floor-1mib": 1 << 20, "floor-4mib": 1 << 22}
 HEADER = struct.Struct("<8Q")
 SAMPLE = struct.Struct("<2Q")

@@ -2,7 +2,8 @@
 -- existing ABI; ordinary captured values use the managed object ABI v1.
 import "managed_symbol_index.ouro", "../erasure_checked.ouro", "nat_index.ouro", "../erasure.ouro", "../source_text.ouro", "mir_model.ouro", "lower_model.ouro",
   "x64.ouro", "pe_model.ouro", "codegen_model.ouro", "../primitive_model.ouro",
-  "../file_check_model.ouro", "../file_check_environment.ouro", "lower_boundary.ouro", "lower_loop.ouro",
+  "../file_check_model.ouro", "../file_check_environment.ouro", "../primitive_check.ouro",
+  "lower_boundary.ouro", "lower_loop.ouro",
   "lower_constants.ouro", "lower_types.ouro", "../primitive_roles.ouro", "origin_model.ouro";
 
 -- Construction is a distinct stage, not evidence of MIR acceptance. The
@@ -10,31 +11,38 @@ import "managed_symbol_index.ouro", "../erasure_checked.ouro", "nat_index.ouro",
 inductive ManagedProgramParts : Type :=
   | ManagedProgramOf : CheckedProgram -> List LowerContract -> MirProgram -> ManagedProgramParts;
 
--- Construction derives both lookups from the original ordered tables.
--- nat_index_lookup_from retains the first occurrence, as do lower_label
--- and lower_find_contract. No new checked declaration or role is added.
+-- Name and contract lookups keep the first occurrence. Role and intrinsic
+-- lists retain all matches in checked declaration order.
 inductive ManagedLookups : Type :=
   | ManagedLookupsOf : (Nat -> Maybe (Pair (List Nat) Nat)) -> (Nat -> Bool)
-      -> (Nat -> CoreTerm -> CheckResult CoreTerm) -> List Entry -> (List Nat -> Maybe Nat) -> ManagedLookups;
+      -> (Nat -> CoreTerm -> CheckResult CoreTerm) -> List Entry -> (List Nat -> Maybe Nat)
+      -> List PrimitiveResolved -> ManagedLookups;
 
 inductive ManagedCompiler : Type :=
   | ManagedCompilerUsing : CheckedProgram -> List Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat
       -> (Nat -> Maybe LowerContract) -> CheckEnvironment
       -> ManagedLookups -> Bool -> ManagedCompiler;
 
-def managed_compiler_from_program (program : CheckedProgram) (types : List Nat)
+private def managed_compiler_from_symbols (program : CheckedProgram) (types : List Nat)
     (allocator collector release inspect exit base : Nat) (contracts : List LowerContract)
-    (environment : CheckEnvironment) : ManagedCompiler :=
+    (environment : CheckEnvironment) (symbols : List Nat -> Maybe Nat) : ManagedCompiler :=
     let (MkIntern rows _ _ _) := checked_program_intern program in
     let identify (item : Pair (List Nat) Nat) : Nat := let (MkPair _ id) := item in id in
     let names := nat_index_lookup_from (Pair (List Nat) Nat) identify rows in
     let is_type := erasure_type_global_lookup types in
+    let entries := checked_program_entries program in
     let roles := filter Entry (fun (item : Entry) =>
-      if let MkRoleEntry _ := item then True else False) (checked_program_entries program) in
+      if let MkRoleEntry _ := item then True else False) entries in
     ManagedCompilerUsing program types allocator collector release inspect exit base
       (nat_index_lookup_from LowerContract lower_contract_id contracts) environment
-      (ManagedLookupsOf names is_type (erasure_prepare_in environment is_type) roles
-        (managed_symbol_projection program environment)) False;
+      (ManagedLookupsOf names is_type (erasure_prepare_in environment is_type) roles symbols
+        (primitive_environment entries)) False;
+
+def managed_compiler_from_program (program : CheckedProgram) (types : List Nat)
+    (allocator collector release inspect exit base : Nat) (contracts : List LowerContract)
+    (environment : CheckEnvironment) : ManagedCompiler :=
+    managed_compiler_from_symbols program types allocator collector release inspect exit base contracts
+      environment (managed_symbol_projection program environment);
 
 -- A single global can be inspected or lowered on its own. Only the
 -- traversal of the whole pending set can pair all direct calls with their
@@ -85,6 +93,12 @@ def managed_compiler_environment (compiler : ManagedCompiler) : CheckEnvironment
 def managed_compiler_lookups (compiler : ManagedCompiler) : ManagedLookups :=
     match compiler with | ManagedCompilerUsing _ _ _ _ _ _ _ _ _ _ tables _ => tables end;
 
+def managed_compiler_roles (compiler : ManagedCompiler) : List Entry :=
+    let (ManagedLookupsOf _ _ _ roles _ _) := managed_compiler_lookups compiler in roles;
+
+def managed_compiler_bindings (compiler : ManagedCompiler) : List PrimitiveResolved :=
+    let (ManagedLookupsOf _ _ _ _ _ bindings) := managed_compiler_lookups compiler in bindings;
+
 def managed_descriptor (compiler : ManagedCompiler) (kind : Nat) : Nat :=
     match compiler with | ManagedCompilerUsing _ _ _ _ _ _ _ base _ _ _ _ => add base kind end;
 
@@ -92,7 +106,7 @@ def managed_compiler_contract (compiler : ManagedCompiler) (id : Nat) : Maybe Lo
     match compiler with | ManagedCompilerUsing _ _ _ _ _ _ _ _ raw _ _ _ => raw id end;
 
 def managed_compiler_label (compiler : ManagedCompiler) (id : Nat) : Either NativeLowerError (List Nat) :=
-    match managed_compiler_lookups compiler with | ManagedLookupsOf names _ _ _ _ =>
+    match managed_compiler_lookups compiler with | ManagedLookupsOf names _ _ _ _ _ =>
       match names id with
       | Nothing => Left NativeLowerError (List Nat) (LowerMetadataMismatch id)
       | Just item => let (MkPair name _) := item in Right NativeLowerError (List Nat) name end end;
@@ -139,10 +153,27 @@ def managed_source_symbol_using (program : CheckedProgram) (environment : CheckE
             end end
         end) names (Nothing Nat) end;
 
-def managed_compiler_symbol (compiler : ManagedCompiler) (name : List Nat) : Either NativeLowerError Nat :=
-    let (ManagedLookupsOf _ _ _ _ candidate) := managed_compiler_lookups compiler in
+private def managed_projected_symbol (program : CheckedProgram) (environment : CheckEnvironment)
+    (candidate : List Nat -> Maybe Nat) (name : List Nat) : Either NativeLowerError Nat :=
     if let Just id := candidate name then Right NativeLowerError Nat id
-    else managed_source_symbol_using (managed_compiler_program compiler) (managed_compiler_environment compiler) name;
+    else managed_source_symbol_using program environment name;
+
+def managed_compiler_symbol (compiler : ManagedCompiler) (name : List Nat) : Either NativeLowerError Nat :=
+    let (ManagedCompilerUsing program _ _ _ _ _ _ _ _ environment lookups _) := compiler in
+    let (ManagedLookupsOf _ _ _ _ candidate _) := lookups in
+    managed_projected_symbol program environment candidate name;
+
+def managed_runtime_compiler (program : CheckedProgram) (environment : CheckEnvironment)
+    (types : List Nat) (base : Nat) : Either NativeLowerError ManagedCompiler :=
+    let symbols : List Nat -> Maybe Nat := managed_symbol_projection program environment in
+    let resolve : List Nat -> Either NativeLowerError Nat := managed_projected_symbol program environment symbols in
+    lower_bind Nat ManagedCompiler (resolve b"managed_allocate_raw") (fun (allocator : Nat) =>
+      lower_bind Nat ManagedCompiler (resolve b"managed_collect") (fun (collector : Nat) =>
+        lower_bind Nat ManagedCompiler (resolve b"managed_release_all") (fun (release : Nat) =>
+          lower_bind Nat ManagedCompiler (resolve b"managed_inspect_roots") (fun (inspect : Nat) =>
+            lower_map Nat ManagedCompiler (fun (exit : Nat) =>
+              managed_compiler_from_symbols program types allocator collector release inspect exit base
+                ([] : List LowerContract) environment symbols) (resolve b"windows_exit_process")))));
 
 def managed_source_symbol (program : CheckedProgram) (name : List Nat) : Either NativeLowerError Nat :=
     managed_source_symbol_using program
@@ -154,13 +185,13 @@ def managed_source_symbol (program : CheckedProgram) (name : List Nat) : Either 
 def managed_runtime_definition (compiler : ManagedCompiler) (fuel : Nat) (name : List Nat)
     (expected : CoreTerm) : Either NativeLowerError Nat :=
     lower_bind Nat Nat (managed_compiler_symbol compiler name) (fun (id : Nat) =>
-      match lower_find_entry(id, managed_compiler_entries compiler) with
+      let environment := managed_compiler_environment compiler in
+      match check_environment_lookup id environment with
       | Nothing => Left NativeLowerError Nat (LowerUnknownGlobal id)
       | Just entry => match entry with
         | MkEntry _ annotation body => match body with
           | Nothing => Left NativeLowerError Nat (LowerBodyMismatch id)
-          | Just _ => let environment : CheckEnvironment := managed_compiler_environment compiler in
-              lower_bind CoreTerm Nat (lower_normalize fuel environment annotation) (fun (normal : CoreTerm) =>
+          | Just _ => lower_bind CoreTerm Nat (lower_normalize fuel environment annotation) (fun (normal : CoreTerm) =>
                 lower_bind CoreTerm Nat (lower_normalize fuel environment expected) (fun (wanted : CoreTerm) =>
                   lower_map(Unit, Nat, fun (_ : Unit) => id, lower_core_equal fuel id normal wanted))) end
         | MkBoundEntry _ _ _ | MkIndEntry _ _ | MkRoleEntry _ =>
@@ -303,7 +334,7 @@ def managed_require_equal (left : MirValue) (right : MirValue) (state : ManagedS
       (fun (result : ManagedResult) => match result with | ManagedResultOf condition next => managed_guard condition next end);
 
 def managed_erased_argument (compiler : ManagedCompiler) (scope : ManagedScope) (argument : CoreTerm) : Bool :=
-    let (ManagedLookupsOf _ is_type _ _ _) := managed_compiler_lookups compiler in
+    let (ManagedLookupsOf _ is_type _ _ _ _) := managed_compiler_lookups compiler in
     is_type_arg_using is_type (fun (index : Nat) =>
       match compiler_nth (Maybe MirValue) scope index with
       | Nothing => False | Just binding => match binding with | Nothing => True | Just _ => False end end) argument;
@@ -372,7 +403,7 @@ def managed_constructor (compiler : ManagedCompiler) (family : Nat) (tag : MirVa
 
 def managed_boolean (compiler : ManagedCompiler) (condition : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    lower_bind Nat ManagedResult (lower_role_identity(managed_compiler_entries compiler, PrimitiveBoolRole))
+    lower_bind Nat ManagedResult (lower_role_identity(managed_compiler_roles compiler, PrimitiveBoolRole))
       (fun (family : Nat) => managed_then (managed_convert MirUSize MirZeroExtend condition state)
         (fun value next =>
           managed_then (managed_binary MirUSize MirSub (managed_bits MirUSize 1) value next)
@@ -381,7 +412,7 @@ def managed_boolean (compiler : ManagedCompiler) (condition : MirValue) (state :
 
 def managed_unbox_boolean (compiler : ManagedCompiler) (value : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    lower_bind Nat ManagedResult (lower_role_identity(managed_compiler_entries compiler, PrimitiveBoolRole))
+    lower_bind Nat ManagedResult (lower_role_identity(managed_compiler_roles compiler, PrimitiveBoolRole))
       (fun (family : Nat) => lower_bind ManagedState ManagedResult (managed_expect_descriptor compiler 1 value state)
         (fun (checked : ManagedState) => managed_then (managed_load MirUSize value 32 checked)
           (fun actual next =>
@@ -399,6 +430,9 @@ def managed_unbox_boolean (compiler : ManagedCompiler) (value : MirValue) (state
                                 (fun bits after =>
                                   managed_convert MirU8 MirNarrow bits after))))))))));
 
+private def managed_load_capture (index : Nat) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    managed_load MirManagedPtr (MirUse 0) (40 + 8 * index) state;
+
 private def managed_capture_fields : ManagedScope -> Nat -> ManagedState
     -> Either NativeLowerError (Pair ManagedScope ManagedState) :=
   fix capture (scope : ManagedScope) (index : Nat) (state : ManagedState)
@@ -412,19 +446,27 @@ private def managed_capture_fields : ManagedScope -> Nat -> ManagedState
             MkPair ManagedScope ManagedState (Cons(Maybe MirValue, Nothing MirValue, values)) after end)
           (capture rest index state)
       | Just _ => lower_bind ManagedResult (Pair ManagedScope ManagedState)
-          (managed_load(MirManagedPtr, MirUse 0, 40 + 8 * index, state))
+          (managed_load_capture index state)
           (fun (loaded : ManagedResult) => match loaded with | ManagedResultOf value next =>
             lower_map (Pair ManagedScope ManagedState) (Pair ManagedScope ManagedState)
               (fun (tail : Pair ManagedScope ManagedState) => match tail with | MkPair values after =>
                 MkPair ManagedScope ManagedState (Cons(Maybe MirValue, Just MirValue value, values)) after end)
               (capture rest (S index) next) end) end end;
 
+private def managed_at_most_one_capture : ManagedScope -> Bool -> Bool :=
+    fix scan (scope : ManagedScope) (seen : Bool) : Bool :=
+      match scope with
+      | Nil => True
+      | Cons slot rest => match slot with
+        | Nothing => scan rest seen
+        | Just _ => if seen then False else scan rest True end end;
+
 -- The environment argument is already a traced pointer. Zero captures use
 -- null. A single capture uses that pointer directly, retaining erased slots
 -- in the lexical scope. Two or more use the ordinary kind-2 environment.
 def managed_capture_scope (scope : ManagedScope) (index : Nat) (state : ManagedState)
     : Either NativeLowerError (Pair ManagedScope ManagedState) :=
-    if eqNat index 0 && nullb MirValue (drop MirValue 1 (managed_values scope)) then
+    if eqNat index 0 && managed_at_most_one_capture scope False then
       let bind (slot : Maybe MirValue) : Maybe MirValue := match slot with
         | Nothing => Nothing MirValue | Just _ => Just MirValue (MirUse 0) end in
       Right NativeLowerError (Pair ManagedScope ManagedState)
@@ -485,20 +527,60 @@ def managed_invoke (compiler : ManagedCompiler) (kind : Nat) (closure : MirValue
 
 def ManagedActionBody : Type := List MirValue -> ManagedState -> Either NativeLowerError ManagedResult;
 
-def managed_callable (compiler : ManagedCompiler) (kind : Nat) (name : List Nat) (captures : List MirValue)
+-- These captures have no erased slots. The suffix belongs to the callee and never enters the environment.
+private def managed_load_values (suffix : List MirValue)
+    : List MirValue -> Nat -> ManagedState -> Either NativeLowerError ManagedFields :=
+  fix load (captures : List MirValue) (index : Nat) (state : ManagedState) : Either NativeLowerError ManagedFields :=
+    match captures with
+    | Nil => Right NativeLowerError ManagedFields (ManagedFieldsOf suffix state)
+    | Cons _ rest => match managed_load_capture index state with
+      | Left err => Left NativeLowerError ManagedFields err
+      | Right result => let (ManagedResultOf value next) := result in
+        match load rest (S index) next with
+        | Left err => Left NativeLowerError ManagedFields err
+        | Right fields => let (ManagedFieldsOf values after) := fields in
+            Right NativeLowerError ManagedFields (ManagedFieldsOf (Cons MirValue value values) after)
+        end end end;
+
+private def managed_callable_body (compact : Bool) (captures suffix : List MirValue)
+    (body : ManagedActionBody) (entered : ManagedState) : Either NativeLowerError ManagedResult :=
+    match captures with
+    | Nil => body suffix entered
+    | Cons _ rest =>
+        if andb compact (nullb MirValue rest) then body (Cons MirValue (MirUse 0) suffix) entered
+        else match managed_load_values suffix captures 0 entered with
+          | Left err => Left NativeLowerError ManagedResult err
+          | Right fields => let (ManagedFieldsOf values ready) := fields in body values ready
+          end
+    end;
+
+private def managed_callable_using (compiler : ManagedCompiler) (compact : Bool) (kind : Nat) (name : List Nat)
+    (captures suffix : List MirValue)
     (body : ManagedActionBody) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     let caller : LowerState := managed_flow state in
-    lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_symbol state)
-      (fun (fresh : Pair Nat ManagedState) => match fresh with | MkPair symbol reserved =>
-        lower_bind (Pair ManagedScope ManagedState) ManagedResult
-          (managed_capture_scope (map(MirValue, Maybe MirValue, Just MirValue, captures)) 0
-            (managed_with_flow(reserved, lower_empty_state 2)))
-          (fun (captured : Pair ManagedScope ManagedState) => match captured with | MkPair environment entered =>
-            managed_then (body(managed_values environment, entered)) (fun value after =>
-              let function : MirFunction := managed_finish_function symbol name
-                ([MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirManagedPtr] : List MirLocal) value after in
-              managed_emit_callable compiler kind symbol False captures
-                (managed_with_flow(managed_add_function function after, caller))) end) end);
+    match managed_fresh_symbol state with
+    | Left err => Left NativeLowerError ManagedResult err
+    | Right fresh => let (MkPair symbol reserved) := fresh in
+        let entered : ManagedState := managed_with_flow reserved (lower_empty_state 2) in
+        match managed_callable_body compact captures suffix body entered with
+        | Left err => Left NativeLowerError ManagedResult err
+        | Right result => let (ManagedResultOf value after) := result in
+          let function : MirFunction := managed_finish_function symbol name
+            ([MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirManagedPtr] : List MirLocal) value after in
+          let resumed : ManagedState := managed_with_flow (managed_add_function function after) caller in
+          if compact then managed_emit_callable compiler kind symbol False captures resumed
+          else managed_emit_environment compiler kind symbol False captures resumed
+        end
+    end;
+
+def managed_callable (compiler : ManagedCompiler) (kind : Nat) (name : List Nat) (captures : List MirValue)
+    (body : ManagedActionBody) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    managed_callable_using compiler True kind name captures [] body state;
+
+def managed_partial_callable (compiler : ManagedCompiler) (compact : Bool) (name : List Nat)
+    (captures : List MirValue) (body : ManagedActionBody) (state : ManagedState)
+    : Either NativeLowerError ManagedResult :=
+    managed_callable_using compiler compact 3 name captures [MirUse 1] body state;
 
 def managed_action (compiler : ManagedCompiler) (captures : List MirValue)
     (body : ManagedActionBody) (state : ManagedState) : Either NativeLowerError ManagedResult :=
@@ -530,5 +612,5 @@ def managed_action_pure (compiler : ManagedCompiler) (value : MirValue) (state :
         | Cons _ _ => Left NativeLowerError ManagedResult (LowerInvalidCall 0) end end) state;
 
 def managed_unit_value (compiler : ManagedCompiler) (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind Nat ManagedResult (lower_role_identity(managed_compiler_entries compiler, PrimitiveUnitRole))
+    lower_bind Nat ManagedResult (lower_role_identity(managed_compiler_roles compiler, PrimitiveUnitRole))
       (fun (unit : Nat) => managed_constructor compiler unit (managed_bits MirUSize 0) ([] : List MirValue) state);

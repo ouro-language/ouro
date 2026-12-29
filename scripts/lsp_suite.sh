@@ -134,6 +134,7 @@ DEF_LINE=$((WIDGET_LINE - 1))
 	frame "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"$SAMPLE_URI\"}}}"
 	frame '{"jsonrpc":"2.0","id":10,"method":"workspace/symbol","params":{"query":"widget"}}'
 	frame "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"textDocument/prepareRename\",\"params\":{\"textDocument\":{\"uri\":\"$SAMPLE_URI\"},\"position\":{\"line\":$DEF_LINE,\"character\":$WIDGET_COL}}}"
+	frame "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"textDocument/references\",\"params\":{\"textDocument\":{\"uri\":\"$SAMPLE_URI\"},\"position\":{\"line\":$DEF_LINE,\"character\":$WIDGET_COL},\"context\":{\"includeDeclaration\":false}}}"
 	frame "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"$SAMPLE_URI\"},\"position\":{\"line\":0,\"character\":0}}}"
 	frame "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"$MESSY_URI\",\"languageId\":\"ouro\",\"version\":1,\"text\":\"$(json_text "$MESSY")\"}}}"
 	frame "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"$MESSY_URI\"},\"options\":{\"tabSize\":4,\"insertSpaces\":true}}}"
@@ -213,23 +214,33 @@ fi
 want diagnostics-cleared-on-close "\"uri\":\"$BROKEN_URI\",\"diagnostics\":\[\]"
 want shutdown '"id":7,"result":null'
 
-if "$PYTHON" - "$OUT/session.out" <<'PY'
+if "$PYTHON" - "$OUT/session.out" "$SAMPLE_URI" "$DEF_LINE" <<'PY'
 import pathlib, sys
 sys.path.insert(0, str(pathlib.Path("scripts").resolve()))
 from ourosmith.surface.tools import responses
 messages = responses(pathlib.Path(sys.argv[1]).read_bytes().decode("utf-8"))
 initialize = [message for message in messages if message.get("id") == 1]
 assert len(initialize) == 1, initialize
-assert "renameProvider" not in initialize[0]["result"]["capabilities"], initialize
-for request_id in (6, 11):
+capabilities = initialize[0]["result"]["capabilities"]
+assert capabilities["renameProvider"] == {"prepareProvider": True}, initialize
+assert capabilities["referencesProvider"] is True, initialize
+uri, line = sys.argv[2], int(sys.argv[3])
+def widget_span(row, column):
+    return {"start": {"line": row, "character": column}, "end": {"line": row, "character": column + 6}}
+declaration, use = widget_span(line, 4), widget_span(line + 4, 25)
+expected = {
+    6: {"changes": {uri: [{"range": span, "newText": "widget2"} for span in (declaration, use)]}},
+    11: declaration,
+    12: [{"uri": uri, "range": use}],
+}
+for request_id, result in expected.items():
     replies = [message for message in messages if message.get("id") == request_id]
-    assert len(replies) == 1, replies
-    assert replies[0]["error"]["code"] == -32601 and "result" not in replies[0], replies
+    assert replies == [{"jsonrpc": "2.0", "id": request_id, "result": result}], replies
 PY
 then
-	ok "rename capability omitted and both requests rejected"
+	ok "prepareRename, rename and references identify the declaration and its use"
 else
-	bad rename-unavailable "unexpected capability or response"
+	bad rename "unexpected capability, edit or reference"
 fi
 
 "$PYTHON" - "$OUT/envelopes.in" <<'PY'
@@ -266,7 +277,7 @@ from ourosmith.surface.tools import responses
 messages = responses(pathlib.Path(sys.argv[1]).read_bytes().decode("utf-8"))
 assert len(messages) == 9, messages
 assert messages[0]["id"] == 700 and "result" in messages[0], messages
-assert "renameProvider" not in messages[0]["result"]["capabilities"], messages[0]
+assert messages[0]["result"]["capabilities"]["renameProvider"] == {"prepareProvider": True}, messages[0]
 for message, request_id in zip(messages[1:7], [None, None, None, 701, None, 702]):
     assert message["id"] == request_id and message["error"]["code"] == -32600, message
 assert messages[7]["id"] is None and messages[7]["error"]["code"] == -32601, messages
@@ -335,7 +346,7 @@ for line, base in [(3, 711), (4, 715)]:
     definition = replies[base + 1]["result"]
     assert definition["uri"] == expected["uri"] and definition["range"]["start"]["line"] == 2, definition
     rename = replies[base + 2]
-    assert rename["error"]["code"] == -32601 and "result" not in rename, rename
+    assert rename == {"jsonrpc": "2.0", "id": base + 2, "result": None}, rename
     assert [item["label"] for item in replies[base + 3]["result"]] == ["target"], replies[base + 3]
 assert all(item["location"]["uri"] == expected["uri"] for item in replies[719]["result"]), replies[719]
 assert replies[720]["result"] is None, replies[720]
@@ -1340,8 +1351,14 @@ if find "$ROOT/_build" "$ATTACK_BUILD" -maxdepth 1 -type f -name 'ouro_tmp_*' -p
 else
 	ok "unique LSP scratch cleaned after success and failure"
 fi
-if grep -q 'ouro-lsp-format\.ouro\|ouro-lsp-buf\.ouro' tools/lsp.ouro; then
+set -- tools/lsp.ouro
+if [ -z "$NATIVE_TOOLS" ]; then
+	set -- "$@" tools/hosted/lsp.ouro
+fi
+if grep -q 'ouro-lsp-format\.ouro\|ouro-lsp-buf\.ouro' "$@"; then
 	bad fixed-scratch "fixed scratch name remains in LSP source"
+elif [ "$?" -ne 1 ]; then
+	bad fixed-scratch "cannot read LSP sources"
 else
 	ok "fixed scratch names removed"
 fi

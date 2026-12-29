@@ -1,0 +1,58 @@
+-- Export exactly the declared native toolchain. The input may be a full
+-- repository. The destination is new and must pass standalone validation.
+import "native_source_inventory.ouro", "native_toolchain_actions.ouro", "native_toolchain_model.ouro", "native_build_output.ouro",
+  "native_release_native.ouro", "native_source_policy.ouro", "native_source_catalog.ouro",
+  "../std/fs_create.ouro", "../std/pathx.ouro", "../std/fs.ouro";
+
+private def native_sources_fail (cause : String) : IO (Either NativeToolchainError Unit) :=
+    native_toolchain_fail Unit (ToolchainInputError cause);
+
+-- Use the same bounded, contained reads and staged writes as native rebuilds.
+-- Rechecking both manifests also covers a source replaced during the copy.
+private def native_sources_verify (source output digest : String) : IO (Either NativeToolchainError Unit) :=
+    match! native_release_source_evidence output (Nothing String) with
+    | Left cause => native_sources_fail cause
+    | Right result =>
+        if notb (prim_string_eq digest (snd (List String) String result)) then
+          native_sources_fail "copied source manifest changed"
+        else match! native_release_inputs_checked source with
+          | Left cause => native_sources_fail cause
+          | Right after => if prim_string_eq digest after then native_toolchain_ok Unit MkUnit
+              else native_sources_fail "original source manifest changed"
+          end
+    end;
+
+private def native_sources_publish (source output digest : String) : IO (Either NativeToolchainError Unit) :=
+    let budget := native_toolchain_source_cap native_toolchain_policy in
+    match! native_toolchain_capture source budget native_source_names with
+    | Left cause => native_toolchain_fail Unit cause
+    | Right files =>
+        match! native_toolchain_root_read source (native_toolchain_image_cap native_toolchain_policy)
+          native_release_seed_path with
+        | Left cause => native_toolchain_fail Unit cause
+        | Right seed =>
+            match! fs_create_dir_exclusive_checked output with
+            | Left cause => native_toolchain_fail Unit (ToolchainCreateError output cause)
+            | Right _ => match! native_toolchain_copy output files with
+              | Left cause => native_toolchain_fail Unit cause
+              | Right _ => match! native_toolchain_write (native_toolchain_join output native_release_seed_path) seed with
+                | Left cause => native_toolchain_fail Unit cause
+                | Right _ => native_sources_verify source output digest
+                end
+              end
+            end
+        end
+    end;
+
+def native_sources_run (generate : Bool) (request : NativeToolchainRequest)
+    : IO (Either NativeToolchainError Unit) :=
+    let (NativeToolchainRequestOf directory destination) := request in
+    do let! source := prim_fs_realpath directory;
+       let! parent := prim_fs_realpath (native_build_dirname destination);
+       if str_null source || str_null parent then native_sources_fail "cannot resolve source or output parent"
+       else let output := native_toolchain_join parent (path_basename destination) in
+         if generate then native_sources_generate source output
+         else match! native_release_inputs_checked directory with
+           | Left cause => native_sources_fail cause
+           | Right digest => native_sources_publish source output digest
+           end;

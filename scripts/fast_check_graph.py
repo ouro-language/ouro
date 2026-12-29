@@ -5,6 +5,7 @@ import os
 import posixpath
 import re
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path, PureWindowsPath
 
 from repo_support import decode_source_text, hash_json, read_json_object_or_none, sha256_bytes, write_json_atomic_compact
@@ -146,11 +147,17 @@ def _update_index(previous: dict | None, text: str, digest: str, changed: bool) 
 def plan_changes(root: Path, changed: list[str], sources: list[str], cache_dir: Path | None, *,
                  include_changed: bool = True) -> ChangePlan:
     root = root.resolve(strict=True)
+    root_prefix = root.as_posix().rstrip("/") + "/"
     seeds = {_relative("", name) for name in changed}
     listed = {_relative("", name) for name in sources}
     entries = listed | {name for name in seeds if include_changed and name.endswith(".ouro")}
     cache_file = cache_dir / "declaration-fingerprints-v1.json" if cache_dir is not None else None
     saved = _saved(cache_file, root)
+    relative_import = cache(_relative)
+
+    def resolve(owner: str, target: str) -> str:
+        return relative_import(posixpath.dirname(owner), target)
+
     updated = {}
     differences = {}
     errors = {}
@@ -180,7 +187,7 @@ def plan_changes(root: Path, changed: list[str], sources: list[str], cache_dir: 
         try:
             text = decode_source_text(data)
             # Import edges come from the live source. Cached hashes only explain declaration changes.
-            imports = tuple(quoted_import_targets(text, name, resolve=lambda owner, target: _relative(posixpath.dirname(owner), target)))
+            imports = tuple(quoted_import_targets(text, name, resolve=resolve))
             if cache_file:
                 row, hit, delta = _update_index(saved.get(name), text, digest, name in seeds)
                 if row is not None:
@@ -190,7 +197,8 @@ def plan_changes(root: Path, changed: list[str], sources: list[str], cache_dir: 
                     differences[name] = delta
         except ValueError as exc:
             errors[name] = str(exc)
-        physical = file.relative_to(root).as_posix()
+        # Path equality can hide case changes in a resolved Windows path.
+        physical = name if file.as_posix() == root_prefix + name else file.relative_to(root).as_posix()
         edges = imports if physical == name else (*imports, physical)
         modules[name] = ModulePlan(name, FileDigest(name, digest, len(data)), edges, (), digest)
         pending.extend(imports)

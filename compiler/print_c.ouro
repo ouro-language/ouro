@@ -42,7 +42,17 @@ def showNat_go : Nat -> Nat -> List Nat -> List Nat :=
         end
     end;
 
-def showNat (n : Nat) : List Nat := match n with | Z => [48] | S _ => showNat_go n n (Nil Nat) end;
+def showNat (n : Nat) : List Nat := match n with
+    | Z => [48]
+    | S _ => if compiler_lt_nat n ten then [add n 48]
+        else let hundred : Nat := 100 in
+          if compiler_lt_nat n hundred then
+            let (MkPair tens units) := divmod10 n in [add tens 48, add units 48]
+          else let (MkPair prefix suffix) := divmod10_scaled n n hundred 1 in
+            let (MkPair tens units) := divmod10 suffix in
+            let zero : Nat := 48 in
+            showNat_go prefix prefix [add tens zero, add units zero]
+    end;
 
 def c_fuel : List Nat := b"/*fuel*/undefined";
 
@@ -218,11 +228,11 @@ def c_escape_bytes : List Nat -> List Nat :=
 
 -- Each unary constructor spends one expression step and one argument step.
 -- The nullary base also needs an expression step. Short chains stay inline.
-def c_chain_length : Nat -> JsIR -> Nat -> Maybe Nat :=
+def c_chain_depth (minimum : Nat) : Nat -> JsIR -> Nat -> Maybe Nat :=
   fix scan (fuel : Nat) (term : JsIR) (depth : Nat) : Maybe Nat :=
     match fuel with | Z => Nothing Nat
     | S next => if let JCtor _ tag fields := term then match fields with
-        | Nil => if compiler_lt_nat depth 8 then Nothing Nat
+        | Nil => if compiler_lt_nat depth minimum then Nothing Nat
             else if eqNat tag Z then Just Nat depth else Nothing Nat
         | Cons child tail => match tail with
             | Cons _ _ => Nothing Nat
@@ -234,6 +244,8 @@ def c_chain_length : Nat -> JsIR -> Nat -> Maybe Nat :=
       else Nothing Nat
     end;
 
+def c_chain_length : Nat -> JsIR -> Nat -> Maybe Nat := c_chain_depth 8;
+
 def c_chain_prefix : List Nat := [111, 117, 114, 111, 95, 99, 116, 111, 114, 95, 99, 104, 97, 105, 110, 40];
 
 def c_nat64_digits (bytes : List Nat) : List Nat :=
@@ -242,6 +254,12 @@ def c_nat64_digits (bytes : List Nat) : List Nat :=
       | Nil => tail
       | Cons byte next => let (MkPair high low) := divmod10_scaled 16 byte 16 1 in
           emit next (Cons Nat (hex high) (Cons Nat (hex low) tail)) end) bytes [41, 41];
+
+def c_ir_leaf (x : JsIR) : Bool := match x with
+    | JVar _ => True | JGlob _ => True | JStr _ => True
+    | JErr _ => True | JStrBytes _ => True | JNat64 _ => True
+    | JLam _ _ => False | JApp _ _ => False | JCtor _ _ _ => False
+    | JSwitch _ _ _ => False | JFix _ _ _ => False | JLet _ _ _ => False end;
 
 def emit_work_for (compact : Bool) (budget : Nat) (mode : EMode) : List Nat :=
   (fix emit (fuel : Nat) (m : EMode) (ordinary_head : Bool) : List Nat :=
@@ -272,7 +290,7 @@ def emit_work_for (compact : Bool) (budget : Nat) (mode : EMode) : List Nat :=
                   (append Nat (emit_clos path)
                     (append Nat c_comma
                       (append Nat
-                        (emit fuel' (EIr stack (prepend_c_path Z path) val) False)
+                        (emit fuel' (EIr stack (if c_ir_leaf val then path else prepend_c_path Z path) val) False)
                         c_rparen)))
             | JFix _fid _params _body => emit_fix path
             | JCtor _ind tag args =>
@@ -284,11 +302,15 @@ def emit_work_for (compact : Bool) (budget : Nat) (mode : EMode) : List Nat :=
                     if unary_tag_one then
                       -- Scan only the outer constructor. A failed scan leaves the
                       -- whole run on the original path, including any fuel error.
-                      let chain : Maybe Nat :=
-                        if compact then if ordinary_head then Nothing Nat else c_chain_length fuel j Z
-                        else Nothing Nat in
+                      let chain : Maybe Nat := if ordinary_head then Nothing Nat
+                        else if compact then c_chain_length fuel j Z else c_chain_depth Z fuel j Z in
                       match chain with
-                      | Just depth => append Nat c_chain_prefix (append Nat (showNat depth) c_rparen)
+                      | Just depth =>
+                          if compact then append Nat c_chain_prefix (append Nat (showNat depth) c_rparen)
+                          else (fix wrap (levels : Nat) (ends : List Nat) : List Nat := match levels with
+                            | Z => append Nat c_ctor (Cons Nat 48 (append Nat c_zero_args ends))
+                            | S rest => append Nat c_unary_ctor_one_prefix (wrap rest (append Nat c_arr_end ends))
+                            end) depth (Nil Nat)
                       | Nothing =>
                           let argument : List Nat := match fuel' with
                             | Z => c_fuel
@@ -317,10 +339,10 @@ def emit_work_for (compact : Bool) (budget : Nat) (mode : EMode) : List Nat :=
                 | Nothing =>
                     append Nat c_app
                       (append Nat
-                        (emit fuel' (EIr stack (prepend_c_path Z path) f) True)
+                        (emit fuel' (EIr stack (if c_ir_leaf f then path else prepend_c_path Z path) f) True)
                         (append Nat c_comma
                           (append Nat
-                            (emit fuel' (EIr stack (prepend_c_path (S Z) path) a) False)
+                            (emit fuel' (EIr stack (if c_ir_leaf a then path else prepend_c_path (S Z) path) a) False)
                             c_rparen)))
                 end
             | JSwitch scrut _ars bs =>
@@ -349,13 +371,12 @@ def emit_work_for (compact : Bool) (budget : Nat) (mode : EMode) : List Nat :=
             match xs with
             | Nil => Nil Nat
             | Cons x xs' =>
+                let child_path : List Nat := if c_ir_leaf x then path else prepend_c_path i path in
+                let argument : List Nat := emit fuel' (EIr stack child_path x) False in
                 match xs' with
-                | Nil => emit fuel' (EIr stack (prepend_c_path i path) x) False
-                | Cons y ys =>
-                    append Nat
-                      (emit fuel' (EIr stack (prepend_c_path i path) x) False)
-                      (append Nat c_comma
-                        (emit fuel' (EArgs stack path (S i) (Cons JsIR y ys)) False))
+                | Nil => argument
+                | Cons _ _ => append Nat argument
+                    (append Nat c_comma (emit fuel' (EArgs stack path (S i) xs') False))
                 end
             end
         | EBranches stack path i xs =>
@@ -421,19 +442,25 @@ def emit_defs_for (render : Nat -> EMode -> List Nat) (budget : Nat) (mode : DMo
             | JLet n val body =>
                 let inner : List Nat := Cons Nat n stack in
                 let bpath : List Nat := prepend_c_path (S Z) path in
-                append Nat
-                  (emit fuel' (DIr stack (prepend_c_path Z path) val) False)
-                  (append Nat (emit fuel' (DIr inner bpath body) False)
-                    (emit_fn path
-                      (render(big_fuel, EIr inner bpath body))))
+                let fn : List Nat := emit_fn path (render(big_fuel, EIr inner bpath body)) in
+                match fuel' with
+                | Z => append Nat c_fuel (append Nat c_fuel fn)
+                | S _ =>
+                    let tail : List Nat := if c_ir_leaf body then fn
+                      else append Nat (emit fuel' (DIr inner bpath body) False) fn in
+                    if c_ir_leaf val then tail
+                    else append Nat (emit fuel' (DIr stack (prepend_c_path Z path) val) False) tail
+                end
             | JApp f a =>
                 let constructor : Maybe JsIR := if ordinary_head then Nothing JsIR else reshape_ctor_app j in
                 match constructor with
                 | Just k => emit fuel' (DIr stack path k) False
-                | Nothing =>
-                    append Nat
-                      (emit fuel' (DIr stack (prepend_c_path Z path) f) True)
-                      (emit fuel' (DIr stack (prepend_c_path (S Z) path) a) False)
+                | Nothing => match fuel' with
+                    | Z => append Nat c_fuel c_fuel
+                    | S _ => append Nat
+                        (if c_ir_leaf f then Nil Nat else emit fuel' (DIr stack (prepend_c_path Z path) f) True)
+                        (if c_ir_leaf a then Nil Nat else emit fuel' (DIr stack (prepend_c_path (S Z) path) a) False)
+                    end
                 end
             | JCtor _ind _tag args =>
                 match fuel' with
@@ -447,7 +474,16 @@ def emit_defs_for (render : Nat -> EMode -> List Nat) (budget : Nat) (mode : DMo
                             match remaining with
                             -- Both the child and the empty tail exhaust their fuel.
                             | Z => append Nat c_fuel c_fuel
-                            | S _ => emit remaining (DIr stack (prepend_c_path Z path) first) False
+                            | S _ =>
+                                -- The nullary base needs one more step for its empty field list.
+                                let chain : Maybe Nat :=
+                                  if ordinary_head then Nothing Nat else c_chain_depth Z fuel' j Z in
+                                match chain with
+                                | Just _ => Nil Nat
+                                | Nothing =>
+                                    let nested : Bool := if let JCtor _ _ _ := (first : JsIR) then True else False in
+                                    emit remaining (DIr stack (prepend_c_path Z path) first) nested
+                                end
                             end
                         | Cons _ _ => emit fuel' (DList stack path Z args) False
                         end
@@ -463,10 +499,14 @@ def emit_defs_for (render : Nat -> EMode -> List Nat) (budget : Nat) (mode : DMo
         | DList stack path i xs =>
             match xs with
             | Nil => Nil Nat
-            | Cons x xs' =>
-                append Nat
-                  (emit fuel' (DIr stack (prepend_c_path i path) x) False)
-                  (emit fuel' (DList stack path (S i) xs') False)
+            | Cons x xs' => match fuel' with
+                | Z => append Nat c_fuel c_fuel
+                | S _ =>
+                    let rest : DMode := DList stack path (S i) xs' in
+                    if c_ir_leaf x then emit fuel' rest False
+                    else append Nat (emit fuel' (DIr stack (prepend_c_path i path) x) False)
+                      (emit fuel' rest False)
+                end
             end
         | DBranches stack path i xs =>
             match xs with

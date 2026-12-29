@@ -377,7 +377,7 @@ def export_tool(family: str, packet: Path, compiler: Path, origin: dict, attempt
             from ouro_build import cache_access
             from ourosmith.host import prepare_tools
 
-            tools, evidence = prepare_tools(packet.parent / "smith-build", compiler)
+            tools, evidence = prepare_tools(packet.parent / "smith-build", compiler, parse_bytes=parse_bytes)
             source = tools["ouro-test"].parent
             locks.enter_context(cache_access(source))
         else:
@@ -420,11 +420,12 @@ def consume_smith(compiler: Path, digest: str) -> tuple[dict[str, Path], dict]:
         raise ValueError("Anvil compiler differs from the prepared tool producer")
     packet = build_path(Path("_build/ci/prepared/smith.zip"))
     origin = {"workflow": workflow, "compiler": identity, "family": "smith"}
+    parse_bytes = cached_import_parser()
     with tempfile.TemporaryDirectory(dir=packet.parent) as temporary:
         stage = Path(temporary) / "verified"
         stage.mkdir()
         try:
-            files, _ = read_packet(packet, digest, stage, origin, attempt, installed, parse_bytes=cached_import_parser())
+            files, _ = read_packet(packet, digest, stage, origin, attempt, installed, parse_bytes=parse_bytes)
         except (zipfile.BadZipFile, EOFError) as exc:
             raise ValueError(f"{packet}: invalid prepared Anvil archive") from exc
         for name, executable in files.items():
@@ -439,7 +440,7 @@ def consume_smith(compiler: Path, digest: str) -> tuple[dict[str, Path], dict]:
                     or any(sha256_file(build_path(directory / name)) != sha256_file(stage / name) for name in files)):
                 raise ValueError("installed Anvil tools differ from the verified archive") from None
     tools = {"ouro1": compiler, **{"ouro-" + tool: binary("ouro-" + tool, directory=directory) for tool in TOOLS}}
-    return tools, toolchain_evidence(compiler, tools)
+    return tools, toolchain_evidence(compiler, tools, parse_bytes=parse_bytes)
 
 
 def destinations(family: str, gate_names: Sequence[str], compiler: Path) -> list[Path]:

@@ -38,7 +38,7 @@ function Test-TransferRows {
 }
 
 Test-TransferRows
-$count = if ($Family -eq 'client') { 20 } else { 7 }
+$count = if ($Family -eq 'client') { 20 } elseif ($Family -eq 'tool') { 8 } else { 7 }
 $root = "_build/${Family}s"
 $shards = @(Get-ChildItem -LiteralPath $root -Directory -Force)
 if ($shards.Count -ne $count) { throw "Incomplete $Family transfer" }

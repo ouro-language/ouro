@@ -1,5 +1,6 @@
-import "../std/json.ouro",
-  "../std/test.ouro", "../std/string.ouro",
+import "../std/jsonx.ouro",
+  "../std/property.ouro",
+  "../std/test.ouro",
   "json_codec_tests.ouro";
 
 def quality_json_prints (source : String) (expected : String) : Bool :=
@@ -51,6 +52,91 @@ private def quality_json_wide_object : Bool :=
       (Cons String "\"q\\\"\":[]" (replicate String "\"dup\":\"\\t\"" 129)) in
     str_eq (json_print (JObj fields)) (str_cat3 "{" (str_join "," expected) "}");
 
+private def quality_json_lookup_tests : List Test :=
+    let doc : Json := jsonx_parse_or_null
+      "{\"items\":[null,{\"a/b\":{\"~key\":\"雪\"},\"n\":7,\"ok\":true}],\"\":{\"\":0},\"01\":1,\"~1\":2,\"~2\":3,\"~\":4}" in
+    let render : Maybe Json -> String := maybe Json String "missing" json_print in
+    let at_pointer (pointer : String) : String := render (jsonx_pointer doc pointer) in
+    let missing (value : Maybe Json) : Bool := if let Nothing := value then True else False in
+    let invalid_index (token : String) : Bool :=
+      missing (jsonx_path doc ["items", token]) &&
+      missing (jsonx_pointer doc (str_concat "/items/" token)) in
+    let duplicates : Json := JObj [MkPair String Json "k" (JNum "1"), MkPair String Json "k" JNull] in
+    let array : Json := JArr (replicate Json (JBool True) 11) in
+    let digits : List Nat := [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] in
+    let numbered := JArr (map Nat Json jsonx_num_nat digits) in
+    let expected_root : String := json_print doc in
+    let nested := jsonx_parse_or_null "{\"rows\":[{\"a/b\":[7,null]}]}" in
+    let array_at (path : List String) := mapMaybe (List Json) Json JArr (jsonx_path_array nested path) in
+    let object_at (path : List String) :=
+      mapMaybe (List (Pair String Json)) Json JObj (jsonx_path_object nested path) in
+    [ assert_eq "empty pointer selects the root" (at_pointer "") expected_root
+    , assert_eq "empty path selects the root" (render (jsonx_path doc [])) expected_root
+    , assert_eq "single slash selects an empty key" (at_pointer "/") "{\"\":0}"
+    , assert_eq "pointer preserves empty tokens" (at_pointer "//") "0"
+    , assert_eq "pointer keeps numeric object keys" (at_pointer "/01") "1"
+    , assert_eq "pointer walks arrays and escaped keys" (at_pointer "/items/1/a~1b/~0key") "\"雪\""
+    , assert_eq "pointer decodes a tilde only once" (at_pointer "/~01") "2"
+    , assert_eq "pointer distinguishes null from missing" (at_pointer "/items/0") "null"
+    , assert_true "pointer rejects invalid escapes even when the literal keys exist"
+        (missing (jsonx_pointer doc "/~2") && missing (jsonx_pointer doc "/~"))
+    , assert_true "pointer rejects missing keys, scalar traversal and invalid prefixes"
+        (all String (fun (pointer : String) => missing (jsonx_pointer doc pointer))
+          ["/absent", "/items/0/key", "items/1", "#/items/0"])
+    , assert_true "pointer rejects ambiguous object members" (missing (jsonx_pointer duplicates "/k"))
+    , assert_eq "path retains first-match object lookup" (render (jsonx_path duplicates ["k"])) "1"
+    , assert_eq "path leaves tilde escapes literal" (render (jsonx_path doc ["~1"])) "2"
+    , assert_eq "path uses literal keys through arrays"
+        (fromMaybe String "" (jsonx_path_string doc ["items", "1", "a/b", "~key"])) "雪"
+    , assert_true "typed paths read nested numbers and booleans"
+        (eq_nat (fromMaybe Nat 0 (jsonx_path_nat doc ["items", "1", "n"])) 7 &&
+          fromMaybe Bool False (jsonx_path_bool doc ["items", "1", "ok"]))
+    , assert_true "path and pointer reject invalid or out-of-range array indices"
+        (all String invalid_index
+          ["", "00", "01", "-", "x", "-0", "-1", "+1", "1.0", "1e0", " 1", "1 ", "2", "9", quality_json_long_digits])
+    , assert_true "zero is out of range for an empty array" (missing (jsonx_pointer (JArr []) "/0"))
+    , assert_true "single-digit indices select the same items by pointer and path"
+        (all Nat (fun index =>
+          let key := str_of_nat index in
+          str_eq (render (jsonx_path numbered [key])) key &&
+          str_eq (render (jsonx_pointer numbered (str_concat "/" key))) key) digits)
+    , assert_true "array indices may have several digits but no leading zero"
+        (str_eq (render (jsonx_pointer array "/10")) "true" && missing (jsonx_pointer array "/01"))
+    , assert_eq "typed array path follows literal keys" (render (array_at ["rows", "0", "a/b"])) "[7,null]"
+    , assert_eq "typed object path selects an array element" (render (object_at ["rows", "0"])) "{\"a/b\":[7,null]}"
+    , assert_true "typed container paths reject wrong types and missing values"
+        (missing (array_at ["rows", "0"]) && missing (object_at ["rows", "0", "a/b"]) &&
+          missing (array_at ["rows", "0", "absent"]) && missing (object_at ["rows", "1"]))
+    ];
+
+private def quality_json_pointer_codec : List Test :=
+    let decodes (pointer : String) (path : List String) : Bool :=
+      maybe (List String) Bool False (list_eq String str_eq path) (jsonx_pointer_decode pointer) in
+    let invalid (pointer : String) : Bool := if let Nothing := jsonx_pointer_decode pointer then True else False in
+    let holds (path : List String) : Bool := decodes (jsonx_pointer_encode path) path in
+    [ assert_eq "pointer encoding preserves empty segments and escapes each key"
+        (jsonx_pointer_encode ["", "a~/b", "~1", "雪", ""]) "//a~0~1b/~01/雪/"
+    , assert_true "pointer decoding distinguishes the root from an empty key" (decodes "" [] && decodes "/" [""])
+    , assert_true "pointer decoding preserves literal tokens" (decodes "/~01" ["~1"] && decodes "/01" ["01"])
+    , assert_true "pointer decoding rejects bad escapes and prefixes"
+        (all String invalid ["/~", "/~2", "/ok/~x", "/~~0", "items/0", "#/items/0"])
+    , property_test (List String) "JSON Pointer round-trips paths" (show_list String quote_str)
+        (property_lists String 85 3 ["", "/", "~1", "雪"] holds)
+    ];
+
+private def quality_json_pointer_property : Test :=
+    let encode (part : String) : String :=
+      if str_eq part "~" then "~0" else if str_eq part "/" then "~1" else part in
+    let holds (parts : List String) : Bool :=
+      let key := str_join "" parts in
+      let pointer := str_concat "/" (str_join "" (map String String encode parts)) in
+      let doc := JObj [MkPair String Json "before" JNull, MkPair String Json key (JStr key),
+        MkPair String Json "after" JNull] in
+      match jsonx_pointer doc pointer with | Nothing => False
+      | Just item => if let JStr value := (item : Json) then str_eq value key else False end in
+    let result := property_lists String 156 3 ["~", "/", "0", "1", "雪"] holds in
+    property_test (List String) "JSON Pointer round-trips object keys" (show_list String quote_str) result;
+
 -- @entry main
 def main : IO Unit :=
     let cases : List Test :=
@@ -99,5 +185,6 @@ def main : IO Unit :=
           (json_print (JArr [JNum "", JNum "1", JNum ""])) "[,1,]"
       , assert_true "wide array keeps every item in order" quality_json_wide_array
       , assert_true "wide object keeps escaped keys and ordered duplicates" quality_json_wide_object
+      , quality_json_pointer_property
       ] : List Test) in
-    test_run (append Test cases json_codec_tests);
+    test_run (flatten Test [cases, quality_json_lookup_tests, quality_json_pointer_codec, json_codec_tests]);

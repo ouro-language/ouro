@@ -7,6 +7,8 @@ import "../compiler/native/lower_source.ouro", "../compiler/native/diagnostics.o
   "../compiler/native/mir_model.ouro", "../compiler/pipeline_abi.ouro", "../compiler/checked_program.ouro",
   "../std/process.ouro", "native_build_programs.ouro", "native_build_workspace.ouro", "native_build_execution_contracts.ouro";
 import "fast_check.ouro" as FastCheck exposing (fast_check_main);
+import "../compiler/native/codegen.ouro", "../compiler/native/lower_model.ouro", "../compiler/native/errors_model.ouro";
+import "../std/report.ouro" exposing (time_now_nat);
 
 def native_build_usage : String := "usage: ouro-native-build ROOT.ouro OUT.exe [UNIT.ouro ...]";
 
@@ -25,15 +27,19 @@ def native_build_finish (output : String) (result : Either NativeBuildFailure Un
     | Right _ => println output
     end;
 
+private def native_build_check_request (request : NativeBuildRequest) (root : String)
+    (files : NativeBuildFiles) : Either NativeBuildFailure CheckedProgram :=
+    match native_build_validate_request request with
+    | Left error => Left NativeBuildFailure CheckedProgram error
+    | Right _ => let fuel : Nat := native_build_request_fuel request in
+      native_build_check_files_with_origin fuel root files
+    end;
+
 private def native_build_compile_bytes (request : NativeBuildRequest) (root : String)
     (files : NativeBuildFiles) : Either NativeBuildFailure String :=
-    match native_build_validate_request request with
+    match native_build_check_request request root files with
     | Left error => Left NativeBuildFailure String error
-    | Right _ => let fuel : Nat := native_build_request_fuel request in
-      match native_build_check_files_with_origin fuel root files with
-      | Left error => Left NativeBuildFailure String error
-      | Right checked => native_build_checked_bytes request checked
-      end
+    | Right checked => native_build_checked_bytes request checked
     end;
 
 private def native_build_publish_result (request : NativeBuildRequest)
@@ -71,6 +77,73 @@ def native_build_compile_units (root : String) (output : String) (paths : List S
 def native_build_compile (source : String) (output : String) : IO Unit :=
     do let! result := native_build_compile_checked (native_build_positional_request source output);
        native_build_finish output result
+
+private def native_build_elapsed (start finish : Maybe Nat) : String :=
+    if let Just before := start then
+      if let Just after := finish then
+        if before <= after then str_of_nat (after - before) else "unavailable"
+      else "unavailable"
+    else "unavailable";
+
+private def native_build_time (A : Type) (phase : String) (work : Unit -> IO (Either NativeBuildFailure A))
+    (next : A -> IO Unit) : IO Unit :=
+    do let! start := time_now_nat;
+       let! result := work MkUnit;
+       let! finish := time_now_nat;
+       eprintln (str_cat4 "native-build: phase=" phase " elapsed_ms=" (native_build_elapsed start finish));
+       match result with
+       | Left error => native_build_die 1 (native_build_error_message error)
+       | Right value => next value
+       end
+
+private def native_build_time_backend (A : Type) (phase : String) (work : Unit -> Either NativeCodegenError A)
+    (next : A -> IO Unit) : IO Unit :=
+    native_build_time A phase (fun (_ : Unit) => io_pure (Either NativeBuildFailure A)
+      (mapLeft NativeCodegenError A NativeBuildFailure execution_backend_error (work MkUnit))) next;
+
+private def native_build_time_program (output : String) (program : MirProgram) : IO Unit :=
+    native_build_time_backend CodegenByteEmitter "mir" (fun (_ : Unit) => codegen_byte_emitter native_build_limits program)
+      (fun emit => native_build_time_backend CodegenSegments "codegen" emit
+        (fun segments => native_build_time_backend String "pe" (fun (_ : Unit) => codegen_write_segments segments)
+          (fun bytes => native_build_time Unit "publish" (fun (_ : Unit) => native_build_publish_bytes output bytes)
+            (fun (_ : Unit) => println output))));
+
+private def native_build_time_checked (request : NativeBuildRequest) (checked : CheckedProgram) : IO Unit :=
+    native_build_time NativeLoweredProgram "lower" (fun (_ : Unit) =>
+      io_pure (Either NativeBuildFailure NativeLoweredProgram) (native_build_lower_entry request checked))
+      (fun lowered => let (NativeLoweredOf _ _ program) := lowered in
+        native_build_time_program (native_build_request_out request) program);
+
+private def native_build_timing_inputs (source : String) (paths : List String)
+    : IO (Either NativeBuildFailure (Pair String NativeBuildFiles)) :=
+    match paths with
+    | Nil => native_build_load_source source
+    | Cons _ _ => match! native_build_read_files paths with
+      | Left error => io_pure (Either NativeBuildFailure (Pair String NativeBuildFiles))
+          (Left NativeBuildFailure (Pair String NativeBuildFiles) (NativeBuildFilesystem error))
+      | Right files => io_pure (Either NativeBuildFailure (Pair String NativeBuildFiles))
+          (Right NativeBuildFailure (Pair String NativeBuildFiles) (MkPair String NativeBuildFiles source files))
+      end
+    end;
+
+private def native_build_timings (words : List String) : IO Unit :=
+    let usage := "usage: ouro-native-build --timings ROOT.ouro OUT.exe [UNIT.ouro ...]" in
+    match words with
+    | Nil => native_build_die 2 usage
+    | Cons source rest =>
+      if native_build_str_eq source "legacy-c" then native_build_die 2 "legacy-c is rejected"
+      else if str_starts source "--" || native_build_str_eq source "doctor" then native_build_die 2 usage
+      else match rest with
+      | Nil => native_build_die 2 usage
+      | Cons output paths =>
+        let request := native_build_positional_request source output in
+        native_build_time (Pair String NativeBuildFiles) "read" (fun (_ : Unit) => native_build_timing_inputs source paths)
+          (fun inputs => let (MkPair root files) := inputs in
+            native_build_time CheckedProgram "check" (fun (_ : Unit) =>
+              io_pure (Either NativeBuildFailure CheckedProgram) (native_build_check_request request root files))
+              (native_build_time_checked request))
+      end
+    end;
 
 def native_build_doctor : IO Unit := print native_build_doctor_text;
 
@@ -159,6 +232,7 @@ def main : IO Unit := match! prim_argv with
         match rest with
         | Cons source more =>
             if native_build_str_eq source "--coil-dispatch" then coil_dispatch_words more
+            else if native_build_str_eq source "--timings" then native_build_timings more
             else
               if native_build_str_eq source "--workspace-snapshot-v1" then coil_check_workspace more
               else if native_build_str_eq source "doctor" then native_build_doctor

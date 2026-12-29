@@ -83,6 +83,34 @@ private def native_collect_plain_windows : Bool :=
       (andb (rejected "\"unfinished")
         (andb (rejected "\"\\u{110000}\";") (rejected "\"\"\"\n  unterminated")));
 
+private def native_collect_escaped_windows : Bool :=
+    let odd := str_repeat "\\" 3 in
+    let even := str_repeat "\\" 4 in
+    let literal := str_join "" ["\"\\u{22}\u{0}", odd,
+      "\" open Missing; import \\\"hidden.ouro\\\"; ", even, "\";"] in
+    let source := str_cat3 "import \"head.ouro\";" (str_repeat literal 16) "import \"tail.ouro\";" in
+    let rejected (suffix : String) : Bool :=
+      native_collect_error_match (import_paths (str_concat source suffix))
+        "collect_units: malformed import string" in
+    native_collect_imports_match source ["head.ouro", "tail.ouro"] &&
+      rejected (str_cat3 "\"unfinished" odd "\"") &&
+      rejected "\"\\\"\\u{110000}\";";
+
+private def native_collect_import_windows : Bool :=
+    let prefix := "import \"one.ouro\", r#\"two.ouro\"#;import \"one.ouro\";\rimport \"three.ouro\";\r\n" in
+    let source := str_cat3 prefix (str_repeat "def n : Nat := 0;\n" 128) "import \"last.ouro\";" in
+    native_collect_imports_match source ["one.ouro", "two.ouro", "one.ouro", "three.ouro", "last.ouro"] &&
+    native_collect_imports_match
+      "import \"a;b.ouro\";import r#\"c;d.ouro\"#,;import \"end.ouro\" ;" ["a;b.ouro", "c;d.ouro", "end.ouro"] &&
+    native_collect_imports_match
+      "import \"a.ouro\" -- ; import \"hidden.ouro\"\r\n, \"b.ouro\";" ["a.ouro", "b.ouro"] &&
+    native_collect_imports_match
+      "import -- ;\r\n\"a.ouro\";-- ;\rimport \"hidden.ouro\";" ["a.ouro"] &&
+    native_collect_error_match (import_paths (str_concat prefix "import \"broken;"))
+      "collect_units: malformed import string" &&
+    native_collect_error_match (import_paths (str_concat prefix "import \"bad.ouro\", never;"))
+      "collect_units: expected import path after comma or ';' after trailing comma";
+
 private def native_collect_ident_suffixes : Bool :=
     let names : String := str_repeat "case base' x'as y'open' i'import z''123import openimport " 24 in
     let prefix : String := str_cat3 names "x'import-- import \"fake.ouro\";\n"
@@ -99,7 +127,8 @@ def native_collect_source_laws : List (Pair String Bool) :=
     , MkPair String Bool "import-multiline-alias-without-semicolon"
         (native_collect_imports_match "import\n \"one.ouro\"\n as\n Alias" ["one.ouro"])
     , MkPair String Bool "imports-share-one-line"
-        (native_collect_imports_match "import \"one.ouro\"; import \"two.ouro\"" ["one.ouro", "two.ouro"])
+        (native_collect_imports_match "import \"one.ouro\"; import \"two.ouro\"" ["one.ouro", "two.ouro"] &&
+          native_collect_import_windows)
     , MkPair String Bool "import-comment-before-operand"
         (native_collect_imports_match "import -- dependency\n \"one.ouro\"" ["one.ouro"])
     , MkPair String Bool "import-comment-marker-inside-path"
@@ -170,7 +199,8 @@ def native_collect_source_laws : List (Pair String Bool) :=
         (andb (native_collect_imports_match
           "\"escaped \\\" -- import fake\" -- open Missing;\nimport \"real.ouro\";" ["real.ouro"])
           (andb native_collect_candidate_suffixes
-            (andb native_collect_nul_suffixes native_collect_plain_windows)))
+            (andb native_collect_nul_suffixes
+              (andb native_collect_plain_windows native_collect_escaped_windows))))
     , MkPair String Bool "plain-source-scan-reaches-trailing-import"
         (native_collect_imports_match
           (str_concat (str_repeat "def plain_value : Nat := 0;\n" 1024)
@@ -281,6 +311,13 @@ private def native_collect_workspace_rejected (result : Either String CollectSna
     | Right _ => False
     end;
 
+private def native_collect_workspace_error (root entry : String) (docs : List Json)
+    (expected : String) : IO Bool :=
+    match! native_build_workspace_capture root entry (native_collect_workspace_packet docs) with
+    | Left error => io_pure Bool (str_eq error expected)
+    | Right _ => io_pure Bool False
+    end;
+
 private def native_collect_workspace_laws : IO (List (Pair String Bool)) :=
     do let! directory := prim_fs_realpath ".";
        let! relative := native_build_workspace_resolve_root ".";
@@ -297,8 +334,21 @@ private def native_collect_workspace_laws : IO (List (Pair String Bool)) :=
        let unavailable_dependency : Json := native_collect_workspace_document dependency JNull;
        let! captured := native_build_workspace_capture root entry
          (native_collect_workspace_packet [first, second]);
-       let! duplicate := native_build_workspace_capture root entry
-         (native_collect_workspace_packet [first, first]);
+       let! inverted := native_build_workspace_capture root entry
+         (native_collect_workspace_packet [second, first]);
+       let duplicate_entry : String := str_concat "duplicate workspace document: " entry;
+       let! duplicate := native_collect_workspace_error root entry [first, first] duplicate_entry;
+       let! distant := native_collect_workspace_error root entry
+         [first, second, unavailable_entry, JNull] duplicate_entry;
+       let! after_inversion := native_collect_workspace_error root entry
+         [second, first, unavailable_dependency] (str_concat "duplicate workspace document: " dependency);
+       -- Both directories fail authorization. The earlier path must fail first.
+       let parent : String := collect_path_resolve entry ".";
+       let earlier : Json := native_collect_workspace_document parent JNull;
+       let later : Json := native_collect_workspace_document (collect_path_resolve entry "shared") JNull;
+       let invalid_parent : String := str_concat "workspace document is not a canonical file path: " parent;
+       let! ordered_paths := native_collect_workspace_error root entry [earlier, first, later] invalid_parent;
+       let! inverted_paths := native_collect_workspace_error root entry [first, later, earlier] invalid_parent;
        let! omitted := native_build_workspace_capture root entry
          (native_collect_workspace_packet [second]);
        let! malformed := native_build_workspace_capture root entry
@@ -320,8 +370,8 @@ private def native_collect_workspace_laws : IO (List (Pair String Bool)) :=
        let! unrelated := native_build_workspace_capture root entry
          (native_collect_workspace_packet [native_collect_workspace_document entry (JStr standalone),
            unavailable_dependency]);
-       let preserved : Bool :=
-         match captured with
+       let preserved : Bool := all (Either String CollectSnapshot)
+         (fun (result : Either String CollectSnapshot) => match result with
          | Left _ => False
          | Right snapshot =>
              let files : List (Pair String String) := collect_snapshot_files snapshot in
@@ -330,16 +380,14 @@ private def native_collect_workspace_laws : IO (List (Pair String Bool)) :=
                  [dependency, entry])
                  (precision_strings (map (Pair String String) String (snd String String) files)
                    [dependency_text, entry_text]))
-         end;
+         end) [captured, inverted];
        io_pure (List (Pair String Bool))
          [ MkPair String Bool "workspace-snapshot-uses-open-root-and-import-bytes" preserved
          , MkPair String Bool "workspace-snapshot-canonicalizes-inherited-relative-root"
-             (match relative with | Nothing => False | Just resolved => str_eq resolved root end)
+             (ordered_paths && inverted_paths &&
+               (match relative with | Nothing => False | Just resolved => str_eq resolved root end))
          , MkPair String Bool "workspace-snapshot-refuses-duplicate-identity"
-             (match duplicate with
-              | Left error => str_eq error (str_concat "duplicate workspace document: " entry)
-              | Right _ => False
-              end)
+             (duplicate && distant && after_inversion)
          , MkPair String Bool "workspace-snapshot-requires-entry"
              (native_collect_workspace_rejected omitted "workspace snapshot does not contain")
          , MkPair String Bool "workspace-snapshot-refuses-duplicate-field"

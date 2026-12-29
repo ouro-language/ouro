@@ -170,7 +170,7 @@ function Read-Case($Section, $Item, [int] $Index) {
         }
     } elseif ($Section -ceq 'library') {
         $name = @('strings','paths','data','crypto','protocols','tables','helpers','workflow','application')[$Index]
-        $units = @(71,68,71,72,82,76,68,98,100)[$Index]
+        $units = @(71,68,73,72,82,76,68,98,100)[$Index]
         $seed = 1
         $expected = $Item.expected_stdout
         if ($Item.Count -ne 4 -or $Item.recipe -cne "stdlib_$name" -or $Item.source -isnot [string] -or

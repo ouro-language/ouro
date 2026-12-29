@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import ci_predict_imports as impact
 from ci_predict_imports import _read_blob
+from fast_check_graph import _relative
 from repo_support import git_blob
 
 
@@ -44,6 +45,16 @@ class ImportImpactTests(unittest.TestCase):
         current = {**old, "std/main.ouro": "", "lib/bridge.ouro": 'import "leaf.ouro";',
                    "tools/another.ouro": '-- import "../lib/leaf.ouro";\n'}
         self.assertEqual(self.graph(old, current, ["lib/leaf.ouro"]), {"roots": [], "issues": []})
+
+    def test_import_resolution_is_shared_by_directory_within_each_snapshot(self):
+        source = 'import "leaf.ouro";'
+        files = {"std/main.ouro": 'import "leaf.ouro", "other.ouro";', "std/other.ouro": source,
+                 "std/leaf.ouro": "", "tools/main.ouro": source, "tools/leaf.ouro": ""}
+        with patch.object(impact, "_relative", wraps=_relative) as resolve:
+            result = self.graph(files, files, ["std/leaf.ouro"])
+        self.assertEqual(result, {"roots": ["std/leaf.ouro", "std/main.ouro", "std/other.ouro"], "issues": []})
+        self.assertEqual([call.args for call in resolve.call_args_list],
+                         [("std", "leaf.ouro"), ("std", "other.ouro"), ("tools", "leaf.ouro")] * 2)
 
     def test_deleted_root_is_omitted_but_its_importer_is_included(self):
         old = {"std/leaf.ouro": "", "tools/main.ouro": 'import "../std/leaf.ouro";'}
@@ -81,6 +92,14 @@ class ImportImpactTests(unittest.TestCase):
         with patch.object(impact, "MAX_EDGES", 1):
             result = self.graph({}, {"std/main.ouro": 'import "one.ouro", "two.ouro";'}, ["std/main.ouro"])
         self.assertEqual(result, {"roots": [], "issues": ["worktree: import graph exceeds edge limit"]})
+
+    def test_duplicate_imports_count_toward_both_edge_limits(self):
+        owner = "std/модули/main.ouro"
+        size = len("std/модули/x.ouro".encode())
+        for limits in ({"MAX_EDGES": 1}, {"MAX_TOTAL_BYTES": 2 * size - 1}):
+            with self.subTest(limits=limits), patch.multiple(impact, **limits):
+                result = self.graph({}, {owner: 'import "x.ouro", "x.ouro";'}, [owner])
+                self.assertEqual(result, {"roots": [], "issues": ["worktree: import graph exceeds edge limit"]})
 
     def test_batch_checks_object_identity_size_and_delimiter(self):
         oid = b"f" * 40

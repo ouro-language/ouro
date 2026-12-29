@@ -353,7 +353,25 @@ verify_precision_core() {
 		fail_case "$1" "missing nonempty native suite report"
 }
 
+prepare_precision_tools() {
+	ulimit -s unlimited 2>/dev/null || echo "BUILD_TOOL: stack limit unchanged" >&2
+	"$PYTHON" -B - "$OUT_DIR" "${OURO_BUILD_TOOL_COMPILER-${OURO_C_BUILD_DIR:?}/ouro1}" "$profile" "$@" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, "scripts")
+from analyze_core_checks import prepare_precision_tools
+
+try:
+    cores = sys.argv[4:] if sys.argv[3] == "contracts" else None
+    prepared = prepare_precision_tools(Path(sys.argv[1]), sys.argv[2], contract_cores=cores)
+except (OSError, RuntimeError, ValueError) as error:
+    sys.exit(f"ANALYZE_SUITE_FAIL {error}")
+sys.stdout.write("prepared" if prepared else "serial")
+PY
+}
+
 run_precision_cores() {
+	set --
 	for precision_core in absint lint format_fix host style kernel_mirror frontend_helpers deadcode_patterns architecture imports bounded_report; do
 		if [ "$profile" = contracts ]; then
 			case " $contract_cases " in
@@ -361,10 +379,23 @@ run_precision_cores() {
 			*) continue ;;
 			esac
 		fi
+		set -- "$@" "$precision_core"
+	done
+	precision_mode=serial
+	if [ "$#" -ge 2 ] && [ -n "${OURO_SCHEDULER_JOBS:-}" ] && [ -n "${OURO_SCHEDULER_MEMORY_MIB:-}" ]; then
+		precision_mode=$(prepare_precision_tools "$@") || exit 1
+		case "$precision_mode" in
+		serial|prepared) ;;
+		*) echo "ANALYZE_SUITE_FAIL invalid native preparation result" >&2; exit 1 ;;
+		esac
+	fi
+	for precision_core in "$@"; do
 		precision_bin="$OUT_DIR/precision-$precision_core"
-		prepare_case "precision_build_$precision_core" env OURO_BUILD_TOOL_MODE=native \
-			sh scripts/build_tool.sh "tests/analyze/precision/$precision_core.ouro" "$precision_bin"
-		[ "$st" -eq 0 ] || fail_case "precision_build_$precision_core" "native build failed, exit=$st"
+		if [ "$precision_mode" = serial ]; then
+			prepare_case "precision_build_$precision_core" env OURO_BUILD_TOOL_MODE=native \
+				sh scripts/build_tool.sh "tests/analyze/precision/$precision_core.ouro" "$precision_bin"
+			[ "$st" -eq 0 ] || fail_case "precision_build_$precision_core" "native build failed, exit=$st"
+		fi
 		check_contract_case 0 verify_precision_core "precision_run_$precision_core" "$precision_bin"
 	done
 }
@@ -1147,15 +1178,17 @@ style_source="$style_dir/input.ouro"
 printf '%s\n' 'import "../../std/data.ouro";' \
 	'def style_unused (unused : Nat) : Nat := 0;' >"$style_source"
 expect_codes style_fix_before OURO-DF001 analyze --enable-style --scope "$style_source"
-for style_tool in fix fmt; do
-	case "$style_tool" in
-	fix) style_root=tools/fix/main.ouro ;;
-	fmt) style_root=tools/fmt.ouro ;;
-	esac
-	prepare_case "style_build_$style_tool" env OURO_BUILD_TOOL_MODE=native \
-		sh scripts/build_tool.sh "$style_root" "$OUT_DIR/style-$style_tool"
-	[ "$st" -eq 0 ] || fail_case "style_build_$style_tool" "native tool build failed, exit=$st"
-done
+if [ "$precision_mode" = serial ]; then
+	for style_tool in fix fmt; do
+		case "$style_tool" in
+		fix) style_root=tools/fix/main.ouro ;;
+		fmt) style_root=tools/fmt.ouro ;;
+		esac
+		prepare_case "style_build_$style_tool" env OURO_BUILD_TOOL_MODE=native \
+			sh scripts/build_tool.sh "$style_root" "$OUT_DIR/style-$style_tool"
+		[ "$st" -eq 0 ] || fail_case "style_build_$style_tool" "native tool build failed, exit=$st"
+	done
+fi
 cp "$style_source" "$OUT_DIR/style_review_original.ouro"
 run_case style_fix_write "$OUT_DIR/style-fix" --write "$style_source"
 [ "$st" -eq 0 ] || fail_case style_fix_write "safe fix failed, exit=$st"

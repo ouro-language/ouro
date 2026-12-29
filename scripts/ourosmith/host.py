@@ -19,6 +19,7 @@ from repo_support import write_json_atomic
 
 if TYPE_CHECKING:
     from ouro_build import ResolvedConfig
+    from selfhost_module_cache import ImportBytesParser
 
 TOOLS = ("collect", "fmt", "fix", "lint", "doc", "lsp", "test")
 BUILD_MEMORY_MB = 3072
@@ -128,7 +129,8 @@ def compiler_path(value: Path | str | None = None) -> Path:
     return path
 
 
-def toolchain_evidence(compiler: Path, overrides: dict[str, Path], *, root: Path | None = None) -> dict:
+def toolchain_evidence(compiler: Path, overrides: dict[str, Path], *, root: Path | None = None,
+                       parse_bytes: ImportBytesParser | None = None) -> dict:
     from native_tool_build import cached_import_parser
     from ourosmith.native import digest, receipt_for
 
@@ -139,7 +141,8 @@ def toolchain_evidence(compiler: Path, overrides: dict[str, Path], *, root: Path
     if set(overrides) != {"ouro1", *("ouro-" + tool for tool in TOOLS)} or overrides["ouro1"] != compiler:
         raise ValueError("the complete native tool map must use the selected compiler")
     entries = {}
-    parse_bytes = cached_import_parser()
+    if parse_bytes is None:
+        parse_bytes = cached_import_parser()
     for tool in TOOLS:
         path = Path(overrides["ouro-" + tool]).resolve()
         relative = path.relative_to(root).as_posix()
@@ -191,7 +194,7 @@ def scheduled_tool_builds() -> list[tuple[Task, str, str]]:
     return list(builds.values())
 
 
-def prepare_tools(out: Path, compiler: Path) -> tuple[dict[str, Path], dict]:
+def prepare_tools(out: Path, compiler: Path, *, parse_bytes: ImportBytesParser | None = None) -> tuple[dict[str, Path], dict]:
     """Use one explicit producer and source-bound tools without rebuilding a seed."""
     from ouro_build import cache_access, cache_build_access, trim_cache
     from ourosmith.native import digest
@@ -227,7 +230,16 @@ def prepare_tools(out: Path, compiler: Path) -> tuple[dict[str, Path], dict]:
                         "jobs": allocation.jobs, "memory_mib": allocation.memory_mib,
                         "elapsed_s": round(time.perf_counter() - started, 6), "error": reason}
 
-            results, concurrency = run_tasks(builds, jobs=jobs, memory_mib=memory, run=compile_tool,
+            # Start the two long dependency chains first. Report failures in inventory order.
+            def priority(task: Task) -> int:
+                name, _ = builds[task]
+                if name in {"ouro-fix-check", "ouro-clippy-structural"}:
+                    return 0
+                if name in {"ouro-lint-style", "ouro-clippy-grade-firewall", "ouro-lint", "ouro-lsp"}:
+                    return 1
+                return 2
+
+            results, concurrency = run_tasks(sorted(builds, key=priority), jobs=jobs, memory_mib=memory, run=compile_tool,
                                              failed=lambda row: row["error"] is not None)
         trim_cache(cfg)
         rows = [results[task.name] for task in builds if task.name in results]
@@ -239,7 +251,7 @@ def prepare_tools(out: Path, compiler: Path) -> tuple[dict[str, Path], dict]:
         overrides = {"ouro1": compiler, **{
             "ouro-" + tool: binary("ouro-" + tool, directory=directory) for tool in TOOLS
         }}
-        evidence = toolchain_evidence(compiler, overrides)
+        evidence = toolchain_evidence(compiler, overrides, parse_bytes=parse_bytes)
         if digest(compiler) != producer_hash:
             raise ValueError("native producer changed during tool preparation")
     return overrides, evidence

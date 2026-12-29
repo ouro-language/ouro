@@ -261,6 +261,10 @@ KERNEL_PREFIXES = (
     "compiler/", "runtime/", "std/", "tests/compiler_", "tests/compiler/", "tests/string_nf_",
     "tests/constructor_", "quality/smith/", "scripts/ourosmith/",
 )
+CHECKER_POLICY_PATHS = (
+    "tools/repo_gate/checker_boundary_paths.ouro",
+    "tools/analyze/shared/checker_boundary_paths.ouro",
+)
 KERNEL_PATHS = {
     "Ouro.seal",
     "docs/tcb.md",
@@ -276,7 +280,7 @@ KERNEL_PATHS = {
     "scripts/test_suite.sh",
     "tools/test/suites.ouro",
     "tools/repo_gate/compiler_boundary.ouro",
-    "tools/repo_gate/checker_boundary_paths.ouro",
+    *CHECKER_POLICY_PATHS,
     KERNEL_BOUNDARY_ENTRY,
 }
 DEPENDENCY_PATHS = {
@@ -436,6 +440,7 @@ CONTROL_BASE_GATES = (
     "python-syntax", "python-lint", "shell-lint", "ci-runner-selftest",
     "github-workflow-gate", "github-project-gate", "docs-examples", "structural-quality",
 )
+REPO_GATE_CHECKS = (*CONTROL_BASE_GATES, "host-bound-inventory", "compiler-boundary", "test")
 CONTROL_PATH_GATES = {
     ".github/workflows/ouro-nightly-full.yml": ("config-show", "build-cache-config", "api-baseline-drift", "doc"),
     ".github/workflows/ouro-release.yml": ("release-package-check",),
@@ -722,7 +727,7 @@ def file_gates(path: str, samples: dict[str, set[str]], compiler_fixtures: dict[
                    or path in {"scripts/github_project_gate.py", "scripts/docs_examples_gate.py", "scripts/local_scheduler_test.py"}):
         return set(CONTROL_BASE_GATES)
     if hosted and (path.startswith(("tools/ci_gate/", "tools/repo_gate/")) and is_regular_repo_file(path)):
-        return {*CONTROL_BASE_GATES, "host-bound-inventory", "compiler-boundary", "test"}
+        return set(REPO_GATE_CHECKS)
     if path == WORKFLOW_STDLIB_GOLDEN and path in compiler_fixtures:
         return None
     if path in samples:
@@ -747,6 +752,8 @@ def file_gates(path: str, samples: dict[str, set[str]], compiler_fixtures: dict[
         if path.startswith("std/") and path.endswith(".ouro"):
             return {*PR_BASE_GATES, "test", "api-baseline-drift"}
     if hosted and hosted_quality_source(path):
+        if path in CHECKER_POLICY_PATHS:
+            return {*PR_BASE_GATES, *TOOL_SMITH_GATES, *REPO_GATE_CHECKS}
         if path == "tools/fmt.ouro" or path.startswith((*HOSTED_FORMATTER_PREFIXES, "tools/fix/", "tools/analyze/")):
             return {*PR_BASE_GATES, *TOOL_SMITH_GATES, *HOSTED_TOOL_ENTRY_GATES.get(path, ())}
         return set(PR_BASE_GATES)
@@ -1083,10 +1090,13 @@ def clippy_fixture_gates(path: str, *, parse_imports: ImportBytesParser | None =
         return None
 
 
+QUALITY_INVENTORY_SOURCE = "tools/analyze/shared/source_inventory.ouro"
+
+
 def lint_changed_sources(paths: Sequence[str], root: Path = ROOT) -> list[str]:
     """Changed files that the complete production lint would select."""
     worker = (root / "tools/lint_worker.ouro").read_text(encoding="utf-8")
-    source = (root / "tools/quality/source.ouro").read_text(encoding="utf-8")
+    source = (root / QUALITY_INVENTORY_SOURCE).read_text(encoding="utf-8")
     roots = ouro_string_list(worker, "defaults")
     skipped = {*ouro_string_list(source, "quality_skip_names"), *ouro_string_list(worker, "lint_fixture_dirs")}
     fixture_names = set(ouro_string_list(worker, "lint_fixture_names"))
@@ -1159,7 +1169,8 @@ def hosted_code_checks(paths: Sequence[str]) -> tuple[set[str], tuple[str, ...],
     sources = {path for path in changed if path.endswith(".ouro")}
     code = any(path.startswith(("compiler/", "runtime/", "std/", "tools/", "samples/"))
                and Path(path).suffix in {".ouro", ".c", ".h"} for path in changed)
-    lint_inputs = {path for path in changed if path.startswith(("tools/lint", "tools/clippy/", "tools/quality/", "tests/clippy_",
+    lint_inputs = {path for path in changed if path.startswith(("tools/lint", "tools/clippy/", "tools/quality/",
+                                                                 "tools/analyze/shared/", "tests/clippy_",
                                                                  "tests/lint", "tests/quality_", "quality/clippy_", "quality/fixtures/clippy_",
                                                                  "scripts/clippy_"))
                    or path in {"scripts/lint_suite.sh", "scripts/ouro1.sh"}
@@ -1170,7 +1181,9 @@ def hosted_code_checks(paths: Sequence[str]) -> tuple[set[str], tuple[str, ...],
     lint = bool(lint_inputs or changed.intersection({"tools/doc/model.ouro", "tools/lsp.ouro", "scripts/quality_shadow.py",
                                                      "scripts/quality_timing.sh"}))
     families = analyzer_contract_families(paths)
-    common_analyzer = bool(changed.intersection({"scripts/ouro1.sh", "scripts/quality_shadow.py", "scripts/quality_timing.sh"}))
+    common_analyzer = bool(changed.intersection({
+        "scripts/ouro1.sh", "scripts/quality_shadow.py", "scripts/quality_timing.sh", *CHECKER_POLICY_PATHS,
+    }))
     tool_checks: set[str] = set()
     analyzer_cores: tuple[str, ...] = ()
     stress = set()
@@ -1672,15 +1685,17 @@ def hosted_job_plan(selection: PathSelection, base: str, head: str, *, pr_head: 
         "policy_digest": policy_digest(ROOT, (
             ".github/workflows/ouro-pr.yml", ".github/actions/prepare-tools/action.yml", ".github/actions/pr-compiler-group/action.yml",
             ".github/actions/pr-compiler-cache/action.yml", "scripts/ci_pr_compiler_cache.py", "scripts/ci_historical_cache.py",
-            "scripts/ci_pr_tool_cache.py", "scripts/ci_pr_resources.py", "scripts/analyze_precision_suite.sh", "scripts/fix_suite.sh", "scripts/lint_suite.sh",
+            "scripts/ci_pr_tool_cache.py", "scripts/ci_pr_resources.py", "scripts/analyze_core_checks.py",
+            "scripts/analyze_precision_suite.sh", "scripts/fix_suite.sh", "scripts/lint_suite.sh",
             "scripts/ci_gate.py", "scripts/bootstrap_compiler.py", "scripts/frontend_regen.py", "scripts/native_tool_build.py",
             "scripts/ci_plan.py", "scripts/ci_results.py", "scripts/ci_sample_paths.py", "scripts/ci_prepared_tools.py",
             "scripts/docs_text_gate.py", "tools/repo_gate/policy.ouro", "scripts/parity_suite.sh",
             "scripts/ci_policy_receipt.py", "scripts/quality_shadow.py", "scripts/kernel_scale.py", *HOST_INVENTORIES,
             "scripts/ci_stage_evidence.py", "scripts/ourosmith/host.py", "scripts/anvil.py", "scripts/ouro_smith.py",
-            "scripts/ourosmith/surface/parity.py",
+            "scripts/ourosmith/surface/parity.py", "scripts/ourosmith/surface/run.py", "scripts/ourosmith/surface/recipe_pool.py",
             "scripts/compiler_shards.py", "scripts/repo_support.py", "scripts/selfhost_module_cache.py",
             "scripts/structural_quality_legacy.py", "tools/lint_worker.ouro", "tools/quality/source.ouro",
+            QUALITY_INVENTORY_SOURCE,
         )),
         "inventory_digest": hash_json({"groups": gate_inventory, "compiler_fixtures": fixtures}),
         "selected_gate_ids": sorted(selected_gates), "selected_fixture_ids": sorted(selected_fixtures),
@@ -3045,8 +3060,10 @@ def release_workflow_contract_failures(content: str) -> list[str]:
     signer = workflow_step(attest, "Attest release archives")
     receipt = workflow_step(attest, "Require uploaded attestation")
     publish = workflow_job(content, "publish")
-    publish_if = "${{ (startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push') || (" + snapshot + ") }}"
-    if (workflow_needs(attest) != {"assemble-release-files"} or workflow_field(attest, "if", 4) != publish_if
+    admitted = "${{ !cancelled() && !failure() && needs.assemble-release-files.result == 'success' && "
+    publish_event = "((startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push') || (" + snapshot + ")) }}"
+    publish_if = admitted + "needs.candidate.result == 'success' && needs.attest.result == 'success' && " + publish_event
+    if (workflow_needs(attest) != {"assemble-release-files"} or workflow_field(attest, "if", 4) != admitted + publish_event
             or workflow_field(attest, "runs-on", 4) != "ubuntu-latest"
             or re.findall(r"^      - (.*)$", attest, re.MULTILINE) != [
                 "name: Verify attestation subjects", "name: Attest release archives", "name: Require uploaded attestation",
@@ -3301,6 +3318,8 @@ def hosted_workflow_selftest_failures() -> list[str]:
         ("toolchain", "      contents: read", "      contents: write"),
         ("assemble-release-files", "base64 --wrap=0 _build/gh_release/SHA256SUMS", "base64 --wrap=0 unchecked"),
         ("attest", "needs: assemble-release-files", "needs: candidate"),
+        ("attest", "!cancelled() && !failure() && ", ""),
+        ("attest", "needs.assemble-release-files.result == 'success' && ", ""),
         ("attest", " && !inputs.package_only", ""),
         ("attest", "      contents: read", "      contents: write"),
         ("attest", "sha256sum --strict --check", "true"),
@@ -3310,6 +3329,11 @@ def hosted_workflow_selftest_failures() -> list[str]:
         ("attest", "test -n \"$ATTESTATION_ID\"", "true"),
         ("attest", "    steps:\n", "    steps:\n      - uses: actions/checkout@v7\n"),
         ("publish", "needs: [candidate, assemble-release-files, attest]", "needs: [candidate, assemble-release-files]"),
+        ("publish", "!cancelled() && !failure() && ", ""),
+        ("publish", "needs.assemble-release-files.result == 'success' && ", ""),
+        ("publish", "needs.candidate.result == 'success' && ", ""),
+        ("publish", "needs.attest.result == 'success' && ", ""),
+        ("publish", " && !inputs.package_only", ""),
         ("publish", "needs.assemble-release-files.outputs.checksums_sha256", "github.sha"),
     )))
     for content, jobs in ((ci, ("windows-validation",)), (full, ("host-compiler", "validation")), (release, ("toolchain",))):
@@ -3357,6 +3381,7 @@ def run_self_tests(all_gates: Sequence[Gate]) -> int:
     failures.extend(summary_contract_failures())
     failures.extend(scheduler_contract_failures())
     failures.extend(smith_allocation_contract_failures(all_gates))
+    failures.extend(tool_build_allocation_contract_failures(all_gates))
     failures.extend(compiler_shard_allocation_contract_failures(all_gates))
     failures.extend(compiler_fixture_progress_contract_failures())
     failures.extend(compiler_preparation_memory_contract_failures())
@@ -3481,6 +3506,7 @@ def run_self_tests(all_gates: Sequence[Gate]) -> int:
         (("scripts/kernel_scale.py",), (True, True, False, False)),
         (("tools/repo_gate/compiler_boundary.ouro",), (True, True, False, True)),
         (("tools/repo_gate/checker_boundary_paths.ouro",), (True, True, False, True)),
+        (("tools/analyze/shared/checker_boundary_paths.ouro",), (True, True, False, True)),
         (("quality/smith/strategies.json",), (True, True, False, False)),
         (("tools/fmt.ouro",), (True, False, False, False)),
         (("tests/analyze/architecture_bad/a.ouro",), (True, False, False, False)),
@@ -4234,10 +4260,11 @@ def area_selection_contract_failures() -> list[str]:
     if not boundary_entry.portable or not boundary_entry.kernel or "kernel-hardening" not in boundary_entry.gates:
         failures.append("compiler boundary entry must retain Linux and macOS hardening")
     boundary_policy = hosted_pr_selection(["tools/repo_gate/compiler_boundary.ouro"])
-    checker_paths = hosted_pr_selection(["tools/repo_gate/checker_boundary_paths.ouro"])
     checker_gates = set(boundary_policy.gates) | {"analyze-precision-affected"}
-    if not checker_paths.kernel or not checker_gates.issubset(checker_paths.gates):
-        failures.append("pure checker module list must select compiler boundary and analyzer checks")
+    for path in CHECKER_POLICY_PATHS:
+        checker_paths = hosted_pr_selection([path])
+        if not checker_paths.kernel or not checker_gates.issubset(checker_paths.gates):
+            failures.append(f"{path} must select compiler boundary and analyzer checks")
     with patch(__name__ + ".affected_compiler_gates", return_value={"compiler-checking-3"}):
         shared = plan_paths(["quality/kernel_budgets.json", "tools/lsp.ouro"])
         if "compiler-checking-3" not in shared.gates or not shared.portable:
@@ -4506,7 +4533,7 @@ def lint_changed_contract_failures() -> list[str]:
     failures: list[str] = []
     with tempfile.TemporaryDirectory(prefix="ouro-ci-lint-changed-") as temporary:
         root = Path(temporary)
-        for policy in ("tools/lint_worker.ouro", "tools/quality/source.ouro"):
+        for policy in ("tools/lint_worker.ouro", "tools/quality/source.ouro", QUALITY_INVENTORY_SOURCE):
             (root / policy).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / policy, root / policy)
         production = ("samples/bench/core_suite.ouro", "samples/examples/demo.ouro", "std/io.ouro", "tools/lsp.ouro")
@@ -4865,6 +4892,62 @@ def smith_allocation_contract_failures(all_gates: Sequence[Gate]) -> list[str]:
                     schedule_gates([by_name[name]], out=ROOT, profile=profile, group=group, jobs=jobs, fail_fast=False)
                 if run_smith.call_count != 1 or run_smith.call_args.kwargs["allocation"] != expected:
                     failures.append(f"incorrect Anvil allocation on {profile=}, {hosted=}, {event=}, {jobs=}, {memory=}")
+    overlap = "OURO_SMITH_RECIPE_OVERLAP"
+    for gate, hosted, event, platform, override, expected in (
+        ("ouro-smith", "true", "pull_request", "Linux", None, "1"),
+        ("ouro-smith", "true", "pull_request", "Linux", "0", "0"),
+        ("ouro-smith", "true", "pull_request", "Windows", None, None),
+        ("ouro-smith", "true", "push", "Linux", None, None),
+        ("ouro-smith", "false", "pull_request", "Linux", None, None),
+        ("ouro-smith-kernel", "true", "pull_request", "Linux", None, None),
+    ):
+        with patch.dict(os.environ, {"GITHUB_ACTIONS": hosted, "GITHUB_EVENT_NAME": event, "RUNNER_OS": platform}):
+            os.environ.pop(overlap, None)
+            if override is not None:
+                os.environ[overlap] = override
+            if env_for(by_name[gate], ROOT, ROOT, Allocation(4, 12288)).get(overlap) != expected:
+                failures.append(f"incorrect Anvil overlap on {gate=}, {hosted=}, {event=}, {platform=}, {override=}")
+    return failures
+
+
+def tool_build_allocation_contract_failures(all_gates: Sequence[Gate]) -> list[str]:
+    from unittest.mock import patch
+    from local_scheduler_test import scheduler_host
+
+    failures = []
+    by_name = {gate.name: gate for gate in all_gates}
+    affected = "analyze-precision-affected"
+    selection = PathSelection("changed", True, False, False, False, (), gates=(affected,),
+                              analyzer_families=("all",), analyzer_cores=("host", "imports", "style", "lint"))
+    by_name[affected], = hosted_contract_gates(selection, pull_request=True)
+    for name, group in (("ouro-smith", "smith"), ("analyze-precision", "analyzer"), (affected, "analyzer")):
+        for hosted, event, jobs, budget, expected in (
+            ("true", "pull_request", 4, 13604, Allocation(4, 12288)),
+            ("true", "pull_request", 4, 7168, Allocation(4, 7168)),
+            ("true", "pull_request", 4, 9216, Allocation(4, 9216)),
+            ("true", "pull_request", 3, 9216, Allocation(3, 9216)),
+            ("true", "pull_request", 4, 6143, Allocation(4, 4608)),
+            ("true", "pull_request", 2, 6144, Allocation(2, 6144)),
+            ("true", "pull_request", 1, 13604, Allocation(1, 3072)),
+            ("true", "pull_request", 4, None, Allocation(4, 4608)),
+            ("true", "push", 4, 13604, Allocation(4, 4608)),
+            ("false", "pull_request", 4, 13604, Allocation(4, 4608)),
+        ):
+            with (scheduler_host(jobs), patch.dict(os.environ, {"GITHUB_ACTIONS": hosted, "GITHUB_EVENT_NAME": event}),
+                  patch(__name__ + ".available_memory_mib", return_value=budget),
+                  patch(__name__ + ".run_gate", return_value={"name": name, "status": "pass", "blocking": True}) as run):
+                schedule_gates([by_name[name]], out=ROOT, profile="pr", group=group, jobs=jobs, fail_fast=False)
+                if run.call_count != 1 or run.call_args.kwargs["allocation"] != expected:
+                    failures.append(f"incorrect native build allocation for {name} on {hosted=}, {event=}, {jobs=}, {budget=}")
+    for cores, expected in (((), 4608), (("host",), 4608), (("host", "host"), 4608),
+                            (("host", "imports"), 7168), (("host", "imports", "style"), 9728)):
+        gates = hosted_contract_gates(replace(selection, analyzer_cores=cores), pull_request=True)
+        with (scheduler_host(4), patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "pull_request"}),
+              patch(__name__ + ".available_memory_mib", return_value=13604),
+              patch(__name__ + ".run_gate", return_value={"name": affected, "status": "pass", "blocking": True}) as run):
+            schedule_gates(gates, out=ROOT, profile="pr", group="analyzer", jobs=4, fail_fast=False)
+            if run.call_count != 1 or run.call_args.kwargs["allocation"] != Allocation(4, expected):
+                failures.append(f"incorrect native build allocation for {affected} on {cores=}")
     return failures
 
 
@@ -5542,6 +5625,9 @@ def env_for(gate: Gate, out: Path, workspace: Path, allocation: Allocation) -> d
     env.pop("OURO_SMITH_TOOL_ARCHIVE_SHA256", None)
     if gate.name in {"ouro-smith", "ouro-smith-nightly"} and (digest := os.environ.get(ci_results.PREPARED_ENV["smith"])):
         env["OURO_SMITH_TOOL_ARCHIVE_SHA256"] = digest
+    if (gate.name == "ouro-smith" and env.get("GITHUB_ACTIONS") == "true"
+            and env.get("GITHUB_EVENT_NAME") == "pull_request" and env.get("RUNNER_OS") == "Linux"):
+        env.setdefault("OURO_SMITH_RECIPE_OVERLAP", "1")
     if not gate.name.startswith("compiler-checking-"):
         env.pop(ci_results.PLAN_ENV, None)
     env.pop(LINT_STAGE_ENV, None)
@@ -6111,8 +6197,19 @@ def schedule_gates(selected: Sequence[Gate], *, out: Path, profile: str, group: 
                         preferred_parallel_memory_mib=2 * BUILD_MEMORY_MB if gate.name == "ouro-smith" else 0)
         else:
             serial = not hosted and gate.name in LOCAL_SERIAL_BUILD_GATES
+            reserve = 0
+            selected_cores = (len({arg for arg in gate.cmd if arg.startswith("--core=")})
+                              if (group, gate.name) == ("analyzer", "analyze-precision-affected") else 0)
+            if (hosted and profile == "pr" and event == "pull_request" and memory_mib is not None
+                    and (selected_cores >= 2 or (group, gate.name) in {("smith", "ouro-smith"), ("analyzer", "analyze-precision")})):
+                slots = bounded_jobs(jobs)
+                # Smith can use all slots for C compilation even with two simultaneous builds.
+                workers = slots if group == "smith" else 2
+                if memory_mib >= 2 * C_BUILD_BASE_MEMORY_MIB + workers * C_WORKER_MEMORY_MIB:
+                    builds = min(slots, selected_cores) if selected_cores else slots
+                    reserve = min(builds * C_BUILD_BASE_MEMORY_MIB + slots * C_WORKER_MEMORY_MIB, memory_mib)
             task = Task(gate.name, dependencies, max_jobs=1 if serial else None,
-                        base_memory_mib=2560, memory_mib=512)
+                        base_memory_mib=2560, memory_mib=512, preferred_parallel_memory_mib=reserve)
         tasks.append(task)
         last_tasks_by_lane[lane] = (gate.name,)
 

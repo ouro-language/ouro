@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from functools import lru_cache
 import posixpath
 import re
 import stat
@@ -90,11 +91,16 @@ def _graph(names: Collection[str], read: Callable[[str], bytes], seeds: set[str]
     total_bytes = edge_count = edge_bytes = 0
     deadline = monotonic() + GIT_TIMEOUT
 
+    @lru_cache
+    def target(parent: str, spelling: str) -> tuple[str, int]:
+        path = _source_name(_relative(parent, spelling))
+        return path, len(path.encode())
+
     def resolve(owner: str, spelling: str) -> str:
         nonlocal edge_count, edge_bytes
-        path = _source_name(_relative(posixpath.dirname(owner), spelling))
+        path, size = target(posixpath.dirname(owner), spelling)
         edge_count += 1
-        edge_bytes += len(path.encode())
+        edge_bytes += size
         if edge_count > MAX_EDGES or edge_bytes > MAX_TOTAL_BYTES:
             raise OverflowError("import graph exceeds edge limit")
         return path

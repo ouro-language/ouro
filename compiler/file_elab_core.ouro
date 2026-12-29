@@ -93,9 +93,8 @@ def normalize_stuck_application (function : CoreTerm) (argument : CoreTerm) : No
 -- A partial constructor is a function. Unfolding on it would distinguish
 -- it from its eta expansion after substitution.
 private def fix_constructor_result (fuel family : Nat) (term : CoreTerm) : NormalizeResult Bool :=
-    normalize_bind Spine Bool (app_spine_checked fuel term) (fun (spine : Spine) =>
-      let (MkSpine target _) := spine in
-      let valid : Bool := if let CInd name := (target : CoreTerm) then eqNat name family else False in
+    normalize_bind CoreTerm Bool (app_head_checked fuel term) (fun (target : CoreTerm) =>
+      let valid : Bool := if let CInd name := target then eqNat name family else False in
       if valid then Normalized Bool True else NormalizeMalformed Bool NormalizeFixArgument);
 
 private def fix_constructor_fields (reduce : CoreTerm -> NormalizeResult CoreTerm)
@@ -181,20 +180,44 @@ def string_application_lookup_entries (sig : CheckEnvironment) (head : CoreTerm)
 
 def normalize_application (reduce : CoreTerm -> NormalizeResult CoreTerm)
     (fuel : Nat) (sig : CheckEnvironment) (function : CoreTerm) (argument : CoreTerm) : NormalizeResult CoreTerm :=
-    match lamBody function with | Just body => reduce (subst argument body)
-    | Nothing => normalize_bind Spine CoreTerm (app_spine_checked fuel function)
-          (fun (spine : Spine) => match spine with
-            | MkSpine head arguments => match asFixHead head with
-                | NotFix => normalize_bind (Maybe CoreTerm) CoreTerm
-                    (normalize_string_application reduce fuel (string_application_lookup_entries sig head) head arguments argument)
-                    (fun (result : Maybe CoreTerm) => match result with
-                      | Nothing => normalize_stuck_application function argument
-                      | Just value => Normalized CoreTerm value end)
-                | YesFix name rec_arg arity annotation body =>
-                    normalize_fix_application reduce fuel sig name rec_arg arity annotation body
-                      arguments argument (CApp function argument)
-                end
-            end)
+    if let CLam _ body := function then reduce (subst argument body)
+    else match app_spine_checked fuel function with
+      | NormalizeExhausted => NormalizeExhausted CoreTerm
+      | NormalizeMalformed fault => NormalizeMalformed CoreTerm fault
+      | Normalized spine => let (MkSpine head arguments) := spine in
+          if let CFix name rec_arg arity annotation body := (head : CoreTerm) then
+            normalize_fix_application reduce fuel sig name rec_arg arity annotation body
+              arguments argument (CApp function argument)
+          else if let CConst _ := (head : CoreTerm) then
+            match normalize_string_application reduce fuel (string_application_lookup_entries sig head)
+                head arguments argument with
+            | NormalizeExhausted => NormalizeExhausted CoreTerm
+            | NormalizeMalformed fault => NormalizeMalformed CoreTerm fault
+            | Normalized result => match result with
+              | Nothing => normalize_stuck_application function argument
+              | Just value => Normalized CoreTerm value end end
+          else normalize_stuck_application function argument
+      end;
+
+private def normalize_application_head (reduce : CoreTerm -> NormalizeResult CoreTerm)
+    (fuel : Nat) (sig : CheckEnvironment) (function argument : CoreTerm) : NormalizeResult CoreTerm :=
+    let result := reduce function in
+    match result with
+    | Normalized head => normalize_application reduce fuel sig head argument
+    | NormalizeExhausted => result
+    | NormalizeMalformed _ => result end;
+
+private def normalize_case_apply (reduce : CoreTerm -> NormalizeResult CoreTerm)
+    : List CoreTerm -> Nat -> Nat -> CoreTerm -> NormalizeResult CoreTerm :=
+  fix consume (arguments : List CoreTerm) (params fields : Nat) (body : CoreTerm) : NormalizeResult CoreTerm :=
+    match arguments with
+    | Nil => if andb (eqNat params Z) (eqNat fields Z) then reduce body
+             else NormalizeMalformed CoreTerm NormalizeCaseArguments
+    | Cons argument rest => match params with
+        | S next => consume rest next fields body
+        | Z => match fields with
+            | Z => NormalizeMalformed CoreTerm NormalizeCaseArguments
+            | S next => consume rest Z next (CApp body argument) end end
     end;
 
 def normalize_case_branch (reduce : CoreTerm -> NormalizeResult CoreTerm)
@@ -207,9 +230,7 @@ def normalize_case_branch (reduce : CoreTerm -> NormalizeResult CoreTerm)
       | Nil, Cons _ _ => NormalizeMalformed CoreTerm NormalizeCaseConstructor
       | Cons _ _, Nil => NormalizeMalformed CoreTerm NormalizeCaseConstructor
       | Cons arity rest_arities, Cons branch rest_branches => match position with
-          | Z => match eqNat(length CoreTerm arguments, add nparams arity) with
-              | False => NormalizeMalformed CoreTerm NormalizeCaseArguments
-              | True => reduce (mk_app(branch, drop CoreTerm nparams arguments)) end
+          | Z => normalize_case_apply reduce arguments nparams arity branch
           | S next => select_branch next rest_arities rest_branches end
       end) index arities branches;
 
@@ -272,8 +293,7 @@ def normalize_head_checked (reduce : CoreTerm -> NormalizeResult CoreTerm)
     (fuel : Nat) (sig : CheckEnvironment) (term : CoreTerm) : NormalizeResult CoreTerm := match term with
         | CConst name => match check_environment_const name sig with
             | Nothing => Normalized CoreTerm term | Just body => reduce body end
-        | CApp function argument => normalize_bind CoreTerm CoreTerm (reduce function)
-              (fun (head : CoreTerm) => normalize_application reduce fuel sig head argument)
+        | CApp function argument => normalize_application_head reduce fuel sig function argument
         | CLetIn value _annotation body => reduce (subst value body)
         | CCase info motive scrutinee branches => normalize_case reduce fuel info motive scrutinee branches
         | CFix _ rec_arg arity annotation _ => match ltNat rec_arg arity with
@@ -311,11 +331,31 @@ def whnf_deferred : Nat -> CheckEnvironment -> Nat -> List CoreTerm -> CoreTerm 
     match fuel with | Z => NormalizeExhausted CoreTerm
     | S remaining => match substitution_head count values term with
         | SubstitutionLet value body => reduce_head remaining sig (S count) (Cons CoreTerm value values) body
-        | SubstitutionTerm actual => normalize_head_checked
-              (fun (next : CoreTerm) => reduce_head remaining sig Z (Nil CoreTerm) next)
-              remaining sig actual
+        | SubstitutionTerm actual =>
+            let reduce (next : CoreTerm) : NormalizeResult CoreTerm :=
+              reduce_head remaining sig Z (Nil CoreTerm) next in
+            if let CApp function argument := (actual : CoreTerm) then
+              if let CLam _ body := (function : CoreTerm) then
+                -- The lambda and the beta result use the same depth. A leading
+                -- let can apply both substitutions in one pass over its body.
+                match remaining with
+                | Z => NormalizeExhausted CoreTerm
+                | S _ => if let CLetIn _ _ _ := (body : CoreTerm) then
+                    reduce_head remaining sig 1 [argument] body
+                  else reduce (subst argument body)
+                end
+              else normalize_application_head reduce remaining sig function argument
+            else normalize_head_checked reduce remaining sig actual
         end
     end;
+
+private def whnf_neutral_entry (name : Nat) (entry : Entry) : Bool := match entry with
+    | MkEntry current _ body => if let Nothing := (body : Maybe CoreTerm) then eqNat current name else False
+    | MkBoundEntry current _ _ => if eqNat current name then
+        match string_nf_binding name [entry] with | Nothing => True | Just _ => False end
+      else False
+    | MkIndEntry _ _ => False
+    | MkRoleEntry _ => False end;
 
 def whnf_checked_worker (fuel : Nat) (sig : CheckEnvironment) (term : CoreTerm) : NormalizeResult CoreTerm :=
     -- Neutral heads stay fixed without pending substitutions. Fuel for the
@@ -328,14 +368,11 @@ def whnf_checked_worker (fuel : Nat) (sig : CheckEnvironment) (term : CoreTerm) 
               | Z => False
               | S next => match head with | CApp prefix _ => spine_fits next prefix
                   | CRel _ => True | CInd _ => True | CConstruct _ _ _ => True
-                  -- No entry gives an empty String lookup. A matching axiom
-                  -- blocks older String bindings. Neither has a body to unfold.
+                  -- A missing key yields no String candidates. A stored entry
+                  -- masks later bindings only if its name matches the key.
                   | CConst name => match check_environment_lookup name sig with
                       | Nothing => True
-                      | Just entry =>
-                          if let MkEntry current _ body := (entry : Entry) then
-                            if let Nothing := (body : Maybe CoreTerm) then eqNat current name else False
-                          else False end
+                      | Just entry => whnf_neutral_entry name entry end
                   | CSort _ => False | CPi _ _ => False | CLam _ _ => False
                   | CLetIn _ _ _ => False | CCase _ _ _ _ => False
                   | CFix _ _ _ _ _ => False | CStrBytes _ _ => False | CStrLit _ _ => False end
@@ -366,6 +403,14 @@ def normalize_form (reduce : CoreTerm -> NormalizeResult CoreTerm)
     (fuel : Nat) (term : CoreTerm) : NormalizeResult CoreTerm :=
     normalize_work_finish CoreTerm (normalize_form_work (normalize_callback_work reduce) fuel Z term);
 
+-- CRel is fixed here because full normalization has no pending substitutions.
+private def normalize_fixed_atom (term : CoreTerm) : Bool := match term with
+    | CRel _ => True | CSort _ => True | CInd _ => True | CConstruct _ _ _ => True
+    | CConst _ => False | CStrBytes _ _ => False | CStrLit _ _ => False
+    | CPi _ _ => False | CLam _ _ => False | CApp _ _ => False
+    | CLetIn _ _ _ => False | CCase _ _ _ _ => False | CFix _ _ _ _ _ => False
+    end;
+
 -- Spend one unit per full-normalization visit before reducing the head.
 -- Head reduction and list walks keep their depth fuel checks.
 private def normalize_checked_work : Nat -> CheckEnvironment -> Nat -> CoreTerm -> NormalizeWork CoreTerm :=
@@ -373,7 +418,8 @@ private def normalize_checked_work : Nat -> CheckEnvironment -> Nat -> CoreTerm 
       : NormalizeWork CoreTerm := match fuel with
     | Z => NormalizeExhausted (Pair Nat CoreTerm)
     | S fuel' => match remaining with | Z => NormalizeExhausted (Pair Nat CoreTerm)
-      | S work' => normalize_bind CoreTerm (Pair Nat CoreTerm) (whnf_checked_worker fuel sig term)
+      | S work' => if normalize_fixed_atom term then normalize_work_pure CoreTerm work' term
+          else normalize_bind CoreTerm (Pair Nat CoreTerm) (whnf_checked_worker fuel sig term)
             (fun (head : CoreTerm) =>
               normalize_form_work
                 (fun (left : Nat) (next : CoreTerm) => normalize fuel' sig left next) fuel' work' head)
@@ -436,8 +482,10 @@ def eq_term_list (eq_term : Nat -> CoreTerm -> CoreTerm -> NormalizeResult Bool)
     | S fuel' => match xs, ys with
         | Nil, Nil => Normalized Bool True | Nil, Cons _ _ => Normalized Bool False
         | Cons _ _, Nil => Normalized Bool False
-        | Cons x xs', Cons y ys' => normalize_and_then (eq_term fuel' x y)
-              (fun (_matched : Unit) => eq_term_list fuel' xs' ys')
+        | Cons x xs', Cons y ys' => match eq_term fuel' x y with
+            | Normalized equal => if equal then eq_term_list fuel' xs' ys' else Normalized Bool False
+            | NormalizeExhausted => NormalizeExhausted Bool
+            | NormalizeMalformed fault => NormalizeMalformed Bool fault end
         end
     end;
 
@@ -456,16 +504,20 @@ def eq_term_two
 def eq_term_let (eq_term : Nat -> CoreTerm -> CoreTerm -> NormalizeResult Bool)
   (fuel : Nat) (v : CoreTerm) (ty : CoreTerm) (body : CoreTerm)
   (v2 : CoreTerm) (ty2 : CoreTerm) (body2 : CoreTerm) : NormalizeResult Bool :=
-    normalize_and_then (eq_term fuel v v2)
-      (fun (_matched : Unit) => eq_term_two eq_term fuel ty body ty2 body2);
+    match eq_term fuel v v2 with
+    | Normalized equal => if equal then eq_term_two eq_term fuel ty body ty2 body2 else Normalized Bool False
+    | NormalizeExhausted => NormalizeExhausted Bool
+    | NormalizeMalformed fault => NormalizeMalformed Bool fault end;
 
 def eq_term_case (eq_term : Nat -> CoreTerm -> CoreTerm -> NormalizeResult Bool)
   (fuel : Nat) (ci : CaseInfo) (p : CoreTerm) (s : CoreTerm)
   (bs : List CoreTerm) (ci2 : CaseInfo) (p2 : CoreTerm) (s2 : CoreTerm)
   (bs2 : List CoreTerm) : NormalizeResult Bool :=
     match eqCaseInfo ci ci2 with | False => Normalized Bool False
-    | True => normalize_and_then (eq_term_two eq_term fuel p s p2 s2)
-          (fun (_matched : Unit) => eq_term_list eq_term fuel bs bs2)
+    | True => match eq_term_two eq_term fuel p s p2 s2 with
+        | Normalized equal => if equal then eq_term_list eq_term fuel bs bs2 else Normalized Bool False
+        | NormalizeExhausted => NormalizeExhausted Bool
+        | NormalizeMalformed fault => NormalizeMalformed Bool fault end
     end;
 
 def eq_term_fix (eq_term : Nat -> CoreTerm -> CoreTerm -> NormalizeResult Bool)
@@ -523,12 +575,26 @@ def eq_case_head (t : CoreTerm) : EqCaseHead := match t with
     | CFix _ _ _ _ _ => NoEqCase | CStrBytes _ _ => NoEqCase | CStrLit _ _ => NoEqCase end;
 
 def eq_term_nat (kind : Nat) (n : Nat) (t : CoreTerm) : Bool :=
-    match eq_nat_head kind t with | NoEqNat => False | YesEqNat n2 => eqNat n n2 end;
+    match t with
+    | CRel n2 => if eqNat kind Z then eqNat n n2 else False
+    | CSort n2 => if eqNat kind 1 then eqNat n n2 else False
+    | CConst n2 => if eqNat kind 2 then eqNat n n2 else False
+    | CInd n2 => if eqNat kind 3 then eqNat n n2 else False
+    | CPi _ _ => False | CLam _ _ => False | CApp _ _ => False
+    | CLetIn _ _ _ => False | CConstruct _ _ _ => False | CCase _ _ _ _ => False
+    | CFix _ _ _ _ _ => False | CStrBytes _ _ => False | CStrLit _ _ => False end;
 
 def eq_term_pair (eq_term : Nat -> CoreTerm -> CoreTerm -> NormalizeResult Bool)
   (fuel : Nat) (kind : Nat) (a : CoreTerm) (b : CoreTerm) (t : CoreTerm) : NormalizeResult Bool :=
-    match eq_pair_head kind t with | NoEqPair => Normalized Bool False
-    | YesEqPair a2 b2 => eq_term_two eq_term fuel a b a2 b2 end;
+    match t with
+    | CPi a2 b2 => if eqNat kind Z then eq_term_two eq_term fuel a b a2 b2 else Normalized Bool False
+    | CLam a2 b2 => if eqNat kind 1 then eq_term_two eq_term fuel a b a2 b2 else Normalized Bool False
+    | CApp a2 b2 => if eqNat kind 2 then eq_term_two eq_term fuel a b a2 b2 else Normalized Bool False
+    | CRel _ => Normalized Bool False | CSort _ => Normalized Bool False
+    | CLetIn _ _ _ => Normalized Bool False | CConst _ => Normalized Bool False
+    | CInd _ => Normalized Bool False | CConstruct _ _ _ => Normalized Bool False
+    | CCase _ _ _ _ => Normalized Bool False | CFix _ _ _ _ _ => Normalized Bool False
+    | CStrBytes _ _ => Normalized Bool False | CStrLit _ _ => Normalized Bool False end;
 
 def eq_term_let_against (eq_term : Nat -> CoreTerm -> CoreTerm -> NormalizeResult Bool)
   (fuel : Nat) (v : CoreTerm) (ty : CoreTerm) (body : CoreTerm) (t : CoreTerm) : NormalizeResult Bool :=
@@ -542,14 +608,15 @@ def eq_term_case_against (eq_term : Nat -> CoreTerm -> CoreTerm -> NormalizeResu
     | YesEqCase ci2 p2 s2 bs2 => eq_term_case eq_term fuel ci p s bs ci2 p2 s2 bs2 end;
 
 def eq_term_ctor_against (i : Nat) (j : Nat) (np : Nat) (t : CoreTerm) : Bool :=
-    match asCtorHead t with | NotCtor => False | YesCtor i2 j2 np2 => eq_term_construct i j np i2 j2 np2 end;
+    if let CConstruct i2 j2 np2 := (t : CoreTerm) then eq_term_construct i j np i2 j2 np2
+    else False;
 
 def eq_term_fix_against (eq_term : Nat -> CoreTerm -> CoreTerm -> NormalizeResult Bool)
   (fuel : Nat) (name : Nat) (ra : Nat) (ar : Nat)
   (ty : CoreTerm) (body : CoreTerm) (t : CoreTerm) : NormalizeResult Bool :=
-    match asFixHead t with | NotFix => Normalized Bool False
-    | YesFix name2 ra2 ar2 ty2 body2 => eq_term_fix eq_term fuel name ra ar ty body name2 ra2 ar2 ty2 body2
-    end;
+    if let CFix name2 ra2 ar2 ty2 body2 := (t : CoreTerm) then
+      eq_term_fix eq_term fuel name ra ar ty body name2 ra2 ar2 ty2 body2
+    else Normalized Bool False;
 
 def eq_term_bytes (fuel : Nat) (bytes : List Nat) (typ : Nat) (term : CoreTerm) : NormalizeResult Bool :=
     match term with
@@ -628,15 +695,19 @@ def conversion_normal_checked_worker (sig : CheckEnvironment)
 -- keeps the conversion worker's own depth fuel and normalization limit.
 private def conv_checked_work (fuel : Nat) (sig : CheckEnvironment) (remaining : Nat)
     (t1 : CoreTerm) (t2 : CoreTerm) : NormalizeResult Bool :=
-    normalize_bind Bool Bool (eqTerm_checked fuel t1 t2)
-      (fun (equal : Bool) => match equal with | True => Normalized Bool True
-        | False => normalize_bind (Pair Nat CoreTerm) Bool (normalize_checked_work fuel sig remaining t1)
-              (fun (progress : Pair Nat CoreTerm) => match progress with
-                | MkPair after_left left => normalize_bind CoreTerm Bool
-                      (normalize_work_finish CoreTerm (normalize_checked_work fuel sig after_left t2))
-                      (fun (right : CoreTerm) => conversion_normal_checked_worker sig fuel left right)
-                end)
-        end);
+    match eqTerm_checked fuel t1 t2 with
+    | NormalizeExhausted => NormalizeExhausted Bool
+    | NormalizeMalformed fault => NormalizeMalformed Bool fault
+    | Normalized equal => if equal then Normalized Bool True else
+      match normalize_checked_work fuel sig remaining t1 with
+      | NormalizeExhausted => NormalizeExhausted Bool
+      | NormalizeMalformed fault => NormalizeMalformed Bool fault
+      | Normalized progress => let (MkPair after_left left) := progress in
+        match normalize_checked_work fuel sig after_left t2 with
+        | NormalizeExhausted => NormalizeExhausted Bool
+        | NormalizeMalformed fault => NormalizeMalformed Bool fault
+        | Normalized finished => let (MkPair _ right) := finished in
+            conversion_normal_checked_worker sig fuel left right end end end;
 
 def conv_checked_worker (fuel : Nat) (sig : CheckEnvironment) (t1 : CoreTerm) (t2 : CoreTerm)
     : NormalizeResult Bool :=

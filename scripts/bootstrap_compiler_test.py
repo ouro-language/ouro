@@ -721,7 +721,8 @@ class BootstrapCompilerTests(unittest.TestCase):
                     packet.write_bytes(damaged)
                     candidate = self.root / mutation
                     candidate.mkdir()
-                    self.assertIsNone(bootstrap_historical.restore(packet, candidate, seed, bootstrap.historical_key))
+                    with patch.object(Path, "rename", side_effect=AssertionError("moved unverified output")):
+                        self.assertIsNone(bootstrap_historical.restore(packet, candidate, seed, bootstrap.historical_key))
                     self.assertFalse((candidate / "out").exists())
             damaged = packet.read_bytes()
             snapshot = self.historical_fixture("rebuild")
@@ -733,6 +734,96 @@ class BootstrapCompilerTests(unittest.TestCase):
             self.assertTrue(all(row["commands"] and row["pass"] for row in report["phases"][:2]))
             if packet.exists():
                 self.assertEqual(packet.read_bytes(), damaged)
+
+    def historical_restore_fixture(self):
+        cache = self.root / "shared"
+        snapshot = self.historical_fixture("source", bridge2=True)
+        with patch.object(bootstrap, "run_limited", side_effect=self.fake_run):
+            bootstrap.chain(self.work, snapshot, build, historical_cache=cache)
+        return cache / (bootstrap.historical_key(snapshot["selected"], 1) + ".zip"), snapshot
+
+    def test_historical_restore_retries_only_the_verified_rename(self):
+        packet, snapshot = self.historical_restore_fixture()
+        reader = self.root / "reader"
+        reader.mkdir()
+        digest = sha256_file(packet)
+        timing = {}
+        attempts = []
+        rename = Path.rename
+
+        def locked_once(source, target):
+            attempts.append((source, target))
+            if len(attempts) == 1:
+                error = PermissionError("locked producer")
+                error.winerror = 32
+                raise error
+            return rename(source, target)
+
+        with (patch.object(Path, "rename", locked_once),
+              patch.object(bootstrap_historical.time, "sleep") as pause,
+              patch.object(bootstrap_historical, "verified_origin", wraps=bootstrap_historical.verified_origin) as verify,
+              patch.object(bootstrap_historical, "copy_hash", wraps=bootstrap_historical.copy_hash) as copy_hash):
+            restored = bootstrap_historical.restore(packet, reader, snapshot, bootstrap.historical_key,
+                                                    expected_sha256=digest, timing=timing)
+        self.assertEqual(restored["sha256"], digest)
+        self.assertEqual((timing["cache"], timing["reason"]), ("hit", "verified"))
+        self.assertEqual(attempts, [attempts[0]] * 2)
+        pause.assert_called_once_with(0.025)
+        verify.assert_called_once()
+        payloads = bootstrap_historical.payload_names(snapshot)
+        self.assertEqual(copy_hash.call_count, 1 + len(payloads))
+        for name in payloads:
+            self.assertEqual(sha256_file(reader / name), sha256_file(self.work / name))
+
+    def test_historical_restore_limits_rename_retries_to_windows_locks(self):
+        packet, snapshot = self.historical_restore_fixture()
+        for code, count in ((5, 4), (32, 4), (33, 4), (87, 1), (None, 1)):
+            with self.subTest(winerror=code):
+                reader = self.root / str(code)
+                reader.mkdir()
+                timing = {}
+                error = PermissionError("rename denied")
+                if code is not None:
+                    error.winerror = code
+                with (patch.object(Path, "rename", side_effect=error) as move,
+                      patch.object(bootstrap_historical.time, "sleep") as pause):
+                    self.assertIsNone(bootstrap_historical.restore(packet, reader, snapshot, bootstrap.historical_key,
+                                                                  timing=timing))
+                self.assertEqual(move.call_count, count)
+                self.assertEqual([call.args[0] for call in pause.call_args_list], [0.025 * n for n in range(1, count)])
+                self.assertEqual((timing["cache"], timing["reason"]), ("miss", "restore_failed"))
+                self.assertEqual(list(reader.iterdir()), [])
+
+    def test_historical_restore_stops_when_another_output_appears(self):
+        packet, snapshot = self.historical_restore_fixture()
+        error = PermissionError("locked producer")
+        error.winerror = 5
+        for kind in ("directory", "dangling"):
+            with self.subTest(kind=kind):
+                reader = self.root / kind
+                reader.mkdir()
+                output = reader / "out"
+                timing = {}
+
+                def claim_output(_delay, kind=kind, output=output):
+                    if kind == "directory":
+                        output.mkdir()
+                    else:
+                        try:
+                            output.symlink_to(output.parent / "absent", target_is_directory=True)
+                        except OSError as exc:
+                            if getattr(exc, "winerror", None) == 1314:
+                                self.skipTest("directory symlinks require Windows privileges")
+                            raise
+
+                with (patch.object(Path, "rename", side_effect=error) as move,
+                      patch.object(bootstrap_historical.time, "sleep", side_effect=claim_output)):
+                    self.assertIsNone(bootstrap_historical.restore(packet, reader, snapshot, bootstrap.historical_key,
+                                                                  timing=timing))
+                move.assert_called_once()
+                self.assertEqual(timing["reason"], "existing_output")
+                self.assertEqual(list(reader.iterdir()), [output])
+                self.assertTrue(output.is_symlink() if kind == "dangling" else output.is_dir())
 
     def test_concurrent_historical_publishers_expose_a_complete_entry(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -2704,7 +2795,8 @@ class BootstrapCompilerTests(unittest.TestCase):
                 build_step = next(step for step in steps if "scripts/ouro_build.py build" in step)
                 self.assertIn("if: ${{ " + restored + " && " + matched + " }}", {line.strip() for line in verify.splitlines()})
                 self.assertIn("HISTORICAL_KEY: ${{ steps.inputs.outputs.historical_key }}", verify)
-                self.assertIn("OURO_BOOTSTRAP_HISTORY_SHA256: ${{ steps.historical-origin.outputs.verified_sha256 }}", build_step)
+                self.assertEqual(ci_gate.workflow_field(build_step, "OURO_BOOTSTRAP_HISTORY_SHA256", 10),
+                                 "${{ steps.historical-origin.outputs.verified_sha256 || steps.pr-history.outputs.sha256 }}")
                 self.assertLess(steps.index(restore), steps.index(verify))
                 self.assertLess(steps.index(verify), steps.index(build_step))
                 save = historical[1]
@@ -2747,6 +2839,62 @@ class BootstrapCompilerTests(unittest.TestCase):
                 self.assertLess(steps.index(build_step), steps.index(evidence))
                 self.assertLess(steps.index(evidence), steps.index(attest))
                 self.assertLess(steps.index(attest), steps.index(publish))
+
+    def test_pr_bootstrap_history_requires_same_pr_and_checked_export(self):
+        workflow = (ci_gate.ROOT / ".github/workflows/ouro-pr.yml").read_text(encoding="utf-8")
+        key = "${{ steps.inputs.outputs.historical_key }}"
+        name = "ouro-pr-bootstrap-v1-${{ github.event.pull_request.number }}-${{ runner.os }}-${{ runner.arch }}-" + key
+        path = "${{ runner.temp }}/bootstrap-historical/" + key + ".zip"
+        jobs = ("host-compiler", "windows-validation", "portable-kernel-smoke")
+        self.assertEqual(workflow.count("scripts/ci_pr_compiler_cache.py restore-history"), len(jobs))
+        self.assertEqual(workflow.count("ouro-pr-bootstrap-v1-"), len(jobs))
+        for job in jobs:
+            with self.subTest(job=job):
+                steps = ci_gate.workflow_job(workflow, job).split("      - name: ")[1:]
+                compiler = next(step for step in steps if "id: pr-compiler-cache\n" in step)
+                origin = next(step for step in steps if "id: historical-origin\n" in step)
+                build_step = next(step for step in steps if "scripts/ouro_build.py build" in step)
+                self.assertEqual(ci_gate.workflow_field(compiler, "if", 8),
+                                 "${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.id"
+                                 " == github.event.repository.id && github.ref == format('refs/pull/{0}/merge',"
+                                 " github.event.pull_request.number) && steps.compiler-cache.outputs.cache-hit != 'true' }}")
+                restore = steps[steps.index(origin) + 1]
+                self.assertEqual(ci_gate.workflow_field(restore, "id", 8), "pr-history")
+                self.assertEqual(ci_gate.workflow_field(restore, "if", 8),
+                                 "${{ steps.pr-compiler-cache.outcome == 'success' && steps.historical-cache.outcome"
+                                 " == 'success' && steps.historical-origin.outputs.verified_sha256 == '' }}")
+                python = "python" if job == "windows-validation" else "python3"
+                self.assertEqual(ci_gate.workflow_field(restore, "run", 8),
+                                 python + ' scripts/ci_pr_compiler_cache.py restore-history >> "$GITHUB_OUTPUT"')
+                self.assertEqual(ci_gate.workflow_field(restore, "OURO_CACHE_READ_TOKEN", 10), "${{ github.token }}")
+                self.assertEqual(ci_gate.workflow_field(restore, "PR_COMPILER_KEY", 10), "${{ steps.inputs.outputs.key }}")
+                self.assertEqual(ci_gate.workflow_field(restore, "PR_HISTORICAL_KEY", 10), key)
+                self.assertLess(steps.index(compiler), steps.index(origin))
+                self.assertLess(steps.index(restore), steps.index(build_step))
+                bundle = "bundle" if job == "host-compiler" else "pr-bundle"
+                export = next(step for step in steps if ci_gate.workflow_field(step, "id", 8) == bundle)
+                self.assertIn("--compiler-artifact export", export)
+                digest = "steps." + bundle + ".outputs.historical_sha256"
+                verify, seal, final = steps[-3:]
+                self.assertEqual(ci_gate.workflow_field(verify, "id", 8), "checked-pr-history")
+                self.assertEqual(ci_gate.workflow_field(verify, "if", 8),
+                                 "${{ steps.pr-history.outcome == 'success' && " + digest + " != '' && "
+                                 + digest + " != steps.pr-history.outputs.sha256 }}")
+                self.assertEqual(ci_gate.workflow_field(verify, "HISTORICAL_KEY", 10), key)
+                self.assertEqual(ci_gate.workflow_field(verify, "BUILT_HISTORICAL_SHA256", 10), "${{ " + digest + " }}")
+                self.assertEqual(ci_gate.workflow_field(verify, "run", 8),
+                                 python + ' scripts/ci_pr_compiler_cache.py verify-history >> "$GITHUB_OUTPUT"')
+                self.assertEqual(seal.splitlines()[0], "Seal PR bootstrap " + key
+                                 + " ${{ steps.checked-pr-history.outputs.sha256 }} ${{ github.sha }}")
+                self.assertEqual(ci_gate.workflow_field(seal, "if", 8), "${{ steps.checked-pr-history.outputs.sha256 != '' }}")
+                self.assertRegex(ci_gate.workflow_field(seal, "uses", 8), r"^actions/upload-artifact@[0-9a-f]{40}(?: # .+)?$")
+                self.assertEqual(ci_gate.workflow_field(seal, "name", 10), name)
+                self.assertEqual(ci_gate.workflow_field(seal, "path", 10), path)
+                self.assertEqual(ci_gate.workflow_field(seal, "if-no-files-found", 10), "error")
+                self.assertNotIn("continue-on-error:", seal)
+                self.assertLess(steps.index(build_step), steps.index(export))
+                self.assertLess(steps.index(export), steps.index(verify))
+                self.assertTrue(final.startswith("Seal PR compiler "))
 
     def test_pr_compiler_cache_keeps_native_host_checks_blocking(self):
         workflow = (ci_gate.ROOT / ".github/workflows/ouro-pr.yml").read_text(encoding="utf-8")
@@ -2806,6 +2954,8 @@ class BootstrapCompilerTests(unittest.TestCase):
         build = next(step for step in steps if "scripts/ouro_build.py build" in step)
         export = next(step for step in steps if "id: bundle\n" in step)
         upload = next(step for step in steps if step.startswith("Upload verified compiler\n"))
+        reports = next(step for step in steps if step.startswith("Upload bootstrap reports\n"))
+        wait = next(step for step in steps if step.startswith("Wait for the verified compiler upload\n"))
         main_seal = next(step for step in steps if step.startswith("Seal main compiler "))
         seal = steps[-1]
         self.assertIn("github.event.pull_request.head.repo.id == github.event.repository.id", ci_gate.workflow_field(restore, "if", 8))
@@ -2821,6 +2971,15 @@ class BootstrapCompilerTests(unittest.TestCase):
         self.assertLess(steps.index(build), steps.index(export))
         self.assertLess(steps.index(export), steps.index(upload))
         self.assertLess(steps.index(upload), steps.index(main_seal))
+        self.assertLess(steps.index(upload), steps.index(reports))
+        self.assertLess(steps.index(reports), steps.index(wait))
+        self.assertLess(steps.index(wait), steps.index(main_seal))
+        self.assertEqual(ci_gate.workflow_field(upload, "id", 8), "compiler-upload")
+        self.assertEqual(ci_gate.workflow_field(upload, "background", 8), "true")
+        self.assertEqual(ci_gate.workflow_field(reports, "if", 8), "always()")
+        self.assertEqual(wait.partition("\n")[2].strip(), "wait: compiler-upload")
+        for step in (upload, reports, wait):
+            self.assertNotIn("continue-on-error:", step)
         self.assertLess(steps.index(main_seal), steps.index(seal))
         for step in (export, upload):
             self.assertFalse(ci_gate.workflow_field(step, "if", 8))

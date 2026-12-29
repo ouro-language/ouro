@@ -5,9 +5,9 @@ import "lower_terms.ouro", "../file_elab_lookup.ouro", "../pipeline_abi.ouro",
   "../primitive_model.ouro", "../file_check_model.ouro", "../file_check_environment.ouro",
   "../execution_erasure.ouro", "lower_types.ouro", "lower_boundary.ouro", "lower_ops.ouro", "lower_raw.ouro", "mir.ouro";
 
-def lower_function_indexed (fuel : Nat) (program : CheckedProgram) (sig : CheckEnvironment) (contracts : List LowerContract)
+private def lower_function_with_registry (fuel : Nat) (program : CheckedProgram) (registry : LowerRegistry)
+    (contracts : List LowerContract)
     (contract : LowerContract) (body : CoreTerm) : Either NativeLowerError MirFunction :=
-    let registry := lower_registry sig in
     match contract with | LowerContractOf id _ parameters result _ =>
       lower_bind (List Nat) MirFunction (lower_label(checked_program_intern program, id)) (fun (label : List Nat) =>
         lower_bind LowerFunctionBody MirFunction
@@ -19,8 +19,12 @@ def lower_function_indexed (fuel : Nat) (program : CheckedProgram) (sig : CheckE
                   (lower_finish_blocks(MirReturn value, final)) end end)
               (lower_expression_with_registry registry contracts fuel captured term result (lower_empty_state next)) end)) end;
 
-private def lower_functions_with_bodies (body_at : Nat -> Maybe CoreTerm) (fuel : Nat)
-    (program : CheckedProgram) (sig : CheckEnvironment) (contracts : List LowerContract)
+def lower_function_indexed (fuel : Nat) (program : CheckedProgram) (sig : CheckEnvironment) (contracts : List LowerContract)
+    (contract : LowerContract) (body : CoreTerm) : Either NativeLowerError MirFunction :=
+    lower_function_with_registry fuel program (lower_registry sig) contracts contract body;
+
+private def lower_functions_with_bodies (body_at : Nat -> Maybe CoreTerm)
+    (lower_one : LowerContract -> CoreTerm -> Either NativeLowerError MirFunction)
     : List LowerContract -> Either NativeLowerError (List MirFunction) :=
   fix functions (pending : List LowerContract) : Either NativeLowerError (List MirFunction) :=
     match pending with | Nil => Right(NativeLowerError, List MirFunction, [] : List MirFunction)
@@ -28,20 +32,45 @@ private def lower_functions_with_bodies (body_at : Nat -> Maybe CoreTerm) (fuel 
       | Just _ => functions rest
       | Nothing => match body_at id with
         | Nothing => Left(NativeLowerError, List MirFunction, LowerUnknownGlobal id)
-        | Just body => lower_bind MirFunction (List MirFunction) (lower_function_indexed fuel program sig contracts contract body)
+        | Just body => lower_bind MirFunction (List MirFunction) (lower_one contract body)
             (fun (function : MirFunction) => lower_map (List MirFunction) (List MirFunction)
               (fun (more : List MirFunction) => Cons MirFunction function more) (functions rest)) end end end end;
+
+-- Empty and foreign-only batches need no registry. The first body and the tail share one.
+private def lower_functions_on_demand (body_at : Nat -> Maybe CoreTerm) (fuel : Nat)
+    (program : CheckedProgram) (sig : CheckEnvironment) (contracts : List LowerContract)
+    : List LowerContract -> Either NativeLowerError (List MirFunction) :=
+  fix start (pending : List LowerContract) : Either NativeLowerError (List MirFunction) :=
+    match pending with | Nil => Right NativeLowerError (List MirFunction) []
+    | Cons contract rest => let (LowerContractOf id _ _ _ binding) := contract in
+      match binding with
+      | Just _ => start rest
+      | Nothing => match body_at id with
+        | Nothing => Left NativeLowerError (List MirFunction) (LowerUnknownGlobal id)
+        | Just body => let lower_one := lower_function_with_registry fuel program (lower_registry sig) contracts in
+            lower_bind MirFunction (List MirFunction) (lower_one contract body)
+              (fun (function : MirFunction) => lower_map (List MirFunction) (List MirFunction)
+                (Cons MirFunction function) (lower_functions_with_bodies body_at lower_one rest))
+        end
+      end
+    end;
 
 -- Raw callers may supply a separate typing environment. The program supplies the function bodies.
 def lower_functions_indexed (fuel : Nat) (program : CheckedProgram) (sig : CheckEnvironment) (contracts : List LowerContract)
     : List LowerContract -> Either NativeLowerError (List MirFunction) :=
-    lower_functions_with_bodies (fun (id : Nat) => lookup_const id (checked_program_entries program))
+    lower_functions_on_demand (fun (id : Nat) => lookup_const id (checked_program_entries program))
       fuel program sig contracts;
 
 -- This path uses the index derived from this program's ordered entries.
+private def lower_functions_from_registry (fuel : Nat) (program : CheckedProgram) (registry : LowerRegistry)
+    (contracts : List LowerContract) : List LowerContract -> Either NativeLowerError (List MirFunction) :=
+    let sig := lower_environment registry in
+    lower_functions_with_bodies (fun (id : Nat) => check_environment_const id sig)
+      (lower_function_with_registry fuel program registry contracts);
+
 def lower_functions_from_environment (fuel : Nat) (program : CheckedProgram) (sig : CheckEnvironment)
     (contracts : List LowerContract) : List LowerContract -> Either NativeLowerError (List MirFunction) :=
-    lower_functions_with_bodies (fun (id : Nat) => check_environment_const id sig) fuel program sig contracts;
+    lower_functions_on_demand (fun (id : Nat) => check_environment_const id sig) fuel program sig contracts;
 
 -- Compatibility boundaries reconstruct a canonical lookup index from input
 -- declarations; native acceptance continues to require lower_recheck_program.
@@ -192,12 +221,12 @@ private def lower_kernel_callback (fuel : Nat) (pointer : LowerType) (id : Nat) 
           all LowerType valid args) (LowerInvalidEntry id)
     end;
 
-private def lower_kernel_entry (fuel : Nat) (sig : CheckEnvironment) (program : CheckedProgram)
+private def lower_kernel_entry (fuel : Nat) (registry : LowerRegistry) (program : CheckedProgram)
     (entry : Nat) (contracts : List LowerContract) : Either NativeLowerError Unit :=
     let (MkIntern names _ _ _) := checked_program_intern program in
     let? (Left, Right) : Either NativeLowerError Unit do
-      let byte : LowerType := (lower_word_type fuel sig PrimitiveWordU8)?;
-      let pointer : LowerType := (lower_pointer_type fuel sig (lower_type_core byte))?;
+      let byte : LowerType := (lower_word_type_with_registry fuel registry PrimitiveWordU8)?;
+      let pointer : LowerType := (lower_pointer_type_with_registry fuel registry (lower_type_core byte))?;
       let _entry : Unit := (lower_kernel_callback fuel pointer entry False contracts)?;
       match source_lookup_id names b"DriverUnload" with
       | Nothing => Right NativeLowerError Unit MkUnit
@@ -209,13 +238,13 @@ private def lower_scalar_parts_for (target : PrimitiveTarget) (entry : Nat) (rec
     let program : CheckedProgram := native_rechecked_program rechecked in
     let fuel : Nat := native_rechecked_fuel rechecked in
     let entries : List Entry := checked_program_entries program in
-    let sig : CheckEnvironment := check_environment_from_entries entries in
+    let registry := lower_registry (check_environment_from_entries entries) in
     let check_entry := match target with
       | PrimitiveWindowsX64 => lower_check_entry entry
-      | PrimitiveWindowsKernelX64 => lower_kernel_entry fuel sig program entry end in
-    lower_bind (List LowerContract) LowerScalarParts (lower_collect_contracts_indexed sig fuel (reverse_lin Entry entries))
+      | PrimitiveWindowsKernelX64 => lower_kernel_entry fuel registry program entry end in
+    lower_bind (List LowerContract) LowerScalarParts (lower_collect_contracts_with_registry registry fuel (reverse_lin Entry entries))
       (fun (contracts : List LowerContract) => lower_bind Unit LowerScalarParts (check_entry contracts)
-        (fun (_ : Unit) => lower_bind (List MirFunction) LowerScalarParts (lower_functions_from_environment fuel program sig contracts contracts)
+        (fun (_ : Unit) => lower_bind (List MirFunction) LowerScalarParts (lower_functions_from_registry fuel program registry contracts contracts)
           (fun (functions : List MirFunction) => lower_map (List MirLibrary) LowerScalarParts
             (fun (libraries : List MirLibrary) => LowerScalarPartsOf program contracts functions libraries)
             (lower_libraries_for target contracts))));

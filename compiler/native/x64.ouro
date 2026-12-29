@@ -206,11 +206,14 @@ private def x64_xmm_register_code (reg : X64XmmRegister) : Nat :=
 
 def x64_width_bit (width : X64Width) : Nat := match width with | X64Bits32 => 0 | X64Bits64 => 8 end;
 
-def x64_rex (width : X64Width) (reg : Nat) (index : Nat) (base : Nat) : List Nat :=
+private def x64_rex_into (width : X64Width) (reg index base : Nat) (tail : List Nat) : List Nat :=
     let index_bits : Nat := 2 * index + base in
     let reg_bits : Nat := 4 * reg + index_bits in
     let bits : Nat := x64_width_bit width + reg_bits in
-    match bits with | Z => ([] : List Nat) | S _ => ([add 64 bits] : List Nat) end;
+    match bits with | Z => tail | S _ => Cons Nat (add 64 bits) tail end;
+
+def x64_rex (width : X64Width) (reg : Nat) (index : Nat) (base : Nat) : List Nat :=
+    x64_rex_into width reg index base [];
 
 -- Check the original immutable bytes in order. A valid suffix does not
 -- need a new copy of the input prefix at each return.
@@ -227,13 +230,18 @@ def x64_validate_bytes (bytes : List Nat) : Either X64EncodeError (List Nat) :=
 
 def x64_word32_bytes (word : X64Word32) : Either X64EncodeError (List Nat) :=
     let (X64Bytes32 byte0 byte1 byte2 byte3) := word in
-    x64_validate_bytes ([byte0, byte1, byte2, byte3] : List Nat);
+    let base := native_byte_base in
+    if leb_nat base byte0 then Left X64EncodeError (List Nat) (X64ByteOutOfRange byte0)
+    else if leb_nat base byte1 then Left X64EncodeError (List Nat) (X64ByteOutOfRange byte1)
+    else if leb_nat base byte2 then Left X64EncodeError (List Nat) (X64ByteOutOfRange byte2)
+    else if leb_nat base byte3 then Left X64EncodeError (List Nat) (X64ByteOutOfRange byte3)
+    else Right X64EncodeError (List Nat) [byte0, byte1, byte2, byte3];
 
 def x64_word64_bytes (word : X64Word64) : Either X64EncodeError (List Nat) :=
     let (X64Words64 low high) := word in
-    match x64_word32_bytes low with | Left err => Left X64EncodeError (List Nat) err
-    | Right low_bytes => mapRight X64EncodeError (List Nat) (List Nat)
-        (append Nat low_bytes) (x64_word32_bytes high) end;
+    let (X64Bytes32 byte0 byte1 byte2 byte3) := low in
+    let (X64Bytes32 byte4 byte5 byte6 byte7) := high in
+    x64_validate_bytes [byte0, byte1, byte2, byte3, byte4, byte5, byte6, byte7];
 
 def x64_negate_bytes (bytes : List Nat) : List Nat :=
     (fix go (rest : List Nat) (carry : Nat) : List Nat :=
@@ -275,29 +283,49 @@ def x64_scale_bits (scale : X64Scale) : Nat :=
 inductive X64AddressEncoding : Type :=
   | X64EncodedAddress : Nat -> Nat -> List Nat -> X64AddressEncoding;
 
+-- Typed addresses need at most one SIB byte. Only x64_base_address can supply a longer list.
+private def x64_base_fields (reg_field : Nat) (base : X64Register) (base_low index_high : Nat)
+    (has_sib : Bool) (sib_byte : Nat) (sib_tail : List Nat) (disp : X64Displacement)
+    : Either X64EncodeError X64AddressEncoding :=
+    let (X64Bytes32 low _ _ _) := x64_displacement_word disp in
+    -- A short displacement has three zero upper bytes and fits signed disp8.
+    -- All malformed words reach the full byte and range checks.
+    let mode : Nat := if x64_displacement_small disp then
+        if andb (eq_nat low 0) (notb (eq_nat base_low 5)) then 0 else 64
+      else 128 in
+    let encoded : Either X64EncodeError (List Nat) :=
+      if eq_nat mode 128 then x64_displacement_bytes disp
+      else if eq_nat mode 0 then Right X64EncodeError (List Nat) []
+      else let byte : Nat := match disp with
+        | X64Forward _ => low
+        | X64Backward _ => if eq_nat low 0 then 0 else sub native_byte_base low end in
+        Right X64EncodeError (List Nat) [byte] in
+    match encoded with | Left err => Left X64EncodeError X64AddressEncoding err
+    | Right displacement =>
+      let rm := if has_sib then 4 else base_low in
+      let suffix := match sib_tail with
+        | Nil => displacement | Cons _ _ => append Nat sib_tail displacement end in
+      let bytes := if has_sib then Cons Nat sib_byte suffix else suffix in
+      Right X64EncodeError X64AddressEncoding (X64EncodedAddress index_high (x64_register_high base)
+        (Cons Nat (mode + (8 * reg_field + rm)) bytes)) end;
+
 def x64_base_address (reg_field : Nat) (base : X64Register) (index_high : Nat)
     (sib : List Nat) (disp : X64Displacement) : Either X64EncodeError X64AddressEncoding :=
-    match x64_displacement_bytes disp with | Left err => Left X64EncodeError X64AddressEncoding err
-    | Right bytes => let base_low : Nat := x64_register_low base in
-      let mode : Nat :=
-        if andb(x64_displacement_zero disp, notb (eq_nat base_low 5)) then 0
-        else if x64_displacement_small disp then 64 else 128 in
-      let rm : Nat := match sib with | Nil => base_low | Cons _ _ => 4 end in
-      let displacement : List Nat :=
-        if eq_nat mode 0 then ([] : List Nat)
-        else if eq_nat mode 64 then take Nat 1 bytes else bytes in
-      Right X64EncodeError X64AddressEncoding (X64EncodedAddress index_high (x64_register_high base)
-          (Cons(Nat, add(mode, add(mul 8 reg_field, rm)), append Nat sib displacement))) end;
+    let base_low := x64_register_low base in
+    match sib with
+    | Nil => x64_base_fields reg_field base base_low index_high False 0 [] disp
+    | Cons byte rest => x64_base_fields reg_field base base_low index_high True byte rest disp end;
 
 def x64_address_bytes (reg_field : Nat) (address : X64Address) : Either X64EncodeError X64AddressEncoding :=
     match address with
     | X64Base base disp =>
-      let sib : List Nat := if eq_nat(x64_register_low base, 4) then ([36] : List Nat) else ([] : List Nat) in
-      x64_base_address reg_field base 0 sib disp
+      let base_low := x64_register_low base in
+      x64_base_fields reg_field base base_low 0 (eq_nat base_low 4) 36 [] disp
     | X64Indexed base index scale disp =>
       if eq_nat(x64_register_code index, 4) then Left X64EncodeError X64AddressEncoding X64StackPointerIndex
-      else x64_base_address reg_field base (x64_register_high index)
-        ([add(x64_scale_bits scale, add(mul(8, x64_register_low index), x64_register_low base))] : List Nat) disp
+      else let base_low := x64_register_low base in
+        let sib := x64_scale_bits scale + (8 * x64_register_low index + base_low) in
+        x64_base_fields reg_field base base_low (x64_register_high index) True sib [] disp
     | X64Rip disp => mapRight X64EncodeError (List Nat) X64AddressEncoding
         (fun (bytes : List Nat) => X64EncodedAddress 0 0 (Cons Nat (add(mul 8 reg_field, 5)) bytes))
         (x64_displacement_bytes disp) end;
@@ -316,11 +344,44 @@ def x64_modrm_instruction (width : X64Width) (opcodes : List Nat)
     match x64_operand_bytes reg_field operand with | Left err => Left X64EncodeError (List Nat) err
     | Right encoded => let (X64EncodedAddress index_high base_high bytes) := encoded in
       Right X64EncodeError (List Nat)
-        (append(Nat, x64_rex width reg_high index_high base_high, append Nat opcodes bytes)) end;
+        (x64_rex_into width reg_high index_high base_high (append Nat opcodes bytes)) end;
 
 def x64_register_instruction (width : X64Width) (opcodes : List Nat)
     (reg : X64Register) (operand : X64Operand) : Either X64EncodeError (List Nat) :=
     x64_modrm_instruction width opcodes (x64_register_low reg) (x64_register_high reg) operand;
+
+private def x64_register_bytes (width : X64Width) (opcode reg_field reg_high : Nat)
+    (base : X64Register) (tail : List Nat) : List Nat :=
+    let modrm := x64_register_modrm reg_field (x64_register_low base) in
+    x64_rex_into width reg_high 0 (x64_register_high base) (Cons Nat opcode (Cons Nat modrm tail));
+
+-- Use ModR/M field order. MOV places the source in reg. MOVSXD places the destination there.
+private def x64_register_pair (width : X64Width) (opcode : Nat) (reg base : X64Register)
+    : Either X64EncodeError (List Nat) :=
+    Right X64EncodeError (List Nat)
+      (x64_register_bytes width opcode (x64_register_low reg) (x64_register_high reg) base []);
+
+private def x64_memory_fields (width : X64Width) (opcode reg_field reg_high : Nat)
+    (address : X64Address) : Either X64EncodeError (List Nat) :=
+    match x64_address_bytes reg_field address with
+    | Left err => Left X64EncodeError (List Nat) err
+    | Right encoded => let (X64EncodedAddress index_high base_high bytes) := encoded in
+      Right X64EncodeError (List Nat)
+        (x64_rex_into width reg_high index_high base_high (Cons Nat opcode bytes)) end;
+
+private def x64_group_instruction (width : X64Width) (opcode group : Nat) (operand : X64Operand)
+    : Either X64EncodeError (List Nat) :=
+    match operand with
+    | X64RegisterOperand reg => Right X64EncodeError (List Nat) (x64_register_bytes width opcode group 0 reg [])
+    | X64MemoryOperand address => x64_memory_fields width opcode group 0 address end;
+
+private def x64_movzx (opcode : Nat) (dest : X64Register) (address : X64Address)
+    : Either X64EncodeError (List Nat) :=
+    match x64_address_bytes (x64_register_low dest) address with
+    | Left err => Left X64EncodeError (List Nat) err
+    | Right encoded => let (X64EncodedAddress index_high base_high bytes) := encoded in
+      Right X64EncodeError (List Nat)
+        (x64_rex_into X64Bits32 (x64_register_high dest) index_high base_high (Cons Nat 15 (Cons Nat opcode bytes))) end;
 
 -- The mandatory prefix precedes any REX byte.
 private def x64_sse_modrm (width : X64Width) (prefix : Nat) (opcode : Nat)
@@ -365,22 +426,26 @@ def x64_with_immediate (prefix : Either X64EncodeError (List Nat))
 
 def x64_immediate_move (width : X64Width) (reg : X64Register)
     (immediate : Either X64EncodeError (List Nat)) : Either X64EncodeError (List Nat) :=
-    mapRight X64EncodeError (List Nat) (List Nat)
-      (append(Nat, append(Nat, x64_rex width 0 0 (x64_register_high reg), [add(184, x64_register_low reg)] : List Nat))) immediate;
+    match immediate with | Left err => Left X64EncodeError (List Nat) err
+    | Right bytes => Right X64EncodeError (List Nat)
+        (x64_rex_into width 0 0 (x64_register_high reg) (Cons Nat (184 + x64_register_low reg) bytes)) end;
 
 def x64_shift_immediate (width : X64Width) (operation : X64Shift)
     (reg : X64Register) (count : Nat) : Either X64EncodeError (List Nat) :=
     let limit : Nat := match width with | X64Bits32 => 32 | X64Bits64 => 64 end in
     match ltb_nat count limit with | False => Left(X64EncodeError, List Nat, X64ShiftOutOfRange width count)
-    | True => match eq_nat count 1 with
-      | True => x64_modrm_instruction(width, [209] : List Nat, x64_shift_group operation, 0, X64RegisterOperand reg)
-      | False => x64_with_immediate
-          (x64_modrm_instruction(width, [193] : List Nat, x64_shift_group operation, 0, X64RegisterOperand reg))
-          (Right(X64EncodeError, List Nat, [count] : List Nat)) end
+    | True => let group := x64_shift_group operation in
+      Right X64EncodeError (List Nat)
+        (if eq_nat count 1 then x64_register_bytes width 209 group 0 reg []
+         else x64_register_bytes width 193 group 0 reg [count])
     end;
 
-def x64_relative_instruction (opcodes : List Nat) (disp : X64Displacement) : Either X64EncodeError (List Nat) :=
-    mapRight(X64EncodeError, List Nat, List Nat, append Nat opcodes, x64_displacement_bytes disp);
+private def x64_relative_branch (conditional : Bool) (opcode : Nat) (disp : X64Displacement)
+    : Either X64EncodeError (List Nat) :=
+    match x64_displacement_bytes disp with
+    | Left err => Left X64EncodeError (List Nat) err
+    | Right bytes => let body := Cons Nat opcode bytes in
+        Right X64EncodeError (List Nat) (if conditional then Cons Nat 15 body else body) end;
 
 -- Byte stores need a REX prefix for SPL/BPL/SIL/DIL even when no extension
 -- bits are set. Otherwise register encodings 4..7 would select AH/CH/DH/BH.
@@ -397,44 +462,46 @@ def x64_encode (instruction : X64Instruction) : Either X64EncodeError (List Nat)
     match instruction with
     | X64MovImm32 reg word => x64_immediate_move X64Bits32 reg (x64_word32_bytes word)
     | X64MovImm64 reg word => x64_immediate_move X64Bits64 reg (x64_word64_bytes word)
-    | X64Mov width dest source => x64_register_instruction(width, [137] : List Nat, source, X64RegisterOperand dest)
-    | X64Load width dest address => x64_register_instruction(width, [139] : List Nat, dest, X64MemoryOperand address)
-    | X64Store width address source => x64_register_instruction(width, [137] : List Nat, source, X64MemoryOperand address)
-    | X64Load8Zero dest address => x64_register_instruction(X64Bits32, [15, 182] : List Nat, dest, X64MemoryOperand address)
+    | X64Mov width dest source => x64_register_pair width 137 source dest
+    | X64Load width dest address => x64_memory_fields width 139 (x64_register_low dest) (x64_register_high dest) address
+    | X64Store width address source => x64_memory_fields width 137 (x64_register_low source) (x64_register_high source) address
+    | X64Load8Zero dest address => x64_movzx 182 dest address
     | X64Store8 address source => x64_byte_store address source
-    | X64Load16Zero dest address => x64_register_instruction X64Bits32 [15, 183] dest (X64MemoryOperand address)
+    | X64Load16Zero dest address => x64_movzx 183 dest address
     | X64Store16 address source => mapRight X64EncodeError (List Nat) (List Nat) (Cons Nat 102)
-        (x64_register_instruction X64Bits32 [137] source (X64MemoryOperand address))
+        (x64_memory_fields X64Bits32 137 (x64_register_low source) (x64_register_high source) address)
     | X64SignExtend8 dest source => x64_register_instruction X64Bits64 [15, 190] dest (X64RegisterOperand source)
     | X64SignExtend16 dest source => x64_register_instruction X64Bits64 [15, 191] dest (X64RegisterOperand source)
-    | X64SignExtend32 dest source => x64_register_instruction(X64Bits64, [99] : List Nat, dest, X64RegisterOperand source)
+    | X64SignExtend32 dest source => x64_register_pair X64Bits64 99 dest source
     | X64TestMemory8 address immediate => x64_with_immediate
-        (x64_modrm_instruction X64Bits32 ([246] : List Nat) 0 0 (X64MemoryOperand address))
+        (x64_memory_fields X64Bits32 246 0 0 address)
         (x64_validate_bytes ([immediate] : List Nat))
-    | X64Lea dest address => x64_register_instruction(X64Bits64, [141] : List Nat, dest, X64MemoryOperand address)
+    | X64Lea dest address => x64_memory_fields X64Bits64 141 (x64_register_low dest) (x64_register_high dest) address
     | X64ArithmeticReg width operation dest source =>
-        x64_register_instruction(width, [add(1, mul(8, x64_arithmetic_group operation))] : List Nat, source, X64RegisterOperand dest)
-    | X64ArithmeticImm32 width operation dest immediate => x64_with_immediate
-          (x64_modrm_instruction(width, [129] : List Nat, x64_arithmetic_group operation, 0, X64RegisterOperand dest))
-          (x64_word32_bytes immediate)
+        x64_register_pair width (1 + 8 * x64_arithmetic_group operation) source dest
+    | X64ArithmeticImm32 width operation dest immediate => match x64_word32_bytes immediate with
+      | Left err => Left X64EncodeError (List Nat) err
+      | Right bytes => Right X64EncodeError (List Nat)
+          (x64_register_bytes width 129 (x64_arithmetic_group operation) 0 dest bytes) end
     | X64Multiply width dest source => x64_register_instruction width ([15, 175] : List Nat) dest source
-    | X64Divide width signedness divisor => x64_modrm_instruction width ([247] : List Nat)
-          (match signedness with | X64Unsigned => 6 | X64Signed => 7 end) 0 divisor
-    | X64SignExtendDividend width => Right(X64EncodeError, List Nat, append(Nat, x64_rex width 0 0 0, [153] : List Nat))
+    | X64Divide width signedness divisor => x64_group_instruction width 247
+          (match signedness with | X64Unsigned => 6 | X64Signed => 7 end) divisor
+    | X64SignExtendDividend width => Right X64EncodeError (List Nat) (x64_rex_into width 0 0 0 [153])
     | X64ShiftImm width operation reg count => x64_shift_immediate width operation reg count
-    | X64ShiftCL width operation reg => x64_modrm_instruction(width, [211] : List Nat, x64_shift_group operation, 0, X64RegisterOperand reg)
-    | X64CallRelative disp => x64_relative_instruction([232] : List Nat, disp)
-    | X64JumpRelative disp => x64_relative_instruction([233] : List Nat, disp)
-    | X64JumpIf condition disp => x64_relative_instruction([15, add(128, x64_condition_code condition)] : List Nat, disp)
-    | X64CallIndirect target => x64_modrm_instruction X64Bits32 ([255] : List Nat) 2 0 target
-    | X64JumpIndirect target => x64_modrm_instruction X64Bits32 ([255] : List Nat) 4 0 target
+    | X64ShiftCL width operation reg => Right X64EncodeError (List Nat)
+        (x64_register_bytes width 211 (x64_shift_group operation) 0 reg [])
+    | X64CallRelative disp => x64_relative_branch False 232 disp
+    | X64JumpRelative disp => x64_relative_branch False 233 disp
+    | X64JumpIf condition disp => x64_relative_branch True (128 + x64_condition_code condition) disp
+    | X64CallIndirect target => x64_group_instruction X64Bits32 255 2 target
+    | X64JumpIndirect target => x64_group_instruction X64Bits32 255 4 target
     -- REX.W marks a tail call for the Windows unwinder. Ordinary jumps keep
     -- their existing encoding; codegen owns the surrounding epilog contract.
-    | X64TailJumpIndirect target => x64_modrm_instruction X64Bits64 ([255] : List Nat) 4 0 (X64MemoryOperand target)
+    | X64TailJumpIndirect target => x64_memory_fields X64Bits64 255 4 0 target
     | X64Push reg => Right X64EncodeError (List Nat)
-        (append(Nat, x64_rex X64Bits32 0 0 (x64_register_high reg), [add(80, x64_register_low reg)] : List Nat))
+        (x64_rex_into X64Bits32 0 0 (x64_register_high reg) [80 + x64_register_low reg])
     | X64Pop reg => Right X64EncodeError (List Nat)
-        (append(Nat, x64_rex X64Bits32 0 0 (x64_register_high reg), [add(88, x64_register_low reg)] : List Nat))
+        (x64_rex_into X64Bits32 0 0 (x64_register_high reg) [88 + x64_register_low reg])
     | X64Return => Right(X64EncodeError, List Nat, [195] : List Nat)
     | X64Trap => Right(X64EncodeError, List Nat, [15, 11] : List Nat)
     | X64Syscall => Right(X64EncodeError, List Nat, [15, 5] : List Nat)

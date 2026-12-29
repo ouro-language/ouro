@@ -1,0 +1,94 @@
+import "../runtime/platform/windows_codegen_threads.ouro", "../runtime/platform/windows_codegen_slot.ouro",
+  "../runtime/platform/windows_file_bounded.ouro", "../runtime/managed_memory.ouro",
+  "../std/listx.ouro", "../std/output.ouro", "../std/string.ouro",
+  "../tools/native_dev_codegen.ouro", "../tools/native_dev_workers.ouro",
+  "../compiler/native/codegen.ouro", "native_mir_fixtures.ouro";
+
+private extern probe_current_thread_id : Runtime U32 :=
+    "windows-x86_64" "win64" "kernel32.dll" "GetCurrentThreadId" "nogc";
+
+private def probe_rounds : Nat := 96;
+
+private def probe_id : IO String :=
+    do let! id := probe_current_thread_id;
+       io_pure String (str_of_nat (bounded_file_u32_to_nat id));
+
+private def probe_compile (input : String) : IO (Maybe String) :=
+    let bytes := str_codes input in
+    let copied := (fix copy (remaining : Nat) (result : List Nat) : List Nat :=
+      match remaining with | Z => result
+      | S next => copy next (rev_append Nat bytes result) end) probe_rounds (Nil Nat) in
+    do let! worker := probe_id;
+       io_pure (Maybe String) (Just String (str_cat3 worker ":" (str_of_codes copied)));
+
+private def probe_output (parent : String) (block : List Nat) (output : String) : Bool :=
+    match str_index output ":" with
+    | Nothing => False
+    | Just offset =>
+      let worker := str_slice output 0 offset in
+      let start := S offset in
+      let body := str_slice output start (sub (str_len output) start) in
+      let expected := str_join "" (replicate String (str_of_codes block) probe_rounds) in
+      notb (str_null worker) && notb (str_eq worker "0") && notb (str_eq worker parent) && str_eq body expected
+    end;
+
+private def probe_pair (parent : String) (left right : List Nat) (outputs : Pair String String) : Bool :=
+    let (MkPair first second) := outputs in
+    probe_output parent left first && probe_output parent right second;
+
+private def probe_fail (cause : String) : IO Unit := do eprintln cause; exit 1;
+
+private def probe_program (value : Nat) (reordered : Bool) : MirProgram :=
+    let entry := mir_fixture_function [MirLocalDef 0 MirRawPtr, MirLocalDef 1 MirRawPtr]
+      [MirBlockDef 0 [MirAddress 0 2, MirAddress 1 3, mir_fixture_exit_call 0] MirTrap] in
+    let chain := (fix blocks (remaining : Nat) (id : Nat) : List MirBlock :=
+      match remaining with
+      | Z => [MirBlockDef id [] (MirReturn (Just MirValue (mir_fixture_nat MirU32 value)))]
+      | S next => Cons MirBlock (MirBlockDef id [] (MirJump (S id))) (blocks next (S id))
+      end) 100 0 in
+    let body := MirFunctionDef 2 b"chain" [] [] (Just MirType MirU32) 0 chain in
+    let functions : List MirFunction := if reordered then [entry,mir_fixture_clobber,body]
+      else [entry,body,mir_fixture_clobber] in
+    MirProgramDef functions [] [mir_fixture_kernel []] 1;
+
+private def probe_compare (cache : DevCache) (program : MirProgram) (expected_hits : Nat)
+    (next : DevCache -> IO Unit) : IO Unit :=
+    match codegen_program_bytes native_compiler_limits program with
+    | Left _ => probe_fail "serial code generation failed"
+    | Right expected => match! dev_compile cache program with
+      | Left cause => probe_fail cause
+      | Right product =>
+        let (DevProductOf saved bytes hits misses) := product in
+        if eq_nat hits expected_hits && eq_nat (hits + misses) 3 && prim_string_eq bytes expected then next saved
+        else probe_fail "worker image or cache counts differ"
+      end
+    end;
+
+private def probe_images : IO Unit :=
+    let original := probe_program 9 False in
+    probe_compare empty_dev_cache original 0 (fun (cold : DevCache) =>
+      probe_compare cold original 3 (fun (warm : DevCache) =>
+        probe_compare warm (probe_program 11 False) 2 (fun (edited : DevCache) =>
+          probe_compare edited (probe_program 11 True) 3 (fun (_ : DevCache) => println "NATIVE_CODEGEN_THREADS_OK"))));
+
+private def probe_controller : IO Unit :=
+    do let! parent := probe_id;
+       match! dev_worker_pair (str_of_codes [65, 0, 66, 128]) (str_of_codes [255, 7, 0]) with
+       | Left cause => probe_fail cause
+       | Right first =>
+         match! dev_worker_pair "" (str_of_codes [0, 90, 8, 0]) with
+         | Left cause => probe_fail cause
+         | Right second =>
+           if probe_pair parent [128, 66, 0, 65] [0, 7, 255] first &&
+              probe_pair parent (Nil Nat) [0, 8, 90, 0] second
+           then probe_images
+           else probe_fail "codegen worker thread ID or result bytes differ"
+         end
+       end;
+
+-- @entry main
+def main : IO Unit :=
+    do let! slot := dev_thread_current;
+       let! controller := managed_pointer_is_null slot;
+       if controller then probe_controller else dev_slot_run (fun (input : String) =>
+         if str_len input <= 4 then probe_compile input else dev_worker_compile input) slot;

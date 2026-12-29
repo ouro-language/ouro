@@ -317,8 +317,7 @@ def cm_list_map_key : String := "std/prelude.ouro#map";
 
 private def cm_list_map_identity (apis : CmApiIndex) (contract : CmContract) (args : List CmValue) : Bool :=
     if eq_nat (cm_contract_role contract) 20 && prim_string_eq (cm_contract_key contract) cm_list_map_key then
-      let callback := cm_arg_at 2 args in
-      notb (cm_value_io callback) && (eq_nat (cm_value_kind callback) 18 || cm_result_identity_callback apis callback)
+      cm_result_identity_callback apis (cm_arg_at 2 args)
     else False;
 
 private def cm_list_map_law (ctx : CmContext) (call : ClippyCallFact) (state : CmState) : CmState :=
@@ -342,7 +341,61 @@ private def cm_observe_escapes (api : CmApi) (call : ClippyCallFact)
            | True => cm_observe 4 (cm_call_node call) value next | False => next end)
       end) (cm_call_args call) 0 state;
 
-def cm_apply_call (unit : ClippySemanticUnit) (apis : CmApiIndex)
+private def cm_record_map_identity (uninterrupted : Bool) (identity : Maybe (Pair CmValue CmSemanticProof))
+    (state : CmState) : CmState :=
+    if uninterrupted then
+      match identity with
+      | Nothing => state
+      | Just row => match row with | MkPair _ proof => cm_finding proof state end
+      end
+    else state;
+
+private def cm_record_call_result (call : ClippyCallFact) (value : CmValue) (state : CmState) : CmState :=
+    let node : Nat := cm_call_node call in
+    let args : List CmValue := cm_call_args call in
+    let executed : CmState := cm_execute node value (cm_event (CmCallEvent call) state) in
+    let flowed : CmState := if cm_pure_parse value then cm_observe 10 node value executed else executed in
+    let rendered : CmState := if andb (elem Nat eq_nat (cm_call_role call) [5,6])
+          (any CmValue cm_value_taint args) then
+        cm_event(CmFlowEvent (CmFlow node 6 (cm_value_id (cm_last_value args))), flowed)
+      else flowed in
+    if cm_call_pure call then rendered else cm_barrier rendered;
+
+private def cm_apply_exact_call (uninterrupted : Bool) (unit : ClippySemanticUnit) (apis : CmApiIndex)
+    (ctx : CmContext) (node : Nat) (api : CmApi) (args : List CmValue) (state : CmState) : Pair CmValue CmState :=
+    let contract : CmContract := cm_api_contract api in
+    let direct_role : Nat := cm_contract_role contract in
+    let role : Nat := match eq_nat direct_role 0 with
+      | True => cs_work_role (cm_api_summary api) | False => direct_role end in
+    let identity_map : Bool := if eq_nat (cm_api_arity api) 4 then cm_list_map_identity apis contract args else False in
+    let pure : Bool := if identity_map then True else cm_call_purity apis api args in
+    -- Argument observations add events within the current epoch.
+    let call : ClippyCallFact := CmCall node (sc_decl_name (cm_api_decl api))
+      (cm_branch ctx) (cm_epoch state) role pure ((cs_cost (cm_api_summary api) ??
+        cm_contract_cost contract)) args False in
+    let identity : Maybe (Pair CmValue CmSemanticProof) := cm_result_identity_proof apis ctx call in
+    -- Only a direct role or a complete inherited role can exclude the subject from escapes.
+    let alias_slot : Maybe Nat := match identity with
+      | Nothing => Nothing Nat
+      | Just _ => match eq_nat role (cm_result_role api) with
+        | True => Just(Nat, cm_result_subject_slot role) | False => Nothing Nat end
+      end in
+    let observed : CmState := cm_observe_escapes api call alias_slot state in
+    let value : CmValue := match identity with
+      | Just row => match row with | MkPair alias _ => alias end
+      | Nothing => cm_call_result node api args end in
+    -- Boundary, comparison and operand laws require a registered role.
+    let registered_findings : CmState := match role with
+      | Z => observed
+      | S _ => cm_operand_laws unit apis ctx call
+          (cm_logic_call ctx call (cm_boundary_call unit ctx call observed))
+      end in
+    -- Evaluating an argument can cross an effect boundary while still returning the same subject.
+    let updated : CmState := cm_record_map_identity uninterrupted identity registered_findings in
+    let checked : CmState := if identity_map then cm_list_map_law ctx call updated else updated in
+    MkPair CmValue CmState value (cm_record_call_result call value checked);
+
+def cm_apply_evaluated_call (uninterrupted : Bool) (unit : ClippySemanticUnit) (apis : CmApiIndex)
     (ctx : CmContext) (node : Nat) (callee : CmValue) (args : List CmValue)
     (state : CmState) : Either QualityInputError (Pair CmValue CmState) :=
     let observe (next : CmState) (value : CmValue) : CmState := cm_observe 4 node value next in
@@ -363,49 +416,14 @@ def cm_apply_call (unit : ClippySemanticUnit) (apis : CmApiIndex)
         | False => let observed : CmState := foldl CmValue CmState observe state args in
             Right QualityInputError (Pair CmValue CmState) (MkPair CmValue CmState (cm_unknown node)
                 (match ltb_nat argc arity with | True => observed | False => cm_barrier observed end))
-        | True => let contract : CmContract := cm_api_contract api in
-            let direct_role : Nat := cm_contract_role contract in
-            let role : Nat := match eq_nat direct_role 0 with
-              | True => cs_work_role (cm_api_summary api) | False => direct_role end in
-            let identity_map : Bool := eq_nat argc 4 && cm_list_map_identity apis contract args in
-            let pure : Bool := identity_map || cm_call_purity apis api args in
-            -- Argument observations add events within the current epoch.
-            let call : ClippyCallFact := CmCall node (sc_decl_name (cm_api_decl api))
-              (cm_branch ctx) (cm_epoch state) role pure ((cs_cost (cm_api_summary api) ??
-                cm_contract_cost contract)) args False in
-            let identity : Maybe (Pair CmValue CmSemanticProof) := cm_result_identity_proof apis ctx call in
-            -- Only a direct role or a complete inherited role can exclude the subject from escapes.
-            let alias_slot : Maybe Nat := match identity with
-              | Nothing => Nothing Nat
-              | Just _ => match eq_nat role (cm_result_role api) with
-                | True => Just(Nat, cm_result_subject_slot role) | False => Nothing Nat end
-              end in
-            let observed : CmState := cm_observe_escapes api call alias_slot state in
-            let value : CmValue := match identity with
-              | Just row => match row with | MkPair alias _ => alias end
-              | Nothing => cm_call_result node api args end in
-            -- Boundary, comparison and operand laws require a registered role.
-            let registered_findings : CmState := match role with
-              | Z => observed
-              | S _ => cm_operand_laws unit apis ctx call
-                  (cm_logic_call ctx call (cm_boundary_call unit ctx call observed))
-              end in
-            let updated : CmState := match identity with
-              | Just row => match row with | MkPair _ proof => cm_finding proof registered_findings end
-              | Nothing => registered_findings end in
-            let checked : CmState := if identity_map then cm_list_map_law ctx call updated else updated in
-            let executed : CmState := cm_execute node value (cm_event (CmCallEvent call) checked) in
-            let flowed : CmState := match cm_pure_parse value with
-              | True => cm_observe 10 node value executed | False => executed end in
-            let rendered : CmState := if andb (elem Nat eq_nat role [5,6])
-                  (any CmValue cm_value_taint args) then
-                cm_event(CmFlowEvent (CmFlow node 6 (cm_value_id (cm_last_value args))), flowed)
-              else flowed in
-            Right QualityInputError (Pair CmValue CmState) (MkPair CmValue CmState value
-              (match pure with | True => rendered | False => cm_barrier rendered end))
+        | True => Right QualityInputError (Pair CmValue CmState)
+            (cm_apply_exact_call uninterrupted unit apis ctx node api args state)
         end
       end
     end;
+
+def cm_apply_call : ClippySemanticUnit -> CmApiIndex -> CmContext -> Nat -> CmValue -> List CmValue
+    -> CmState -> Either QualityInputError (Pair CmValue CmState) := cm_apply_evaluated_call True;
 
 -- Only the TERMINAL value of a failure arm establishes conversion to success.
 -- Intermediate Right values that are subsequently mapped back to Left do not.

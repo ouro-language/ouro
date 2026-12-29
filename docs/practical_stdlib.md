@@ -20,15 +20,19 @@ Each module link opens its signatures. The task links explain how to use them.
 | [Equality and accessibility](#equality-and-accessibility) | [`std/proofs.ouro`](../std/proofs.ouro), [`std/eq.ouro`](api/std_eq.md), [`std/wf.ouro`](api/std_wf.md) |
 | [Function composition](#function-composition) and [callbacks](#callback-sections) | [`std/logic.ouro`](api/std_logic.md) |
 | Lists and [iterators](#lazy-iterators) | [`std/collections.ouro`](api/std_collections.md), [`std/iter.ouro`](api/std_iter.md), [`std/range.ouro`](api/std_range.md) |
+| [Sorting, maps and persistent collections](#lists-and-data) | [`std/listx.ouro`](../std/listx.ouro), [`std/map.ouro`](../std/map.ouro), [`std/set.ouro`](../std/set.ouro), [`std/queue.ouro`](../std/queue.ouro), [`std/deque.ouro`](../std/deque.ouro) |
+| [Property tests](#property-tests) | [`std/property.ouro`](../std/property.ouro), [`std/test.ouro`](api/std_test.md) |
 | Text and [numbers](#numbers) | [`std/string.ouro`](api/std_string.md), [`std/text.ouro`](api/std_text.md), [`std/num.ouro`](api/std_num.md), [`std/format.ouro`](api/std_format.md), [`std/utf8_scalar.ouro`](api/std_utf8_scalar.md) |
 | [Bounded counts by domain](#bounded-counts) | [`std/natx.ouro`](api/std_natx.md) |
 | [Checked bytes](#checked-bytes), views, hexadecimal and sequential binary reads | [`std/bytes.ouro`](api/std_bytes.md), [`std/byte_view.ouro`](api/std_byte_view.md), [`std/hex.ouro`](api/std_hex.md), [`std/byte_cursor.ouro`](api/std_byte_cursor.md), [`std/leb128.ouro`](api/std_leb128.md) |
+| [Base64 and Base64url](#base64-and-base64url) | [`std/base64.ouro`](../std/base64.ouro) |
 | Validate an octet list against the browser's 16 KiB limit | [`std/byte_validation.ouro`](api/std_byte_validation.md) |
 | [SHA-256 and HMAC](#one-shot-sha-256-and-hmac), [incremental SHA-256](#incremental-sha-256) | [`std/crypto.ouro`](api/std_crypto.md) |
 | [CLI arguments](#cli-arguments) and configuration | [`std/args.ouro`](api/std_args.md), [`std/cli.ouro`](api/std_cli.md), [`std/config.ouro`](api/std_config.md), [`std/configx.ouro`](api/std_configx.md) |
 | [IO and runtime actions](effects_design.md#runtime-surface) | [`std/io.ouro`](api/std_io.md), [`std/runtime.ouro`](api/std_runtime.md), [`std/async.ouro`](api/std_async.md), [`std/executable.ouro`](api/std_executable.md) |
 | [Files and workspace](#filesystem-workspace-and-config) | [`std/fs.ouro`](api/std_fs.md), [`std/fsx.ouro`](api/std_fsx.md), [`std/fs_walk.ouro`](api/std_fs_walk.md), [`std/fs_bounded.ouro`](api/std_fs_bounded.md), [`std/fs_replace.ouro`](api/std_fs_replace.md), [`std/workspace.ouro`](api/std_workspace.md) |
 | [Line processing](#linedata-processors) and [structured data](#json-csv-and-tables) | [`std/lines.ouro`](api/std_lines.md), [`std/json.ouro`](api/std_json.md), [`std/jsonx.ouro`](api/std_jsonx.md), [`std/csv.ouro`](api/std_csv.md), [`std/table.ouro`](api/std_table.md), [`std/tablex.ouro`](api/std_tablex.md) |
+| [Checked CSV and tables](#checked-csv-and-tables) | [`std/csv_checked.ouro`](../std/csv_checked.ouro), [`std/table_checked.ouro`](../std/table_checked.ouro) |
 | [JSON-RPC](#json-rpc) and [HTTP](#http-messages-and-requests) | [`std/jsonrpc.ouro`](api/std_jsonrpc.md), [`std/http.ouro`](api/std_http.md) |
 | [Processes](#process-runners-and-command-workflows) and [reports](#validation-and-reports) | [`std/process.ouro`](api/std_process.md), [`std/processx.ouro`](api/std_processx.md), [`std/validation.ouro`](api/std_validation.md), [`std/report.ouro`](api/std_report.md), [`std/workflow.ouro`](api/std_workflow.md) |
 
@@ -48,6 +52,15 @@ conversion that rejects surrogates and out-of-range values. Its
 `utf8_prefix_width first second` returns 1 for ASCII, 0 for an invalid prefix,
 or the expected width of a multibyte sequence (2 to 4 bytes). Callers must
 check that each remaining byte is present and in the range 128 to 191.
+
+`utf8_decode (str_codes text)` returns a list of Unicode scalars inside
+`Just`. `utf8_encode` converts scalars back to bytes. Use `str_of_codes` on
+the result to obtain a string. `utf8_length bytes`, `utf8_at bytes index`
+and `utf8_slice bytes start count` count scalars from zero. Combining marks
+count separately. The slice contains UTF-8 bytes and may be empty at the
+end. Invalid input anywhere or an out-of-range request gives `Nothing`.
+Both index and slice validate the entire input but keep only the requested
+range. For repeated lookups in the same text, decode once with `utf8_decode`.
 
 `std/natx.ouro` provides `eq_nat_list` for elementwise equality of `List Nat`.
 It stops at the first unequal element.
@@ -155,6 +168,8 @@ Pass flag names without dashes. A declared flag such as `--verbose` leaves
 the next word available as a positional argument. Supply option values as
 `--limit 4` or `--limit=4`. Use the `=` form if a value starts with `-`.
 Use `--` to treat all following words as positional.
+If an option has several values, the last one wins. Flags and positional
+arguments retain their input order, including duplicates.
 
 ```ouro
 import "../std/cli.ouro";
@@ -228,6 +243,12 @@ count bytes. See the [syntax contract for literals](syntax.md#numbers-and-string
 `str_index_from` returns `Nothing` when its starting offset exceeds the byte
 length; an empty pattern can match exactly at the end of the string.
 
+`str_count "aaaa" "aa"` returns 3 because matches can overlap. An empty
+pattern gives zero. `str_split_str "aaaa" "aa"` consumes each match and
+returns `["", "", ""]`. An empty separator leaves the input in a single
+field. To limit the number of splits with a nonempty separator, use
+`str_split_str_go`. It keeps the rest of the input in the last field.
+
 The experimental Windows native backend implements these pure String
 intrinsics with byte-preserving managed storage, including embedded NUL.
 Byte access outside the string returns zero; slicing clamps the requested
@@ -243,10 +264,49 @@ extraction (`str_between`). `str_parse_nat` trims its input before parsing.
 `str_parse_bool` trims and lowercases the input and accepts `true`/`false`,
 `yes`/`no`, `on`/`off`, and `1`/`0`. Both parsers return `Nothing` on failure.
 
-`std/bytes.ouro` provides hex and Base64 helpers. `hex_decode_str` accepts an
-even number of hexadecimal digits, in either case, and preserves decoded zero
-bytes. Empty input returns `Just ""`. Invalid characters, including whitespace,
-and odd-length input return `Nothing`; they are not removed before decoding.
+`std/bytes.ouro` provides hex helpers and the standard Base64 encoder.
+`hex_decode_str` accepts an even number of hexadecimal digits in either case
+and preserves decoded zero bytes. Empty input returns `Just ""`. Invalid
+characters, including whitespace, and odd-length input return `Nothing`.
+
+## Base64 and Base64url
+
+Import [`std/base64.ouro`](../std/base64.ouro) for both codecs. Choose the
+alphabet and padding convention that the sender and receiver share.
+
+| Format | Encode a string | Decode a string | Bytes 251 and 255 |
+| --- | --- | --- | --- |
+| Standard Base64 | `b64_encode_str` | `b64_decode_str` | `+/8=` |
+| Unpadded Base64url | `b64url_encode_str` | `b64url_decode_str` | `-_8` |
+
+Both string decoders return `Maybe String`. They preserve binary data,
+including zero bytes. Empty input gives `Just ""`. For lists, `b64_encode`
+reduces each input value modulo 256. `b64_decode` accepts only the original
+ASCII codes of the standard alphabet and its padding.
+
+Use the checked decoders to limit the encoded input and locate an error.
+For example, `read_payload "-_8"` returns `Right` with bytes 251 and 255.
+A limit of 2 would reject this three-byte input before reading any digits.
+
+```ouro
+import "../std/base64.ouro";
+
+def read_payload (text : String) : Either Base64Error CheckedBytes :=
+    b64url_decode_checked 3 text;
+```
+
+`b64_decode_checked` requires `=` padding for incomplete groups.
+`b64url_decode_checked` rejects all padding. Both reject whitespace, mixed
+alphabets and nonzero unused bits. Pass the resulting
+[`CheckedBytes`](#checked-bytes) to `b64_encode_checked` or
+`b64url_encode_checked` to produce a string in either format.
+
+Input offsets start at byte 0. `B64InputLimit` points to the first byte
+past the budget. `B64InvalidDigit` and `B64InvalidPadding` identify the
+offending byte. A missing second `=` points to the end of input, as does
+`B64InvalidLength` for an incomplete group. `B64NonzeroBits` identifies the
+last digit, for example byte 1 of `Zh==`. The canonical spelling of `f` is
+`Zg==`. `B64OutputError` carries a validation error from the byte constructor.
 
 ## Checked bytes
 
@@ -435,11 +495,45 @@ calls `step : S -> A -> Pair S B` once per element in source order and returns
 the final state with the output values in that order. On an empty input it
 returns `(initial, [])`.
 
+`stable_sort A le xs` takes O(n log n) comparisons. Supply a total preorder
+such as `leb_nat`. Equal elements retain their input order. `str_sort_uniq`
+sorts by byte order and removes adjacent duplicates in one pass. For version
+lists, `sv_sort` in [`std/semver.ouro`](api/std_semver.md) uses the same
+stable sort with numeric major, minor and patch order. It retains duplicates.
+`map_from_pairs` keeps the last value for each key. `map_union V a b`
+prefers values from `b` and merges sorted inputs in linear time. An unsorted
+list of updates is sorted before the merge.
+`config_parse` and `args_parse` collect key-value pairs before merging them.
+For n entries, building the map takes O(n) key comparisons in sorted order
+and O(n log n) in the worst case.
+
 `list_group_by A K eq key xs` puts all equal keys in one group, including
 nonadjacent occurrences. Groups follow the first appearance of each key, and
 members retain input order. `eq` must be an equivalence relation. This list
 implementation searches existing groups for each element, so worst-case work
-is quadratic in the input length.
+is quadratic in the input length. A new key reuses the existing groups.
+For many distinct keys, use `list_group_by_ordered A K le key xs`.
+It preserves both orders in O(n log n) comparisons. Two keys are equivalent
+when each compares less than or equal to the other.
+
+The following collections are persistent. Updates return a new value,
+so earlier versions remain usable.
+
+| Type | Operations and cost |
+| --- | --- |
+| `Set A` | `ordered_set_from_list Nat compareNat xs` builds an AVL tree. Use the same total order for lookup, insertion, deletion and set operations. Lookup and updates take O(log n) comparisons. Union, intersection and difference merge two ordered traversals. Equal keys keep the first representative during construction and the left representative in a union. |
+| `Queue A` | Start with `queue_empty A`. `queue_push A x q` appends at the back. `queue_pop A q` returns `Just` with the front element and remaining queue, or `Nothing` on empty input. |
+| `Deque A` | Use `deque_push_front`, `deque_push_back`, `deque_pop_front` and `deque_pop_back` at either end. Both queues support constant-time pushes and amortized constant-time pops along a sequence of updates. A pop can redistribute both lists, so branching from an old version can repeat that work. |
+
+The [collection benchmark](../tests/collection_bench.ouro) runs twelve cases
+at 100, 1,000 and 10,000 elements. The parser cases use sorted, distinct keys
+in configuration lines and inline command-line options. The text cases use
+repeated `x::` blocks to check splitting on `::` and counting `:` bytes.
+Build it with
+`sh scripts/ouro1.sh build tests/collection_bench.ouro --out _build/native/collection_bench.exe`
+and run the resulting Windows executable. The TSV reports elapsed milliseconds
+per batch after warmup. Each batch includes result validation and excludes
+input generation. Divide by `rounds` to compare per-operation times.
 
 ## Lazy iterators
 
@@ -672,6 +766,10 @@ and counts every visited entry, including the root, against a budget of
 `FsWalkUnreadable`, and `FsWalkUnsafe` identify the path that stopped the walk.
 The simpler `fs_walk` omits the resolved-path checks and returns an empty list
 on failure. That result cannot establish that a directory is empty.
+Both walks visit children in byte order within each directory and finish a
+subdirectory before moving to its next sibling. For example, `a/z` precedes
+`a.txt`. Sorting a directory with n children takes O(n log n) comparisons.
+Restoring the visit order takes one linear pass over the collected files.
 
 The helpers `fsx_list_files_filtered` and `fsx_copy_tree_checked` in
 [`std/workspace.ouro`](api/std_workspace.md)
@@ -728,8 +826,9 @@ an unsupported `\u` escape.
 
 `std/csv.ouro` accepts LF and CRLF record boundaries. It preserves lone
 carriage returns in cells, skips blank lines, and handles commas and
-doubled quotes in quoted fields. A quoted field
-cannot span input lines. For a record with one field, `csv_print` quotes an
+doubled quotes in quoted fields. Quoted fields preserve embedded LF, CRLF
+and blank lines. An unterminated quoted field falls back to the original
+line boundaries. For a record with one field, `csv_print` quotes an
 empty or whitespace-only value so `csv_parse` keeps the record.
 `std/table.ouro` adds header-aware operations for selecting columns by name.
 The examples use `text : String` for CSV or JSON input.
@@ -755,6 +854,58 @@ An empty table provides no header. Validation checks column names only.
 For a short data row, `table_cell` returns `Nothing` for a missing cell
 and projection fills it with an empty string.
 
+### Checked CSV and tables
+
+Use [`std/csv_checked.ouro`](../std/csv_checked.ouro) when malformed quoting
+must stop the import. `csv_parse_checked text` returns `Right rows` or
+`Left error`. Records can have different widths. The same rules for blank
+lines, LF, CRLF and quoted line breaks apply as in `csv_parse`.
+
+| Error | Reported position |
+| --- | --- |
+| `CsvUnexpectedQuote` | A quote in a bare field, including after a leading space. |
+| `CsvAfterQuote` | The first invalid byte after a closing quote. |
+| `CsvUnclosedQuote` | The end of input inside a quoted field. |
+
+Each error carries the absolute byte offset starting at 0, the physical
+line and the field number starting at 1. A quoted newline advances the line
+and keeps the field number. For example, `csv_error_message` reports
+`unexpected quote at byte 2, line 1, field 1` for a quote after `é`.
+
+`csv_fold_checked` processes complete records in order without building a
+list of all rows. It takes the full input string and returns an error if
+any record fails. This example counts records, including a header if present.
+
+```ouro
+import "../std/csv_checked.ouro";
+
+def count_records (text : String) : Either CsvError Nat :=
+    csv_fold_checked Nat (fun (n : Nat) (_ : List String) => S n) 0 text;
+```
+
+`csv_print_checked rows` returns `Right` with the same bytes as `csv_print`
+or `Left (CsvEmptyRecord index)` for the first row with no fields. The index
+starts at 1. An empty document `[]` and a single empty field `[[""]]` both
+round-trip. A row with no fields would disappear as a blank line.
+
+For named columns, import [`std/table_checked.ouro`](../std/table_checked.ouro).
+`table_from_csv_checked text` checks CSV syntax first, then calls
+`table_validate rows`. The header must contain at least one name. Names must
+be nonempty and distinct, with case and whitespace preserved. Each data row
+must have the header's width. A header alone is valid.
+
+`table_error_message` formats the first error. A syntax error retains its
+CSV position. Header errors identify the first empty or repeated column.
+`TableRowWidth row expected actual` counts logical records starting at 1 for
+the header. For example, `"id,name\n1"` fails at row 2 with width 1,
+while `"id,name\n1,"` has two fields and passes.
+
+The original `table_record` pairs names and values up to the shorter list
+and keeps the last paired value for each name. It takes O(n log n) key
+comparisons for n pairs, or O(n) for keys already in order.
+
+### JSON access
+
 `std/jsonx.ouro` adds typed accessors for small JSON documents. Given
 `doc : Json`, this expression returns `Just` with the field value when
 `name` is a string. A missing field or a different type gives `Nothing`.
@@ -762,6 +913,22 @@ and projection fills it with an empty string.
 ```ouro
 jsonx_get_string doc "name"
 ```
+
+`jsonx_pointer doc "/items/0/a~1b"` selects the key `a/b` in the first
+array element. Escape `~` as `~0` and `/` as `~1`. The empty pointer selects
+the root. Invalid escapes, ambiguous keys, missing values and URI fragments
+give `Nothing`. A present JSON null gives `Just JNull`.
+
+`jsonx_pointer_encode ["items", "0", "a/b"]` gives `"/items/0/a~1b"`.
+`jsonx_pointer_decode` returns the literal segments in `Just`, or `Nothing`
+for invalid syntax. The root `""` decodes to `[]` and `"/"` decodes to
+`[""]`. Decoding preserves `"01"` because it can be an object key.
+
+`jsonx_path doc ["items", "0", "a/b"]` uses literal object keys and takes the
+first matching field. The typed variants end in `_string`, `_bool`, `_nat`,
+`_array` and `_object`. A missing value or a type mismatch gives `Nothing`.
+Both path forms require unsigned decimal array indices without leading
+zeros, except for `0` itself.
 
 `parse_json text` returns `Nothing` on a parse error and `Just JNull` for
 the valid input `"null"`. `jsonx_parse_or_null` maps both cases to `JNull`.
@@ -980,6 +1147,47 @@ failure emits a diagnostic and exits with status 73 before a successor runs.
 This helper is blocking and sequential, with no cancellation API or scheduler.
 It requires the Windows native backend and launches no external `sleep` command.
 
+## Property tests
+
+Use [`std/property.ouro`](../std/property.ouro) to check a condition on every
+input in a small domain. The module imports `std/test.ouro` and
+`std/format.ouro`. This [user test](tooling.md#user-tests) checks that
+reversing a list twice preserves its elements and their order.
+
+```ouro
+import "../std/property.ouro";
+
+def main : IO Unit :=
+    let twice (xs : List Nat) := eq_nat_list (reverse_lin Nat (reverse_lin Nat xs)) xs in
+    let result := property_lists Nat 7 2 [0, 1] twice in
+    test_run [property_test (List Nat) "reverse twice" (show_list Nat show_nat) result]
+```
+
+The seven inputs are `[]`, `[0]`, `[1]`, `[0, 0]`, `[0, 1]`, `[1, 0]` and
+`[1, 1]`. If you change the condition to `eq_nat_list (reverse_lin Nat xs) xs`,
+the first counterexample is case 5. The runner prints
+`FAIL reverse twice counterexample #5 = [0, 1]` and exits with status 1.
+
+| Call | Order |
+| --- | --- |
+| `property_cases A limit xs holds` | Visit each element of `xs` in order, including duplicates. |
+| `property_pairs A B limit xs ys holds` | For each `x` in `xs`, call `holds x y` for each `y` in `ys`. An empty side gives an empty domain. |
+| `property_lists A limit max_length alphabet holds` | Start with the empty list. Increase the length through `max_length` inclusive. At each length follow alphabet order, changing the last position first. An empty alphabet gives just `[]`. |
+
+The limit bounds calls to `holds`. The checker generates one case at a time
+and stops at the first failure. Repeated entries count separately. A list
+failure has the shortest failing length within the chosen domain.
+
+Inspect `PropertyResult A` directly or pass it to `property_test A name show`.
+Only `PropertyPassed` with a positive count passes. `PropertyFailed` gives
+the one-based case number and the input. `PropertyEmpty` and `PropertyLimit`
+both fail the test. For example, a limit of 6 in the passing example reports
+`case limit reached after 6`. The formatter calls `show` only for a failing
+input and escapes backslashes, CR, LF, tab and NUL in the result.
+
+See the [boundary cases](../tests/property_tests.ouro) and the
+[stable sort check](../tests/collection_order_tests.ouro).
+
 ## Acceptance programs
 
 The [practical programs](practical_programs.md) and
@@ -1028,7 +1236,7 @@ owner of a declaration. The generated `Point_x` and `Point_y` projections in
 | `std/csv.ouro` | `ch_comma` | Import `ch_comma` from `std/char.ouro`. |
 | `std/json.ouro` | `ch_at` | `json_ch_at` takes a `String` and a byte offset. The `ch_at` in `std/char.ouro` is the character constant for `@`. |
 | `std/fs.ouro` | `fs_walk_map`, `fs_walk_message`, `fs_walk_checked`, `fs_walk_ouro_checked` | Import the same names from `std/fs_walk.ouro`. |
-| `std/listx.ouro` | `break_list`, `sort_nat` | Use `span A (fun (x : A) => notb (p x))` and `sort_insert Nat leb_nat` respectively. |
+| `std/listx.ouro` | `break_list`, `sort_nat` | Use `span A (fun (x : A) => notb (p x))` and `stable_sort Nat leb_nat` respectively. |
 | `std/listx.ouro` | `partition`, `unzip`, `inits`, `tails`, `is_suffix`, `update_nth` | These names have no direct replacement under the old signatures. |
 | `std/string.ouro` | `is_ws_or` | Import `is_ws` from `std/char.ouro`. |
 | `std/http.ouro` | `curl_h`, `curl_args`, `http_paths`, `http_from_curl`, `http_post_run` | Call `http_post url headers body` to send a request using the current transport. |

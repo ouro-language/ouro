@@ -1,0 +1,129 @@
+import "../compiler/native/codegen_context.ouro", "../compiler/native/codegen_packet.ouro",
+  "../compiler/native/codegen_encode_piece.ouro", "../compiler/native/codegen_piece.ouro",
+  "../compiler/native/codegen_wire.ouro", "../compiler/native/codegen.ouro",
+  "../compiler/native/mir_model.ouro", "../compiler/native/nat_index.ouro",
+  "../runtime/platform/windows_codegen_threads.ouro", "../std/listx.ouro", "../std/string.ouro", "../std/output.ouro";
+
+private def dev_worker_task (entry : Nat) (selector : CodegenSelector) (request : String) : IO (Maybe String) :=
+    let fail := io_pure (Maybe String) (Nothing String) in
+    match dev_unpack_words request with
+    | Nothing => fail
+    | Just words => match dev_read_function words with
+      | Nothing => fail
+      | Just function =>
+        let id := mir_function_id function in
+        if eq_nat id entry then fail else
+        let reply (body : String) : IO (Maybe String) := io_pure (Maybe String)
+          (Just String (dev_join_parts ([dev_pack_words ([id] : List Nat), body] : List String))) in
+        match! dev_piece selector function with
+        | Left _ => reply ""
+        | Right piece => match dev_pack_piece piece with
+          | Nothing => fail
+          | Just body => reply body
+          end
+        end
+      end
+    end;
+
+def dev_worker_compile (input : String) : IO (Maybe String) :=
+    let fail := io_pure (Maybe String) (Nothing String) in
+    match dev_split_parts input with
+    | Nothing => fail
+    | Just parts => match parts with
+      | Nil => fail
+      | Cons context requests => if nullb String requests then fail else match dev_read_context context with
+        | Nothing => fail
+        | Just settings =>
+          let (MkPair entry selector) := settings in
+          (fix compile (tasks replies : List String) : IO (Maybe String) :=
+            match tasks with
+            | Nil => io_pure (Maybe String) (Just String (dev_join_parts (reverse_lin String replies)))
+            | Cons task rest => match! dev_worker_task entry selector task with
+              | Nothing => fail
+              | Just reply => compile rest (Cons String reply replies)
+              end
+            end) requests []
+        end
+      end
+    end;
+
+-- An empty body requests serial code generation. Its ID still identifies the submitted function.
+private def dev_worker_result (expected : Nat) (reply : String) : Maybe (Maybe DevPiece) :=
+    let fail := Nothing (Maybe DevPiece) in
+    if let Just fields := dev_split_parts reply then
+      if let Cons tag more := (fields : List String) then
+        if let Cons body rest := (more : List String) then
+          if nullb String rest && str_eq tag (dev_pack_words ([expected] : List Nat)) then
+            if str_null body then Just (Maybe DevPiece) (Nothing DevPiece) else
+            match dev_read_piece body with
+            | Nothing => fail
+            | Just piece =>
+              let (DevPieceOf actual _ _ _ _) := piece in
+              if eq_nat actual expected then Just (Maybe DevPiece) (Just DevPiece piece) else fail
+            end
+          else fail
+        else fail
+      else fail
+    else fail;
+
+private inductive DevWorkerResults : Type :=
+  | DevWorkerResultsOf : NatIndex Unit -> NatIndex DevPiece -> Nat -> DevWorkerResults;
+
+private def dev_worker_collect (jobs : List (Pair Nat String)) (response : String) (initial : DevWorkerResults)
+    : Either String DevWorkerResults :=
+    let fail := Left String DevWorkerResults in
+    match dev_split_parts response with
+    | Nothing => fail "invalid codegen worker result packet"
+    | Just rows =>
+      (fix collect (tasks : List (Pair Nat String)) (replies : List String) (state : DevWorkerResults)
+          : Either String DevWorkerResults :=
+        match tasks with
+        | Nil => if nullb String replies then Right String DevWorkerResults state
+            else fail "extra codegen worker result"
+        | Cons task rest =>
+          let (MkPair id _) := task in
+          match replies with
+          | Nil => fail (str_concat "missing codegen worker result for function " (str_of_nat id))
+          | Cons reply tail =>
+            let (DevWorkerResultsOf seen pieces count) := state in
+            match nat_index_lookup Unit seen id with
+            | Just _ => fail (str_concat "duplicate codegen worker function " (str_of_nat id))
+            | Nothing => match dev_worker_result id reply with
+              | Nothing => fail (str_concat "invalid codegen worker result for function " (str_of_nat id))
+              | Just result =>
+                let next := nat_index_set Unit id MkUnit seen in
+                match result with
+                | Nothing => collect rest tail (DevWorkerResultsOf next pieces count)
+                | Just piece => collect rest tail
+                    (DevWorkerResultsOf next (nat_index_set DevPiece id piece pieces) (S count))
+                end
+              end
+            end
+          end
+        end) jobs rows initial
+    end;
+
+def dev_dispatch (context : String) (first second : List (Pair Nat String)) : IO (Either String (NatIndex DevPiece)) :=
+    let finish := io_pure (Either String (NatIndex DevPiece)) in
+    let empty := NatIndexEmpty DevPiece in
+    if nullb (Pair Nat String) first || nullb (Pair Nat String) second then
+      finish (Right String (NatIndex DevPiece) empty)
+    else
+      let packet (jobs : List (Pair Nat String)) : String :=
+        dev_join_parts (Cons String context (map (Pair Nat String) String (snd Nat String) jobs)) in
+      match! dev_worker_pair (packet first) (packet second) with
+      | Left cause => finish (Left String (NatIndex DevPiece) cause)
+      | Right pair =>
+        let (MkPair left right) := pair in
+        let initial := DevWorkerResultsOf (NatIndexEmpty Unit) empty 0 in
+        match dev_worker_collect first left initial with
+        | Left cause => finish (Left String (NatIndex DevPiece) cause)
+        | Right partial => match dev_worker_collect second right partial with
+          | Left cause => finish (Left String (NatIndex DevPiece) cause)
+          | Right complete =>
+            let (DevWorkerResultsOf _ pieces count) := complete in
+            do eprintln (str_concat "DEV_WORKERS " (str_of_nat count));
+               finish (Right String (NatIndex DevPiece) pieces)
+          end
+        end
+      end;

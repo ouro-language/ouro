@@ -1,6 +1,6 @@
--- Metadata for the source-only preflight of scripts/release_package.py.
--- The file list and seed rows come from the checked checkout. The policy
--- describes the release contracts, without asserting a built toolchain.
+-- Distinct receipts for the native source tree and the hosted package
+-- preflight. Never infer the profile from the contents of a receipt.
+import "native_source_policy.ouro", "native_release_native.ouro", "native_release_model.ouro";
 import "native_release_sum_error.ouro", "native_build_args.ouro", "native_release_cli.ouro", "native_release_policy.ouro",
   "native_release_sources.ouro", "native_release_pack_io.ouro", "../std/args.ouro",
   "../std/json.ouro", "../std/pathx.ouro", "../std/listx.ouro", "../std/stringx.ouro";
@@ -8,8 +8,15 @@ import "native_release_sum_error.ouro", "native_build_args.ouro", "native_releas
 inductive NativePackageCheckOptions : Type :=
   | NativePackageCheckOf : String -> String -> Maybe String -> NativePackageCheckOptions;
 
+inductive NativeReleaseScope : Type :=
+  | ReleaseNativeSources : NativeReleaseScope
+  | ReleaseHostedSources : NativeReleaseScope;
+
+inductive NativeReleasePreflight : Type :=
+  | NativeReleasePreflightOf : NativeReleaseScope -> Maybe String -> NativePackageCheckOptions -> NativeReleasePreflight;
+
 def native_release_check_usage : String :=
-    "usage: ouro-release-check [--verify-source REVISION] --git ABSOLUTE_GIT_EXE --out _build/DIR [--expect-tag TAG]";
+    "usage: ouro-release-check [--hosted] [--verify-source REVISION] --git ABSOLUTE_GIT_EXE --out _build/DIR [--expect-tag TAG]";
 
 def native_release_check_parse (args : List String) : Maybe NativePackageCheckOptions :=
     let word (n : Nat) := nth String "" n args in
@@ -56,6 +63,21 @@ def native_release_verify_parse (args : List String) : Maybe (Pair String Native
       end
     else invalid;
 
+-- The hosted compatibility check is selectable only by this exact prefix.
+def native_release_preflight_parse (args : List String) : Maybe NativeReleasePreflight :=
+    let hosted := str_eq (head String "" args) "--hosted" in
+    let scope := if hosted then ReleaseHostedSources else ReleaseNativeSources in
+    let words := if hosted then tail String args else args in
+    let request (pin : Maybe String) (options : NativePackageCheckOptions) :=
+      Just NativeReleasePreflight (NativeReleasePreflightOf scope pin options) in
+    match native_release_check_parse words with
+    | Just options => request (Nothing String) options
+    | Nothing => match native_release_verify_parse words with
+      | Nothing => Nothing NativeReleasePreflight
+      | Just parsed => let (MkPair revision options) := parsed in request (Just String revision) options
+      end
+    end;
+
 def native_release_verify_checkout (expected revision : String) (dirty : Bool) : Bool :=
     notb dirty && native_release_verify_revision expected && str_eq expected revision;
 
@@ -92,9 +114,11 @@ private def check_policy : Json :=
 
 inductive NativeReleaseCheckError : Type :=
   | ReleaseCheckJson : NativeReleaseCheckError
+  | ReleaseCheckNative : NativeReleaseCheckError
   | ReleaseCheckSeeds : NativeReleaseSumError -> NativeReleaseCheckError;
 
 def native_release_check_error_message (cause : NativeReleaseCheckError) : String := match cause with
+    | ReleaseCheckNative => "invalid native source inventory, revision or digest"
     | ReleaseCheckJson => "release metadata JSON validation or size limit"
     | ReleaseCheckSeeds failure => str_concat "invalid stage0 hashes: " (native_release_sum_error_message failure)
     end;
@@ -136,20 +160,48 @@ def native_release_check_manifest (revision : String) (dirty : Bool)
       check_serialize (pow_nat 2 23) doc
     end;
 
-def native_release_check_report (out : String) (dirty : Bool) (count : Nat) : Either NativeReleaseCheckError String :=
+private def native_source_kind : Json := JStr "ouro.native-release-source.v1";
+
+def native_release_source_document (revision : String) (dirty : Bool)
+    (names : List String) (digest : String) : Either NativeReleaseCheckError String :=
+    let field := MkPair String Json in
+    let file (path hash : String) := JObj [field "path" (JStr path), field "sha256" (JStr hash)] in
+    if native_release_verify_revision revision && native_release_digest_valid digest &&
+        native_release_digest_valid native_source_seed_sha256 && native_source_inventory_ok names then
+      check_serialize (pow_nat 2 23) (JObj
+        [ field "dirty" (JBool dirty)
+        , field "file_count" (JNum (str_of_nat (length String names)))
+        , field "files" (JArr (map String Json JStr names))
+        , field "git_commit" (JStr revision)
+        , field "kind" native_source_kind
+        , field "package" (JStr "ouro")
+        , field "seed" (file native_release_seed_path native_source_seed_sha256)
+        , field "source_manifest" (file native_release_source_manifest digest)
+        , field "tag" (JStr (str_concat "v" native_build_compiled_version))
+        , field "target" (JStr native_build_default_target)
+        , field "version" (JStr native_build_compiled_version)
+        , field "version_evidence" (JArr [JStr (str_concat "Ouro.seal=" native_build_compiled_version)]) ])
+    else Left NativeReleaseCheckError String ReleaseCheckNative;
+
+def native_release_scoped_report (scope : NativeReleaseScope) (out : String) (dirty : Bool) (count : Nat)
+    : Either NativeReleaseCheckError String :=
     let field := MkPair String Json in
     let doc := JObj
       [ field "artifacts" (JArr [JStr native_release_check_manifest_name,JStr native_release_check_report_name])
       , field "check_only" (JBool True)
       , field "dirty" (JBool dirty)
       , field "file_count" (JNum (str_of_nat count))
-      , field "kind" check_kind
+      , field "kind" (match scope with | ReleaseNativeSources => native_source_kind | ReleaseHostedSources => check_kind end)
       , field "out" (JStr out)
       , field "pass" (JBool True)
       , field "platform" JNull
       , field "tag" (JStr (str_concat "v" native_build_compiled_version))
       , field "version" (JStr native_build_compiled_version) ] in
     check_serialize (pow_nat 2 12) doc;
+
+-- Five-platform assembly accepts only the hosted preflight schema.
+def native_release_check_report : String -> Bool -> Nat -> Either NativeReleaseCheckError String :=
+    native_release_scoped_report ReleaseHostedSources;
 
 def native_release_check_output (out : String) (count : Nat) (manifest_hash report_hash : String) : String :=
     str_join ""

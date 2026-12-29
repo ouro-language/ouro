@@ -86,32 +86,44 @@ def driver_test_import_root : String :=
 def driver_test_bad_dependency : String :=
     prim_string_concat driver_test_nat "def hidden : Nat := Type;";
 
+private def driver_import_files (body dep : String) : List (Pair (List Nat) (List Nat)) :=
+    [compiler_test_unit "dep.ouro" dep, compiler_test_unit "main.ouro" body];
+
 private def driver_edit_check (root dependency : String) : CompResult CheckedProgram :=
     let path := prim_string_to_char_codes "main.ouro" in
-    let files (body dep : String) : List (Pair (List Nat) (List Nat)) :=
-      [compiler_test_unit "dep.ouro" dep, compiler_test_unit "main.ouro" body] in
-    match check_units_before_edit driver_test_fuel path (files driver_test_import_root driver_test_nat) with
+    match check_units_before_edit driver_test_fuel path (driver_import_files driver_test_import_root driver_test_nat) with
     | CErr error => CErr CheckedProgram error
-    | COk saved => check_units_after_edit saved driver_test_fuel path (files root dependency)
+    | COk saved => check_units_after_edit saved driver_test_fuel path (driver_import_files root dependency)
     end;
 
-private def driver_edit_programs_equal (actual expected : CheckedProgram) : Bool :=
+private def driver_checked_programs_equal (actual expected : CheckedProgram) : Bool :=
     match checked_program_dump driver_test_fuel actual with
     | CErr _ => False
     | COk bytes => match checked_program_dump driver_test_fuel expected with
       | CErr _ => False | COk fresh => source_bytes_equal bytes fresh end
     end;
 
-private def driver_edit_matches_cold (saved : EditUnitCheck) (accepted : Bool) (fuel : Nat)
-    (path : List Nat) (files : List (Pair (List Nat) (List Nat))) : Bool :=
-    let fresh := compile_checked_units fuel path files in
-    match check_units_after_edit saved fuel path files with
-    | COk program => match fresh with
-      | CErr _ => False | COk expected => accepted && driver_edit_programs_equal program expected end
-    | CErr error => match fresh with | COk _ => False | CErr expected =>
+private def driver_checked_results_equal (accepted : Bool) (actual reference : CompResult CheckedProgram) : Bool :=
+    match actual with
+    | COk program => match reference with
+      | CErr _ => False | COk expected => accepted && driver_checked_programs_equal program expected end
+    | CErr error => match reference with | COk _ => False | CErr expected =>
         let (ErrCode code detail) := error in let (ErrCode wanted position) := expected in
         notb accepted && eqNat code wanted && eqNat detail position end
     end;
+
+private def driver_edit_matches_cold (saved : EditUnitCheck) (accepted : Bool) (fuel : Nat)
+    (path : List Nat) (files : List (Pair (List Nat) (List Nat))) : Bool :=
+    driver_checked_results_equal accepted (check_units_after_edit saved fuel path files)
+      (compile_checked_units fuel path files);
+
+private def driver_unit_parser_parity (accepted : Bool) (root : String) : Bool :=
+    let path := b"main.ouro" in
+    let files := driver_import_files root driver_test_nat in
+    let reference := pipeline_compile_checked_units lex_go_import intern_string driver_parse_file_visibility
+      resolve_imports desugar_file rewrite_declarations lower_expr_env2 compile_program driver_elaborate_surfaces
+      elaborate check_module preprocess_imports_reg preprocess_records_reg driver_test_fuel path files in
+    driver_checked_results_equal accepted (compile_checked_units driver_test_fuel path files) reference;
 
 private def driver_edit_record_change : Bool :=
     let path := prim_string_to_char_codes "main.ouro" in
@@ -132,7 +144,7 @@ private def driver_edit_cache_laws : List DriverLaw :=
     let path := prim_string_to_char_codes "main.ouro" in
     let dep := compiler_test_unit "dep.ouro" driver_test_nat in
     let root := compiler_test_unit "main.ouro" driver_test_import_root in
-    let original := [dep, root] in
+    let original : List (Pair (List Nat) (List Nat)) := [dep, root] in
     let saved := check_units_before_edit driver_test_fuel path original in
     match saved with
     | CErr _ => [MkDriverLaw "prepare an edit checkpoint" False (driver_test_status EditUnitCheck saved)]
@@ -170,6 +182,12 @@ def driver_test_valid_string_list : String :=
 
 def driver_test_record : String :=
     "record Point : Type where x : Nat; y : Nat; end; def x : Nat := Z; def y : Nat := S Z; ";
+
+private def driver_test_local_prefix : Bool :=
+    let input := prim_string_to_char_codes
+      "def f (x : Nat) : Nat := -- let :=\n let -- n' :=\n n' : Nat -- :=\n := x -- in\n in let y := n' in y;" in
+    let (MkPair _ result) := rewrite_defs empty_rec_reg [] empty_imp_reg [] input in
+    match result with | PrepErr _ _ => False | PrepOk output => source_bytes_equal input output end;
 
 def driver_test_nested_record : String :=
     "record Address : Type where city : Nat; zip : Nat; end; record User : Type where address : Address; age : Nat; end; record Other : Type where city : Nat; end; def home : Address := { city := Z, zip := S Z }; def user : User := { address := home, age := Z }; ";
@@ -502,6 +520,11 @@ def driver_test_diagnostic_laws : List DriverLaw :=
       , driver_test_good "record typed local supplies RHS context and projected scope"
           (prim_string_concat driver_test_nested_record
             "def next : Address := let current : User := { user with address.city := Z } in current.address; ")
+      , MkDriverLaw "record rewrite preserves comments and spacing in local headers"
+          driver_test_local_prefix "expected unchanged source bytes"
+      , driver_test_bad "record rewrite checks the final projection after nested locals" 77
+          (prim_string_concat driver_test_record
+            "def bad : Nat := let n := Z in let p : Point := {x := n, y} in p.missing;")
       , driver_test_good "ordinary typed local precedes a record-typed binding"
           (prim_string_concat driver_test_nested_record
             "def city : Nat := let count : Nat := Z in let item : Address := { city := count, zip := Z } in item.city; ")
@@ -1221,6 +1244,10 @@ def driver_test_import_laws : List DriverLaw :=
         (driver_edit_check driver_test_import_root driver_test_bad_dependency)
     , MkDriverLaw "a changed record invalidates expansion of an unchanged importing file"
         driver_edit_record_change "expected the same rejection as a fresh check"
+    , MkDriverLaw "indexed unit parsing preserves the checked program"
+        (driver_unit_parser_parity True driver_test_import_root) "complete checked dump"
+    , MkDriverLaw "indexed unit parsing preserves the second file's parse error"
+        (driver_unit_parser_parity False "import \"dep.ouro\"; def value : Nat := ;") "exact error"
     , driver_test_accept_units "braced Unicode import resolves the checked dependency"
         "import \"\\u{64}ep.ouro\"; def value : Nat := Z;"
         driver_test_nat
@@ -1898,10 +1925,14 @@ def driver_test_special_slots (decls : List Decl) (expected : List Nat) : Bool :
 def driver_test_special_fields : Bool :=
     let (MkLowerEnv constants families constructors _specials payloads types definitions) :=
       collect_lower_env_from driver_test_special_state driver_test_special_wrapper_decls in
+    let shifted := ctor_infos_of 33 Z Z 5
+      ([MkPair Nat Expr 43 (ESort Z), MkPair Nat Expr 44 (ESort Z)] : List (Pair Nat Expr)) in
+    let indices := map CtorInfo Nat ctor_idx in
     andb (list_eq Nat eqNat constants ([13, 14, 61, 64, 31, 35, 36] : List Nat))
       (andb (list_eq Nat eqNat families ([33, 34] : List Nat))
         (andb (list_eq Nat eqNat (map CtorInfo Nat ctor_nameId constructors)
-          ([43, 44, 45, 46] : List Nat))
+          ([43, 44, 45, 46] : List Nat) && list_eq Nat eqNat (indices constructors) [0, 1, 0, 1] &&
+          list_eq Nat eqNat (indices shifted) [5, 6])
           (andb (eqNat (length (Pair Nat Surface) payloads) Z)
             (andb (eqNat (length (Pair Nat Surface) types) Z)
               (andb (list_eq Nat eqNat (map DefInfo Nat def_info_name definitions)
@@ -1928,6 +1959,21 @@ def driver_test_special_ctor_short : Bool :=
         driver_test_special_decls)
       ([31, 32, 35, 36, 15, 33, 0, 0, 37, 38, 39, 40, 34, 45, 46] : List Nat);
 
+private def driver_test_primitive_labels : Bool :=
+    let label (text : String) (id : Nat) : Pair (List Nat) Nat :=
+      MkPair (List Nat) Nat (prim_string_to_char_codes text) id in
+    let state := MkIntern [] 100
+      [label "ouro.u8.eq" 0, label "other" 1, label "ouro.u8" 2, label "ouro.u8" 3, label "ouro.u8.literal" 4,
+       label "ouro.u8.add.wrap" 5, label "ouro.u8.add.wrap" 6, label "ouro.string.concat" 7,
+       label "ouro.string.of_nat" 8, label "ouro.u32" 9, label "ouro.u32" 10] 11 in
+    let binding (name id : Nat) : Decl := DIntrinsic name (ESort Z) id (Nothing Expr) in
+    let env := collect_lower_env_from state
+      [binding 41 1, binding 42 2, binding 43 3, binding 44 4, binding 45 5, binding 46 5,
+       binding 47 6, binding 48 7, binding 49 7, binding 50 8, binding 51 10, binding 52 0] in
+    list_eq Nat eqNat (take Nat 4 (env_word_slots env)) [42, 44, 0, 0] &&
+      eqNat (env_concatId env) Z && eqNat (env_stringOfNatId env) 50 &&
+      list_eq Nat eqNat (take Nat 7 (env_operator_ids env)) [45, 0, 0, 0, 0, 0, 52];
+
 def driver_test_special_laws : List DriverLaw :=
     [MkDriverLaw "lower-env legacy names and constructors keep first lookup"
        (driver_test_special_slots (Nil Decl)
@@ -1951,6 +1997,8 @@ def driver_test_special_laws : List DriverLaw :=
          ([0, 0, 0, 0, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] : List Nat)) "15 slots",
      MkDriverLaw "lower-env declared fields and constructor order stay intact"
        driver_test_special_fields "7 fields",
+     MkDriverLaw "literal and operator roles keep the first interned label"
+       driver_test_primitive_labels "duplicate literal disabled, first operator kept",
      MkDriverLaw "lower-env selects first family and first two constructors"
        driver_test_special_ctor_first "15 slots",
      MkDriverLaw "lower-env short first family cannot use a later duplicate"

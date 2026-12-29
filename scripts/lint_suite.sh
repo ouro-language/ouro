@@ -204,7 +204,7 @@ if [ ! -x "$quality_inputs" ] && [ -x "${quality_inputs}.exe" ]; then
 	quality_inputs="${quality_inputs}.exe"
 fi
 "$quality_inputs" "$out/input-fixtures" >"$out/quality-input-tests.out"
-tr -d '\r' <"$out/quality-input-tests.out" | grep -Fx 'QUALITY_INPUT_TESTS rows=30 failures=0' >/dev/null
+tr -d '\r' <"$out/quality-input-tests.out" | grep -Fx 'QUALITY_INPUT_TESTS rows=32 failures=0' >/dev/null
 
 "$quality_diagnostics" >"$out/quality-diagnostic-tests.out" 2>"$out/quality-diagnostic-tests.err"
 test ! -s "$out/quality-diagnostic-tests.err"
@@ -374,6 +374,11 @@ grep -F 'missing.ouro' "$out/batch-series.err" >/dev/null
 grep -F 'last.ouro:3:' "$out/batch-series.out" >/dev/null
 cmp "$out/single-series.out" "$out/batch-series.out"
 cmp "$out/single-series.err" "$out/batch-series.err"
+st=0
+"$BIN" --deny --family language -- "$@" >"$out/language-series.out" 2>"$out/language-series.err" || st=$?
+test "$st" -eq 1
+cmp "$out/single-series.out" "$out/language-series.out"
+cmp "$out/single-series.err" "$out/language-series.err"
 
 # Directory inventory, child argv and diagnostic locations must all retain
 # UTF-8; renaming the same source cannot erase an unbound-name finding.

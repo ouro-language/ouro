@@ -17,10 +17,12 @@ if ($Group -ceq 'fmt' -and $Family -eq 'tool') {
 
 $env:PATH = ''
 $bin = '_build/p8'
+$source = if ($Family -eq 'tool') { 'retirement/source' } else { '.' }
 $compilerHash = $env:P7_COMPILER_SHA256
 if ($PSBoundParameters.ContainsKey('DevelopmentCompiler')) {
     if ($Family -cne 'tool' -or $Group -cne 'fmt') { throw 'Development replay requires the formatter' }
     $bin = '_build/bin'
+    $source = '.'
     $compilerHash = $DevelopmentCompiler
 }
 $seed = (Get-Item "$bin/ouro-native-build.exe").FullName
@@ -58,7 +60,7 @@ function Test-Snapshot([string]$out, [string]$tool, [string]$entry, [string]$ima
         }
     }
     foreach ($unit in @('Ouro.seal') + $units) {
-        if ((Get-FileHash -LiteralPath "$base/$unit").Hash -cne (Get-FileHash -LiteralPath $unit).Hash) {
+        if ((Get-FileHash -LiteralPath "$base/$unit").Hash -cne (Get-FileHash -LiteralPath "$source/$unit").Hash) {
             throw "Snapshot changed for $tool at $unit"
         }
     }
@@ -120,13 +122,13 @@ try {
         $out = "_build/$name"
         if (Test-Path -LiteralPath $out) { throw "Stale output for $name" }
         if ($Family -eq 'tool') {
-            & $driver @prefix --source . --out _build/rejected --only ../invalid
+            & $driver @prefix --source $source --out _build/rejected --only ../invalid
             if ($LASTEXITCODE -ne 2 -or (Test-Path _build/rejected)) { throw "Unsafe tool selector" }
         }
         $start = [Diagnostics.ProcessStartInfo]::new($driver)
         $start.UseShellExecute = $false
         $start.WorkingDirectory = $PWD.Path
-        foreach ($word in $prefix + @('--source', '.', '--out', $out, '--only', $tool)) {
+        foreach ($word in $prefix + @('--source', $source, '--out', $out, '--only', $tool)) {
             $start.ArgumentList.Add($word)
         }
         $target = $allowed[$children.Count]
@@ -160,13 +162,14 @@ try {
         Test-Snapshot $out $tool $entry $image
         $digest = (Get-FileHash -LiteralPath $image).Hash
         if ($Family -eq 'tool') {
-            & $driver @prefix --source . --out $out --only $tool
+            & $driver @prefix --source $source --out $out --only $tool
             if ($LASTEXITCODE -ne 1 -or (Get-FileHash $image).Hash -cne $digest) { throw "Output reuse for $name" }
             if ($tool -ceq 'fmt') {
                 Test-ReceiptRefusals "$out/_work/$tool"
-                & $image --check tests/analyze/format_good/lf.ouro
+                $fixtures = if ($source -ceq '.') { '.' } else { $PSScriptRoot }
+                & $image --check "$fixtures/tests/analyze/format_good/lf.ouro"
                 if ($LASTEXITCODE -ne 0) { throw "Valid formatting rejected" }
-                & $image --check tests/analyze/format_bad/crlf.ouro
+                & $image --check "$fixtures/tests/analyze/format_bad/crlf.ouro"
                 if ($LASTEXITCODE -ne 1) { throw "Formatting drift accepted" }
             }
         }

@@ -25,10 +25,16 @@ def mir_tail_return (blocks : List MirBlock) : Nat -> Nat -> MirTerminator -> Bo
         | Just copied => follow next copied finish end end end
     | MirBranch _ _ _ | MirTrap => False end end;
 
+def mir_tail_terminator (blocks : List MirBlock) (value : Nat) (term : MirTerminator) : Bool :=
+    let fuel : Nat := match term with
+      | MirJump _ => S (length MirBlock blocks)
+      | MirReturn _ | MirBranch _ _ _ | MirTrap => 1 end in
+    mir_tail_return blocks fuel value term;
+
 def mir_tail_result (blocks : List MirBlock) (value : Nat) (instructions : List MirInstruction)
     (term : MirTerminator) : Bool :=
     match mir_tail_moves value instructions with | Nothing => False
-    | Just copied => mir_tail_return blocks (S (length MirBlock blocks)) copied term end;
+    | Just copied => mir_tail_terminator blocks copied term end;
 
 private def mir_tail_loop_arguments (id : Nat) (blocks : List MirBlock) (term : MirTerminator)
     (instruction : MirInstruction) (rest : List MirInstruction) : Maybe (List MirValue) :=
@@ -56,57 +62,83 @@ private def mir_tail_loop_changes (update : Pair MirLocal MirValue) : Bool :=
     match update with | MkPair parameter value => match value with
     | MirUse id => notb (eq_nat id (mir_local_id parameter)) | MirBits _ _ => True end end;
 
--- Only arguments read after their first overwrite need a saved copy.
-private def mir_tail_loop_saves (updates : List (Pair MirLocal MirValue)) : Pair EntryIndex (List Nat) :=
+private inductive MirTailLoopSaves : Type :=
+  | MirTailLoopSavesOf : EntryIndex -> List Nat -> Nat -> MirTailLoopSaves;
+
+-- Input is in reverse execution order. Save only arguments read after an overwrite.
+private def mir_tail_loop_saves (backwards : List (Pair MirLocal MirValue)) : MirTailLoopSaves :=
     (fix protect (remaining : List (Pair MirLocal MirValue)) (later_reads : EntryIndex)
-        (saved : EntryIndex) (parameters : List Nat) : Pair EntryIndex (List Nat) :=
-      match remaining with | Nil => MkPair EntryIndex (List Nat) saved parameters
+        (saved : EntryIndex) (parameters : List Nat) (count : Nat) : MirTailLoopSaves :=
+      match remaining with | Nil => MirTailLoopSavesOf saved parameters count
       | Cons assignment rest => match assignment with | MkPair parameter value =>
         let id : Nat := mir_local_id parameter in
         let reads : EntryIndex := match value with | MirBits _ _ => later_reads
           | MirUse source => entry_index_insert source EntryIndexReserved later_reads end in
-        match entry_index_lookup id later_reads with | Nothing => protect rest reads saved parameters
+        match entry_index_lookup id later_reads with | Nothing => protect rest reads saved parameters count
         | Just _ => protect rest reads (entry_index_insert id EntryIndexReserved saved)
-            (Cons Nat id parameters) end end end)
-      (reverse_lin (Pair MirLocal MirValue) updates) EntryIndexEmpty EntryIndexEmpty ([] : List Nat);
+            (Cons Nat id parameters) (S count) end end end)
+      backwards EntryIndexEmpty EntryIndexEmpty ([] : List Nat) 0;
+
+private def mir_tail_loop_moves (offset : Nat) (updates : List (Pair MirLocal MirValue))
+    (saved : EntryIndex) (parameters_saved : List Nat) : Pair (List Nat) (List MirInstruction) :=
+    let copies : List MirInstruction := map Nat MirInstruction (fun (id : Nat) =>
+      MirMove(add offset id, MirUse id)) parameters_saved in
+    let assign : List MirInstruction := map (Pair MirLocal MirValue) MirInstruction
+      (fun (assignment : Pair MirLocal MirValue) => match assignment with | MkPair parameter value =>
+        MirMove (mir_local_id parameter) (match value with | MirBits _ _ => value
+        | MirUse source => match entry_index_lookup source saved with
+          | Nothing => value | Just _ => MirUse (add offset source) end end) end) updates in
+    MkPair (List Nat) (List MirInstruction) parameters_saved (append MirInstruction copies assign);
 
 private def mir_tail_loop_copies (offset : Nat) (parameters : List MirLocal) (args : List MirValue)
     : Pair (List Nat) (List MirInstruction) :=
     let updates : List (Pair MirLocal MirValue) :=
       filter (Pair MirLocal MirValue) mir_tail_loop_changes (zip MirLocal MirValue parameters args) in
-    match mir_tail_loop_saves updates with | MkPair saved parameters_saved =>
-      let copies : List MirInstruction := map Nat MirInstruction (fun (id : Nat) =>
-        MirMove(add offset id, MirUse id)) parameters_saved in
-      let assign : List MirInstruction := map (Pair MirLocal MirValue) MirInstruction
-        (fun (assignment : Pair MirLocal MirValue) => match assignment with | MkPair parameter value =>
-          MirMove (mir_local_id parameter) (match value with | MirBits _ _ => value
-          | MirUse source => match entry_index_lookup source saved with
-            | Nothing => value | Just _ => MirUse (add offset source) end end) end) updates in
-      MkPair (List Nat) (List MirInstruction) parameters_saved (append MirInstruction copies assign) end;
+    let backwards : List (Pair MirLocal MirValue) := reverse_lin (Pair MirLocal MirValue) updates in
+    match mir_tail_loop_saves backwards with | MirTailLoopSavesOf saved ids count =>
+      match count with | Z => mir_tail_loop_moves offset updates saved ids
+      | S _ => match mir_tail_loop_saves updates with
+        | MirTailLoopSavesOf reverse_saved reverse_ids reverse_count =>
+          -- Blocks share temporary locals. A smaller set with new IDs can grow the frame.
+          let improves : Bool := if ltb_nat reverse_count count then
+            all Nat (fun (id : Nat) => match entry_index_lookup id saved with
+              | Nothing => False | Just _ => True end) reverse_ids
+            else False in
+          if improves then mir_tail_loop_moves offset backwards reverse_saved reverse_ids
+          else mir_tail_loop_moves offset updates saved ids
+        end end end;
 
 private inductive MirTailLoopBlocks : Type :=
-  | MirTailLoopBlocksOf : List MirBlock -> EntryIndex -> Bool -> MirTailLoopBlocks;
+  | MirTailLoopBlocksOf : List MirBlock -> EntryIndex -> Nat -> Bool -> MirTailLoopBlocks;
 
-private def mir_tail_loop_blocks (id : Nat) (entry : Nat) (offset : Nat) (parameters : List MirLocal)
+private def mir_tail_loop_blocks (id : Nat) (entry : Nat) (parameters locals : List MirLocal)
     (blocks : List MirBlock) : Maybe MirTailLoopBlocks :=
     (fix rewrite (remaining : List MirBlock) (reversed : List MirBlock)
-        (saved : EntryIndex) (removed_edge : Maybe Bool) : Maybe MirTailLoopBlocks :=
+        (saved : EntryIndex) (offset : Nat) (removed_edge : Maybe Bool) : Maybe MirTailLoopBlocks :=
       match remaining with | Nil => match removed_edge with | Nothing => Nothing MirTailLoopBlocks
-        | Just prune => Just MirTailLoopBlocks (MirTailLoopBlocksOf(reverse_lin MirBlock reversed, saved, prune)) end
+        | Just prune => Just MirTailLoopBlocks
+            (MirTailLoopBlocksOf(reverse_lin MirBlock reversed, saved, offset, prune)) end
       | Cons block rest => match block with | MirBlockDef label instructions term =>
         match mir_tail_loop_site id blocks term instructions with
-        | Nothing => rewrite rest (Cons MirBlock block reversed) saved removed_edge
+        | Nothing => rewrite rest (Cons MirBlock block reversed) saved offset removed_edge
         | Just site => match site with | MkPair position args =>
-          match mir_tail_loop_copies offset parameters args with | MkPair sources copies =>
+          let temp_offset : Nat := match removed_edge with
+            | Just _ => offset
+            | Nothing =>
+              let max_local : Nat -> MirLocal -> Nat :=
+                fun (maximum : Nat) (local : MirLocal) => maxNat maximum (mir_local_id local) in
+              S (foldl MirLocal Nat max_local (foldl MirLocal Nat max_local 0 parameters) locals) end in
+          match mir_tail_loop_copies temp_offset parameters args with | MkPair sources copies =>
             let body : List MirInstruction := append MirInstruction (take MirInstruction position instructions) copies in
             let updated : EntryIndex := foldl Nat EntryIndex (fun (index : EntryIndex) (parameter : Nat) =>
               entry_index_insert parameter EntryIndexReserved index) saved sources in
             let prune : Bool := match term with | MirJump _ => True
               | MirReturn _ => match removed_edge with | Nothing => False | Just prior => prior end
               | MirBranch _ _ _ | MirTrap => False end in
-            rewrite rest (Cons MirBlock (MirBlockDef label body (MirJump entry)) reversed) updated (Just Bool prune)
+            rewrite rest (Cons MirBlock (MirBlockDef label body (MirJump entry)) reversed)
+              updated temp_offset (Just Bool prune)
           end end end end end)
-      blocks ([] : List MirBlock) EntryIndexEmpty (Nothing Bool);
+      blocks ([] : List MirBlock) EntryIndexEmpty Z (Nothing Bool);
 
 -- The process entry may initialize the managed runtime. Functions with managed
 -- roots need a separate proof that the shadow frame can remain linked.
@@ -118,12 +150,9 @@ private def mir_tail_loop_function (flow : Nat) (program_entry : Nat) (function 
       match andb supported (andb(notb (eq_nat id program_entry), notb (mir_function_has_roots function))) with
       | False => Right MirError (Maybe MirFunction) (Nothing MirFunction)
       | True =>
-        let max_local : Nat -> MirLocal -> Nat :=
-          fun (maximum : Nat) (local : MirLocal) => maxNat maximum (mir_local_id local) in
-        let offset : Nat := S (foldl MirLocal Nat max_local (foldl MirLocal Nat max_local 0 parameters) locals) in
-        match mir_tail_loop_blocks id entry offset parameters blocks with
+        match mir_tail_loop_blocks id entry parameters locals blocks with
         | Nothing => Right MirError (Maybe MirFunction) (Nothing MirFunction)
-        | Just plan => match plan with | MirTailLoopBlocksOf rewritten saved prune =>
+        | Just plan => match plan with | MirTailLoopBlocksOf rewritten saved offset prune =>
           let temps : List MirLocal := concat_map MirLocal MirLocal (fun (parameter : MirLocal) =>
             match parameter with | MirLocalDef parameter_id ty => match entry_index_lookup parameter_id saved with
               | Nothing => ([] : List MirLocal)

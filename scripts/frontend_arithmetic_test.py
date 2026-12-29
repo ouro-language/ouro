@@ -16,6 +16,7 @@ import frontend_regen as regen
 import frontend_lower_lookup_test as lookup_controls
 import native_tool_build as native
 import pack_frontend as packer
+from pack_frontend import _expected_tokens
 from scoped_host_exports_test import source as export_source
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -207,9 +208,11 @@ class PreludeArithmeticControls(unittest.TestCase):
         sources = dict(EQUALITY_SOURCES)
         owners = packer.prelude_arithmetic_source_paths(EQUALITY_UNITS)
         token_cache = {}
+        _expected_tokens.cache_clear()
         with patch.object(packer, "lex", wraps=packer.lex) as lex:
             packer.prelude_arithmetic_source_contract(sources, token_cache=token_cache)
             packer.prelude_arithmetic_source_contract(sources, token_cache=token_cache)
+        self.assertEqual(lex.call_count, len({call.args[0] for call in lex.call_args_list}))
         for owner in owners:
             with self.subTest(owner=owner):
                 self.assertEqual(sum(call.args[0] is sources[owner] for call in lex.call_args_list), 1)
@@ -224,6 +227,17 @@ class PreludeArithmeticControls(unittest.TestCase):
             packer.prelude_arithmetic_source_contract(sources, token_cache=token_cache)
         sources[owner] = original
         packer.prelude_arithmetic_source_contract(sources, token_cache=token_cache)
+
+    def test_source_contract_rechecks_changed_templates(self):
+        cache = {}
+        packer.prelude_arithmetic_source_contract(SOURCES, token_cache=cache)
+        owner, kind, name, expected = next(row for row in packer.PRELUDE_ARITHMETIC_SOURCE_SHAPES if row[2] == "add")
+        changed = (owner, kind, name, expected.replace("| Z => m", "| Z => Z"))
+        with self.assertRaisesRegex(RuntimeError, r"^prelude arithmetic source shape changed: std/prelude\.ouro:add$"):
+            packer.require_source_shapes(SOURCES, [changed], "prelude arithmetic", token_cache=cache)
+        with self.assertRaisesRegex(RuntimeError, "^unexpected import$"):
+            cache[owner].require_import('import "other.ouro";', "unexpected import")
+        packer.prelude_arithmetic_source_contract(SOURCES, token_cache=cache)
 
     def test_source_contract_keeps_cross_kind_ambiguity(self):
         owner = packer.PRELUDE_ARITHMETIC_OWNER
@@ -274,6 +288,35 @@ class PreludeArithmeticControls(unittest.TestCase):
             hook(raw + duplicate)
         with self.assertRaisesRegex(RuntimeError, "^noncanonical installed canonical Nat/List fast value getter add$"):
             hook(installed + duplicate, installed=True)
+
+    def test_helper_references_and_fast_calls_keep_word_boundaries(self):
+        tail = ('/* ouro_t0_31_ */ // ouro_f0_41_\n'
+                '"escaped \\"ouro_f171_" \'ouro_t241_\'\n'
+                '\u03b1ouro_f31_ ouro_t0_41_\u03b2 ouro_f31_9001__d2 ouro_f031_ \u03b1ouro_fast("add")\n')
+        raw = arithmetic_source() + tail
+        installed = arithmetic_source(fast=True) + tail
+        self.assertEqual(hook(raw), installed)
+        self.assertEqual(hook(installed, installed=True), installed)
+        for symbol in ("ouro_f31_", "ouro_t31_0_41_", "ouro_f0_0_171__d2"):
+            with self.subTest(symbol=symbol), self.assertRaisesRegex(RuntimeError, "external reference"):
+                hook(installed + symbol, installed=True)
+        with self.assertRaisesRegex(RuntimeError, "unbound or duplicate"):
+            hook(installed + '// ouro_fast ("add")', installed=True)
+
+    def test_versioned_helper_reference_after_comment(self):
+        comment = "/* ouro_f0_0_171__d2 */"
+        call = "ouro_f0_0_171__d2(env,arg)"
+        for installed in (False, True):
+            source = arithmetic_source(fast=installed) + comment
+            self.assertEqual(hook(source, installed=installed), arithmetic_source(fast=True) + comment)
+            with self.subTest(installed=installed), self.assertRaisesRegex(RuntimeError, "external reference"):
+                hook(source + call, installed=installed)
+
+    def test_indexed_fast_getter_counts_embedded_duplicates(self):
+        installed = arithmetic_source(fast=True)
+        getter = next(line for line in installed.splitlines() if 'ouro_fast("add")' in line)
+        with self.assertRaisesRegex(RuntimeError, "^noncanonical installed canonical Nat/List fast value getter add$"):
+            hook(installed + "x" + getter, installed=True)
 
     def test_source_bodies_layouts_imports_and_opaque_literals(self):
         changes = (

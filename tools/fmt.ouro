@@ -11,9 +11,9 @@ def fmt_show_bool (b : Bool) : String := show_bool b;
 
 -- Exit status is the union over files, so one unformatted file fails the run
 -- but every file still gets reported.
-def fmt_write (path : String) (src : String) (out : String) : IO Bool :=
+def fmt_write (worker : FxCheckWorker) (path : String) (src : String) (out : String) : IO Bool :=
     (if str_eq src out then io_pure Bool True
-    else match! fmt_check_candidate path src out with
+    else match! fmt_check_candidate worker path src out with
       | Left e => do eprintln (str_cat3 path ": " (fs_error_message e)); io_pure Bool False
       | Right _ => match! quality_write_source_checked path src out with
         | Left e => do eprintln (str_cat3 path ": " (fs_error_message e)); io_pure Bool False
@@ -22,7 +22,7 @@ def fmt_write (path : String) (src : String) (out : String) : IO Bool :=
       end)
 
 
-def fmt_loaded (a : Args) (path : String) (src : String) : IO Bool := match fmt_checked_change src with
+def fmt_loaded (worker : FxCheckWorker) (a : Args) (path : String) (src : String) : IO Bool := match fmt_checked_change src with
     | Left e => do eprintln (str_cat3 path ": " (fmt_error_message e)); io_pure Bool False
     | Right checked => match checked with
       | FmtUnchanged => if args_flag a "check" || args_flag a "write" then io_pure Bool True
@@ -30,16 +30,16 @@ def fmt_loaded (a : Args) (path : String) (src : String) : IO Bool := match fmt_
       | FmtChanged snapshot => if args_flag a "check" then
           do eprintln (concat path ": needs formatting"); io_pure Bool False
         else let out : String := fx_lexed_text snapshot in
-          if args_flag a "write" then fmt_write path src out
+          if args_flag a "write" then fmt_write worker path src out
           else do print out; io_pure Bool True
       end
     end
 
 
-def fmt_one (a : Args) (path : String) : IO Bool := tool_apply_to_file (fmt_loaded a) path;
+def fmt_one (worker : FxCheckWorker) (a : Args) (path : String) : IO Bool := tool_apply_to_file (fmt_loaded worker a) path;
 
-def fmt_run (a : Args) : IO Unit :=
-    tool_run_paths "usage: ouro-fmt [--check | --write] PATH..." (fmt_one a) a;
+def fmt_run (worker : FxCheckWorker) (a : Args) : IO Unit :=
+    tool_run_paths "usage: ouro-fmt [--check | --write] PATH..." (fmt_one worker a) a;
 
 inductive FmtSelftestResult : Type :=
   | MkFmtSelftestResult : String -> Bool -> String -> FmtSelftestResult;
@@ -168,27 +168,27 @@ def fmt_selftest_multiline_calls : IO FmtSelftestResult :=
 
 -- A raw CR in a quoted token must not be normalized by a line-oriented
 -- candidate. Exercise the actual --write path and compare bytes afterwards.
-def fmt_selftest_refusal (out : String) : IO Bool :=
+def fmt_selftest_refusal (worker : FxCheckWorker) (out : String) : IO Bool :=
     let path : String := fs_child out "token-refusal.in" in
     let source : String := "def text : String := \"a\rb\";\n" in
     let a : Args := args_of_argv_bools
       (["write"] : List String) (["ouro-fmt", "--write"] : List String) in
     do fmt_selftest_write path source;
-       let! accepted := fmt_loaded a path source;
+       let! accepted := fmt_loaded worker a path source;
        let! after := fmt_selftest_read path;
        io_pure(Bool, andb(notb accepted, str_eq source after))
 
 
-def fmt_selftest_write_case (fixtures : String) (out : String) : IO FmtSelftestResult :=
+def fmt_selftest_write_case (worker : FxCheckWorker) (fixtures : String) (out : String) : IO FmtSelftestResult :=
     let path : String := fs_child out "write.in" in
     let a : Args := args_of_argv_bools
       (["write"] : List String) (["ouro-fmt", "--write"] : List String) in
     do fmt_selftest_copy(fs_child fixtures "messy.in", path);
        let! source := fmt_selftest_read path;
-       let! written := fmt_loaded a path source;
+       let! written := fmt_loaded worker a path source;
        let! actual := fmt_selftest_read path;
        let! golden := fmt_selftest_read (fs_child fixtures "messy.golden");
-       let! safe := fmt_selftest_refusal out;
+       let! safe := fmt_selftest_refusal worker out;
        let checked : Bool := str_eq(actual, fmt_string actual) in
        let passed : Bool := andb (andb written safe)
          (andb(checked, str_eq(fmt_selftest_lf actual, golden))) in
@@ -266,12 +266,12 @@ def run_fmt_selftest_tree_finalize (a : Args) : IO Unit :=
        fmt_selftest_worker_finish out result
 
 
-def run_fmt_selftest_worker (a : Args) (name : String) : IO Unit :=
+def run_fmt_selftest_worker (worker : FxCheckWorker) (a : Args) (name : String) : IO Unit :=
     let fixtures : String := args_opt_or a "fixtures" "_build/smith/fixtures/fmt" in
     let out : String := args_opt_or a "out" "_build/fmt_suite" in
     do fmt_selftest_mkdir out;
        (if str_eq name "write" then
-         do let! result := fmt_selftest_write_case fixtures out; fmt_selftest_worker_finish out result
+         do let! result := fmt_selftest_write_case worker fixtures out; fmt_selftest_worker_finish out result
        else if str_eq name "multiline_calls" then
          do let! result := fmt_selftest_multiline_calls; fmt_selftest_worker_finish out result
        else
@@ -326,19 +326,6 @@ def run_fmt_selftest_finalize (a : Args) : IO Unit :=
        fmt_selftest_finish out display_out results
 
 
-def fmt_selftest_orchestrator : String :=
-    "exe=$1\nout=$2\ndisplay=$3\nprobe=$4\nlauncher=$5\nfixtures=$6\nrun_case() {\n  if [ \"$probe\" = true ]; then\n    \"$exe\" \"--selftest-worker=$1\" \"--out=$out\" \"--fixtures=$fixtures\" --selftest-probe-failure || :\n  else\n    \"$exe\" \"--selftest-worker=$1\" \"--out=$out\" \"--fixtures=$fixtures\" || :\n  fi\n}\nrun_case clean\nrun_case messy\nrun_case syntax_keep\nrun_case multiline_calls\nrun_case write\n\"$exe\" --selftest-tree-prepare \"--out=$out\" || exit 1\n: > \"$out/tree.log\"\ntree_failed=false\nwhile IFS= read -r path; do\n  \"$exe\" --check \"$path\" >> \"$out/tree.log\" 2>&1 || tree_failed=true\ndone < \"$out/tree.list\"\nif [ \"$tree_failed\" = true ]; then\n  \"$exe\" --selftest-tree-finalize --tree-failed \"--out=$out\" || :\nelse\n  \"$exe\" --selftest-tree-finalize \"--out=$out\" || :\nfi\nrm -f \"$launcher\"\n\"$exe\" --selftest-finalize \"--out=$out\" \"--display-out=$display\"\n";
-
-
-def run_fmt_selftest_plan (a : Args) : IO Unit :=
-    let out : String := args_opt_or a "out" "_build/fmt_suite" in
-    let launcher : String := fs_child out ".fmt-selftest-launcher.sh" in
-    do fmt_selftest_mkdir out;
-       fmt_selftest_write launcher fmt_selftest_orchestrator;
-       println (fmt_show_bool (args_flag a "selftest-probe-failure"));
-       exit Z
-
-
 def fmt_selftest_append (path : String) (content : String) : IO Unit :=
     do let! prior := fmt_selftest_read path;
        fmt_selftest_write path (str_concat prior content);
@@ -387,7 +374,6 @@ def fmt_selftest_run_tree (exe : String) (out : String) : List String -> Bool ->
 def run_fmt_selftest (exe : String) (a : Args) : IO Unit :=
     let fixtures : String := args_opt_or a "fixtures" "_build/smith/fixtures/fmt" in
     let out : String := args_opt_or a "out" "_build/fmt_suite" in
-    let launcher : String := fs_child out ".fmt-selftest-launcher.sh" in
     do let! display_out := env_or "FMT_SUITE_DISPLAY_OUT" out;
        fmt_selftest_mkdir out;
        fmt_selftest_run_workers exe out fixtures
@@ -403,7 +389,6 @@ def run_fmt_selftest (exe : String) (a : Args) : IO Unit :=
               (append String ["--selftest-tree-finalize"]
                 (append String (match passed with | True => [] | False => ["--tree-failed"] end)
                   [str_concat "--out=" out]));
-            fs_remove launcher;
             let! finalized := process_run_spec
               (command_spec exe ["--selftest-finalize", str_concat "--out=" out,
                                  str_concat "--display-out=" display_out]);
@@ -413,28 +398,30 @@ def run_fmt_selftest (exe : String) (a : Args) : IO Unit :=
 
 def fmt_switches : List String :=
     [ "check", "write", "selftest", "selftest-probe-failure", "selftest-finalize"
-    , "selftest-tree-prepare", "selftest-tree-finalize", "selftest-plan"
+    , "selftest-tree-prepare", "selftest-tree-finalize"
     , "tree-failed" ];
 
 def fmt_selftest_modes : List String :=
-    [ "selftest", "selftest-plan", "selftest-finalize", "selftest-tree-prepare", "selftest-tree-finalize" ];
+    [ "selftest", "selftest-finalize", "selftest-tree-prepare", "selftest-tree-finalize" ];
 
 def fmt_options_valid (a : Args) (names : List String) : Bool :=
     all String (fun (name : String) => andb (str_set_mem name names)
       (notb (str_null (args_opt_or a name "")))) (map_keys(String, args_opts a));
 
+def fmt_suite_args_valid (a : Args) (mode : String) : Bool :=
+    andb (nullb(String, args_positional a))
+      (andb (all(String, fun (flag : String) => str_set_mem flag [mode, "selftest-probe-failure"], args_flags a))
+        (fmt_options_valid a ["out", "fixtures"]));
+
 def fmt_internal_args_valid (a : Args) (mode : String) : Bool :=
+    if str_eq mode "selftest" then fmt_suite_args_valid a mode else
     let is_worker : Bool := str_eq mode "selftest-worker" in
-    let suite_or_plan : Bool := if is_worker then False
-      else orb(str_eq mode "selftest", str_eq mode "selftest-plan") in
     let flags : List String :=
       if is_worker then ["selftest-probe-failure"]
-      else if str_eq mode "selftest-tree-finalize" then [mode, "tree-failed"]
-      else if suite_or_plan then [mode, "selftest-probe-failure"] else [mode] in
+      else if str_eq mode "selftest-tree-finalize" then [mode, "tree-failed"] else [mode] in
     let options : List String :=
       if is_worker then ["selftest-worker", "out", "fixtures"]
-      else if str_eq mode "selftest-finalize" then ["out", "display-out"]
-      else if suite_or_plan then ["out", "fixtures"] else ["out"] in
+      else if str_eq mode "selftest-finalize" then ["out", "display-out"] else ["out"] in
     andb (nullb(String, args_positional a))
       (andb (all(String, fun (flag : String) => str_set_mem flag flags, args_flags a))
         (fmt_options_valid a options));
@@ -450,24 +437,30 @@ def fmt_args_valid (a : Args) : Bool :=
     | Cons mode rest => andb(nullb String rest, fmt_internal_args_valid a mode)
     end;
 
-def fmt_cli_dispatch (argv : List String) (a : Args) : IO Unit :=
+def fmt_cli_dispatch (worker : FxCheckWorker) (exe : String) (a : Args) : IO Unit :=
     match args_opt a "selftest-worker" with
-       | Just name => run_fmt_selftest_worker a name
-       | Nothing => if args_flag a "selftest-plan" then run_fmt_selftest_plan a
-         else if args_flag a "selftest-tree-prepare" then
+       | Just name => run_fmt_selftest_worker worker a name
+       | Nothing => if args_flag a "selftest-tree-prepare" then
            run_fmt_selftest_tree_prepare (args_opt_or a "out" "_build/fmt_suite")
          else if args_flag a "selftest-tree-finalize" then run_fmt_selftest_tree_finalize a
          else if args_flag a "selftest-finalize" then run_fmt_selftest_finalize a
-         else if args_flag a "selftest" then run_fmt_selftest(nth String "" Z argv, a)
-         else fmt_run a
+         else if args_flag a "selftest" then run_fmt_selftest exe a
+         else fmt_run worker a
        end
+
+def fmt_invalid_arguments : IO Unit :=
+    do eprintln "fmt: invalid arguments";
+       eprintln "usage: ouro-fmt [--check | --write] PATH...";
+       exit 2
+
+def fmt_main (worker : FxCheckWorker) (exe : String) (a : Args) : IO Unit :=
+    if fmt_args_valid a then fmt_cli_dispatch worker exe a else fmt_invalid_arguments;
 
 def main : IO Unit :=
     do let! values := prim_argv;
-       let a : Args := args_of_argv_bools fmt_switches values in
-       if andb(args_argv_options_complete fmt_switches values, fmt_args_valid a) then
-         fmt_cli_dispatch values a
-       else
-         do eprintln "fmt: invalid arguments";
-                     eprintln "usage: ouro-fmt [--check | --write] PATH...";
-                     exit 2
+       if args_argv_options_complete fmt_switches values then
+         match! executable_path_checked with
+         | Left cause => do eprintln (str_concat "fmt: " (executable_path_error_message cause)); exit 1
+         | Right image => fmt_main fx_native_worker image (args_of_argv_bools fmt_switches values)
+         end
+       else fmt_invalid_arguments

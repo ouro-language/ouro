@@ -157,6 +157,38 @@ class AnalyzerContractTests(unittest.TestCase):
             self.assertEqual("failed", report["cases"]["native_incomplete_facts"]["status"])
             self.assertEqual("not_run", report["cases"]["errors_bad"]["status"])
 
+            (scripts / "analyze_core_checks.py").write_text(
+                'import os\n'
+                'def prepare_precision_tools(out, compiler, *, contract_cores):\n'
+                '    assert contract_cores == ["host", "imports"]\n'
+                '    if os.environ.get("FAIL_PREPARE"):\n'
+                '        raise RuntimeError("contract preparation failed")\n'
+                '    for core in contract_cores:\n'
+                '        binary = out / ("precision-" + core)\n'
+                '        binary.write_bytes(f"#!/bin/sh\\necho {core} >>prepared-runs\\necho PRECISION_SUITE {core} rows=1\\n".encode())\n'
+                '        binary.chmod(0o755)\n'
+                '    return True\n',
+                encoding="utf-8",
+            )
+            selected = [*command[:-2], "--core=imports", "--core=host", "--core=imports"]
+            prepared = dict(env, REJECTED="1", OURO_SCHEDULER_JOBS="2", OURO_SCHEDULER_MEMORY_MIB="6144")
+            for fail in (False, True):
+                (root / "builds").write_bytes(b"")
+                result = subprocess.run(selected, cwd=root, env={**prepared, "FAIL_PREPARE": "1" if fail else ""},
+                                        capture_output=True, timeout=90)
+                self.assertEqual(["tools/analyze/main.ouro", "tools/analyze/drive_main.ouro", "tools/analyze/bounded_report_main.ouro"],
+                                 (root / "builds").read_text(encoding="utf-8").splitlines())
+                self.assertEqual(["host", "imports"], (root / "prepared-runs").read_text(encoding="utf-8").splitlines())
+                if fail:
+                    self.assertNotEqual(0, result.returncode)
+                    self.assertIn(b"contract preparation failed", result.stderr)
+                else:
+                    self.assertEqual(0, result.returncode, result.stderr)
+                    report = json.loads(report_path.read_text(encoding="utf-8"))
+                    self.assertEqual("passed", report["status"])
+                    self.assertEqual(quality_shadow.analyzer_cases(["errors"], ["host", "imports"]),
+                                     {name: row["actual_exit_code"] for name, row in report["cases"].items()})
+
 
 if __name__ == "__main__":
     unittest.main()

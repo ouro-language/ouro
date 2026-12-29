@@ -531,6 +531,18 @@ upload `contracts-shadow.json` as `ci-shadow-<attempt>-<group>`. The gate
 log's `QUALITY_TIMING` rows record the suite, preparation or execution phase,
 case, exit status and elapsed milliseconds.
 
+On Linux, precision runs the first core check alone to warm the collector.
+With caching enabled and explicit scheduler limits, further checks can run
+in parallel. Each worker reserves 3072 MiB and retains the 2944 MiB process
+limit and 300 second timeout. The pool gives the expensive core checks,
+the drive modules, `unit` and `architecture` priority. The report follows
+input order.
+
+With at least two allocated slots and 6144 MiB, extended precision can
+build the native cases and style tools in parallel. Both style tools
+verify the same prepared checker. The suite runs the cases in their usual
+order. Smaller allocations keep serial preparation.
+
 ### Manifest batches and shared artifacts
 
 Local `ergonomics` and `imports` use one CPU slot and 3072 MiB per manifest
@@ -573,8 +585,11 @@ deadline across all workers and retains up to 16 MiB per output stream.
 An exact or fallback suite-cache hit skips parallel preparation. On an
 eligible miss, the supervisor compares the runner's `--list` output with
 the planned shard before starting workers. It schedules any of
-`native_source_debug`, `native_codegen_phase`, `compiler_abi` and
-`source_origin` first, preserving their relative order within the shard.
+`native_source_debug`, `native_codegen_phase`, `compiler_abi`,
+`source_origin`, `compiler_nat_literals`, `enum_list`,
+`native_analyze_skeleton`, `lsp_synthesis`, `native_sibling_process`,
+`native_linux_source`, `compiler_file_copy_helpers`, `compiler_directory_helpers`
+and `native_parallel_worker_replay` first, preserving their relative order within the shard.
 This priority applies even when only one of them is present. The native
 runner still checks, builds and runs the fixtures in inventory order if
 preparation succeeds or falls back. The dedicated `source_spans` shard
@@ -673,12 +688,53 @@ See the [P7 measurements](build.md#verify-native-self-hosting-on-windows-x64).
 
 If the artifacts expire or the compiler changes, update `P7_RUN_ID`,
 `P7_REVISION`, `P7_REPORT_SHA256` and `P7_COMPILER_SHA256` together from
-a new accepted P7 run. This does not promote a seed.
+a new accepted P7 run. Match the [seed description](native_seed.json) and
+[compiled pins](../tools/native_source_policy.ouro) to the same evidence,
+then [regenerate the native inventory](build.md#regenerate-the-native-inventory).
+Keep the field order, two-space indentation and final LF. The PR workflow
+checks the description against all four pins. The transfer and native
+release check both require the exact document bytes. Updating the
+description does not promote a seed.
 
-On Windows, N3 builds `coil.exe` and `ouro-tools.exe` using its internal
-source collector. Seven [tool groups](../.github/scripts/native-groups.ps1)
-run `coil toolchain tools`. Twenty client groups run `ouro-tools --only`.
-Each [group](../.github/scripts/native-snapshots.ps1) launches four drivers
+The Linux transfer job first exercises the receiver with temporary
+[fixtures](../scripts/test_native_selfhost.py). It then independently
+resolves the compiler, every installed tool and every module under `std/`.
+It includes the lint registries, the API baseline and its fingerprint
+fragments. Windows runs lint and strict analysis inside the export and
+checks that analysis used the baseline. It also compares the API reports
+from the checkout and the exported tree byte for byte.
+The transfer job compares the path catalog and digest list and transfers the declared
+inputs in a fresh directory. Two Windows jobs run the
+[rebuild observer](../.github/scripts/native-rebuild.ps1)
+without checking out the repository. N1 is the verified P7 N3 image. The
+first job uses N1 to emit N2. The second uses that N2 to emit N3. The jobs
+check every input and the ordered compiler arguments, clear the compiler
+environment except for SystemRoot and an empty PATH, and require byte-for-byte
+agreement with the pinned image. Both jobs check the files beside the
+compiler as well as the entire source tree before and after the build.
+The observer requires all 13 metadata files listed alongside the Ouro
+modules, including the seal, seed description and API fingerprint fragments.
+Removing a required file and its manifest row fails the input check.
+The observer independently rejects retired C backend modules and paths
+under `compiler/stage0/`, `compiler/bootstrap/`, `runtime/hosted/` and
+`tools/hosted/`, even if the manifest lists them with matching hashes.
+The second job checks the digest of the first job's receipt before using N2.
+The observer and its receipts remain
+outside the source root. The Windows runner may still have installed build
+tools. Isolated-host release acceptance remains a separate requirement.
+
+On Windows, N3 builds `coil.exe` and `ouro-tools.exe` from the sealed
+source tree using its internal source collector. Eight
+[tool groups](../.github/scripts/native-groups.ps1) run
+`coil toolchain tools` against the same tree. These jobs run without a
+checkout and verify the source manifest, compiler and every input before
+and after compilation. The snapshot observers and two formatter fixtures
+arrive in a separate archive with a digest from the seed job.
+Twenty client groups use a checkout to build tests with `ouro-tools --only`.
+All eight tool groups can run concurrently. Up to eight client groups
+can run at once. The matrices list long builds first to reduce the wait
+for the last image before assembly. Runner availability determines start times.
+Each [group](../.github/scripts/native-snapshots.ps1) launches up to four drivers
 with an empty PATH, distinct processor masks and fresh destinations. Each
 driver passes its mask to its bounded compiler child. The formatter smoke
 run builds only the formatter after the two drivers.
@@ -692,13 +748,14 @@ The workflow retains the inputs and child streams, checks
 refusal of unknown tools and occupied output directories and exercises
 accepted and rejected formatting. [Assembly](../.github/scripts/native-transfers.ps1)
 checks the assignments, image hashes, revisions and compiler identities
-of all 28 tools and 80 clients. It assembles the compiler and thirty tools
+of all 29 workers and 80 clients. It assembles the compiler and 31 tools
 in a clean directory, compares the native manifest with independently
 computed SHA-256 digests and rejects a mutated manifest before placing
 the clients beside the verified tools.
 
 In parallel with tool provisioning, N3 [compiles 27 more test programs](../.github/scripts/native-companions.ps1)
-in seven groups. Each group uses the compiler's built-in source collector,
+in seven groups, with up to four groups running at once.
+Each group uses the compiler's built-in source collector,
 clears PATH and checks the exact output path, final LF and empty stderr.
 The transfer check verifies the revision, compiler, entry point and
 image digest against the expected assignment. The reader rejects duplicate
@@ -707,8 +764,8 @@ The assembled test directory keeps the precision, Clippy, loopback and compiler 
 manifest. Both producers run the same 27 programs. The seven tool policy
 tests run as separate N3 jobs or from the development test directory.
 
-The final job requires the native probes, tools, clients and all seven
-additional groups on the N3 route. The development route requires its
+The final job requires the native probes, tools, clients, all seven
+additional groups and both source rebuilds on the N3 route. The development route requires its
 platform probes, runtime images and Anvil seed cases. Both require the
 acceptance matrix and the Clippy summary.
 The native clients exercise
@@ -717,12 +774,22 @@ repository checks and one compiler test shard. Repository inventory checks
 receive the absolute path of Git through `OURO_REPO_GIT`. The Windows
 job clears PATH before running these checks.
 
+The [source suite](../.github/scripts/native-sources.ps1) compares the native
+generator outputs with the checkout and runs the exported tree through the
+17 `source-native` checks. It builds and runs a program using CSV and
+byte views, verifies synthesis from an unsaved editor buffer, rejects both C
+backend names and checks for extra stage0 files, changed source bytes, a
+seed junction and a changed compiler. It also checks native Git receipt
+creation and replay. Development builds test rejection of an unverified
+seed. The [direct worker probes](../.github/scripts/native-direct.ps1) check
+host overrides and missing sibling executables.
+
 The [release preflight verifier](../tests/native_release_preflight.ouro)
 checks the source manifest and report against the checkout revision and
 extension version. It reads the three output files and both captured
 streams, recomputes the digests and rejects extra files or stale results.
 The [source replay](../.github/scripts/native-release-replay.ps1) runs
-`coil toolchain release-check --verify-source` with the workflow revision.
+`coil toolchain release-check --hosted --verify-source` with the workflow revision.
 It requires the complete inventory from Git. It also checks refusal of a
 wrong revision and a replacement file name with the original file count
 and fresh checksums.
@@ -818,7 +885,9 @@ member lists. The public check leaves all source inputs intact.
 The Windows repository job checks the 13 build settings through
 `coil config show`. It applies environment and command-line overrides, gives
 the compiler a nonexistent name, and requires rejection of zero jobs and
-the retired Dune option.
+the retired Dune option. It also checks the nine-key
+`coil config show --native` view with invalid host environment settings
+and requires rejection of the four host-only command options.
 
 The [import suite](../tests/native_imports_suite.ouro) checks all 37 Anvil
 cases and preserves the hosted expectations separately. The six cases with
@@ -860,7 +929,7 @@ and observed exit codes. The Windows job requires the current commit,
 
 The [Windows precision runner](../tests/native_precision_cores.ouro) launches
 each of the eleven core executables with its original entry point. The
-[ordered inventory](../tests/native_precision_core_model.ouro) binds 602
+[ordered inventory](../tests/native_precision_core_model.ouro) binds 653
 assertions to their positions and suite names. It includes both occurrences
 of the trailing-comma formatting check. Keep these lists in sync when a
 suite changes. Each Windows job verifies all twelve images against the
@@ -1707,7 +1776,7 @@ byte for byte with the hosted report from the same commit. The hosted
 repository gate stays in place.
 
 The [structural report suite](../tests/native_structural_report_tests.ouro)
-checks 673 ordered results. These include 25 groups covering 146 distinct
+checks 676 ordered results. These include 25 groups covering 146 distinct
 scanner inputs and 15 additional token and ownership checks.
 The [Python projection](../tools/structural/python_projection.ouro) preserves
 isolated surrogate escapes in string literals and distinguishes them from
@@ -1805,8 +1874,9 @@ affinity to investigate timeouts. Samples may miss short processes.
 The last observed counters give lower bounds. These logs have no effect
 on the verdict or the Windows Job limits.
 
-The native [hygiene checks](../tools/native_hygiene.ouro) cover 22 source
-and routing checks. The release checker also verifies the generated files.
+The [hygiene checks](../tools/native_hygiene.ouro) cover 24 source and
+routing checks in the full repository. The hosted release check also
+verifies the generated files.
 The host gate continues to execute the real packer self-test.
 The [Git inventory](../tools/native_release_sources.ouro) runs the supplied
 Git program directly and rejects unsafe paths, missing documents, unmerged
@@ -1920,8 +1990,23 @@ selected. Other CI events run them in `host-smith`. In the hosted
 `PR (smith)` job for a pull request with exactly two
 CPU slots, `ouro-smith` reserves 6144 MiB when that much memory is available
 after headroom. This allows two native tool builds at 3072 MiB each. With
-4096 to 6143 MiB available it reserves 4096 MiB. The hosted `kernel-extra`
-Anvil gate reserves 4096 MiB with two slots and at least that much memory.
+4096 to 6143 MiB available it reserves 4096 MiB. With three or more slots,
+Smith can reserve up to 3072 MiB per slot when the budget fits two native
+builds and all C workers. Hosted pull requests use the same upper bound for
+`analyze-precision` when two builds fit. Both reservations stay within the
+available memory after headroom.
+
+Smith starts the fix checker and structural analyzer early so their
+dependents can start as soon as possible. In Smith and analyzer precision
+runs, the formatter and fixer can build concurrently after the checker
+finishes. Both hold a shared lock on the prepared checker and independently
+verify its receipt. Writers still need an exclusive lock.
+On Linux pull requests, Smith
+can also [schedule a large recipe alongside ordinary ones](ouro_smith.md#scheduling-and-memory-measurements).
+The parser contract and analyzer line scanner still run one at a time.
+
+The hosted `kernel-extra` Anvil gate reserves 4096 MiB with two slots and
+at least that much memory.
 A smaller or unknown budget uses the ordinary scheduling policy. The one-slot
 minimum is 3072 MiB. Child processes keep their existing limits.
 
@@ -1957,9 +2042,9 @@ pushes use `macos-26-intel`. In public repositories they also run
 `macos-latest` on ARM64 in parallel. Each runner publishes separate reports
 and can warm its own historical cache.
 
-For macOS, pull requests, merge groups and manual runs use ARM64 only. A PR checks
-for a verified compiler from the same PR before looking for historical stages from
-a successful protected push.
+For macOS, pull requests, merge groups and manual runs use ARM64 only. A PR
+checks for a verified compiler from the same PR before looking for
+[historical stages](#historical-bootstrap).
 
 When the plan selects `Windows`, that job verifies MinGW GCC 16.1.0, restores
 or builds the Windows compiler, then runs `sh scripts/windows_targeted.sh`.
@@ -2787,7 +2872,7 @@ not establish native bootstrap or isolated-host acceptance.
 
 The same Windows process owner also emits the native toolchain model, reader,
 IO fixture and source-owned protocol child from their complete current closures.
-All 69 model, 18 paired-reader and 19 IO law lines are required in source order,
+All 74 model, 18 paired-reader and 19 IO law lines are required in source order,
 with exact raw output and empty stderr. The reader runs from the repository root;
 the IO fixture uses a fresh owned directory, unrelated cwd, literal Unicode
 environment and the checked bounded-process API. Source, producer, native
@@ -3315,6 +3400,14 @@ compiler inputs and historical key must match. CI reads
 the artifact by its GitHub ID, verifies the archive and payload digests, and
 checks the compiler receipt and P1/P2 evidence against the current checkout.
 
+After a new push, GitHub can show the latest PR head even in an older
+run's pull request metadata. Compiler and prepared tool jobs record the
+tested merge SHA alongside the input keys and artifact digest. When GitHub
+identifies the run by its source commit, the job and artifact must identify
+that same commit. CI checks the merge parents in base and source order
+and independently derives the expected tree from their ancestry. A missing
+commit, divergent history or tree mismatch results in a cold build.
+
 For a rerun of the same PR workflow, CI can use the merge commit retained
 by GitHub for that run. It verifies the local checkout, the producer job and
 the marker upload from the previous attempt.
@@ -3334,7 +3427,17 @@ the analyzer driver and the linter. The receiving job checks the native build
 receipt, source inputs, compiler and host ABI. A change to a Linux runner's
 image build can still use a linked tool for the same OS, architecture and libc.
 The artifact records the image and linker used to build it. Selected consumers
-run their own gates with these tools. CI retains PR build artifacts for 30 days.
+run their own gates with these tools. CI requests 30 days of retention for
+compiler archives, tools built in dedicated jobs and their cache markers.
+Tools built inside a suite and their markers have a seven-day lifetime.
+Repository policy can shorten these periods.
+
+To trace reuse across pushes, look for `PR_CACHE: downloaded a verified archive`
+and the earlier run and attempt in the compiler job. Confirm that the
+import succeeded before counting a hit. For tools, `CI_PR_TOOL_CACHE: reused`
+identifies the family and its producer. Keep the producer run and its
+artifacts available. The [saved Windows compiler](build.md#save-and-reuse-the-verified-windows-compiler)
+has a separate lifetime and verification procedure.
 
 Editor and Site save npm package downloads under `~/.npm/_cacache` in the same
 pull request's merge-ref cache. Each job keys downloads by its own lockfile
@@ -3343,27 +3446,48 @@ store only `~/.npm/_cacache`. Each run executes `npm ci` and validates the edito
 
 ### Historical bootstrap
 
-In public repositories, the Linux, Windows and macOS compiler jobs can restore
-the historical cache into the runner's
-temporary directory after an exact compiler cache miss. It covers C0 and both
-historical bridges in the [bootstrap sequence](build.md#c-bootstrap). The driver
-uses the verified second bridge to build current P1, which then builds P2.
-Private and internal repositories build historical stages from pinned inputs
-when they need a bootstrap.
+After an exact compiler cache miss, the Linux, Windows and macOS jobs in
+public repositories look for C0 and both historical bridges in the
+[bootstrap sequence](build.md#five-bootstrap-stages). They first check the
+protected branch cache. Its archive digest must match evidence from a
+successful first CI attempt on a push to `main` or `master` in the same
+repository.
 
-Each historical cache entry is specific to the runner OS, architecture, full
-historical input key, and producing run. The archive digest must match evidence
-from a successful first CI attempt on a push to `main` or `master` in the same
-repository. An unavailable digest or a mismatch triggers a build from the
-pinned inputs.
+If that lookup yields no verified archive, a pull request from the same
+public repository can reuse historical stages from an earlier successful
+compiler job on that PR. This fallback runs only on `refs/pull/PR/merge`.
+After a cold build, the job rechecks the archive against the bootstrap
+report before publishing `ouro-pr-bootstrap-v1-PR-OS-ARCH-HISTORY` for
+14 days. The job skips publication if the packet exceeds 511 MiB.
+If the driver rejects a restored PR packet and rebuilds it with a
+different digest, the job publishes the replacement.
+The name includes the PR number, runner OS, architecture and exact historical
+input key. CI verifies the producer job and its marker. It checks the tested
+merge SHA and the archive SHA-256 against the job's seal.
 
-To check historical reuse, start with a successful first push attempt that
+The current compiler key may differ. The historical key still covers the
+pinned inputs, build helpers, host toolchain and worker count. The fallback
+uses the [compiler job's build policy](#host-compiler-and-tool-reuse) with
+two changes. Regular `.ouro` files directly under `compiler/` or
+`compiler/native/` may differ. The entire `scripts/` tree must match,
+including file modes.
+
+For either source, the driver verifies the archive contents, bootstrap
+evidence and payload hashes before using the stages. With no verified
+archive, it builds the historical stages from pinned inputs. Private and
+internal repositories always use those inputs when they need a bootstrap.
+The driver builds and checks current P1 and P2 in full. The
+[P7 native self-hosting checks](build.md#verify-native-self-hosting-on-windows-x64)
+remain separate.
+
+To check protected branch reuse, start with a successful first push attempt that
 saved the cache and published `bootstrap-history-<historical-key>-<packet-sha256>`.
 Open the compiler job for a later pull request on the same platform. It must
 have the same historical key and need a new current compiler. In its report
 artifact, `build-timing.json` must show `historical.cache` as `hit`,
 `historical.source` as `verified_runner_packet`, a positive
-`historical.restored_bytes`, and the packet digest from the push.
+`historical.restored_bytes`, and the packet digest from the push. For the
+same-PR fallback, compare the packet digest with the producer job's seal.
 Check the matching bootstrap `report.json` for reused C0 and bridge stages
 and completed P1/P2. Compare the compiler job elapsed time with a cold
 build on the same runner type.

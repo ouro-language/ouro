@@ -116,7 +116,8 @@ def restore(packet: Path, work: Path, snapshot: dict, key_for, *, expected_sha25
             return miss("packet_missing_or_nonregular")
     except OSError:
         return miss("packet_unreadable")
-    if (work / "out").exists():
+    destination = work / "out"
+    if destination.exists() or destination.is_symlink():
         return miss("existing_output")
     reason = "packet_unreadable"
     try:
@@ -158,7 +159,16 @@ def restore(packet: Path, work: Path, snapshot: dict, key_for, *, expected_sha25
                         return miss("incomplete_producer")
                     target.chmod(0o755)
             reason = "restore_failed"
-            (staged / "out").rename(work / "out")
+            for attempt in range(4):
+                if destination.exists() or destination.is_symlink():
+                    return miss("existing_output")
+                try:
+                    (staged / "out").rename(destination)
+                    break
+                except PermissionError as error:
+                    if getattr(error, "winerror", None) not in (5, 32, 33) or attempt == 3:
+                        raise
+                    time.sleep(0.025 * (attempt + 1))
         if timing is not None:
             timing.update(cache="hit", source="verified_runner_packet" if expected_sha256 is not None else "local_packet",
                           reason="verified", packet_sha256=packet_sha256, restored_bytes=packet_bytes, stage_span_s=0.0)

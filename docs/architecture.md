@@ -44,7 +44,7 @@ still use the transitional host build machinery.
 
 The [source driver](../compiler/driver.ouro) connects the
 [lexer](../compiler/lexer.ouro), parser, resolver and checker through the
-[pipeline](../compiler/pipeline.ouro). `compile_checked_units` takes the
+[pipeline](../compiler/pipeline_source.ouro). `compile_checked_units` takes the
 root path and a list of files, each represented by its path and source bytes.
 `compile_checked_source` takes a single byte stream and has no
 filesystem resolver. It rejects unresolved imports with code 92, even when
@@ -280,8 +280,15 @@ have to use the producer before passing a value to a later stage.
 
 ### Transitional C path
 
+The [host entry](../compiler/pipeline.ouro) preserves the historical
+`_pl` translation unit. It imports the shared source pipeline and the
+[checked C adapter](../compiler/checked_program_c.ouro). The native driver
+imports the source pipeline directly. Both paths use the same declaration
+checker. Only the [hosted producer](../tools/hosted/native_build.ouro)
+needs the C frontend export table.
+
 The [C host](../runtime/bootstrap.c) requests an
-[emission plan](../compiler/checked_program_output.ouro) for the checked
+[emission plan](../compiler/checked_program_c.ouro) for the checked
 program. It uses the checked primitive bindings for runtime adapters and
 the type globals for extraction. The [extractor](../compiler/extract.ouro)
 translates prepared bodies into [`JsIR`](../compiler/jsir.ouro), an
@@ -354,7 +361,8 @@ After validating the entire program, the Windows backend can inline a direct
 `MirNoGc` call with up to four integer arguments and an integer result.
 The callee must have one block and at most one local besides its parameters.
 It can return a literal, a parameter or the result of one move, conversion,
-comparison or supported integer operation. Division and remainder keep their
+comparison or supported integer operation. A final copy of that result
+into the returned slot can be omitted. Division and remainder keep their
 calls. Each replacement writes the original call destination with one
 instruction. [MIR inlining](../compiler/native/mir_inline.ouro)
 
@@ -368,7 +376,10 @@ stay in place because raw code can use offsets from a base symbol.
 
 The backend can also reuse a dominating comparison when the same operands
 reach a repeated branch without modification and replace a checked scalar
-self-tail call with a loop backedge. The
+self-tail call with a loop backedge. The loop reverses parameter assignments
+when this removes at least one temporary copy and introduces no new temporary
+IDs. Blocks share these temporary slots. Cyclic assignments still save
+values before overwriting them. The
 [Windows code generator](../compiler/native/codegen.ouro) validates each
 changed program. If an optional rewrite or its validation exhausts the
 budget, it keeps the last validated version. Other errors stop emission.
@@ -388,9 +399,11 @@ call boundaries keep the eight-byte ABI stride.
 Win64 and System V round the complete frame to align the stack before calls.
 
 Register reuse normally stays within a block. In a two-block scalar loop
-with a comparison header, the generator can keep one or two `U32` or `U64`
+with a comparison header, the generator can keep one or two `U32`, `U64` or `USize`
 values in R8 and R9 across the backedge. The body must update these values
 with addition, subtraction, multiplication or bitwise AND, OR or XOR.
+A single update can write the counter directly or through a temporary
+read only by the copy back to the counter.
 External entries load the values from their stack slots. Loop exit writes
 them back. [Register selection](../compiler/native/codegen_registers.ouro)
 
@@ -398,6 +411,10 @@ A spill writes only the slot width. Reloads clear the high bits. Signed
 operations extend the sign as needed.
 When a 64-bit literal fits in 32 unsigned bits, a 32-bit register write
 sets the upper half to zero.
+Win64 can encode a literal right operand of a comparison, addition,
+subtraction, AND, OR or XOR as a 32-bit immediate. This works for every
+`U32` and `I32` value. For `U64`, `USize` and `I64`, sign extension of the
+low 32 bits must reproduce the full 64-bit value.
 
 For a recognized loop over consecutive `U32` words in managed storage, the
 Win64 backend can reduce four lanes at a time with SSE2 wrapping addition,
@@ -412,6 +429,35 @@ The [x86-64 encoder](../compiler/native/x64.ouro) and
 imports, fixups and unwind information. Each function has its own entry
 in `.pdata`. Identical unwind records share storage in `.xdata`.
 [Execution contracts](rfc/0005-performance-execution-contracts.md)
+
+### Development code generation
+
+The [development compiler](tooling.md#development-builds-on-windows-x86-64)
+keeps one successful build in memory. Each request loads the full source
+closure, reuses compatible preparation and parsing results, and checks all
+reached declarations. Replay, erasure, MIR validation and optimization run
+again. The executing compiler is fixed for the session.
+
+The [coordinator](../tools/native_dev_codegen.ouro) compares the exact
+optimized function encoding and the implementations of direct word-access
+targets used by instruction selection. A negative lookup is also a dependency.
+Changes to the runtime layout, entry or import ABI invalidate the shared
+context. Only functions with shadow roots depend on their ordinal. The entry
+also depends on the descriptor lists. The cache holds relative bytes and
+fixups. Data, addresses, unwind records and PE layout are rebuilt from the
+current program.
+
+With at least two eligible misses, the coordinator balances serialized input
+bytes across two Win64 threads. The entry stays local. Values outside the
+wire range stay on the coordinator. It places each function at the sum of
+the preceding lengths in program order. A worker encoding error causes a
+local retry at that position. Malformed results fail the build.
+
+For functions with more than 96 densely numbered block labels, a private
+[scratch table](../compiler/native/codegen_arena.ouro) uses up to 512 KiB
+per function. Offsets are stored plus one so that zero means absent. Sparse
+labels and allocation failures use the ordinary lookup. Managed temporaries
+remain subject to collection on the [worker heap](tcb.md#development-worker-abi).
 
 ### Windows heap and liveness
 
@@ -504,6 +550,12 @@ values while retaining the position of each slot. The decoder counts
 the same live captures and preserves the positions of erased binders.
 An incomplete scan keeps the entire incoming environment.
 
+The [managed lowerer](../compiler/native/managed_closures.ouro) can evaluate
+a fully applied, closed lambda in the caller. Its bounded scan accepts a
+match on a type with no parameters and two or three constructors without
+fields. It checks every branch, the scrutinee and the motive for captures.
+Partial applications and captured outer values still require closures.
+
 The [managed call selector](../compiler/native/managed_arity.ouro) recognizes
 one to eight literal data parameters with up to two leading type parameters.
 For a callback it can inspect one transparent function-type alias ending
@@ -511,7 +563,8 @@ in a data type. The Win64 ABI puts the first four values in registers and
 the remaining values on the stack.
 It preserves each erased slot in the callee and checks both type arguments
 at a saturated call. For a concrete inductive result it can select a
-constructor or a global call with an application as an argument. An
+constructor or a global call when an argument is an application, a
+`match` expression or a `let` binding. An
 immediately applied local fixpoint must have exactly its declared number
 of arguments. The selector inspects at most eight arguments in these
 bodies. It can also select a three-way case returning one of its two
@@ -1244,7 +1297,7 @@ as follows.
 | Stage or target | Implemented slice | Required evidence |
 | --- | --- | --- |
 | Source checking on a C host or with native `coil` | The Ouro checker accepts or rejects the complete import closure and checks registry keys, signatures, and metadata. Check mode also serves modules without executable entries. | Preserve acceptance and rejection in the compiler-checking suites and kernel profile. Check results cover the declaration phase. [Checking entry points](kernel_design.md#entry-points-and-results) · [Local profiles](ci.md#local-profiles) |
-| C bootstrap and transitional C execution | The pinned generated C and handwritten runtime build the host producer. The C host implements `Runtime` pure, bind and loop. Word bindings include checked conversion from `Nat`, the pure operations in [numeric types](../runtime/numeric_types.ouro), conversion of `U32` bits to `Nat`, wrapping subtraction for `U8` and `U32`, and wrapping addition for `U32`. The C host reports unsupported raw operations, `RawFn` calls and Win64 externs on stderr and exits with status 70. | Record the producer, pinned inputs and artifact hashes. The stage loop compares generated frontend and backend C. The C runtime suite checks executable behavior separately. [Build and stage loop](build.md#generated-artifacts-and-stage-loop) · [Checked C binding keys](../compiler/checked_program_output.ouro) · [C bindings](../runtime/ouro_io.c) · [Runtime IO suite](../scripts/runtime_io_suite.sh) |
+| C bootstrap and transitional C execution | The pinned generated C and handwritten runtime build the host producer. The C host implements `Runtime` pure, bind and loop. Word bindings include checked conversion from `Nat`, the pure operations in [numeric types](../runtime/numeric_types.ouro), conversion of `U32` bits to `Nat`, wrapping subtraction for `U8` and `U32`, and wrapping addition for `U32`. The C host reports unsupported raw operations, `RawFn` calls and Win64 externs on stderr and exits with status 70. | Record the producer, pinned inputs and artifact hashes. The stage loop compares generated frontend and backend C. The C runtime suite checks executable behavior separately. [Build and stage loop](build.md#generated-artifacts-and-stage-loop) · [Checked C binding keys](../compiler/checked_program_c.ouro) · [C bindings](../runtime/ouro_io.c) · [Runtime IO suite](../scripts/runtime_io_suite.sh) |
 | Windows x86-64 scalar PE | `native_compile_units` lowers directly to x64 and PE with Win64 imports. It supports raw scalar operations, concrete indirect calls, and the bounded scalar `Runtime` slice. The raw user entry returns a `U32` representation from `U32` or `Runtime U32`. | Require checker and MIR verification, instruction and PE assertions, and the observed exit status and effects of the emitted PE on Windows x86-64. [Scalar source entry](../compiler/native/lower_source.ouro) |
 | Windows x86-64 managed PE | The managed path supports closures, deferred actions, checked boxed word cases, native roots and platform adapters. `coil build` and `ouro1 build FILE.ouro` use the Windows target by default. | Require isolated native tool acceptance and target behavior separately from compiler build and PE emission. Include GC stress, foreign outcomes and retained checked IO behavior. [Managed lowering](../compiler/native/managed_source.ouro) · [Compile commands](tooling.md#native-program-compile) · [Native tool acceptance](ci.md#native-tool-acceptance) |
 | Experimental Linux x86-64 ELF | `native_compile_linux_units` lowers checked scalar source to freestanding ELF with concrete System V calls. The MIR writer supports image-local data. The backend rejects managed values, foreign library imports and large frames. CLI target dispatch, a Linux runtime and a published seed are outside this subset. | Check the ELF and call bytes, then run a matching emitted image on Linux x86-64 for target behavior. `native_linux_source` can emit the byte vector for `--image exit42`. Record target execution separately from that vector. [Linux backend](#experimental-linux-backend) · [Linux source cases](../tests/native_linux_source_tests.ouro) |

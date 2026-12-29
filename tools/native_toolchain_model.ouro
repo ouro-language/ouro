@@ -1,7 +1,7 @@
 -- Native successor-stage policy and exact command/result predicates.
 import "native_sibling_model.ouro", "native_build_args.ouro", "native_capture_streams.ouro", "../std/collections.ouro",
   "../std/fs.ouro", "../std/fs_bounded_model.ouro", "../std/fs_create_model.ouro",
-  "../std/pathx.ouro", "../std/process.ouro", "test/native_pe_inspect.ouro";
+  "../std/pathx.ouro", "../std/process.ouro", "../std/stringx.ouro", "test/native_pe_inspect.ouro";
 
 inductive NativeToolchainRequest : Type :=
   | NativeToolchainRequestOf : String -> String -> NativeToolchainRequest;
@@ -37,8 +37,9 @@ def native_toolchain_child_limits (policy : NativeToolchainPolicy) : ProcessCapt
 
 def native_toolchain_root : String := "tools/native_build.ouro";
 def native_toolchain_seed : String := "ouro-native-build.exe";
+def native_toolchain_dev_command : String := "rebuild-dev";
 def native_toolchain_usage : String :=
-    "usage: ouro-toolchain rebuild [--selfhost] --source DIR --out NEW_DIR --stages 3 --no-cache";
+    "usage: ouro-toolchain rebuild [--selfhost] --source DIR --out NEW_DIR --stages 3 --no-cache\n       ouro-toolchain rebuild-dev --source DIR --out NEW_DIR\n       ouro-toolchain sources [--inventory] --source DIR --out NEW_DIR";
 
 inductive NativeToolchainError : Type :=
   | ToolchainArgumentError : String -> NativeToolchainError
@@ -146,23 +147,33 @@ def native_toolchain_parse_options : List String -> NativeToolchainOptions ->
       end
     end;
 
+def native_sources_options (words : List String) : Pair Bool (List String) :=
+    if str_eq (head String "" words) "--inventory" then MkPair Bool (List String) True (tail String words)
+    else MkPair Bool (List String) False words;
+
+-- Mark both flags as present so directory-only commands reject stage and cache options.
+def native_sources_parse (words : List String) : Either NativeToolchainError NativeToolchainRequest :=
+    native_toolchain_parse_options words
+      (NativeToolchainOptionsOf (Nothing String) (Nothing String) True True);
+
 def native_toolchain_parse (words : List String) : Either NativeToolchainError NativeToolchainRequest :=
     match words with
     | Nil => Left NativeToolchainError NativeToolchainRequest (ToolchainArgumentError "missing rebuild")
-    | Cons command rest => match str_eq command "rebuild" with
+    | Cons command rest => if str_eq command native_toolchain_dev_command then native_sources_parse rest
+      else match str_eq command "rebuild" with
       | False => Left NativeToolchainError NativeToolchainRequest (ToolchainArgumentError "expected rebuild")
       | True => native_toolchain_parse_options rest
           (NativeToolchainOptionsOf (Nothing String) (Nothing String) False False)
       end
     end;
 
--- Permit the larger budget only as an explicit rebuild prefix. The ordinary
--- parser still enforces the full source/output, stages and no-cache contract.
 def native_toolchain_profile (words : List String) : Pair NativeToolchainPolicy (List String) :=
     let normal := MkPair NativeToolchainPolicy (List String) native_toolchain_policy words in
     match words with
     | Nil => normal
-    | Cons command rest => match rest with
+    | Cons command rest => if str_eq command native_toolchain_dev_command
+      then MkPair NativeToolchainPolicy (List String) native_toolchain_selfhost_policy words
+      else match rest with
       | Nil => normal
       | Cons option arguments =>
         if andb (str_eq command "rebuild") (str_eq option "--selfhost") then
@@ -177,16 +188,29 @@ def native_toolchain_relative_unit (path : String) : Bool :=
       (andb (notb (str_contains path ":")) (andb (notb (str_contains path "\u{0}"))
         (andb (str_eq(path, path_normalize path)) (notb (elem String str_eq ".." (path_split path)))))));
 
+-- Apply this to imports before reading them, independently of any
+-- generated shipping list. Keep the general relative-path check usable
+-- for metadata and for callers with arbitrary Unicode project names.
+def native_toolchain_active_unit (path : String) : Bool :=
+    let name := str_lower path in
+    str_ends path ".ouro" && notb (any String (str_starts name)
+      ["compiler/stage0/", "compiler/bootstrap/", "tools/hosted/", "runtime/hosted/"]) &&
+    notb (elem String str_eq name
+      ["compiler/backend.ouro", "compiler/checked_program_c.ouro", "compiler/extract.ouro",
+       "compiler/jsir.ouro", "compiler/pipeline.ouro", "compiler/print_c.ouro"]);
+
 def native_toolchain_parent_inside (directory : String) (parent : String) : Bool :=
     andb (notb (str_null parent)) (path_under directory parent);
 
+-- Both the rebuild and the exported tree must reject case aliases before copying files.
+def native_source_distinct (names : List String) : Bool :=
+    let folded := map String String str_lower names in
+    eq_nat (length String names) (length String (str_sort_uniq folded));
+
 def native_toolchain_inventory (units : List String) : Bool :=
-    andb (elem String str_eq native_toolchain_root units)
-      ((fix check (rest : List String) (seen : List String) : Bool := match rest with
-         | Nil => True
-         | Cons unit tail => andb (native_toolchain_relative_unit unit)
-             (andb (notb (elem String str_eq unit seen)) (check tail (Cons String unit seen)))
-         end) units (Nil String));
+    str_eq (last String "" units) native_toolchain_root &&
+      all String (fun (unit : String) => native_toolchain_relative_unit unit && native_toolchain_active_unit unit) units &&
+      native_source_distinct units;
 
 def native_toolchain_stage_args_for (root : String) (output : String) (units : List String) : List String :=
     [root, output, ..units];
@@ -237,6 +261,19 @@ def native_toolchain_supported_image (image : String) : Bool :=
 
 def native_toolchain_compare (left : String) (right : String) : Bool :=
     andb (notb (str_null left)) (prim_string_eq left right);
+
+inductive NativeToolchainComparison : Type :=
+  | ToolchainN1EqualsN2 : NativeToolchainComparison
+  | ToolchainN2EqualsN3 : NativeToolchainComparison;
+
+def native_toolchain_skip_n3 (dev : Bool) (n1 n2 : String) : Bool :=
+    if dev then native_toolchain_compare n1 n2 else False;
+
+def native_toolchain_dev_status (comparison : NativeToolchainComparison) : String :=
+    match comparison with
+    | ToolchainN1EqualsN2 => "NATIVE_REBUILD_DEV_N3_SKIPPED_N1_EQUALS_N2"
+    | ToolchainN2EqualsN3 => "NATIVE_REBUILD_DEV_N2_N3_MATCH"
+    end;
 
 def native_toolchain_paths_equal : List String -> List String -> Bool := list_eq String prim_string_eq;
 

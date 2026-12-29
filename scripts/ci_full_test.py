@@ -295,12 +295,25 @@ class FullTransferTests(unittest.TestCase):
         self.assertEqual(ci_gate.workflow_field(download, "with", 8),
                          "name: ${{ needs.host-compiler.outputs[format('artifact_{0}', runner.os)] }}\npath: _build/ci")
         self.assertEqual(ci_gate.workflow_field(download, "background", 8), "true")
+        self.assertNotIn("continue-on-error", download)
+        restore = ci_gate.workflow_step(job, "Restore cache")
+        self.assertRegex(ci_gate.workflow_field(restore, "uses", 8), r"^actions/cache/restore@[a-f0-9]{40}(?: #.*)?$")
+        self.assertEqual(ci_gate.workflow_field(restore, "id", 8), "ouro-cache")
+        self.assertEqual(ci_gate.workflow_field(restore, "if", 8), "${{ !inputs.disable_cache && !inputs.independent_bootstrap }}")
+        self.assertEqual(ci_gate.workflow_field(restore, "background", 8), "true")
+        self.assertEqual(ci_gate.workflow_field(restore, "path", 10), "_cache/ouro")
+        self.assertNotIn("continue-on-error", restore)
         start = steps.index("Download host compiler")
+        cache = steps.index("Restore cache")
         wait = steps.index("Wait for build downloads")
         self.assertLess(steps.index("Checkout"), start)
-        for independent in ("Set up validation Python", "Restore cache", "Install check tools"):
-            self.assertLess(start, steps.index(independent))
+        self.assertLess(start, cache)
+        for independent in ("Set up validation Python", "Install Windows gcc", "Verify Windows gcc", "Install check tools"):
+            self.assertLess(cache, steps.index(independent))
             self.assertLess(steps.index(independent), wait)
+        before_wait = job[:job.index("- name: Wait for build downloads")]
+        self.assertNotIn("steps.ouro-cache", before_wait)
+        self.assertNotIn("wait-all:", before_wait)
         self.assertEqual(ci_gate.workflow_step(job, steps[wait]).strip(), "wait-all:")
         self.assertEqual(steps[wait + 1], "Verify and install host compiler")
 

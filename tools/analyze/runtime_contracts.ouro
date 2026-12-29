@@ -8,7 +8,8 @@
 -- @entry ctr_classify_tag
 -- @entry runtime_contract_specs
 
-import "../../std/data.ouro", "../../std/listx.ouro", "../../std/natx.ouro", "../../std/string_prims.ouro";
+import "../../std/data.ouro", "../../std/listx.ouro", "../../std/natx.ouro", "../../std/string_prims.ouro",
+  "annotation_text.ouro";
 
 -- tag class, tag name, text, source line.
 inductive CtrAnno : Type :=
@@ -45,7 +46,7 @@ def ctr_tooling_tags : List String :=
 
 def ctr_classify_tag (name : String) : Nat :=
     lookup String Nat prim_string_eq name ctr_contract_tags ??
-      if elem String prim_string_eq name ctr_tooling_tags then ctr_tag_tooling else ctr_tag_unknown;
+      if any String (prim_string_eq name) ctr_tooling_tags then ctr_tag_tooling else ctr_tag_unknown;
 
 def ctr_is_contract (a : CtrAnno) : Bool := ltb_nat(ctr_anno_tag a, ctr_tag_tooling);
 
@@ -100,25 +101,64 @@ private def ctr_cost_annotation (name : String) (raw : List Nat) : Bool :=
       else False
     else False;
 
--- `@tag text`, `@tag(text)`, or a bare `@tag`; Nothing when the line is not
--- an annotation.
-def ctr_parse_anno (line : Nat) (text : String) : Maybe CtrAnno :=
-    if let Cons c rest := prim_string_to_char_codes text then
+private def ctr_review_parens (rest : List Nat) : List Nat :=
+    (fix scan (bytes : List Nat) (depth : Nat) (body : List Nat) : List Nat := match bytes with
+      | Nil => []
+      | Cons c tail => if eq_nat c ctr_ch_rparen then
+          match depth with
+          | Z => if nullb Nat (annotation_drop_space_codes (length Nat tail) tail) then reverse_lin Nat body else []
+          | S inner => scan tail inner (Cons Nat c body)
+          end
+        else scan tail (if eq_nat c ctr_ch_lparen then S depth else depth) (Cons Nat c body)
+      end) rest Z [];
+
+private def ctr_review_reason (raw : List Nat) : String :=
+    let text := annotation_drop_space_codes (length Nat raw) raw in
+    let spaced := if let Just leading := source_take_scalar raw then
+        annotation_unicode_space (fst Nat (List Nat) leading) else False in
+    let reason : List Nat := match text with
+      | Nil => []
+      | Cons first rest => if eq_nat first ctr_ch_lparen then ctr_review_parens rest else if spaced then text else []
+      end in
+    let payload := annotation_drop_space_codes (length Nat reason) reason in
+    if let Cons first _ := payload then
+      if notb (eq_nat first 61 || eq_nat first ctr_ch_at) && annotation_reason_has_text payload then
+        prim_string_of_char_codes payload else ""
+    else "";
+
+private def ctr_parse_codes (line : Nat) (codes : List Nat) : Maybe CtrAnno :=
+    if let Cons c rest := codes then
       if eq_nat c ctr_ch_at then let (MkPair tag_cs more) := span Nat ctr_is_tag_char rest in
         let name : String := prim_string_of_char_codes tag_cs in
         let kind := if ctr_cost_annotation name more then ctr_tag_tooling else ctr_classify_tag name in
-        Just CtrAnno (MkCtrAnno kind name
-            (prim_string_of_char_codes (ctr_trim_right (ctr_trim_left more))) line)
+        let text := if prim_string_eq name "trust-reviewed" then ctr_review_reason more
+          else prim_string_of_char_codes (ctr_trim_right (ctr_trim_left more)) in
+        Just CtrAnno (MkCtrAnno kind name text line)
       else Nothing CtrAnno
     else Nothing CtrAnno;
 
--- One chunk per tag on a line: `@bound(nodes <= 9) @bound(cyclo <= 4)
--- @minimal` is three annotations. An `@` after a blank opens a new chunk.
--- Chunks are accumulated newest-first and reversed once.
-def ctr_split_go : List Nat -> List Nat -> List (List Nat) -> Bool -> List (List Nat) :=
+-- `@tag text`, `@tag(text)`, or a bare `@tag`; Nothing when the line is not
+-- an annotation.
+def ctr_parse_anno (line : Nat) (text : String) : Maybe CtrAnno :=
+    ctr_parse_codes line (prim_string_to_char_codes text);
+
+private def ctr_unicode_space_before_tag (reversed : List Nat) : Bool :=
+    if let Cons last _ := reversed then
+      if between 128 191 last then
+        let (MkPair trail leading) := span Nat (between 128 191) reversed in
+        if let Cons first _ := leading then
+          if let Just value := source_scalar_only (Cons Nat first (reverse_lin Nat trail)) then annotation_unicode_space value
+          else False
+        else False
+      else False
+    else False;
+
+-- A blank before @ starts the next annotation. Review text must end at a
+-- Unicode space followed by another tag as well.
+private def ctr_split_go (review : Bool) : List Nat -> List Nat -> List (List Nat) -> Bool -> List (List Nat) :=
   fix go (xs : List Nat) (cur : List Nat) (acc : List (List Nat)) (blank : Bool) : List (List Nat) :=
     if let Cons c rest := xs then
-      if andb(eq_nat c ctr_ch_at, blank) then
+      if eq_nat c ctr_ch_at && (blank || (review && ctr_unicode_space_before_tag cur)) then
         if let Cons _ _ := cur then go(rest, [c] : List Nat, Cons(List Nat, reverse Nat cur, acc), False)
         else go rest ([c] : List Nat) acc False
       else go(rest, Cons Nat c cur, acc, ctr_is_blank c)
@@ -129,14 +169,18 @@ def ctr_split_go : List Nat -> List Nat -> List (List Nat) -> Bool -> List (List
 -- (`... ; @pure definition that ...`) is documentation, not a claim.
 def ctr_split_tags (cs : List Nat) : List (List Nat) :=
     if let Cons c rest := drop_while Nat ctr_is_blank cs then
-      if eq_nat c ctr_ch_at then ctr_split_go(Cons Nat c rest, Nil Nat, Nil (List Nat), True)
+      if eq_nat c ctr_ch_at then
+        ctr_split_go (prim_string_contains (prim_string_of_char_codes cs) "@trust-reviewed")
+          (Cons Nat c rest) (Nil Nat) (Nil (List Nat)) True
       else Nil (List Nat)
     else Nil (List Nat);
 
 def ctr_parse_line (line : Nat) (text : String) : List CtrAnno :=
-    concat_map (List Nat) CtrAnno (fun (chunk : List Nat) =>
-        if let Just a := ctr_parse_anno(line, prim_string_of_char_codes chunk) then ([a] : List CtrAnno)
-        else Nil CtrAnno) (ctr_split_tags (prim_string_to_char_codes text));
+    if prim_string_contains text "@" then
+      foldr (List Nat) (List CtrAnno) (fun (chunk : List Nat) (rest : List CtrAnno) =>
+        if let Just a := ctr_parse_codes line chunk then Cons CtrAnno a rest else rest)
+        (Nil CtrAnno) (ctr_split_tags (prim_string_to_char_codes text))
+    else Nil CtrAnno;
 
 def ctr_parse_annos (lines : List (Pair Nat String)) : List CtrAnno :=
     concat_map (Pair Nat String) CtrAnno (fun (p : Pair Nat String) =>

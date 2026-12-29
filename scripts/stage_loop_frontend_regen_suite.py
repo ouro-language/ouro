@@ -24,6 +24,7 @@ import frontend_regen
 import pack_frontend
 import scoped_host_exports
 from build_cache_config_suite import counts
+from frontend_regen import _compact_lower_source, _lower_source_matches
 from local_scheduler import MEMORY_ENV, MIB, Allocation
 from scoped_host_exports import _declarations, _read_export_tables
 
@@ -309,6 +310,74 @@ def test_frontend_emitter_memory_limits(tmp: Path) -> None:
             assert emit.call_count == 1 and emit.call_args.args[1] == expected, label
 
 
+def test_shared_source_preparation(tmp: Path) -> None:
+    seed = tmp / "source-check-seed.py"
+    seed.write_bytes(b"")
+    graph = {root: [root] for _, _, root, _ in frontend_regen.FRONTEND_TUS}
+    lower = frontend_regen.LOWER_CTOR_LOOKUP_TU[2]
+    graph[lower] = ["compiler/pipeline_abi.ouro", "compiler/lower_env.ouro", lower]
+    tokens = {}
+
+    def emit(command, **kwargs):
+        module = command[command.index("--module") + 1]
+        kwargs["stdout"].write(f"int ouro_export_count{module}(void){{return 0;}}\n".encode())
+        return subprocess.CompletedProcess(command, 0)
+
+    _compact_lower_source.cache_clear()
+    _lower_source_matches.cache_clear()
+    with (patch.object(frontend_regen, "collect_units_many", return_value=graph),
+          patch.object(frontend_regen.subprocess, "run", side_effect=emit) as producer,
+          patch.object(frontend_regen.compact_source, "compact_source",
+                       wraps=frontend_regen.compact_source.compact_source) as compact,
+          patch.object(pack_frontend, "lex", wraps=pack_frontend.lex) as lex):
+        _, digests, _ = frontend_regen.all_frontend_inputs(seed, "16000", _shape_tokens=tokens)
+        pieces = []
+        for tag, mod, root, filename in frontend_regen.FRONTEND_TUS:
+            if tag not in ("pa", "pb"):
+                continue
+            options = dict(ouro1=seed, fuel="16000", work=tmp, cache_enabled=True,
+                           tu_cache=tmp / "source-check-cache", tag=tag, mod=mod, root=root,
+                           file_name=filename, units=graph[root], digests=digests, _shape_tokens=tokens)
+            cold = frontend_regen.emit_one(**options)
+            original = (tmp / filename).read_bytes()
+            warm = frontend_regen.emit_one(**options)
+            assert (cold.cache, warm.cache, cold.key) == ("miss", "hit", warm.key)
+            assert (tmp / filename).read_bytes() == original
+            pieces.append((tag, tmp / filename))
+        key = frontend_regen.pack_key(pieces, digests, _shape_tokens=tokens)
+        assert producer.call_count == len(pieces) == 2 and compact.call_count == 2
+        checks = _lower_source_matches.cache_info()
+        assert checks.misses == len(frontend_regen.LOWER_CTOR_LOOKUP_SOURCE_SHAPES) and checks.hits > 0
+        assert tokens
+        for owner in tokens:
+            text = (ROOT / owner).read_text(encoding="utf-8")
+            assert sum(call.args[0] == text for call in lex.call_args_list) == 1, owner
+    assert key == frontend_regen.pack_key(pieces, digests)
+    owner = "compiler/pipeline_abi.ouro"
+    source = ROOT / owner
+    changed = source.read_bytes().replace(b"MkCtorInfo", b"MkCtorInfX", 1)
+    read = Path.read_bytes
+    with patch.object(Path, "read_bytes", lambda path: changed if path == source else read(path)):
+        try:
+            frontend_regen.emit_one(**options)
+        except RuntimeError as error:
+            assert str(error) == "lower ctor lookup source input changed or is missing: " + owner
+        else:
+            raise AssertionError("cache hit accepted a changed constructor source")
+        current = replace(digests[owner], sha256=frontend_regen.sha256_bytes(changed))
+        try:
+            frontend_regen.lower_ctor_lookup_contract({**digests, owner: current})
+        except RuntimeError as error:
+            assert str(error) == "lower ctor lookup source shape changed: " + owner
+        else:
+            raise AssertionError("constructor check reused a different source")
+    _, pattern, expected = frontend_regen.LOWER_CTOR_LOOKUP_SOURCE_SHAPES[0]
+    assert _lower_source_matches(expected, pattern, expected)
+    assert not _lower_source_matches(expected, pattern, expected + " extra")
+    assert not _lower_source_matches(expected, "missing", expected)
+    assert not _lower_source_matches(expected * 2, pattern, expected)
+
+
 def check_checked_pipeline_emission(tmp: Path, repo: Path, seed: Path, baseline_work: Path,
                                    expected: bytes, reports: dict[str, frontend_regen.TuReport]) -> None:
     tag, module, source, filename = frontend_regen.PIPELINE_TU
@@ -323,7 +392,12 @@ def check_checked_pipeline_emission(tmp: Path, repo: Path, seed: Path, baseline_
 
     def replay(**options):
         if options["tag"] == tag:
-            return emit_one(**options)
+            with patch.object(pack_frontend, "lex", wraps=pack_frontend.lex) as lex:
+                report = emit_one(**options)
+            for owner in pack_frontend.prelude_arithmetic_source_paths(options["units"]):
+                text = (repo / owner).read_text(encoding="utf-8")
+                assert sum(call.args[0] == text for call in lex.call_args_list) == 1, owner
+            return report
         assert "_checked_c" not in options
         name = options["file_name"]
         shutil.copyfile(baseline_work / name, work / name)
@@ -372,6 +446,17 @@ def check_checked_pipeline_emission(tmp: Path, repo: Path, seed: Path, baseline_
             bad.write_bytes(b"/* missing export table */\n")
             reject(replace(emission, path=bad, sha256=frontend_regen.sha256_file(bad)),
                    f"missing export table {module}")
+            assert not output.exists() and not (work / filename).exists()
+            read_text = frontend_regen.read_required_text
+
+            def changed_source(path, label):
+                text = read_text(path, label)
+                if path == repo / pack_frontend.PRELUDE_ARITHMETIC_OWNER:
+                    return text.replace("| Z => m", "| Z => Z", 1)
+                return text
+
+            with patch.object(frontend_regen, "read_required_text", changed_source):
+                reject(emission, "prelude arithmetic source shape changed: std/prelude.ouro:add")
             assert not output.exists() and not (work / filename).exists()
             with (patch.object(scoped_host_exports, "_read_export_tables",
                                wraps=_read_export_tables) as tables,
@@ -975,6 +1060,7 @@ def main() -> int:
         test_strict_packer(tmp)
         test_multi_piece_packer_output(tmp)
         test_frontend_emitter_memory_limits(tmp)
+        test_shared_source_preparation(tmp)
         test_frontend_final_and_tu_cache(tmp)
         test_stage_loop_input_fast_path(tmp)
         test_stage_loop_seed_staging(tmp / "stage_seed_fixture")

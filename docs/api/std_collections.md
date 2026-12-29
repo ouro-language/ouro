@@ -2,7 +2,7 @@
 
 Practical collection helpers layered over the small prelude/listx core.
 
-[Module index](README.md) · 26 declarations
+[Module index](README.md) · 27 declarations
 
 ## def nth_maybe
 
@@ -134,6 +134,15 @@ def list_group_by (A : Type) (K : Type) (eq : K -> K -> Bool)
 ```
 
 Keys and elements retain first-seen order; eq must identify equivalent keys.
+
+## def list_group_by_ordered
+
+```ouro
+def list_group_by_ordered (A : Type) (K : Type) (le : K -> K -> Bool)
+    (key : A -> K) (xs : List A) : List (Pair K (List A))
+```
+
+le must define a total preorder. Keys tie when le holds in both directions. Groups keep their first key and retain first-seen order, as do their members.
 
 ## def partition_map
 

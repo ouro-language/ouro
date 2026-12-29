@@ -1,0 +1,85 @@
+import "csv.ouro";
+
+-- Byte offsets start at 0. Physical lines and fields start at 1.
+-- An unclosed field points to the byte just past the input.
+inductive CsvError : Type :=
+  | CsvUnexpectedQuote : Nat -> Nat -> Nat -> CsvError
+  | CsvAfterQuote : Nat -> Nat -> Nat -> CsvError
+  | CsvUnclosedQuote : Nat -> Nat -> Nat -> CsvError;
+
+def csv_error_message (error : CsvError) : String :=
+    let at (reason : String) (offset line field : Nat) :=
+      str_cat4 reason " at byte " (str_of_nat offset)
+        (str_cat4 ", line " (str_of_nat line) ", field " (str_of_nat field)) in
+    match error with
+    | CsvUnexpectedQuote i l f => at "unexpected quote" i l f
+    | CsvAfterQuote i l f => at "unexpected data after closing quote" i l f
+    | CsvUnclosedQuote i l f => at "unclosed quoted field" i l f
+    end;
+
+-- A second quote in CsvClosed returns to CsvQuoted. Decode the pair only
+-- when the complete field is available.
+private inductive CsvFieldState : Type :=
+  | CsvBare : CsvFieldState
+  | CsvQuoted : CsvFieldState
+  | CsvClosed : CsvFieldState;
+
+-- Visit complete records in input order. A syntax error discards the accumulator.
+def csv_fold_checked (A : Type) (step : A -> List String -> A) (initial : A)
+    (text : String) : Either CsvError A :=
+    let size := str_len text in
+    -- Compact a concatenated string once before indexing its bytes.
+    let input := str_slice text 0 size in
+    let cell (start stop : Nat) := str_slice input start (sub stop start) in
+    let reject (cause : Nat -> CsvError) (fields : List String) :=
+      Left CsvError A (cause (foldl String Nat (fun (n : Nat) (_ : String) => S n) 1 fields)) in
+    let finish (acc : A) (fields : List String) (raw : String) :=
+      if nullb String fields && str_null (str_ltrim raw) then acc
+      else step acc (rev_append String fields [csv_unescape raw]) in
+    (fix scan (left offset line start : Nat) (mode : CsvFieldState)
+        (fields : List String) (acc : A) : Either CsvError A :=
+      match left with
+      | Z => if let CsvQuoted := mode then
+          reject (CsvUnclosedQuote offset line) fields
+        else Right CsvError A (finish acc fields (cell start offset))
+      | S rest =>
+          let byte := prim_string_byte_at input offset in
+          let next := add 1 offset in
+          let next_line := if is_lf byte then S line else line in
+          if let CsvQuoted := mode then
+            scan rest next next_line start (if eq_nat byte ch_quote then CsvClosed else CsvQuoted) fields acc
+          else if is_lf byte then
+            let stop := if ltb_nat start offset && is_cr (prim_string_byte_at input (pred offset))
+              then pred offset else offset in
+            scan rest next next_line next CsvBare [] (finish acc fields (cell start stop))
+          else if eq_nat byte ch_comma then
+            scan rest next line next CsvBare (Cons String (csv_unescape (cell start offset)) fields) acc
+          else
+            let closed := if let CsvClosed := mode then True else False in
+            if eq_nat byte ch_quote then
+              if closed || eq_nat start offset then scan rest next line start CsvQuoted fields acc
+              else reject (CsvUnexpectedQuote offset line) fields
+            else if closed then
+              let crlf := if is_cr byte && ltb_nat next size then is_lf (prim_string_byte_at input next) else False in
+              if crlf then scan rest next line start mode fields acc
+              else reject (CsvAfterQuote offset line) fields
+            else scan rest next line start mode fields acc
+      end) size 0 1 0 CsvBare [] initial;
+
+-- Reject stray quotes, data after a closing quote and unterminated quoted fields.
+def csv_parse_checked (text : String) : Either CsvError (List (List String)) :=
+    let push (rows : List (List String)) (row : List String) := Cons (List String) row rows in
+    mapRight CsvError (List (List String)) (List (List String)) (reverse_lin (List String))
+      (csv_fold_checked (List (List String)) push [] text);
+
+inductive CsvWriteError : Type :=
+  | CsvEmptyRecord : Nat -> CsvWriteError;
+
+-- A zero-field row would disappear as a blank line. Report its one-based index.
+def csv_print_checked (rows : List (List String)) : Either CsvWriteError String :=
+    (fix check (pending : List (List String)) (index : Nat) : Either CsvWriteError String :=
+      match pending with
+      | Nil => Right CsvWriteError String (csv_print rows)
+      | Cons row rest => if nullb String row then Left CsvWriteError String (CsvEmptyRecord index)
+          else check rest (S index)
+      end) rows 1;
