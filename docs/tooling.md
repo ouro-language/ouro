@@ -1610,8 +1610,8 @@ bound on total allocation.
 Each complete image is limited to 512 MiB. The default per-stage limits are
 900 seconds and 3072 MiB. The explicit `--selfhost` profile and tool
 provisioning allow six hours and 12288 MiB per compiler invocation. The
-[measured P7 run](https://github.com/ouro-language/ouro/actions/runs/52321795577)
-used up to 7441.407 seconds and 6.02 GiB of committed memory per stage.
+[measured P7 run](https://github.com/ouro-language/ouro/actions/runs/52514173311)
+used up to 8324.015 seconds and 6.29 GiB of committed memory per stage.
 See [Build](build.md#verify-native-self-hosting-on-windows-x64) for the input
 and image digests, exact measurements and recovery procedure.
 Both profiles use one CPU, 16 MiB per captured stream and empty stdin.

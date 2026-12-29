@@ -12,7 +12,7 @@ Python Core replay. The [transition baseline](build.md#native-transition-baselin
 records the recovery revision, earlier host dependencies and measurements.
 
 The [P7 build](build.md#verify-native-self-hosting-on-windows-x64)
-reproduced the entire unsigned compiler image from 377 source files.
+reproduced the entire unsigned compiler image from 378 source files.
 The [P8 workflow](ci.md#native-tool-acceptance) uses that compiler to
 build the [Windows tools](tooling.md#standalone-native-tools) and run
 the repository and offline release checks. It also checks the runtime

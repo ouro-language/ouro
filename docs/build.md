@@ -371,25 +371,25 @@ Regenerate it from the repository root after reviewing any law changes.
 PYTHONPATH=scripts python -c "from test_native_selfhost import ROOT, cli_oracle; (ROOT / 'tests/native_stage/cli-check.golden').write_bytes(cli_oracle())"
 ```
 
-The [Windows x64 run](https://github.com/ouro-language/ouro/actions/runs/52321795577)
-at [`743ede3c`](https://github.com/ouro-language/ouro/commit/743ede3cd3bdb103ec73470f30b47d74dd5f00a8)
-used 377 ordered source files. Each unsigned image had 42,413,568 bytes.
+The [Windows x64 run](https://github.com/ouro-language/ouro/actions/runs/52514173311)
+at [`48cc5912`](https://github.com/ouro-language/ouro/commit/48cc5912f29630db7bcd506a6e4ecdd72bdc7a77)
+used 378 ordered source files. Each unsigned image had 43,948,544 bytes.
 N1, N2 and N3 matched byte for byte. The six separate behavior suites
 compiled 20 programs and ran 28 checks across N2 and N3.
 
 | Image | Built by | Elapsed seconds | Peak committed bytes |
 | --- | --- | ---: | ---: |
-| N1 | C-hosted P | 1789.891 | 3,443,478,528 |
-| N2 | N1 | 7441.407 | 6,464,274,432 |
-| N3 | N2 | 6598.203 | 6,464,278,528 |
+| N1 | C-hosted P | 1160.657 | 3,690,209,280 |
+| N2 | N1 | 8324.015 | 6,751,264,768 |
+| N3 | N2 | 7346.938 | 6,751,268,864 |
 
 | Input or artifact | SHA-256 |
 | --- | --- |
-| Ordered compiler inputs | `ac862a78be6157882f3710e2fcccb43e02698bf251361e91bb88204c5cfa3086` |
-| Verified C bootstrap compiler | `ebcad0894f43a1d15fa5263e44b43c45d8fd9579e17b752191a4a8189ebf310b` |
-| Hosted producer P | `2fefbbd616e700b2c9977f9cedf623b4142b52c09171e3ae1c5d98b09cfbe8ce` |
-| N1, N2 and N3 | `7acbf8bf93d27f7211ca055f836ed078ffd53f0c7081ac9bb8d26f15252595b5` |
-| `evidence.json` | `8d6667dd4dd62e0892b9b4018d1832dc5a8d29069b0f010544b4feffe3a2f6a6` |
+| Ordered compiler inputs | `dd5c827ea6d056b937f0c9cd9de8236590a6a6d4f49138362138874b95e3f3be` |
+| Verified C bootstrap compiler | `e2b6b8db35b31c38e515f3464a868ed82d687165bdc69a5d8a6bf9bab155fc79` |
+| Hosted producer P | `3bda754fa3d0646752d8df4ee6ef99c7546b925f6b803c387b0d19ab38f6b4c6` |
+| N1, N2 and N3 | `9d47fd5a396e1b808aa1ad55f0e69d6000d1b115af829b187c1d267af131f35e` |
+| `evidence.json` | `d79fcbba4debb56e07b039424c06651ab41bdaf946f2964fc1aa8e892fcff745` |
 
 The [Windows tool workflow](ci.md#native-tool-acceptance) uses N3 from
 this run. To recover after the artifacts expire, check out the recorded
@@ -537,6 +537,20 @@ The [successor protocol](tooling.md#native-successor-rebuild) records the
 exact compiler inputs and compares the complete unsigned images. The
 [Windows checks](ci.md#native-tool-acceptance) also require the seed to
 match the same ordered compiler graph as the checkout.
+
+When the compiler changes, a successful export alone cannot establish
+convergence. The exporter checks the pinned seed and the source inventory.
+The rebuild compares the two successors. A change to code generation can
+make the first successor differ from the second even on identical inputs.
+
+For example, the seed from [`743ede3c`](https://github.com/ouro-language/ouro/commit/743ede3cd3bdb103ec73470f30b47d74dd5f00a8)
+built the 378 units at [`48cc5912`](https://github.com/ouro-language/ouro/commit/48cc5912f29630db7bcd506a6e4ecdd72bdc7a77)
+into a 43,949,056-byte N2. N3 had 43,948,544 bytes. The rebuild correctly
+returned exit code 1. Keep both images, the streams and `rebuild.sources`
+for diagnosis. Do not promote either image from a failed comparison.
+Use an [accepted P7 build](#verify-native-self-hosting-on-windows-x64)
+of the same compiler graph, [update the pins](ci.md#native-tool-acceptance)
+and repeat the full rebuild in a fresh directory.
 
 ### Regenerate the native inventory
 
