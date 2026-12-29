@@ -6,6 +6,7 @@ import "native_mir_optimize_support.ouro",
   "../std/test.ouro",
   "native_call_site_words.ouro";
 import "../std/num.ouro" exposing (nat_range_count);
+import "native_codegen_assembly_tests.ouro" as Assembly exposing (assembly_test_fixup, assembly_test_words);
 
 def phase_reference_prepare (program : MirProgram) : Either NativeCodegenError CodegenPrepared :=
     match program with | MirProgramDef functions objects libraries entry =>
@@ -87,6 +88,60 @@ def phase_reject_short_driver : Test :=
           (match error with | NativeCodeTooLarge => True | NativeMirError _ => False
             | NativeEncodingError _ => False | NativePeError _ => False | NativeMissingSlot _ => False
             | NativeMissingLabel _ => False end) end end;
+
+private def phase_fragment_tests : List Test :=
+    let function := mir_fixture_large_function in
+    let (MirFunctionDef id name _ _ _ _ _) := function in
+    let (CodegenFrameOf allocation slots) := codegen_frame function in
+    let label := CodegenBlockLabel 9 in
+    let atoms : List CodegenAtom := [CodegenJump label, CodegenDirectCall 17, CodegenImportCall 23,
+      CodegenSymbolAddress 31 False, CodegenMark label, CodegenBoundary 4 2, CodegenSymbolAddress 37 True,
+      CodegenInstruction X64Return] in
+    let encode (body : List CodegenAtom) : CodegenFragment :=
+      codegen_encode_function (fun (_ : MirFunction) (_ : CodegenFrame) => codegen_ready body) function in
+    let fragment := encode atoms in
+    let fixup_words := map PeFixup (List Nat) Assembly.assembly_test_fixup in
+    let same (base : Nat) : Bool :=
+      match pe_encode_frame id (codegen_pe_frame allocation base) with
+      | Left _ => False | Right info => let (PeUnwindInfoData prolog unwind) := info in
+        match codegen_assemble atoms base (length Nat prolog) with
+        | Left _ => False | Right direct => let (CodegenEncodedParts body fixups calls) := direct in
+          match codegen_place_function fragment base with
+          | Left _ => False | Right result => let (MkPair size placed) := result in
+            let (CodegenFunctionsOf bytes symbols placed_fixups records frames) := placed in
+            let expected := append Nat prolog body in
+            let symbol (item : PeSymbol) : List Nat := let (PeNamedSymbol key section offset) := item in
+              [key,pe_section_code section,offset] in
+            let record_ok (item : PeFunction) : Bool := let (PeCodeFunction key count recorded_name frame) := item in
+              eq_nat key id && eq_nat count size && pe_bytes_equal recorded_name name &&
+                (match pe_encode_frame key frame with | Left _ => False | Right recorded =>
+                  let (PeUnwindInfoData prefix metadata) := recorded in
+                  pe_bytes_equal prefix prolog && pe_bytes_equal metadata unwind end) in
+            pe_bytes_equal bytes expected && eq_nat size (length Nat expected) &&
+              eq_nat_list (concat_map PeSymbol Nat symbol symbols) [id,pe_section_code PeText,base] &&
+              eq_nat (length PeFunction records) 1 && all PeFunction record_ok records &&
+              Assembly.assembly_test_words (fixup_words placed_fixups) (fixup_words fixups) &&
+              eq_nat_list (concat_map NativeFrameInfo Nat phase_frame_words frames)
+                (phase_frame_words (NativeFrameAt id allocation (codegen_root_slots slots) calls))
+          end end end in
+    let bounds := match codegen_place_function fragment 0 with
+      | Left _ => False | Right result => let (MkPair size _) := result in
+        let last := pe_max_rva - size in
+        same last && (match codegen_place_function fragment (S last) with
+          | Right _ => False | Left error => if let NativeCodeTooLarge := (error : NativeCodegenError)
+              then True else False end) end in
+    let invalid := encode [CodegenJump (CodegenBlockLabel 81)] in
+    let missing := match codegen_place_function invalid 0 with | Right _ => False
+      | Left error => if let NativeMissingLabel key := (error : NativeCodegenError) then eq_nat key 81 else False end in
+    let probe_error := match codegen_place_function invalid pe_max_rva with | Right _ => False
+      | Left error => if let NativePeError problem := (error : NativeCodegenError) then
+          if let PeInstructionError encoding := (problem : PeError) then
+            if let X64DisplacementOutOfRange := (encoding : X64EncodeError) then True else False
+          else False else False end in
+    [assert_true "One probed fragment matches direct bytes, fixups and call sites at two bases"
+      (pe_section_alignment <= allocation && same 0 && same 701),
+     assert_true "Fragment placement accepts the PE size limit and rejects a one-byte overflow" bounds,
+     assert_true "An out-of-range probe precedes a saved body error" (missing && probe_error)];
 
 def phase_bad_function (id : Nat) (missing : Nat) : MirFunction :=
     MirFunctionDef id ([98,97,100] : List Nat) ([] : List MirLocal) ([] : List MirLocal)
@@ -492,7 +547,7 @@ private def phase_shadow_symbols : Test :=
       (context && valid (codegen_list_symbols program) && valid (codegen_index_symbols program runtime));
 
 def native_codegen_phase_tests : List Test :=
-    append Test (append Test phase_root_plans phase_successor_facts)
+    append Test (append Test phase_fragment_tests (append Test phase_root_plans phase_successor_facts))
     [phase_register_normalization, phase_part_order, phase_part_error, phase_call_arguments, phase_call_argument_error,
       phase_clear_sequences, phase_repeated_root_writes, phase_register_lookahead, phase_import_symbols,
       phase_register_read_counts, phase_runtime_ids, phase_shadow_symbols,

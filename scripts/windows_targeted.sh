@@ -43,6 +43,47 @@ if status != int(expected):
     raise SystemExit(f"WINDOWS_TARGETED: FAIL {image} exited with {status}, expected {expected}")
 ' "$1" "$2"
 }
+
+OURO_MEM_TRACE=0 "$PYTHON" - "$producer" "$work" <<'PY'
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+producer, work = sys.argv[1], Path(sys.argv[2])
+root = "tests/native_build_import_main.ouro"
+library = "tests/native_build_import_lib.ouro"
+phases = b"read check lower mir codegen pe publish".split()
+timings = b"".join(b"native-build: phase=" + phase + rb" elapsed_ms=[0-9]+\n" for phase in phases)
+
+def build(*args):
+    return subprocess.run([producer, *args],
+                          stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+
+usage = build("--timings", root)
+if usage.returncode != 2 or usage.stdout or not usage.stderr.startswith(b"native-build: usage: "):
+    raise SystemExit(f"WINDOWS_TARGETED: --timings usage exit={usage.returncode} stderr={usage.stderr!r}")
+
+plain, timed = work / "plain-import.exe", work / "timed-import.exe"
+for flags, output, stderr in (([], plain, b""), (["--timings"], timed, timings)):
+    result = build(*flags, root, output.as_posix(), library, root)
+    if (result.returncode != 0 or result.stdout != (output.as_posix() + "\n").encode()
+            or re.fullmatch(stderr, result.stderr) is None):
+        raise SystemExit(f"WINDOWS_TARGETED: explicit units {flags} exit={result.returncode} "
+                         f"stdout={result.stdout!r} stderr={result.stderr!r}")
+if plain.read_bytes() != timed.read_bytes():
+    raise SystemExit("WINDOWS_TARGETED: --timings changed the emitted PE")
+
+missing = work / "missing-import.exe"
+rejected = build("--timings", root, missing.as_posix(), root)
+if (rejected.returncode != 1 or rejected.stdout or b"native-build: source:92:" not in rejected.stderr
+        or re.findall(rb"^native-build: phase=(\w+)", rejected.stderr, re.MULTILINE) != phases[:2]
+        or missing.exists()):
+    raise SystemExit(f"WINDOWS_TARGETED: omitted explicit import exit={rejected.returncode} "
+                     f"stdout={rejected.stdout!r} stderr={rejected.stderr!r} output={missing.exists()}")
+PY
+check_exit "$work/timed-import.exe" 42
+
 "$producer" tests/native_managed/source_binary64.ouro "$work/binary64.exe"
 check_binary64 binary64
 "$producer" tests/native_managed/source_binary64_abi.ouro "$work/binary64-abi.exe"

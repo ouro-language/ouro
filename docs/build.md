@@ -414,6 +414,40 @@ Acceptance of this chain does not promote a seed or certify an isolated
 release host. The bootstrap and external validation jobs still use host
 tools.
 
+### Measure native compiler phases
+
+For a separate diagnostic build, pass `--timings` first to the positional
+producer built from [native_build.ouro](../tools/native_build.ouro).
+Use `ouro-native-build --timings ROOT.ouro OUT.exe [UNIT.ouro ...]`.
+For a self-build, use the same producer, root and ordered unit list as
+the stage under study. Choose a separate output path and compare the
+complete image with the ordinary build. The P7 observer still requires
+the original command, empty stderr and all three emissions.
+
+The producer prints the output path on stdout after success. It writes one
+line per completed phase to stderr, such as
+`native-build: phase=codegen elapsed_ms=142`. A failed phase reports its
+time before the diagnostic. Later phases do not run.
+
+| Phase | Work included |
+| --- | --- |
+| `read` | Read the explicit units or collect the import closure |
+| `check` | Validate the request and check the source program |
+| `lower` | Resolve the entry, replay declarations, check erasure and lower to MIR |
+| `mir` | Validate MIR, optimize it and recheck rewrites |
+| `codegen` | Encode and place functions, prepare metadata and check byte buffers |
+| `pe` | Lay out the image, apply fixups and write PE bytes in memory |
+| `publish` | Stage, verify and rename the output file |
+
+These are elapsed wall times. The C host clock has one-second resolution.
+An invalid timestamp string or a clock that moves backward gives
+`elapsed_ms=unavailable`. Compare repeated runs on the same host.
+
+The Win64 backend encodes each body independently of its final address.
+It places functions in MIR order using the running sum of their sizes.
+Placement adjusts the probe call, fixup offsets and return addresses.
+The producer currently processes one function at a time.
+
 ### Save and reuse the verified Windows compiler
 
 Download `N3.zip` and `evidence.zip` from the GitHub Actions run named
