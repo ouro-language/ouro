@@ -214,10 +214,10 @@ private def codegen_call_with (symbols : CodegenSymbols) (lookup_slot : CodegenS
     | MirIndirect _ address => integer_call (codegen_parts ([codegen_load_value_with lookup_slot X64R11 address,
         codegen_ready [CodegenInstruction (X64CallIndirect (X64RegisterOperand X64R11))]]
           : List (Either(NativeCodegenError, List CodegenAtom))))
-    | MirDirect id => let (CodegenSymbolsOf program _ ordinal) := symbols in
+    | MirDirect id => let (CodegenSymbolsOf find_external _ ordinal) := symbols in
         match ordinal id with
         | Just _ => integer_call (codegen_ready [CodegenDirectCall id])
-        | Nothing => match codegen_win64_binary64_target program target with
+        | Nothing => match codegen_win64_binary64_target_with find_external target with
           | True => codegen_win64_binary64_call_with lookup_slot block site dest id args
           | False => integer_call (codegen_ready [CodegenImportCall id]) end end end;
 
@@ -274,10 +274,10 @@ private def codegen_instruction_with (symbols : CodegenSymbols) (lookup_slot : C
     | MirStore address disp value => codegen_store_memory_with lookup_slot address disp value
     | MirLoadAt id address offset => codegen_load_indexed_memory_with lookup_slot id address offset
     | MirStoreAt address offset value => codegen_store_indexed_memory_with lookup_slot address offset value
-    | MirAddress id symbol => let (CodegenSymbolsOf program _ _) := symbols in match program with | MirProgramDef _ _ libraries _ =>
+    | MirAddress id symbol => let (CodegenSymbolsOf find_external _ _) := symbols in
         codegen_parts ([codegen_ready ([CodegenSymbolAddress symbol
-          (match mir_find_extern symbol libraries with | Nothing => False | Just _ => True end)] : List CodegenAtom),
-          codegen_save_with lookup_slot id X64Rax] : List (Either(NativeCodegenError, List CodegenAtom))) end
+          (match find_external symbol with | Nothing => False | Just _ => True end)] : List CodegenAtom),
+          codegen_save_with lookup_slot id X64Rax] : List (Either(NativeCodegenError, List CodegenAtom)))
     | MirPointerAdd id address offset => codegen_parts ([codegen_load_value_with lookup_slot X64Rax address,
         codegen_load_value_with lookup_slot X64R10 offset,
         codegen_ready [CodegenInstruction (X64ArithmeticReg X64Bits64 X64Add X64Rax X64R10)],
@@ -342,11 +342,11 @@ def codegen_live_instructions (slots : List CodegenSlot) (facts : List MirBlockF
     let is_root := mir_id_membership roots in
     codegen_live_from_roots roots is_root True (mir_live_after_indexed is_root facts);
 
-private def codegen_written_roots (is_root : Nat -> Bool) (dirty : List Nat) (instruction : MirInstruction)
+private def codegen_written_roots (is_root : Nat -> Bool) (pending : List Nat) (instruction : MirInstruction)
     : List Nat :=
     match mir_destination instruction with
-    | Nothing => dirty
-    | Just id => if is_root id then mir_add id dirty else dirty end;
+    | Nothing => pending
+    | Just id => if is_root id then Cons Nat id pending else pending end;
 
 -- is_root tests membership in roots. All roots start dirty, so writes
 -- cannot add a slot before the first safepoint. At each safepoint, clear
@@ -354,18 +354,21 @@ private def codegen_written_roots (is_root : Nat -> Bool) (dirty : List Nat) (in
 -- slot with an operand.
 private def codegen_plan_clears (is_root : Nat -> Bool) (roots : List Nat) (annotated : List (Pair MirInstruction (List Nat)))
     : List (Pair MirInstruction (List Nat)) :=
-    (fix plan (items : List (Pair MirInstruction (List Nat))) (dirty : List Nat) (before_first : Bool)
+    (fix plan (items : List (Pair MirInstruction (List Nat))) (base pending : List Nat) (before_first : Bool)
         : List (Pair MirInstruction (List Nat)) :=
       match items with | Nil => ([] : List (Pair MirInstruction (List Nat))) | Cons item rest =>
         let (MkPair instruction live) := item in
         if mir_live_safepoint instruction then
+          -- Pending writes are newest first. The right fold in mir_union
+          -- replays mir_add in execution order without moving repeated IDs.
+          let dirty : List Nat := mir_union pending base in
           let keep : Nat -> Bool := mir_id_membership live in
           let clear : List Nat := filter Nat (fun (id : Nat) => notb (keep id)) dirty in
           Cons (Pair MirInstruction (List Nat)) (MkPair MirInstruction (List Nat) instruction clear)
-            (plan rest (codegen_written_roots is_root live instruction) False)
+            (plan rest live (codegen_written_roots is_root [] instruction) False)
         else Cons (Pair MirInstruction (List Nat)) item
-          (plan rest (if before_first then dirty else codegen_written_roots is_root dirty instruction)
-            before_first) end) annotated roots True;
+          (plan rest base (if before_first then pending else codegen_written_roots is_root pending instruction)
+            before_first) end) annotated roots [] True;
 
 def codegen_block_instructions (slots : List CodegenSlot) (facts : List MirBlockFact)
     : MirBlock -> Either NativeCodegenError (List (Pair MirInstruction (List Nat))) :=
@@ -675,7 +678,7 @@ private def codegen_block_with_reads (emit_instruction : CodegenInstructionEmitt
     let has_roots : Bool := notb (nullb Nat roots) in
     let leave := codegen_shadow_epilog symbols allocation has_roots in
     let is_root : Nat -> Bool := mir_id_membership roots in
-    let (CodegenSymbolsOf program _ _) := symbols in
+    let (CodegenSymbolsOf find_external _ _) := symbols in
     let after_block := mir_live_after_for_sites is_root facts in
     let with_live := codegen_live_from_roots roots is_root True (after_block True) in
     let without_live := codegen_live_from_roots roots is_root False (after_block False) in
@@ -712,7 +715,7 @@ private def codegen_block_with_reads (emit_instruction : CodegenInstructionEmitt
             match instruction with
             | MirCall _ dest target args => match dest with | Nothing => ordinary MkUnit | Just value =>
                 match (nullb MirValue (drop MirValue 4 args) && codegen_tail_live_result blocks term value tail &&
-                  notb (codegen_win64_binary64_target program target)) with | False => ordinary MkUnit
+                  notb (codegen_win64_binary64_target_with find_external target)) with | False => ordinary MkUnit
                 | True => codegen_tail_call_with symbols leave lookup_slot allocation id site target args end end
             | MirCompare dest operation left right => match tail with | Cons _ _ => ordinary MkUnit
               | Nil => match codegen_compare_branch lookup_slot read_once dest operation left right term with

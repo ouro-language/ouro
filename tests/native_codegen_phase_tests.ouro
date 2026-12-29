@@ -177,15 +177,31 @@ private def phase_reject_invalid_dead_function : Test :=
         assert_eq name (mir_test_error_text error) "unknown-block:72"
       else test_fail name "expected MIR validation failure" end;
 
+private def phase_site_clears (annotated : List (Pair MirInstruction (List Nat))) : List (List Nat) :=
+    concat_map (Pair MirInstruction (List Nat)) (List Nat)
+      (fun (item : Pair MirInstruction (List Nat)) => let (MkPair instruction clear) := item in
+        if mir_live_safepoint instruction then [clear] else []) annotated;
+
 private def phase_root_plan (name : String) (block : MirBlock) (facts : List MirBlockFact)
     (expected : List (List Nat)) : Test :=
     match codegen_block_instructions live_test_slots facts block with
     | Left _ => test_fail name "root planning failed"
-    | Right annotated =>
-      let actual : List (List Nat) := concat_map (Pair MirInstruction (List Nat)) (List Nat)
-        (fun (item : Pair MirInstruction (List Nat)) => let (MkPair instruction clear) := item in
-          if mir_live_safepoint instruction then [clear] else []) annotated in
-      assert_true name (live_test_set_lists actual expected) end;
+    | Right annotated => assert_true name (live_test_set_lists (phase_site_clears annotated) expected) end;
+
+private def phase_repeated_root_writes : Test :=
+    let collect := gc_test_call MirMayGc 21 in
+    let write (id : Nat) := MirMove id (mir_fixture_nat MirManagedPtr 0) in
+    let exact (count : Nat) : Bool :=
+      let suffix := append MirInstruction (replicate MirInstruction (write 2) count) [collect] in
+      let block := MirBlockDef 0 (append MirInstruction [collect, write 2, write 3] suffix) MirTrap in
+      match codegen_block_instructions live_test_slots [] block with
+      | Left _ => False
+      | Right annotated => match phase_site_clears annotated with
+        | Nil => False | Cons before rest => match rest with
+          | Nil => False | Cons after tail =>
+            eq_nat_list before [0,2,3] && eq_nat_list after [3,2] && nullb (List Nat) tail end end end in
+    assert_true "Repeated writes leave each root in place for both short and indexed plans"
+      (all Nat exact [1,30,31,64]);
 
 private def phase_same_atoms (selected expected : List CodegenAtom) : Bool :=
     match codegen_assemble selected 0 0 with
@@ -409,6 +425,35 @@ private def phase_runtime_ids : Test :=
         let largest := foldr Nat Nat maxNat 0 (mir_global_ids program) in
         eqNat (codegen_probe_id program) (S largest) && eqNat (codegen_runtime_id program) (S (S largest))) programs);
 
+private def phase_import_symbols : Test :=
+    let wide := S (pow_nat 2 64) in
+    let signature := MirSignatureOf [] mir_fixture_void in
+    let ordinary := MirLibraryDef [1] [MirExternDef MirNoGc wide [2] signature] in
+    let floating := MirLibraryDef [3] [MirExternBinary64Def MirNoGc wide [4] signature] in
+    let slots : List CodegenSlot := [CodegenSlotAt 1 MirRawPtr 32] in
+    let block := MirBlockDef 0 [MirAddress 1 wide, MirAddress 1 1] MirTrap in
+    let address (atom : CodegenAtom) : List Nat :=
+      if let CodegenSymbolAddress id external := (atom : CodegenAtom) then
+        [id, (if external then 1 else 0)] else [] in
+    let addresses (symbols : CodegenSymbols) : Bool :=
+      match codegen_select_blocks (codegen_index_slots slots) symbols 0 0 slots 72 [] [block] block with
+      | Left _ => False
+      | Right atoms => eq_nat_list (concat_map CodegenAtom Nat address atoms) [wide,1,1,0] end in
+    let check (libraries : List MirLibrary) (expected : Bool) : Bool :=
+      let program := MirProgramDef [] [] libraries 0 in
+      let target := MirDirect wide in
+      let valid (symbols : CodegenSymbols) : Bool :=
+        let (CodegenSymbolsOf find_external _ _) := symbols in
+        let binary := codegen_win64_binary64_target_with find_external in
+        let first := if expected then binary target else notb (binary target) in
+        first && addresses symbols &&
+          notb (binary (MirDirect 1)) && notb (binary (MirIndirect signature (MirUse wide))) in
+      let reference := codegen_win64_binary64_target program target in
+      (if expected then reference else notb reference) &&
+        valid (codegen_list_symbols program) && valid (codegen_index_symbols program 0) in
+    assert_true "Indexed and list lookups keep the first import ABI and full symbol width"
+      (check [ordinary, floating] False && check [floating, ordinary] True);
+
 private def phase_shadow_symbols : Test :=
     let wide : Nat := S (pow_nat 2 64) in
     let ids : List Nat := [9, wide, 9, 3] in
@@ -449,7 +494,7 @@ private def phase_shadow_symbols : Test :=
 def native_codegen_phase_tests : List Test :=
     append Test (append Test phase_root_plans phase_successor_facts)
     [phase_register_normalization, phase_part_order, phase_part_error, phase_call_arguments, phase_call_argument_error,
-      phase_clear_sequences, phase_register_lookahead,
+      phase_clear_sequences, phase_repeated_root_writes, phase_register_lookahead, phase_import_symbols,
       phase_register_read_counts, phase_runtime_ids, phase_shadow_symbols,
       phase_same_image "Incremental control code retains every image byte" mir_fixture_control,
       phase_same_image "Incremental arithmetic retains every image byte" mir_fixture_arithmetic,
