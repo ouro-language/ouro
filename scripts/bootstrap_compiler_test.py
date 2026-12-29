@@ -2795,7 +2795,8 @@ class BootstrapCompilerTests(unittest.TestCase):
                 build_step = next(step for step in steps if "scripts/ouro_build.py build" in step)
                 self.assertIn("if: ${{ " + restored + " && " + matched + " }}", {line.strip() for line in verify.splitlines()})
                 self.assertIn("HISTORICAL_KEY: ${{ steps.inputs.outputs.historical_key }}", verify)
-                self.assertIn("OURO_BOOTSTRAP_HISTORY_SHA256: ${{ steps.historical-origin.outputs.verified_sha256 }}", build_step)
+                self.assertEqual(ci_gate.workflow_field(build_step, "OURO_BOOTSTRAP_HISTORY_SHA256", 10),
+                                 "${{ steps.historical-origin.outputs.verified_sha256 || steps.pr-history.outputs.sha256 }}")
                 self.assertLess(steps.index(restore), steps.index(verify))
                 self.assertLess(steps.index(verify), steps.index(build_step))
                 save = historical[1]
@@ -2838,6 +2839,62 @@ class BootstrapCompilerTests(unittest.TestCase):
                 self.assertLess(steps.index(build_step), steps.index(evidence))
                 self.assertLess(steps.index(evidence), steps.index(attest))
                 self.assertLess(steps.index(attest), steps.index(publish))
+
+    def test_pr_bootstrap_history_requires_same_pr_and_checked_export(self):
+        workflow = (ci_gate.ROOT / ".github/workflows/ouro-pr.yml").read_text(encoding="utf-8")
+        key = "${{ steps.inputs.outputs.historical_key }}"
+        name = "ouro-pr-bootstrap-v1-${{ github.event.pull_request.number }}-${{ runner.os }}-${{ runner.arch }}-" + key
+        path = "${{ runner.temp }}/bootstrap-historical/" + key + ".zip"
+        jobs = ("host-compiler", "windows-validation", "portable-kernel-smoke")
+        self.assertEqual(workflow.count("scripts/ci_pr_compiler_cache.py restore-history"), len(jobs))
+        self.assertEqual(workflow.count("ouro-pr-bootstrap-v1-"), len(jobs))
+        for job in jobs:
+            with self.subTest(job=job):
+                steps = ci_gate.workflow_job(workflow, job).split("      - name: ")[1:]
+                compiler = next(step for step in steps if "id: pr-compiler-cache\n" in step)
+                origin = next(step for step in steps if "id: historical-origin\n" in step)
+                build_step = next(step for step in steps if "scripts/ouro_build.py build" in step)
+                self.assertEqual(ci_gate.workflow_field(compiler, "if", 8),
+                                 "${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.id"
+                                 " == github.event.repository.id && github.ref == format('refs/pull/{0}/merge',"
+                                 " github.event.pull_request.number) && steps.compiler-cache.outputs.cache-hit != 'true' }}")
+                restore = steps[steps.index(origin) + 1]
+                self.assertEqual(ci_gate.workflow_field(restore, "id", 8), "pr-history")
+                self.assertEqual(ci_gate.workflow_field(restore, "if", 8),
+                                 "${{ steps.pr-compiler-cache.outcome == 'success' && steps.historical-cache.outcome"
+                                 " == 'success' && steps.historical-origin.outputs.verified_sha256 == '' }}")
+                python = "python" if job == "windows-validation" else "python3"
+                self.assertEqual(ci_gate.workflow_field(restore, "run", 8),
+                                 python + ' scripts/ci_pr_compiler_cache.py restore-history >> "$GITHUB_OUTPUT"')
+                self.assertEqual(ci_gate.workflow_field(restore, "OURO_CACHE_READ_TOKEN", 10), "${{ github.token }}")
+                self.assertEqual(ci_gate.workflow_field(restore, "PR_COMPILER_KEY", 10), "${{ steps.inputs.outputs.key }}")
+                self.assertEqual(ci_gate.workflow_field(restore, "PR_HISTORICAL_KEY", 10), key)
+                self.assertLess(steps.index(compiler), steps.index(origin))
+                self.assertLess(steps.index(restore), steps.index(build_step))
+                bundle = "bundle" if job == "host-compiler" else "pr-bundle"
+                export = next(step for step in steps if ci_gate.workflow_field(step, "id", 8) == bundle)
+                self.assertIn("--compiler-artifact export", export)
+                digest = "steps." + bundle + ".outputs.historical_sha256"
+                verify, seal, final = steps[-3:]
+                self.assertEqual(ci_gate.workflow_field(verify, "id", 8), "checked-pr-history")
+                self.assertEqual(ci_gate.workflow_field(verify, "if", 8),
+                                 "${{ steps.pr-history.outcome == 'success' && " + digest + " != '' && "
+                                 + digest + " != steps.pr-history.outputs.sha256 }}")
+                self.assertEqual(ci_gate.workflow_field(verify, "HISTORICAL_KEY", 10), key)
+                self.assertEqual(ci_gate.workflow_field(verify, "BUILT_HISTORICAL_SHA256", 10), "${{ " + digest + " }}")
+                self.assertEqual(ci_gate.workflow_field(verify, "run", 8),
+                                 python + ' scripts/ci_pr_compiler_cache.py verify-history >> "$GITHUB_OUTPUT"')
+                self.assertEqual(seal.splitlines()[0], "Seal PR bootstrap " + key
+                                 + " ${{ steps.checked-pr-history.outputs.sha256 }} ${{ github.sha }}")
+                self.assertEqual(ci_gate.workflow_field(seal, "if", 8), "${{ steps.checked-pr-history.outputs.sha256 != '' }}")
+                self.assertRegex(ci_gate.workflow_field(seal, "uses", 8), r"^actions/upload-artifact@[0-9a-f]{40}(?: # .+)?$")
+                self.assertEqual(ci_gate.workflow_field(seal, "name", 10), name)
+                self.assertEqual(ci_gate.workflow_field(seal, "path", 10), path)
+                self.assertEqual(ci_gate.workflow_field(seal, "if-no-files-found", 10), "error")
+                self.assertNotIn("continue-on-error:", seal)
+                self.assertLess(steps.index(build_step), steps.index(export))
+                self.assertLess(steps.index(export), steps.index(verify))
+                self.assertTrue(final.startswith("Seal PR compiler "))
 
     def test_pr_compiler_cache_keeps_native_host_checks_blocking(self):
         workflow = (ci_gate.ROOT / ".github/workflows/ouro-pr.yml").read_text(encoding="utf-8")

@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 import zipfile
 
 from bootstrap_historical import copy_hash
-from ci_historical_cache import MAX_RUN_LOOKUPS, WORKFLOW, github_json
+from ci_historical_cache import MAX_RUN_LOOKUPS, WORKFLOW, archive_path, github_json
 from repo_support import sha256_file
 
 DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -31,6 +31,8 @@ COMPILER_PASSIVE = PASSIVE | {"tools"}
 REPORT_COMMANDS = frozenset(("ci_timing_report.py", "lint_shard_timing.py"))
 JOB_PAGE_SIZE = 12
 MAX_PACKET_BYTES = 512 * 1024 * 1024
+# Reserve space for the outer single-file artifact and its ZIP headers.
+MAX_HISTORY_BYTES = MAX_PACKET_BYTES - 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -104,10 +106,34 @@ def _remote_tree(base, tree_id, ignored):
     return entries
 
 
-def _same_policy_tree(base, tree_id, local, ignored):
+def _same_bootstrap_tree(base, old, new, *, descend_native=True):
+    if old[:2] != ("040000", "tree") or new[:2] != old[:2]:
+        return False
+    before = _remote_tree(base, old[2], ())
+    after = _local_entries(new[2], ())
+    for name in before.keys() | after.keys():
+        left, right = before.get(name), after.get(name)
+        if left == right:
+            continue
+        if descend_native and name == "native" and left and right:
+            if not _same_bootstrap_tree(base, left, right, descend_native=False):
+                return False
+        elif not name.endswith(".ouro") or any(
+                item is not None and (item[:2] != ("100644", "blob") or not COMMIT.fullmatch(item[2]))
+                for item in (left, right)):
+            return False
+    return True
+
+
+def _same_policy_tree(base, tree_id, local, ignored, *, historical=False):
     previous = _remote_tree(base, tree_id, ignored)
     if previous == local:
         return True
+    if historical:
+        # Only the pinned stages are independent of current compiler sources.
+        return (ignored == COMPILER_PASSIVE and local.keys() == previous.keys() and "compiler" in local
+                and all(local[name] == entry for name, entry in previous.items() if name != "compiler")
+                and _same_bootstrap_tree(base, previous["compiler"], local["compiler"]))
     if ignored != COMPILER_PASSIVE or local.keys() != previous.keys() or "scripts" not in local:
         return False
     if any(local[name] != entry for name, entry in previous.items() if name != "scripts"):
@@ -149,7 +175,7 @@ def _policy_tree(base: str, tested: str, head: str, target: str) -> str | None:
     return None
 
 
-def _policy_matches(base, tested, pull, local, ignored, merge):
+def _policy_matches(base, tested, pull, local, ignored, merge, *, historical=False):
     head, target = pull["head"]["sha"], pull["base"]["sha"]
     if not all(isinstance(sha, str) and COMMIT.fullmatch(sha) for sha in (head, target, tested)):
         return False
@@ -164,7 +190,7 @@ def _policy_matches(base, tested, pull, local, ignored, merge):
         if merge and tested == head:
             return False
         tree = _policy_tree(base, tested, head, target)
-    return bool(tree) and _same_policy_tree(base, tree, local, ignored)
+    return bool(tree) and _same_policy_tree(base, tree, local, ignored, historical=historical)
 
 
 def _rerun_policy_matches(source: str, merge: str) -> bool:
@@ -222,8 +248,10 @@ def _find_producer(marker: str, job_name: str | tuple[str, ...], step_prefix: st
         raise ValueError("invalid cache marker or step prefix")
     base = f"/repos/{ctx.repository}"
     # The compiler seal binds current_inputs(), including every tool used by bootstrap acceptance.
-    compiler = len(job_names) == 1 and job_names[0] in JOBS.values() and re.fullmatch(r"Seal PR compiler [0-9a-f]{64} [0-9a-f]{64} ", step_prefix)
-    ignored = COMPILER_PASSIVE if compiler else PASSIVE
+    compiler_job = len(job_names) == 1 and job_names[0] in JOBS.values()
+    compiler = compiler_job and re.fullmatch(r"Seal PR compiler [0-9a-f]{64} [0-9a-f]{64} ", step_prefix)
+    historical = compiler_job and bool(re.fullmatch(r"Seal PR bootstrap [0-9a-f]{64} ", step_prefix))
+    ignored = COMPILER_PASSIVE if compiler or historical else PASSIVE
     listing = _read(f"{base}/actions/artifacts?name={marker}&per_page={MAX_RUN_LOOKUPS}")
     if not listing.get("artifacts"):
         print(f"PR_CACHE: no retained artifact returned for {marker}", file=sys.stderr)
@@ -256,22 +284,23 @@ def _find_producer(marker: str, job_name: str | tuple[str, ...], step_prefix: st
                      and all(pull[side]["repo"]["id"] == ctx.repository_id for side in ("base", "head"))]
             if len(pulls) != 1 or len(run["pull_requests"]) != 1:
                 continue
-            rerun = bool(compiler) and run_id == ctx.run_id
+            rerun = (bool(compiler) or historical) and run_id == ctx.run_id
             if rerun and origin.get("head_sha") != run["head_sha"]:
                 continue
             seal = _seal(base, run_id, attempt, job_names, step_prefix, pr_head=run["head_sha"],
-                         rerun_marker=artifact if rerun else None)
+                         rerun_marker=artifact if rerun or historical else None)
             if not seal:
                 continue
             producer_digest, merge = seal
-            if merge and origin.get("head_sha") != run["head_sha"]:
+            if (historical and not merge) or (merge and origin.get("head_sha") != run["head_sha"]):
                 continue
             if rerun:
                 matches = _rerun_policy_matches(run["head_sha"], merge)
             else:
                 if local_policy is None:
                     local_policy = _local_tree(ignored)
-                matches = _policy_matches(base, run["head_sha"], pulls[0], local_policy, ignored, merge)
+                matches = _policy_matches(base, run["head_sha"], pulls[0], local_policy, ignored, merge,
+                                          historical=historical)
             if matches:
                 return ctx, run_id, attempt, producer_digest, artifact
             print(f"PR_CACHE: run {run_id}, attempt {attempt}: producer revision or build policy differs", file=sys.stderr)
@@ -441,15 +470,39 @@ def import_packet(archive: Path, digest: str) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("lookup", "stage", "import", "restore-main"))
+    parser.add_argument("action", choices=("lookup", "stage", "import", "restore-main", "restore-history", "verify-history"))
     action = parser.parse_args(argv).action
     try:
         ctx = context()
+        if action == "verify-history":
+            _checked_revision()
+            archive = archive_path()
+            size = archive.stat().st_size
+            if size > MAX_HISTORY_BYTES:
+                print("PR_CACHE: historical archive exceeds the artifact size limit", file=sys.stderr)
+                return 0
+            if not size:
+                raise ValueError("empty historical archive")
+            digest = sha256_file(archive)
+            if digest != os.environ["BUILT_HISTORICAL_SHA256"]:
+                raise ValueError("historical archive changed after bootstrap verification")
+            print(f"sha256={digest}")
+            return 0
         key, history = os.environ["PR_COMPILER_KEY"], os.environ["PR_HISTORICAL_KEY"]
         platform, arch = os.environ["RUNNER_OS"], os.environ["RUNNER_ARCH"]
         if not DIGEST.fullmatch(key) or not DIGEST.fullmatch(history) or not re.fullmatch(r"[A-Za-z0-9]+", arch):
             raise ValueError("invalid compiler cache inputs")
         job_name = JOBS[platform]
+        if action == "restore-history":
+            marker = f"ouro-pr-bootstrap-v1-{ctx.pr}-{platform}-{arch}-{history}"
+            member = f"{history}.zip"
+            target = Path(os.environ["RUNNER_TEMP"]) / "bootstrap-historical" / member
+            producer = restore_packet(marker, job_name, f"Seal PR bootstrap {history} ", member, target)
+            if producer:
+                generation, digest = producer
+                print(f"PR_CACHE: verified historical archive from {generation}", file=sys.stderr)
+                print(f"sha256={digest}")
+            return 0
         marker = f"ouro-pr-compiler-v1-{ctx.pr}-{platform}-{arch}-{key}-{history}"
         if action == "lookup":
             shared = "host-compiler-{run_id}-{attempt}" if platform == "Linux" else ""
@@ -495,7 +548,7 @@ def main(argv: list[str] | None = None) -> int:
     except (KeyError, ValueError, TypeError, AttributeError, OSError, EOFError, RuntimeError, http.client.HTTPException,
             subprocess.SubprocessError, zipfile.BadZipFile) as error:
         print(f"PR_COMPILER_CACHE: {error}", file=sys.stderr)
-        if action == "stage":
+        if action in ("stage", "verify-history"):
             return 1
     return 0
 

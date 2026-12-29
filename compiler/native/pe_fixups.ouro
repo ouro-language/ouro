@@ -129,16 +129,24 @@ def pe_relative_bytes (offset : Nat) (origin : Nat) (target : Nat) : Either PeEr
     mapLeft X64EncodeError (List Nat) PeError
       (fun (_ : X64EncodeError) => PeRelativeOverflow offset) (x64_displacement_bytes displacement);
 
+private def pe_relative_origin_valid (offset next_instruction : Nat) (measured : Pair PePlacedSection Nat) : Bool :=
+    let (MkPair _ size) := measured in
+    andb (leb_nat (add offset 4) next_instruction) (leb_nat next_instruction size);
+
+private def pe_relative_patch_rva (kind : PeSection) (offset next_instruction : Nat)
+    (measured : Pair PePlacedSection Nat) (resolved : Either PeError Nat) : Either PeError PePatch :=
+    match resolved with | Left err => Left PeError PePatch err
+    | Right target_rva => let (MkPair section _) := measured in
+      let (PeSectionAt _ rva _ _ _) := section in
+      mapRight PeError (List Nat) PePatch
+        (fun (encoded : List Nat) => PePatchAt kind offset encoded False)
+        (pe_relative_bytes offset (add rva next_instruction) target_rva) end;
+
 def pe_relative_patch_in_with (lookup : PeSection -> Maybe (Pair PePlacedSection Nat)) (symbols : List PeSymbol)
     (imports : List (Pair Nat Nat)) (kind : PeSection) (offset : Nat)
     (next_instruction : Nat) (target : PeTarget) (measured : Pair PePlacedSection Nat) : Either PeError PePatch :=
-    let (MkPair section size) := measured in
-    let (PeSectionAt _ rva _ _ _) := section in
-    if andb(leb_nat(add offset 4, next_instruction), leb_nat next_instruction size) then
-      match pe_target_rva_with lookup symbols imports target with | Left err => Left PeError PePatch err
-      | Right target_rva => mapRight PeError (List Nat) PePatch
-          (fun (encoded : List Nat) => PePatchAt kind offset encoded False)
-          (pe_relative_bytes offset (add rva next_instruction) target_rva) end
+    if pe_relative_origin_valid offset next_instruction measured then
+      pe_relative_patch_rva kind offset next_instruction measured (pe_target_rva_with lookup symbols imports target)
     else Left PeError PePatch (PeInvalidFixup offset);
 
 def pe_relative_patch_in (sections : List PePlacedSection) (symbols : List PeSymbol)
@@ -152,12 +160,16 @@ def pe_relative_patch (sections : List PePlacedSection) (symbols : List PeSymbol
     match pe_patch_slot sections kind offset 4 with | Left error => Left PeError PePatch error
     | Right section => pe_relative_patch_in sections symbols imports kind offset next_instruction target section end;
 
+private def pe_address_patch_rva (kind : PeSection) (offset : Nat) (absolute : Bool)
+    (resolved : Either PeError Nat) : Either PeError PePatch :=
+    match resolved with | Left error => Left PeError PePatch error
+    | Right rva => Right PeError PePatch
+        (PePatchAt kind offset (match absolute with | True => pe_va64 rva | False => pe_le32 rva end) absolute) end;
+
 def pe_address_patch_in_with (lookup : PeSection -> Maybe (Pair PePlacedSection Nat)) (symbols : List PeSymbol)
     (imports : List (Pair Nat Nat)) (kind : PeSection) (offset : Nat)
     (target : PeTarget) (absolute : Bool) : Either PeError PePatch :=
-    match pe_target_rva_with lookup symbols imports target with | Left error => Left PeError PePatch error
-    | Right rva => Right PeError PePatch
-        (PePatchAt kind offset (match absolute with | True => pe_va64 rva | False => pe_le32 rva end) absolute) end;
+    pe_address_patch_rva kind offset absolute (pe_target_rva_with lookup symbols imports target);
 
 def pe_address_patch_in (sections : List PePlacedSection) (symbols : List PeSymbol)
     (imports : List (Pair Nat Nat)) (kind : PeSection) (offset : Nat)
@@ -209,18 +221,24 @@ def pe_resolve_fixup_with (lookup : PeSection -> Maybe (Pair PePlacedSection Nat
     | PeRva32 kind offset target => pe_address_patch_in_with lookup symbols imports kind offset target False
     | PeVa64 kind offset target => pe_address_patch_in_with lookup symbols imports kind offset target True end;
 
--- Select only the first original target symbol, then use the ordinary
--- resolver. Slot checks already ran; relative-origin, target and ordering
--- diagnostics retain their existing order. Imports keep their own lookup.
+-- A bad relative origin must take priority over a missing or invalid target.
 def pe_resolve_fixup_indexed_with (lookup : PeSection -> Maybe (Pair PePlacedSection Nat))
     (index : PeSymbolIndex) (imports : List (Pair Nat Nat)) (fixup : PeFixup)
     (measured : Pair PePlacedSection Nat) : Either PeError PePatch :=
     let target : PeTarget := match fixup with
       | PeRel32 _ _ _ value => value | PeRva32 _ _ value => value | PeVa64 _ _ value => value end in
-    let selected : List PeSymbol := match target with | PeImportTarget _ => []
-      | PeSymbolTarget name => match pe_symbol_index_lookup name index with
-          | Nothing => [] | Just symbol => [symbol] end end in
-    pe_resolve_fixup_with lookup selected imports fixup measured;
+    match target with
+    | PeImportTarget _ => pe_resolve_fixup_with lookup [] imports fixup measured
+    | PeSymbolTarget name => let selected := pe_symbol_index_lookup name index in
+      match fixup with
+      | PeRel32 kind offset next _ =>
+          if pe_relative_origin_valid offset next measured then
+            pe_relative_patch_rva kind offset next measured (pe_selected_symbol_rva lookup name selected)
+          else Left PeError PePatch (PeInvalidFixup offset)
+      | PeRva32 kind offset _ => pe_address_patch_rva kind offset False (pe_selected_symbol_rva lookup name selected)
+      | PeVa64 kind offset _ => pe_address_patch_rva kind offset True (pe_selected_symbol_rva lookup name selected)
+      end
+    end;
 
 -- The host may scope the complete step after its immutable inputs are captured.
 def pe_run_fixup_step (work : Unit -> Either PeError PeFixupStep) : Either PeError PeFixupStep :=

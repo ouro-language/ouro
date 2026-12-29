@@ -2036,9 +2036,9 @@ pushes use `macos-26-intel`. In public repositories they also run
 `macos-latest` on ARM64 in parallel. Each runner publishes separate reports
 and can warm its own historical cache.
 
-For macOS, pull requests, merge groups and manual runs use ARM64 only. A PR checks
-for a verified compiler from the same PR before looking for historical stages from
-a successful protected push.
+For macOS, pull requests, merge groups and manual runs use ARM64 only. A PR
+checks for a verified compiler from the same PR before looking for
+[historical stages](#historical-bootstrap).
 
 When the plan selects `Windows`, that job verifies MinGW GCC 16.1.0, restores
 or builds the Windows compiler, then runs `sh scripts/windows_targeted.sh`.
@@ -3440,27 +3440,48 @@ store only `~/.npm/_cacache`. Each run executes `npm ci` and validates the edito
 
 ### Historical bootstrap
 
-In public repositories, the Linux, Windows and macOS compiler jobs can restore
-the historical cache into the runner's
-temporary directory after an exact compiler cache miss. It covers C0 and both
-historical bridges in the [bootstrap sequence](build.md#c-bootstrap). The driver
-uses the verified second bridge to build current P1, which then builds P2.
-Private and internal repositories build historical stages from pinned inputs
-when they need a bootstrap.
+After an exact compiler cache miss, the Linux, Windows and macOS jobs in
+public repositories look for C0 and both historical bridges in the
+[bootstrap sequence](build.md#five-bootstrap-stages). They first check the
+protected branch cache. Its archive digest must match evidence from a
+successful first CI attempt on a push to `main` or `master` in the same
+repository.
 
-Each historical cache entry is specific to the runner OS, architecture, full
-historical input key, and producing run. The archive digest must match evidence
-from a successful first CI attempt on a push to `main` or `master` in the same
-repository. An unavailable digest or a mismatch triggers a build from the
-pinned inputs.
+If that lookup yields no verified archive, a pull request from the same
+public repository can reuse historical stages from an earlier successful
+compiler job on that PR. This fallback runs only on `refs/pull/PR/merge`.
+After a cold build, the job rechecks the archive against the bootstrap
+report before publishing `ouro-pr-bootstrap-v1-PR-OS-ARCH-HISTORY` for
+14 days. The job skips publication if the packet exceeds 511 MiB.
+If the driver rejects a restored PR packet and rebuilds it with a
+different digest, the job publishes the replacement.
+The name includes the PR number, runner OS, architecture and exact historical
+input key. CI verifies the producer job and its marker. It checks the tested
+merge SHA and the archive SHA-256 against the job's seal.
 
-To check historical reuse, start with a successful first push attempt that
+The current compiler key may differ. The historical key still covers the
+pinned inputs, build helpers, host toolchain and worker count. The fallback
+uses the [compiler job's build policy](#host-compiler-and-tool-reuse) with
+two changes. Regular `.ouro` files directly under `compiler/` or
+`compiler/native/` may differ. The entire `scripts/` tree must match,
+including file modes.
+
+For either source, the driver verifies the archive contents, bootstrap
+evidence and payload hashes before using the stages. With no verified
+archive, it builds the historical stages from pinned inputs. Private and
+internal repositories always use those inputs when they need a bootstrap.
+The driver builds and checks current P1 and P2 in full. The
+[P7 native self-hosting checks](build.md#verify-native-self-hosting-on-windows-x64)
+remain separate.
+
+To check protected branch reuse, start with a successful first push attempt that
 saved the cache and published `bootstrap-history-<historical-key>-<packet-sha256>`.
 Open the compiler job for a later pull request on the same platform. It must
 have the same historical key and need a new current compiler. In its report
 artifact, `build-timing.json` must show `historical.cache` as `hit`,
 `historical.source` as `verified_runner_packet`, a positive
-`historical.restored_bytes`, and the packet digest from the push.
+`historical.restored_bytes`, and the packet digest from the push. For the
+same-PR fallback, compare the packet digest with the producer job's seal.
 Check the matching bootstrap `report.json` for reused C0 and bridge stages
 and completed P1/P2. Compare the compiler job elapsed time with a cold
 build on the same runner type.

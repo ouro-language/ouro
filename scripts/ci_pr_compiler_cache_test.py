@@ -161,6 +161,147 @@ class PullRequestCompilerCacheTests(unittest.TestCase):
                             "parents": [{"sha": self.base}, {"sha": self.head}]}
         return sha
 
+    def historical_producer(self):
+        merge = self.previous_merge()
+        history = self.env["PR_HISTORICAL_KEY"]
+        self.job.update(started_at="2026-12-05T07:26:43Z", completed_at="2026-12-05T08:01:18Z")
+        self.stamp.update(name=f"Seal PR bootstrap {history} {self.digest} {merge}",
+                          started_at="2026-12-05T08:01:11Z", completed_at="2026-12-05T08:01:14Z")
+        self.artifact.update(name=f"ouro-pr-bootstrap-v1-17-Linux-X64-{history}", created_at="2026-12-05T08:01:12Z")
+        self.enterContext(patch.object(cache, "_read", side_effect=self.read))
+        self.enterContext(patch.object(cache, "_local_tree", return_value=self.local))
+        return Path(self.env["RUNNER_TEMP"]) / "bootstrap-historical" / f"{history}.zip"
+
+    def test_history_restore_binds_the_platform_and_history_across_compiler_keys(self):
+        target = self.historical_producer()
+        history = self.env["PR_HISTORICAL_KEY"]
+        self.old["tools"] = ("040000", "tree", "4" * 40)
+        with patch.object(cache, "download_member") as fetch, patch.object(cache, "import_packet") as install:
+            for platform, arch, job in (("Linux", "X64", "Host compiler"), ("Windows", "X64", "Windows"),
+                                        ("macOS", "ARM64", "Portable (macos-latest)")):
+                marker = f"ouro-pr-bootstrap-v1-17-{platform}-{arch}-{history}"
+                with (self.subTest(platform=platform), patch.dict(self.artifact, name=marker),
+                      patch.dict(self.job, name=job),
+                      patch.dict(os.environ, RUNNER_OS=platform, RUNNER_ARCH=arch, PR_COMPILER_KEY="9" * 64)):
+                    self.calls.clear()
+                    self.assertEqual(self.invoke("restore-history"), (0, f"sha256={self.digest}\n"))
+                    self.assertIn(f"/actions/artifacts?name={marker}&", self.calls[0])
+                    fetch.assert_called_once_with("owner/repo", self.artifact, target.name, target, self.digest)
+                    fetch.reset_mock()
+            install.assert_not_called()
+
+    def test_history_publication_rechecks_the_revision_and_packet(self):
+        target = self.historical_producer()
+        target.parent.mkdir(parents=True)
+        with (patch.dict(os.environ, HISTORICAL_KEY=target.stem, BUILT_HISTORICAL_SHA256=self.digest),
+              patch.object(cache.subprocess, "check_output", return_value=self.merge) as revision):
+            self.assertEqual(self.invoke("verify-history"), (1, ""))
+            target.write_bytes(self.archive)
+            self.assertEqual(self.invoke("verify-history"), (0, f"sha256={self.digest}\n"))
+            with patch.object(cache, "MAX_HISTORY_BYTES", len(self.archive) - 1):
+                self.assertEqual(self.invoke("verify-history"), (0, ""))
+            revision.return_value = self.head
+            self.assertEqual(self.invoke("verify-history"), (1, ""))
+            revision.return_value = self.merge
+            target.write_bytes(b"changed")
+            self.assertEqual(self.invoke("verify-history"), (1, ""))
+
+    def test_history_requires_the_same_pr_and_upload_during_the_successful_merge_seal(self):
+        self.historical_producer()
+        with patch.object(cache, "download_member") as fetch:
+            for record, key, value in (
+                    (self.artifact, "name", self.marker), (self.artifact, "expired", True),
+                    (self.artifact, "created_at", "2026-12-05T08:01:10Z"),
+                    (self.artifact, "created_at", "2026-12-05T08:01:15Z"),
+                    (self.artifact["workflow_run"], "head_sha", self.base),
+                    (self.job, "head_sha", self.base), (self.job, "run_attempt", 2),
+                    (self.job, "conclusion", "failure"), (self.job, "steps", [self.stamp, self.stamp]),
+                    (self.stamp, "conclusion", "skipped"), (self.stamp, "name", self.prefix + self.digest),
+                    (self.stamp, "name", self.stamp["name"].replace(self.digest, self.digest[:-1])),
+                    (self.run, "status", "in_progress"), (self.pull, "number", 19),
+                    (os.environ, "PR_HISTORICAL_KEY", "3" * 64), (os.environ, "RUNNER_ARCH", "ARM64")):
+                with self.subTest(field=key, value=value), patch.dict(record, {key: value}):
+                    self.assertEqual(self.invoke("restore-history"), (0, ""))
+            digest_only = self.stamp["name"].rsplit(" ", 1)[0]
+            with patch.dict(self.pull["head"], sha=self.head), patch.dict(self.stamp, name=digest_only):
+                self.assertEqual(self.invoke("restore-history"), (0, ""))
+            fetch.assert_not_called()
+
+    def test_history_rerun_requires_the_previous_attempt_and_its_tested_merge(self):
+        self.historical_producer()
+        merge = self.stamp["name"].rsplit(" ", 1)[1]
+        self.artifact["workflow_run"]["id"] = self.run["id"] = self.job["run_id"] = 50
+        commit = f"tree {self.tree}\nparent {self.base}\nparent {self.head}\n\nmerge\n".encode("ascii")
+        with (patch.object(cache, "download_member") as fetch, patch.dict(os.environ, GITHUB_SHA=merge),
+              patch.object(cache.subprocess, "check_output", side_effect=[merge, commit, merge])):
+            self.assertEqual(self.invoke("restore-history"), (0, ""))
+            with patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2"):
+                self.assertEqual(self.invoke("restore-history"), (0, f"sha256={self.digest}\n"))
+                self.assertIn("/repos/owner/repo/actions/runs/50/attempts/1", self.calls)
+                self.assertIn("/repos/owner/repo/actions/runs/50/attempts/1/jobs?per_page=12&page=1", self.calls)
+                with patch.dict(self.stamp, name=self.stamp["name"].replace(merge, self.merge)):
+                    self.assertEqual(self.invoke("restore-history"), (0, ""))
+            fetch.assert_called_once()
+
+    def test_history_only_stages_the_sealed_packet_from_a_verified_archive(self):
+        target = self.historical_producer()
+        for case, files in (
+                ("member name", [("host-compiler.tar.gz", self.archive)]),
+                ("extra member", [(target.name, self.archive), ("extra", b"x")]),
+                ("payload digest", [(target.name, b"other")]),
+                ("archive digest", [(target.name, self.archive)]),
+                ("valid", [(target.name, self.archive)])):
+            blob = self.zip_data(files)
+            outer = hashlib.sha256(blob).hexdigest()
+            digest = "0" * 64 if case == "archive digest" else outer
+            self.artifact.update(size_in_bytes=len(blob), digest="sha256:" + digest)
+
+            def download(_repo, _id, _size, dest, payload=blob, actual=outer):
+                dest.write(payload)
+                return actual
+
+            with self.subTest(case=case), patch.object(cache, "_download", side_effect=download):
+                if case == "valid":
+                    self.assertEqual(self.invoke("restore-history"), (0, f"sha256={self.digest}\n"))
+                    self.assertEqual(target.read_bytes(), self.archive)
+                else:
+                    self.assertEqual(self.invoke("restore-history"), (0, ""))
+                    self.assertFalse(target.exists())
+
+    def test_only_history_allows_regular_compiler_and_native_ouro_edits(self):
+        self.historical_producer()
+        self.old["compiler"] = ("040000", "tree", "3" * 40)
+        self.local["compiler"] = ("040000", "tree", "4" * 40)
+        before, after = ("100644", "blob", "5" * 40), ("100644", "blob", "6" * 40)
+        old_compiler = {"driver.ouro": before, "native": ("040000", "tree", "7" * 40)}
+        new_compiler = {"driver.ouro": after, "native": ("040000", "tree", "8" * 40)}
+        old_native = {"x64.ouro": before, "removed.ouro": before}
+        new_native = {"x64.ouro": after, "added.ouro": after}
+        self.tree_rows.update({"3" * 40: old_compiler, "7" * 40: old_native})
+        local_entries = {"4" * 40: new_compiler, "8" * 40: new_native}
+        with (patch.object(cache, "_local_entries", side_effect=lambda tree, ignored: local_entries[tree]),
+              patch.object(cache, "download_member") as fetch):
+            self.assertEqual(self.invoke("restore-history"), (0, f"sha256={self.digest}\n"))
+            args = "/repos/owner/repo", self.tree, self.local
+            self.assertFalse(cache._same_policy_tree(*args, cache.COMPILER_PASSIVE))
+            self.assertFalse(cache._same_policy_tree(*args, cache.PASSIVE, historical=True))
+            fetch.reset_mock()
+            for rows, name, entry in (
+                    (old_compiler, "driver.ouro", ("120000", "blob", before[2])),
+                    (new_compiler, "driver.ouro", ("100755", "blob", after[2])),
+                    (new_native, "x64.ouro", ("120000", "blob", after[2])),
+                    (old_native, "x64.ouro", ("100755", "blob", before[2])),
+                    (old_native, "removed.ouro", ("100644", "blob", "invalid")),
+                    (new_native, "added.ouro", ("040000", "tree", after[2])),
+                    (new_native, "native", ("040000", "tree", "9" * 40)),
+                    (new_compiler, "native", ("120000", "blob", "8" * 40)),
+                    (new_compiler, "bootstrap", ("040000", "tree", "9" * 40)),
+                    (new_native, "helper.c", after), (self.old, ".github", ("040000", "tree", "9" * 40)),
+                    (self.old, "scripts", ("040000", "tree", "9" * 40))):
+                with self.subTest(name=name, entry=entry), patch.dict(rows, {name: entry}):
+                    self.assertEqual(self.invoke("restore-history"), (0, ""))
+            fetch.assert_not_called()
+
     def test_new_push_reuses_only_the_proved_merge_of_the_original_run(self):
         merge = self.previous_merge()
         self.assertIsNone(self.lookup(), "the live PR no longer identifies the tested merge")
