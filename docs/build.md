@@ -1024,6 +1024,27 @@ as a canonical typed AST or establish declaration acceptance.
 
 ## Cache model
 
+### Native function cache
+
+A [Win64 profile](tooling.md#native-optimization-profiles) with incremental
+compilation enabled can publish one binary sidecar at `OUT.exe.ouro-cache`.
+It contains a version marker and length-prefixed function records. The
+decoder accepts up to 8 MiB, 32,768 records and 64 KiB per function.
+Deleting the sidecar between builds forces a cold build.
+
+The [reader](../tools/native_incremental.ouro) treats each function ID as
+a lookup hint. Source checking, replay, erasure and MIR validation still
+run. The [selector and assembler](../compiler/native/codegen_assembly.ouro)
+check the current frame, every instruction byte, each local displacement
+and all relative fixups. A mismatch causes fresh encoding. A hit saves
+body assembly and packing. The linker rebuilds addresses and PE metadata.
+
+The builder skips an unrelated file at the sidecar path. It publishes
+the executable first, then stages and verifies the optional cache before
+replacement. A failed cache write leaves the successful image usable.
+The [development session](architecture.md#development-code-generation)
+keeps its own frontend, MIR and function records in memory.
+
 ### Compiler and build caches
 
 The driver and build tools can reuse the following outputs.
