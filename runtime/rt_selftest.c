@@ -261,6 +261,11 @@ static ouro_v *return_nested(ouro_env *env, ouro_v *arg)
 	return ouro_ctor(9, 2, (ouro_v *[]){arg, child});
 }
 
+static ouro_v *return_pair(ouro_env *env, ouro_v *arg)
+{
+	return ouro_ctor(9, 2, (ouro_v *[]){arg, env->v});
+}
+
 static void check_call_result_lifetime(void)
 {
 	ouro_heap_context *context = ouro_heap_context_enter();
@@ -268,7 +273,7 @@ static void check_call_result_lifetime(void)
 	ouro_v *caller = ouro_ctor(9, 2, (ouro_v *[]){left, right});
 	ouro_env *capture = ouro_cons(caller, 0);
 	ouro_v *result;
-	unsigned long long before;
+	unsigned long long before, allocated;
 	void *bump;
 	ouro_heap_mark();
 	bump = ouro_alloc(0);
@@ -285,11 +290,21 @@ static void check_call_result_lifetime(void)
 		exit(1);
 	}
 	before = ouro_heap_reclaimed_bytes();
+	allocated = ouro_heap_total_alloc_bytes();
 	result = ouro_app(ouro_clos(discard_temps, 0), caller);
 	if ((void *)result != bump || result->tag != 4 || result->n != 2 ||
 	    OURO_F(result, 0) != caller || OURO_F(result, 1) != caller ||
+	    ouro_heap_total_alloc_bytes() - allocated != 11UL * sizeof(ouro_v) ||
 	    ouro_heap_reclaimed_bytes() - before != 10UL * sizeof(ouro_v)) {
 		fputs("rt_selftest: flat result did not retain both borrowed fields\n", stderr);
+		exit(1);
+	}
+	bump = ouro_alloc(0);
+	allocated = ouro_heap_total_alloc_bytes();
+	result = ouro_app(ouro_clos(return_pair, capture), left);
+	if ((void *)result != bump || !pair_matches(result, left, caller) ||
+	    ouro_heap_total_alloc_bytes() - allocated != 2UL * sizeof(ouro_v)) {
+		fputs("rt_selftest: single fresh cell moved or copied\n", stderr);
 		exit(1);
 	}
 	result = ouro_app(ouro_clos(return_nested, 0), caller);
