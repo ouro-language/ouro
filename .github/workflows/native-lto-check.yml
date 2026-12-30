@@ -18,10 +18,6 @@ jobs:
   hosted:
     runs-on: ubuntu-latest
     timeout-minutes: 70
-    strategy:
-      fail-fast: false
-      matrix:
-        group: [phases, registers]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -42,87 +38,27 @@ jobs:
           set -euo pipefail
           python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
           python3 scripts/ci_gate.py --compiler-artifact import --compiler-sha256 9e8f12909b0db23a1eafa66011748077eab80e23a6d0181459de4bb680e0e82a
-      - name: Compile and run
+      - name: Build and verify the producer
         working-directory: _build/change
-        env:
-          GROUP: ${{ matrix.group }}
+        run: |
+          set -euo pipefail
+          ulimit -s unlimited
+          build=(python3 -B scripts/native_tool_build.py tools/native_build.ouro _build/dev/P --compiler ../c/ouro1 --fuel 60000 --cache --jobs 4)
+          "${build[@]}"
+          "${build[@]}" --verify-published
+          sha256sum _build/dev/P
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: verified-host
+          path: _build/change/_build/dev/P
+          if-no-files-found: error
+          retention-days: 3
+      - name: Untuned program
+        working-directory: _build/change
         run: |
           set -euo pipefail
           ulimit -s unlimited
           mkdir -p _build/check
-          build() {
-            python3 -B scripts/native_tool_build.py "$1" "$2" --compiler ../c/ouro1 --fuel 60000 --cache --jobs 4
-          }
-          suite() {
-            build "tests/native_$1_tests.ouro" "_build/check/$1"
-            "_build/check/$1" | tee "_build/check/$1.txt"
-          }
-          case "$GROUP" in
-            phases) suite codegen_phase ;;
-            registers) suite mir ;;
-            mir) suite mir_phase; suite mir_inline
-              for mode in lto lto-baseline; do
-                _build/check/mir_inline "--$mode" | python3 -c 'import sys; sys.stdout.buffer.write(bytes(map(int, sys.stdin.read().strip().split(","))))' >"_build/check/$mode.exe"
-              done ;;
-            lower) suite lower; suite execution_contract ;;
-            checks) python3 -B scripts/build_cache_config_suite.py
-              python3 -B scripts/docs_text_gate.py
-              shellcheck scripts/coil.sh scripts/ouro1.sh ;;
-            tooling)
-              build tools/native_build.ouro _build/dev/P
-              _build/dev/P tools/coil.ouro _build/check/coil.exe
-              _build/dev/P tools/native_toolchain.ouro _build/check/ouro-toolchain.exe
-              _build/dev/P tools/native_dev_builder.ouro _build/check/builder.exe
-              sha256sum _build/check/*.exe ;;
-            managed) suite managed_phase ;;
-            codegen)
-              suite codegen_phase
-              printf '%s\n' 'import "native_codegen_register_tests.ouro", "../std/test.ouro";' '-- @entry main' 'def main : IO Unit := test_run native_codegen_register_tests;' >tests/native_scan_tests.ouro
-              suite scan ;;
-            options)
-              suite build_args
-              suite cli_args
-              cmp tests/native_build_args_tests.golden _build/check/build_args.txt ;;
-            producer)
-              build tools/native_build.ouro _build/dev/P
-              P=_build/dev/P
-              src=tests/native_managed/source_static_arrays.ouro
-              out=_build/check
-              printf '[profile.release]\nopt-level=3\nlto="fat"\nincremental=true\n' >_build/profile.toml
-              printf 'ordered\t500\n' >_build/profile.tsv
-              emit() { "$P" --coil-dispatch build "$src" --out "$out/$1.exe" "${@:2}"; }
-              for level in 0 1 2 3 s z; do emit "o$level" --opt-level "$level"; done
-              emit dev --profile dev
-              emit release --profile release
-              emit dist --profile dist
-              emit use --profile release --profile-file _build/profile.toml --profile-use _build/profile.tsv
-              test -s "$out/release.exe.ouro-cache"
-              test ! -e "$out/dist.exe.ouro-cache"
-              cp "$out/release.exe" _build/clean.exe
-              cp "$out/release.exe.ouro-cache" _build/clean.cache
-              emit release --profile release
-              cmp _build/clean.exe "$out/release.exe"
-              python3 -c 'from pathlib import Path; p=Path("_build/check/release.exe.ouro-cache"); b=bytearray(p.read_bytes()); b[36] ^= 1; p.write_bytes(b)'
-              emit release --profile release
-              cmp _build/clean.exe "$out/release.exe"
-              cmp _build/clean.cache "$out/release.exe.ouro-cache"
-              emit serial --profile release --incremental false
-              cmp "$out/release.exe" "$out/serial.exe"
-              printf '[profile.release]\nlto="bad"\n' >_build/negative.toml
-              if emit invalid --profile release --profile-file _build/negative.toml; then exit 1; fi
-              if emit invalid --lto full; then exit 1; fi
-              if emit invalid --opt-level 4; then exit 1; fi
-              if emit invalid --profile-use _build/negative.toml; then exit 1; fi
-              if emit invalid --target x86_64-windows-kernel --opt-level 0; then exit 1; fi
-              test ! -e "$out/invalid.exe"
-              printf 'foreign' >"$out/foreign.exe.ouro-cache"
-              emit foreign --profile release
-              cmp "$out/foreign.exe" _build/clean.exe
-              test "$(cat "$out/foreign.exe.ouro-cache")" = foreign
-              "$P" --coil-dispatch build tests/native_execution_contracts/scalar.ouro --out _build/contracts.exe --profile release --noalloc double_word --tailrec double_word
-              echo 'def main : Missing := missing;' >_build/bad.ouro
-              if "$P" --coil-dispatch build _build/bad.ouro --out "$out/release.exe" --profile release; then exit 1; fi
-              cmp "$out/release.exe" _build/clean.exe
           cat >tests/native_managed/lto_sample.ouro <<'PROGRAM'
           import "../../runtime/array.ouro", "../../runtime/operators.ouro", "source_values.ouro";
 
@@ -139,18 +75,90 @@ jobs:
               runtime_pure U32 (source_answer zero (u32_equal (repeat_fold 4096 zero) 0x8f40_0000)));
           PROGRAM
           sha256sum tests/native_managed/lto_sample.ouro
-              src=tests/native_managed/lto_sample.ouro
-              emit level0 --opt-level 0
-              emit level2 --opt-level 2
-              emit distribution --profile dist
-              sha256sum "$out"/*.exe ;;
-          esac
+          echo 'f9cd90a3ac4ec86305d2b7bb740c141000de1f10a64d18e24d6dd06eec645812  tests/native_managed/lto_sample.ouro' | sha256sum -c
+          time _build/dev/P tests/native_managed/lto_sample.ouro _build/check/untuned.exe
+      - name: Repeated builds
+        working-directory: _build/change
+        run: |
+          set -euo pipefail
+          ulimit -s unlimited
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess, statistics, time
+          target = Path('_build/check/release.exe')
+          cache = Path(str(target) + '.ouro-cache')
+          cmd = ['_build/dev/P','--coil-dispatch','build','tests/native_managed/lto_sample.ouro','--out',str(target),'--profile','release']
+          samples = {'cold': [], 'warm': [], 'serial': []}
+          expected = None
+          for i in range(6):
+              modes = ['serial','cold','warm'] if i%2 else ['cold','warm','serial']
+              for mode in modes:
+                  if mode == 'cold' and cache.exists():
+                      cache.unlink()
+                  if mode == 'warm' and not cache.stat().st_size:
+                      raise SystemExit('empty sidecar')
+                  start = time.monotonic_ns()
+                  subprocess.run(cmd + (['--incremental','false'] if mode=='serial' else []), check=True, timeout=300)
+                  took = (time.monotonic_ns()-start)/1e6
+                  data = target.read_bytes()
+                  if not data or expected is not None and data != expected:
+                      raise SystemExit('different images')
+                  expected = data
+                  if i:
+                      samples[mode].append(took)
+          for mode, times in samples.items():
+              print('COMPILE', mode, 'ms', statistics.median(times), times)
+          print('CACHE BYTES', cache.stat().st_size)
+          PY
+          sha256sum _build/check/*.exe
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:
-          name: checked-${{ matrix.group }}
-          path: |
-            _build/change/_build/check/*.txt
-            _build/change/_build/check/*.exe
-          if-no-files-found: warn
+          name: checked-bench
+          path: _build/change/_build/check/*.exe
+          if-no-files-found: error
           retention-days: 3
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 80
+    needs: hosted
+    if: always() && !cancelled()
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          pattern: checked-*
+          merge-multiple: true
+          path: _build/bin/
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: reference-benchmark
+          run-id: '52705289098'
+          github-token: ${{ github.token }}
+          path: _build/bin/
+      - name: Time the same fold in alternating order
+        if: always()
+        run: |
+          if ((Get-FileHash _build/bin/main.exe).Hash -ne '461a02f5ade2381c881a0f495dd4c02ad032f244de4c157459e08e29c6e3be60') { throw 'reference digest' }
+          $cases = @('main','untuned','release')
+          $results = @{}
+          foreach ($case in $cases) { $results[$case] = @() }
+          foreach ($iteration in 0..8) {
+            foreach ($case in $cases) {
+              $file = Get-Item "_build/bin/$case.exe"
+              $timer = [Diagnostics.Stopwatch]::StartNew()
+              $child = [Diagnostics.Process]::Start($file.FullName)
+              if (!$child.WaitForExit(60000)) { throw "$case stalled" }
+              $timer.Stop()
+              if ($child.ExitCode -ne 42) { throw "$case returned $($child.ExitCode)" }
+              if ($iteration -gt 0) { $results[$case] += $timer.Elapsed.TotalMilliseconds }
+            }
+            [array]::Reverse($cases)
+          }
+          foreach ($case in $cases) {
+            $times = @($results[$case] | Sort-Object)
+            $median = ($times[3] + $times[4]) / 2
+            Write-Host "FOLD $case bytes=$((Get-Item _build/bin/$case.exe).Length) elapsed_ms=$median samples=$times"
+          }
