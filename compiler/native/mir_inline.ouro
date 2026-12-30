@@ -1,7 +1,15 @@
 import "mir_model.ouro", "nat_index.ouro", "../../std/listx.ouro";
+import "mir.ouro" exposing (mir_count_functions, mir_count_libraries, mir_spend);
+
+private inductive MirInlineBudget : Type :=
+  | MirInlineBudgetOf : Nat -> Nat -> MirInlineBudget;
 
 private inductive MirInlineLeaf : Type :=
-  | MirInlineLeafOf : List MirLocal -> MirInstruction -> MirInlineLeaf;
+  | MirInlineLeafOf : List MirLocal -> List (Pair MirLocal MirInstruction) -> MirInstruction
+      -> MirInlineBudget -> MirInlineLeaf;
+
+private inductive MirInlineFrame : Type :=
+  | MirInlineFrameOf : MirInlineBudget -> List MirLocal -> MirInlineFrame;
 
 private def mir_inline_cheap (instruction : MirInstruction) : Bool :=
     match instruction with
@@ -33,28 +41,70 @@ private def mir_inline_body (instructions : List MirInstruction) (returned : Mir
         | Nothing, MirUse _ => Nothing MirInstruction | Nothing, MirBits _ _ => Nothing MirInstruction end
     end;
 
-private def mir_inline_candidate (entry : Nat) (index : NatIndex MirInlineLeaf) (function : MirFunction)
-    : NatIndex MirInlineLeaf :=
-    let (MirFunctionDef id _ parameters locals result _ blocks) := function in
+private def mir_inline_window (policy : NativeOptimization) (name : List Nat) : Nat :=
+    let level := native_opt_level policy in
+    match level with
+    | NativeOpt0 | NativeOptS | NativeOptZ => 0
+    | NativeOpt1 | NativeOpt2 | NativeOpt3 =>
+      let base : Nat := match native_opt_lto policy with
+        | NativeLtoOff => 0 | NativeLtoThin => 4 | NativeLtoFat => 8 end in
+      let extra : Nat := if let NativeOpt3 := level then 2 else 0 in
+      let hot : Nat := match native_opt_weight policy name with | Z => 0 | S _ => 2 end in
+      add base (add extra hot) end;
+
+private def mir_inline_leaf (parameters : List MirLocal) (prefix : List (Pair MirLocal MirInstruction))
+    (final_op : MirInstruction) : MirInlineLeaf :=
+    -- Each prefix step adds one local, one instruction and its reads.
+    -- The final instruction replaces the call and takes over its node.
+    let node_cost (cost : Nat) (step : Pair MirLocal MirInstruction) : Nat :=
+      let (MkPair _ instruction) := step in add cost (add 2 (length MirValue (mir_reads instruction))) in
+    let reads : Nat := length MirValue (mir_reads final_op) in
+    let nodes : Nat := foldl (Pair MirLocal MirInstruction) Nat node_cost reads prefix in
+    MirInlineLeafOf parameters prefix final_op
+      (MirInlineBudgetOf (length (Pair MirLocal MirInstruction) prefix) (sub nodes (length MirLocal parameters)));
+
+private def mir_inline_wide (parameters locals : List MirLocal) (instructions : List MirInstruction)
+    (returned : MirValue) : Maybe MirInlineLeaf :=
+    let declared : List MirLocal := append MirLocal parameters locals in
+    let finish (reversed : List (Pair MirLocal MirInstruction)) (operation : MirInstruction) : Maybe MirInlineLeaf :=
+      Just MirInlineLeaf (mir_inline_leaf parameters (reverse_lin (Pair MirLocal MirInstruction) reversed) operation) in
+    (fix plan (remaining : List MirInstruction) (reversed : List (Pair MirLocal MirInstruction)) : Maybe MirInlineLeaf :=
+      match remaining with
+      | Nil => finish reversed (MirMove 0 returned)
+      | Cons operation rest => if mir_inline_cheap operation then
+          match mir_destination operation with | Nothing => Nothing MirInlineLeaf | Just dest =>
+            let last_result : Bool := match returned with
+              | MirUse id => mir_inline_returns_result rest dest id | MirBits _ _ => False end in
+            if last_result then finish reversed operation else
+              match mir_find_local dest declared with | Nothing => Nothing MirInlineLeaf
+              | Just local => plan rest (Cons (Pair MirLocal MirInstruction)
+                  (MkPair MirLocal MirInstruction local operation) reversed) end end
+        else Nothing MirInlineLeaf end) instructions [];
+
+private def mir_inline_candidate (policy : NativeOptimization) (entry : Nat) (function : MirFunction)
+    : Maybe MirInlineLeaf :=
+    let (MirFunctionDef id name parameters locals result _ blocks) := function in
+    let absent := Nothing MirInlineLeaf in
+    let scalar (local : MirLocal) : Bool := mir_integer (mir_local_type local) in
     match blocks, result with
     | Cons block rest, Just ty =>
-      let scalar (local : MirLocal) : Bool := mir_integer (mir_local_type local) in
-      let small_locals : Bool := match locals with | Nil => True
-        | Cons local more => andb (nullb MirLocal more) (scalar local) end in
+      if eq_nat id entry || notb (nullb MirBlock rest) || notb (mir_integer ty) then absent else
       let (MirBlockDef _ instructions term) := block in
-      if eq_nat id entry then index else
-      if nullb MirBlock rest then
-        if let MirReturn returned := (term : MirTerminator) then
-          match returned with | Nothing => index | Just value =>
-            match mir_inline_body instructions value with
-            | Nothing => index | Just body =>
-              if andb (mir_integer ty) (andb (nullb MirLocal (drop MirLocal 4 parameters))
-                  (andb small_locals (all MirLocal scalar parameters))) then
-                nat_index_set MirInlineLeaf id (MirInlineLeafOf parameters body) index
-              else index end end
-        else index
-      else index
-    | Cons _ _, Nothing => index | Nil, Just _ => index | Nil, Nothing => index end;
+      if let MirReturn returned := (term : MirTerminator) then
+        match returned with | Nothing => absent | Just value =>
+          if nullb MirLocal (drop MirLocal 4 parameters) && all MirLocal scalar parameters then
+            let small : Bool := match locals with | Nil => True
+              | Cons local more => nullb MirLocal more && scalar local end in
+            let narrow := if small then mir_inline_body instructions value else Nothing MirInstruction in
+            match narrow with | Just op => Just MirInlineLeaf (mir_inline_leaf parameters [] op)
+            | Nothing => let limit := mir_inline_window policy name in
+              if ltb_nat 0 limit && nullb MirInstruction (drop MirInstruction limit instructions) &&
+                  nullb MirLocal (drop MirLocal limit locals) && all MirLocal scalar locals then
+                mir_inline_wide parameters locals instructions value
+              else absent end
+          else absent end
+      else absent
+    | Cons _ _, Nothing => absent | Nil, Just _ => absent | Nil, Nothing => absent end;
 
 private def mir_inline_operand (parameters : List MirLocal) (arguments : List MirValue)
     (value : MirValue) : Maybe MirValue :=
@@ -68,9 +118,8 @@ private def mir_inline_operand (parameters : List MirLocal) (arguments : List Mi
         | Cons _ _, Nil => Nothing MirValue | Nil, Cons _ _ => Nothing MirValue | Nil, Nil => Nothing MirValue end)
         parameters arguments end;
 
-private def mir_inline_apply (leaf : MirInlineLeaf) (dest : Nat) (arguments : List MirValue)
-    : Maybe MirInstruction :=
-    let (MirInlineLeafOf parameters instruction) := leaf in
+private def mir_inline_emit (parameters : List MirLocal) (arguments : List MirValue)
+    (dest : Nat) (instruction : MirInstruction) : Maybe MirInstruction :=
     let operand : MirValue -> Maybe MirValue := mir_inline_operand parameters arguments in
     let binary (emit : MirValue -> MirValue -> MirInstruction) (a b : MirValue) : Maybe MirInstruction :=
       maybe_bind MirValue MirInstruction (operand a) (fun (left : MirValue) =>
@@ -84,42 +133,114 @@ private def mir_inline_apply (leaf : MirInlineLeaf) (dest : Nat) (arguments : Li
     | MirAddress _ _ | MirPointerAdd _ _ _ => Nothing MirInstruction
     | MirCall _ _ _ _ | MirManagedAlloc _ _ _ _ _ | MirManagedContext _ => Nothing MirInstruction end;
 
-private def mir_inline_call (index : NatIndex MirInlineLeaf) (instruction : MirInstruction) : Maybe MirInstruction :=
+private def mir_inline_expand (leaf : MirInlineLeaf) (dest : Nat) (arguments : List MirValue)
+    (first : Unit -> Nat) (frame : MirInlineFrame) (output : List MirInstruction)
+    : Maybe (Pair MirInlineFrame (List MirInstruction)) :=
+    let (MirInlineLeafOf parameters prefix final_op cost) := leaf in
+    let (MirInlineBudgetOf extra nodes) := cost in
+    let (MirInlineFrameOf budget added) := frame in
+    let (MirInlineBudgetOf extra_left nodes_left) := budget in
+    let absent := Nothing (Pair MirInlineFrame (List MirInstruction)) in
+    if extra <= extra_left && nodes <= nodes_left then
+      let after := MirInlineBudgetOf (sub extra_left extra) (sub nodes_left nodes) in
+      -- A write shadows one callee binding. Its fresh local keeps every
+      -- caller argument intact until the final instruction writes dest.
+      (fix emit (remaining : List (Pair MirLocal MirInstruction)) (formals : List MirLocal)
+          (actuals : List MirValue) (temps : List MirLocal) (body : List MirInstruction)
+          : Maybe (Pair MirInlineFrame (List MirInstruction)) :=
+        match remaining with
+        | Nil => mapMaybe MirInstruction (Pair MirInlineFrame (List MirInstruction)) (fun (op : MirInstruction) =>
+            MkPair MirInlineFrame (List MirInstruction) (MirInlineFrameOf after temps) (Cons MirInstruction op body))
+            (mir_inline_emit formals actuals dest final_op)
+        | Cons step rest => let (MkPair local instruction) := step in
+          let fresh : Nat := match temps with | Nil => first MkUnit | Cons last_temp _ => S (mir_local_id last_temp) end in
+          match mir_inline_emit formals actuals fresh instruction with | Nothing => absent
+          | Just op => emit rest (Cons MirLocal local formals) (Cons MirValue (MirUse fresh) actuals)
+              (Cons MirLocal (MirLocalDef fresh (mir_local_type local)) temps) (Cons MirInstruction op body) end end)
+        prefix parameters arguments added output
+    else absent;
+
+private def mir_inline_call (index : NatIndex MirInlineLeaf) (first : Unit -> Nat)
+    (frame : MirInlineFrame) (output : List MirInstruction) (instruction : MirInstruction)
+    : Maybe (Pair MirInlineFrame (List MirInstruction)) :=
+    let absent := Nothing (Pair MirInlineFrame (List MirInstruction)) in
     if let MirCall gc result target arguments := (instruction : MirInstruction) then
-      match gc with | MirMayGc => Nothing MirInstruction | MirNoGc =>
+      match gc with | MirMayGc => absent | MirNoGc =>
         match result, target with
-        | Just dest, MirDirect id => maybe_bind MirInlineLeaf MirInstruction (nat_index_lookup MirInlineLeaf index id)
-            (fun (leaf : MirInlineLeaf) => mir_inline_apply leaf dest arguments)
-        | Just _, MirIndirect _ _ => Nothing MirInstruction | Nothing, MirDirect _ => Nothing MirInstruction
-        | Nothing, MirIndirect _ _ => Nothing MirInstruction end end
-    else Nothing MirInstruction;
+        | Just dest, MirDirect id => match nat_index_lookup MirInlineLeaf index id with
+          | Just leaf => mir_inline_expand leaf dest arguments first frame output | Nothing => absent end
+        | Just _, MirIndirect _ _ => absent | Nothing, MirDirect _ => absent
+        | Nothing, MirIndirect _ _ => absent end end
+    else absent;
 
-private def mir_inline_rewrite (A : Type) (rewrite : A -> Maybe A) (items : List A) : Maybe (List A) :=
-    (fix scan (remaining : List A) (reversed : List A) (changed : Bool) : Maybe (List A) :=
+private def mir_inline_rewrite (A B : Type) (rewrite : B -> List A -> A -> Maybe (Pair B (List A)))
+    (initial : B) (items : List A) : Maybe (Pair B (List A)) :=
+    (fix scan (remaining : List A) (state : B) (reversed : List A) (changed : Bool) : Maybe (Pair B (List A)) :=
       match remaining with
-      | Nil => if changed then Just (List A) (reverse_lin A reversed) else Nothing (List A)
-      | Cons item rest => match rewrite item with
-        | Just updated => scan rest (Cons A updated reversed) True
-        | Nothing => scan rest (Cons A item reversed) changed end end) items [] False;
+      | Nil => if changed then Just (Pair B (List A)) (MkPair B (List A) state (reverse_lin A reversed))
+          else Nothing (Pair B (List A))
+      | Cons item rest => match rewrite state reversed item with
+        | Just updated => let (MkPair next body) := updated in scan rest next body True
+        | Nothing => scan rest state (Cons A item reversed) changed end end) items initial [] False;
 
--- Each replacement writes the call destination once and reads only literals or
--- actual arguments. It adds no instructions, blocks or locals. The codegen
--- pipeline validates the replacement under the original node and flow budgets.
-def mir_inline_program (_ : MirLimits) (checked : MirCheckedProgram) : Either MirError (Maybe MirProgram) :=
+private def mir_inline_function (index : NatIndex MirInlineLeaf) (budget : MirInlineBudget)
+    (output : List MirFunction) (function : MirFunction) : Maybe (Pair MirInlineBudget (List MirFunction)) :=
+    let (MirFunctionDef id name args locals result entry blocks) := function in
+    let first (_ : Unit) : Nat :=
+      let highest (n : Nat) (local : MirLocal) : Nat := maxNat n (mir_local_id local) in
+      S (foldl MirLocal Nat highest (foldl MirLocal Nat highest 0 args) locals) in
+    let block (state : MirInlineFrame) (prior : List MirBlock) (item : MirBlock)
+        : Maybe (Pair MirInlineFrame (List MirBlock)) :=
+      let (MirBlockDef label instructions term) := item in
+      mapMaybe (Pair MirInlineFrame (List MirInstruction)) (Pair MirInlineFrame (List MirBlock))
+        (fun (update : Pair MirInlineFrame (List MirInstruction)) =>
+          let (MkPair frame body) := update in
+          MkPair MirInlineFrame (List MirBlock) frame (Cons MirBlock (MirBlockDef label body term) prior))
+        (mir_inline_rewrite MirInstruction MirInlineFrame (mir_inline_call index first) state instructions) in
+    mapMaybe (Pair MirInlineFrame (List MirBlock)) (Pair MirInlineBudget (List MirFunction))
+      (fun (update : Pair MirInlineFrame (List MirBlock)) =>
+        let (MkPair frame rewritten) := update in
+        let (MirInlineFrameOf left temps) := frame in
+        let declared := match temps with | Nil => locals | Cons _ _ => append MirLocal locals (reverse_lin MirLocal temps) end in
+        MkPair MirInlineBudget (List MirFunction) left
+          (Cons MirFunction (MirFunctionDef id name args declared result entry rewritten) output))
+      (mir_inline_rewrite MirBlock MirInlineFrame block (MirInlineFrameOf budget []) blocks);
+
+private def mir_inline_node_room (limits : MirLimits) (program : MirProgram) : Either MirError Nat :=
+    let (MirLimitsWith nodes _ _) := limits in
+    let (MirProgramDef functions objects libraries _) := program in
+    match mir_count_functions functions nodes with | Left err => Left MirError Nat err
+    | Right a => match mir_count_libraries libraries a with | Left err => Left MirError Nat err
+      | Right b => mir_spend MirData b objects end end;
+
+def mir_inline_program_with (policy : NativeOptimization) (limits : MirLimits) (checked : MirCheckedProgram)
+    : Either MirError (Maybe MirProgram) :=
+    let unchanged := Right MirError (Maybe MirProgram) (Nothing MirProgram) in
+    match native_opt_level policy with | NativeOpt0 | NativeOptZ => unchanged
+    | NativeOpt1 | NativeOpt2 | NativeOpt3 | NativeOptS =>
     let (MirChecked program) := checked in
     let (MirProgramDef functions objects libraries entry) := program in
-    let index : NatIndex MirInlineLeaf := foldl MirFunction (NatIndex MirInlineLeaf)
-      (mir_inline_candidate entry) (NatIndexEmpty MirInlineLeaf) functions in
-    let block (item : MirBlock) : Maybe MirBlock :=
-      let (MirBlockDef label instructions term) := item in
-      mapMaybe (List MirInstruction) MirBlock (fun (body : List MirInstruction) => MirBlockDef label body term)
-        (mir_inline_rewrite MirInstruction (mir_inline_call index) instructions) in
-    let function (item : MirFunction) : Maybe MirFunction :=
-      let (MirFunctionDef id name args locals result first blocks) := item in
-      mapMaybe (List MirBlock) MirFunction (MirFunctionDef id name args locals result first)
-        (mir_inline_rewrite MirBlock block blocks) in
-    Right MirError (Maybe MirProgram) (match index with
-      | NatIndexEmpty => Nothing MirProgram
-      | NatIndexNode _ _ _ _ _ => mapMaybe (List MirFunction) MirProgram
-          (fun (updated : List MirFunction) => MirProgramDef updated objects libraries entry)
-          (mir_inline_rewrite MirFunction function functions) end);
+    let collect (state : Pair (NatIndex MirInlineLeaf) Bool) (function : MirFunction) : Pair (NatIndex MirInlineLeaf) Bool :=
+      match mir_inline_candidate policy entry function with | Nothing => state
+      | Just leaf => let (MkPair tree needs_room) := state in
+        let (MirInlineLeafOf _ _ _ cost) := leaf in
+        let (MirInlineBudgetOf _ nodes) := cost in
+        MkPair (NatIndex MirInlineLeaf) Bool (nat_index_set MirInlineLeaf (mir_function_id function) leaf tree)
+          (needs_room || ltb_nat 0 nodes) end in
+    -- Only original callees enter the index. A rewritten caller cannot
+    -- become a candidate during the same pass.
+    let (MkPair index needs_room) := foldl MirFunction (Pair (NatIndex MirInlineLeaf) Bool) collect
+      (MkPair (NatIndex MirInlineLeaf) Bool (NatIndexEmpty MirInlineLeaf) False) functions in
+    match index with | NatIndexEmpty => unchanged | NatIndexNode _ _ _ _ _ =>
+      let room := if needs_room then mir_inline_node_room limits program else Right MirError Nat 0 in
+      match room with | Left err => Left MirError (Maybe MirProgram) err
+      | Right nodes =>
+        let cap : Nat := match native_opt_lto policy with | NativeLtoOff => 32 | NativeLtoThin => 64 | NativeLtoFat => 128 end in
+        Right MirError (Maybe MirProgram) (mapMaybe (Pair MirInlineBudget (List MirFunction)) MirProgram
+          (fun (update : Pair MirInlineBudget (List MirFunction)) =>
+            let (MkPair _ rewritten) := update in MirProgramDef rewritten objects libraries entry)
+          (mir_inline_rewrite MirFunction MirInlineBudget (mir_inline_function index)
+            (MirInlineBudgetOf cap nodes) functions)) end end end;
+
+def mir_inline_program : MirLimits -> MirCheckedProgram -> Either MirError (Maybe MirProgram) :=
+    mir_inline_program_with native_opt_default;

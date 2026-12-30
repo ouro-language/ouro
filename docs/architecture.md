@@ -357,14 +357,26 @@ build trees directly from ordered rows for locals, blocks, liveness facts
 and frame slots. Unordered and repeated keys use the original insertion
 order, retaining the first matching row.
 
-After validating the entire program, the Windows backend can inline a direct
-`MirNoGc` call with up to four integer arguments and an integer result.
-The callee must have one block and at most one local besides its parameters.
-It can return a literal, a parameter or the result of one move, conversion,
-comparison or supported integer operation. A final copy of that result
-into the returned slot can be omitted. Division and remainder keep their
-calls. Each replacement writes the original call destination with one
-instruction. [MIR inlining](../compiler/native/mir_inline.ouro)
+### Native optimization passes
+
+[Native profiles](tooling.md#native-optimization-profiles) select passes
+after full MIR validation. The untuned pipeline retains its original pass
+order. Level zero skips the optional MIR passes. The
+[inliner](../compiler/native/mir_inline.ouro) accepts direct `MirNoGc`
+calls to single-block integer leaves with at most four parameters.
+The smallest replacements use one instruction. Larger replacements use
+fresh typed locals, preserve operand order and exclude calls, memory,
+division and remainder. Only original bodies enter the candidate index.
+
+The multi-instruction window starts at 0, 4 or 8 operations for off, thin
+or fat LTO. Level 3 and a positive profile count each add two slots.
+Size levels disable this expansion. Growth also has to fit the remaining
+MIR node limit and a program-wide budget. The
+[scalar pass](../compiler/native/mir_simplify.ouro) folds constants and
+removes dead integer writes using live-out facts. At level 2 and above
+and in size profiles it also reuses expressions within a block. Calls,
+memory operations, floating-point operations and possible traps break
+the chain of reusable facts.
 
 The backend follows symbol references from the entry function and any
 functions named by execution checks. It follows direct calls, addresses
@@ -398,7 +410,18 @@ slots. The root map keeps the MIR declaration order. Stack arguments at
 call boundaries keep the eight-byte ABI stride.
 Win64 and System V round the complete frame to align the stack before calls.
 
-Register reuse normally stays within a block. In a two-block scalar loop
+The [register allocator](../compiler/native/codegen_registers.ouro)
+computes live intervals across runs of scalar instructions. A linear
+scan can spill a later-ending interval before a shorter one. The allocator
+keeps current operands available until their instruction consumes them.
+Calls, variable shifts and division end the run. Level 3 adds RCX and RDX
+to R8 and R9. The [block pass](../compiler/native/mir_chains.ouro) can
+join adjacent blocks over a direct jump to a sole successor with one
+incoming edge. It counts function entry as an edge. For a short loop
+with a zero-based byte cursor and a proven even trip count, the pass
+can execute two consecutive bodies per test.
+
+In a two-block scalar loop
 with a comparison header, the generator can keep one or two `U32`, `U64` or `USize`
 values in R8 and R9 across the backedge. The body must update these values
 with addition, subtraction, multiplication or bitwise AND, OR or XOR.
@@ -435,19 +458,24 @@ in `.pdata`. Identical unwind records share storage in `.xdata`.
 The [development compiler](tooling.md#development-builds-on-windows-x86-64)
 keeps one successful build in memory. Each request loads the full source
 closure, reuses compatible preparation and parsing results, and checks all
-reached declarations. Replay, erasure, MIR validation and optimization run
-again. The executing compiler is fixed for the session.
+reached declarations. Replay and erasure run on every request. With an
+incremental profile the coordinator can reuse an optimized MIR program
+when all input functions, data, imports, entry, policy and function
+weights match. It validates the incoming and saved MIR on a hit. The
+executing compiler is fixed for the session.
 
 The [coordinator](../tools/native_dev_codegen.ouro) compares the exact
 optimized function encoding and the implementations of direct word-access
 targets used by instruction selection. A negative lookup is also a dependency.
-Changes to the runtime layout, entry or import ABI invalidate the shared
-context. Only functions with shadow roots depend on their ordinal. The entry
-also depends on the descriptor lists. The cache holds relative bytes and
-fixups. Data, addresses, unwind records and PE layout are rebuilt from the
-current program.
+Each record includes the import contracts and runtime offsets its
+function uses. Only functions with shadow roots depend on their ordinal.
+The entry also depends on the descriptor lists. Adding a higher symbol ID
+can change the runtime symbol without invalidating unrelated functions.
+The cache holds relative bytes and fixups. Data, addresses, unwind records
+and PE layout are rebuilt from the current program.
 
-With at least two eligible misses, the coordinator balances serialized input
+The worker protocol uses the default selector. Other selectors run on the
+coordinator. With at least two eligible misses, it balances serialized input
 bytes across two Win64 threads. The entry stays local. Values outside the
 wire range stay on the coordinator. It places each function at the sum of
 the preceding lengths in program order. A worker encoding error causes a
@@ -673,6 +701,14 @@ including definitions from imports. One node budget covers the caller and
 the expanded bodies. The call bridges the existing boxed arguments and result.
 The worker introduces no intermediate managed allocations. Other callers
 use ordinary managed application. [U32 workers](../compiler/native/managed_u32_worker.ouro)
+
+The worker budget is `9 * arity - 6` MIR nodes per eligible call.
+Fat LTO multiplies this saving by a lower bound on reachable, fully
+applied sites. The [analysis](../compiler/native/managed_u32_summary.ouro)
+visits a global body at most once and stops after 512 work items.
+Conditional arms, escaping lambdas and partial applications contribute
+no credit. The budget measures representation cost, independent of
+execution frequency.
 
 The Win64 selector can keep a comparison in flags for the next branch and
 an indexed word in a volatile register for the next add or XOR. Selection
@@ -1102,10 +1138,12 @@ advance a byte offset by the element width. The [Win64 loop](../compiler/native/
 requires a checked static projection, a matching reader and stride, and
 an exact payload size. It uses a single word load per iteration. The
 accumulator stays unboxed for wrapping addition, subtraction and multiplication
-and for bitwise AND, OR and XOR on `U8`, `U16`, `U32` and `U64`. The update
-must apply one operation to the accumulator and the loaded word, in either
-order. Other updates keep the boxed accumulator. Unrecognized loops use
-ordinary byte reads and structural recursion.
+and for bitwise AND, OR and XOR on `U8`, `U16`, `U32` and `U64`.
+The expression may nest three levels of binary operations and include
+same-width literals. It must use the accumulator and the loaded word
+exactly once each. The selector preserves operand order and each
+intermediate word width. Other updates keep the boxed accumulator.
+Unrecognized loops use ordinary byte reads and structural recursion.
 
 An integer `.literal` intrinsic takes a `Nat` and retains its low bits.
 Signed types interpret these bits in two's complement. The floating-point

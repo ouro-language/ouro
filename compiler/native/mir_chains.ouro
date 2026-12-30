@@ -1,0 +1,133 @@
+import "mir_model.ouro", "nat_index.ouro", "x64.ouro", "../../std/listx.ouro", "../../std/natx.ouro";
+
+private def mir_chain_count (index : NatIndex Nat) (id : Nat) : Nat :=
+    match nat_index_lookup Nat index id with | Nothing => 0 | Just count => count end;
+
+private def mir_chain_edges (entry : Nat) (blocks : List MirBlock) : NatIndex Nat :=
+    let add_edge (index : NatIndex Nat) (id : Nat) :=
+      nat_index_set Nat id (S (mir_chain_count index id)) index in
+    foldl MirBlock (NatIndex Nat) (fun (index : NatIndex Nat) (block : MirBlock) =>
+      foldl Nat (NatIndex Nat) add_edge index (mir_successors block))
+      (add_edge (NatIndexEmpty Nat) entry) blocks;
+
+private def mir_chain_extent (value : MirValue) : Nat :=
+    if let MirBits typ bits := value then
+      if let MirUSize := typ then
+        let (X64Words64 low high) := bits in
+        let (X64Bytes32 a b c d) := low in
+        let (X64Bytes32 e f g h) := high in
+        if eq_nat (c + d + e + f + g + h) 0 then a + 256 * b else 0
+      else 0
+    else 0;
+
+private def mir_chain_zero (cursor : Nat) (ops : List MirInstruction) : Bool :=
+    (fix scan (pending : List MirInstruction) : Bool := match pending with
+      | Nil => False
+      | Cons op rest =>
+        if let Just id := mir_destination op then
+          if eq_nat cursor id then
+            if let MirMove _ value := op then
+              if let MirBits _ bits := value then
+                let (X64Words64 low high) := bits in
+                let (X64Bytes32 a b c d) := low in
+                let (X64Bytes32 e f g h) := high in
+                eq_nat (a + b + c + d + e + f + g + h) 0
+              else False
+            else False
+          else scan rest
+        else scan rest
+      end) (reverse_lin MirInstruction ops);
+
+private def mir_chain_pairs (cursor flag limit : Nat) (body : List MirInstruction) : Bool :=
+    let safe (op : MirInstruction) : Bool :=
+      match op with
+      | MirBinaryOp dest _ _ _ => notb (eq_nat dest cursor || eq_nat dest flag)
+      | MirLoadAt dest _ _ => notb (eq_nat dest cursor || eq_nat dest flag)
+      | MirMove _ _ | MirCompare _ _ _ _ | MirConvert _ _ _ | MirLoad _ _ _ | MirStore _ _ _ => False
+      | MirStoreAt _ _ _ | MirAddress _ _ | MirPointerAdd _ _ _ | MirCall _ _ _ _ => False
+      | MirManagedAlloc _ _ _ _ _ | MirManagedContext _ => False end in
+    let size := length MirInstruction body in
+    if size < 4 || 8 < size || eq_nat limit 0 then False else
+    if let Cons last rest := reverse_lin MirInstruction body then
+      if let MirBinaryOp dest operation left right := last then
+        if let MirAdd := operation then
+          if let MirUse id := left then
+            let stride := mir_chain_extent right in
+            if eq_nat dest cursor && eq_nat id cursor && 0 < stride && all MirInstruction safe rest then
+              let (MkPair _ remainder) := divmod_nat limit (2 * stride) in eq_nat remainder 0
+            else False
+          else False
+        else False
+      else False
+    else False;
+
+-- Only the preheader and the latch may reach this test. An even trip count
+-- makes the second test redundant. The small extent rules out cursor wrap.
+private def mir_chain_unroll (edges : NatIndex Nat) (before header loop : MirBlock) : Bool :=
+    let (MirBlockDef _ init start) := before in
+    let (MirBlockDef label test branch) := header in
+    let (MirBlockDef body ops latch) := loop in
+    if let MirJump first := start then
+      if let MirJump again := latch then
+        if let MirBranch condition yes _ := branch then
+          if notb (eq_nat first label && eq_nat again label && eq_nat yes body &&
+              eq_nat (mir_chain_count edges label) 2 && eq_nat (mir_chain_count edges body) 1) then False else
+          if let Cons cmp tail := test then
+            if let MirCompare flag comparison left right := cmp then
+              if let MirLess := comparison then
+                if let MirUse cursor := left then
+                  if let MirUse id := condition then
+                    nullb MirInstruction tail && eq_nat flag id && notb (eq_nat cursor flag) &&
+                      mir_chain_pairs cursor flag (mir_chain_extent right) ops && mir_chain_zero cursor init
+                  else False
+                else False
+              else False
+            else False
+          else False
+        else False
+      else False
+    else False;
+
+private def mir_chain_blocks (entry : Nat) (blocks : List MirBlock) : Maybe (List MirBlock) :=
+    let edges := mir_chain_edges entry blocks in
+    let join (state : Pair (List MirBlock) Bool) (block : MirBlock) : Pair (List MirBlock) Bool :=
+      let (MkPair suffix changed) := state in
+      let keep := MkPair (List MirBlock) Bool (Cons MirBlock block suffix) changed in
+      match suffix with
+      | Nil => keep
+      | Cons following rest =>
+        let (MirBlockDef id ops term) := block in
+        let (MirBlockDef label more exit_term) := following in
+        if let MirJump target := (term : MirTerminator) then
+          if eq_nat target label && eq_nat (mir_chain_count edges label) 1 then
+            let combined := MirBlockDef id (append MirInstruction ops more) exit_term in
+            if 256 < length MirInstruction ops + length MirInstruction more then keep
+            else MkPair (List MirBlock) Bool (Cons MirBlock combined rest) True
+          else match rest with
+            | Nil => keep
+            | Cons body after =>
+              if mir_chain_unroll edges block following body then
+                let (MirBlockDef body_id code again) := body in
+                let twice := MirBlockDef body_id (append MirInstruction code code) again in
+                MkPair (List MirBlock) Bool (append MirBlock [block, following, twice] after) True
+              else keep
+            end
+        else keep
+      end in
+    let initial := MkPair (List MirBlock) Bool ([] : List MirBlock) False in
+    let (MkPair result edited) := foldl MirBlock (Pair (List MirBlock) Bool) join initial (reverse_lin MirBlock blocks) in
+    if edited then Just (List MirBlock) result else Nothing (List MirBlock);
+
+def mir_chains_program (_limits : MirLimits) (checked : MirCheckedProgram) : Either MirError (Maybe MirProgram) :=
+    let (MirChecked program) := checked in
+    let (MirProgramDef functions objects libraries root) := program in
+    (fix visit (pending : List MirFunction) (saved : List MirFunction) (changed : Bool) : Either MirError (Maybe MirProgram) :=
+      match pending with
+      | Nil => Right MirError (Maybe MirProgram) (if changed then
+          Just MirProgram (MirProgramDef (reverse_lin MirFunction saved) objects libraries root) else Nothing MirProgram)
+      | Cons function rest =>
+        let (MirFunctionDef id name args locals result entry blocks) := function in
+        match mir_chain_blocks entry blocks with
+        | Nothing => visit rest (Cons MirFunction function saved) changed
+        | Just updated => visit rest (Cons MirFunction (MirFunctionDef id name args locals result entry updated) saved) True
+        end end) functions [] False;

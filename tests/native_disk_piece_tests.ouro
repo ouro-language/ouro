@@ -1,0 +1,93 @@
+import "../compiler/native/codegen_piece.ouro", "../compiler/native/codegen.ouro",
+  "../compiler/native/codegen_model.ouro", "../compiler/native/mir_model.ouro",
+  "../compiler/native/pe_model.ouro", "../compiler/native/x64.ouro", "../std/string.ouro", "../std/test.ouro";
+
+private def disk_function (value : Nat) : MirFunction :=
+    let result := MirBits MirU32 (X64Words64 (pe_word32 value) (pe_word32 0)) in
+    MirFunctionDef 3 b"number" [] [] (Just MirType MirU32) 0 [MirBlockDef 0 [] (MirReturn (Just MirValue result))];
+
+private def disk_atoms : List CodegenAtom :=
+    let begin := CodegenBlockLabel 0 in
+    let target := CodegenSiteLabel 0 1 0 in
+    [CodegenMark begin, CodegenInstruction (X64MovImm32 X64Rax (pe_word32 42)), CodegenJumpIf X64Equal target,
+      CodegenDirectCall 11, CodegenBoundary 0 1, CodegenMark target, CodegenImportCall 12,
+      CodegenSymbolAddress 13 False, CodegenSymbolAddress 14 True, CodegenJump begin, CodegenInstruction X64Return];
+
+private def disk_selector (atoms : List CodegenAtom) : CodegenSelector :=
+    fun (_ : MirFunction) (_ : CodegenFrame) => Right NativeCodegenError (List CodegenAtom) atoms;
+
+private def disk_read_check (piece : DevPiece) (check : DevPiece -> Bool) : Bool :=
+    match dev_pack_piece piece with | Nothing => False | Just wire =>
+      match dev_read_piece wire with | Nothing => False | Just decoded => check decoded end end;
+
+private def disk_piece_cases (selector : CodegenSelector) (function : MirFunction) (piece : DevPiece) : List Test :=
+    let (DevPieceOf id allocation initial body fixups) := piece in
+    let expected_body := str_of_codes [184,42,0,0,0,15,132,5,0,0,0,232,0,0,0,0,255,21,0,0,0,0,
+      72,141,5,0,0,0,0,72,139,5,0,0,0,0,233,215,255,255,255,195] in
+    let first := PeRel32 PeText 19 23 (PeSymbolTarget 11) in
+    let others : List PeFixup := [PeRel32 PeText 25 29 (PeImportTarget 12), PeRel32 PeText 32 36 (PeSymbolTarget 13),
+      PeRel32 PeText 39 43 (PeImportTarget 14)] in
+    let accepted := dev_verified_piece selector function in
+    let denied (candidate : DevPiece) : Bool := notb (accepted candidate) in
+    let replace := DevPieceOf id allocation initial in
+    let deny_wire (code : String) (rows : List PeFixup) : Bool := disk_read_check (replace code rows) denied in
+    let change (position byte : Nat) : String := str_join "" [str_slice body 0 position, str_of_codes [byte],
+      str_slice body (S position) (str_len body - S position)] in
+    let reject_row (row : PeFixup) : Bool := deny_wire body (Cons PeFixup row others) in
+    let invalid (row : PeFixup) : Bool := denied (replace body (Cons PeFixup row others)) in
+    [assert_true "Disk encoding matches both branch directions and all relative fixup targets"
+        (eq_nat id 3 && eq_nat allocation 40 && eq_nat initial 7 && str_eq body expected_body &&
+          disk_read_check piece accepted && accepted (DevPieceOf 3 40 7 expected_body (Cons PeFixup first others))),
+      assert_true "A valid wire packet with a changed opcode or branch displacement fails selection replay"
+        (deny_wire (change 0 185) fixups && deny_wire (change 7 0) fixups && deny_wire (change 37 216) fixups),
+      assert_true "A disk body must consume exactly the selected bytes"
+        (deny_wire (str_slice body 0 (str_len body - 1)) fixups && deny_wire (str_concat body "x") fixups),
+      assert_true "A valid wire packet cannot change the call target ID or target kind"
+        (reject_row (PeRel32 PeText 19 23 (PeSymbolTarget 13)) && reject_row (PeRel32 PeText 19 23 (PeImportTarget 11))),
+      assert_true "A disk piece must match the exact fixup order, width, section, field and origin"
+        (deny_wire body others && denied (replace body (append PeFixup fixups [first])) &&
+          denied (replace body (reverse_lin PeFixup fixups)) && invalid (PeRva32 PeText 19 (PeSymbolTarget 11)) &&
+          invalid (PeVa64 PeText 19 (PeSymbolTarget 11)) && invalid (PeRel32 PeWritable 19 23 (PeSymbolTarget 11)) &&
+          invalid (PeRel32 PeText 20 24 (PeSymbolTarget 11)) && invalid (PeRel32 PeText 19 24 (PeSymbolTarget 11))),
+      assert_true "Disk pieces require the current function ID, frame and prolog size"
+        (denied (DevPieceOf (S id) allocation initial body fixups) && denied (DevPieceOf id (allocation + 16) initial body fixups) &&
+          denied (DevPieceOf id allocation (S initial) body fixups))];
+
+private def disk_reselect : Test :=
+    let original := disk_function 42 in
+    let changed := disk_function 43 in
+    let select (function : MirFunction) : CodegenSelector :=
+      let entry := MirFunctionDef 1 b"entry" [] [] (Nothing MirType) 0 [MirBlockDef 0 [] MirTrap] in
+      codegen_select_function (MirProgramDef [entry,function] [] [] 1) in
+    let before := select original in
+    let after := select changed in
+    let name := "A MIR edit with the same ID and frame uses the current instruction selection" in
+    match dev_encode_piece before original with | Left _ => test_fail name "original encoding failed"
+    | Right old => match dev_encode_piece after changed with | Left _ => test_fail name "changed encoding failed"
+      | Right fresh => assert_true name (dev_verified_piece before original old && notb (dev_verified_piece after changed old) &&
+          dev_verified_piece after changed fresh) end end;
+
+private def disk_selection_error (function : MirFunction) (piece : DevPiece) : Test :=
+    let missing := disk_selector [CodegenJump (CodegenBlockLabel 99)] in
+    let fail : CodegenSelector := fun (_ : MirFunction) (_ : CodegenFrame) =>
+      Left NativeCodegenError (List CodegenAtom) (NativeMissingSlot 8) in
+    let encoding_error : Bool := match dev_encode_piece missing function with
+      | Left cause => if let NativeMissingLabel id := (cause : NativeCodegenError) then eq_nat id 99 else False
+      | Right _ => False end in
+    let selection_error : Bool := match dev_encode_piece fail function with
+      | Left cause => if let NativeMissingSlot id := (cause : NativeCodegenError) then eq_nat id 8 else False
+      | Right _ => False end in
+    assert_true "A cached body cannot hide a selection or assembly error"
+      (encoding_error && selection_error && notb (dev_verified_piece missing function piece) &&
+        notb (dev_verified_piece fail function piece));
+
+def native_disk_piece_tests : List Test :=
+    let function := disk_function 42 in
+    let selector := disk_selector disk_atoms in
+    match dev_encode_piece selector function with
+    | Left _ => [test_fail "Encode the disk fixture" "canonical assembly failed"]
+    | Right piece => append Test (disk_piece_cases selector function piece) [disk_reselect, disk_selection_error function piece]
+    end;
+
+-- @entry main
+def main : IO Unit := test_run native_disk_piece_tests;

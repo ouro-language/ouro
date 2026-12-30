@@ -3,19 +3,26 @@ import "native_dev_workers.ouro", "../std/collections.ouro", "../std/output.ouro
   "../compiler/native/codegen.ouro", "../compiler/native/codegen_context.ouro",
   "../compiler/native/codegen_dependencies.ouro", "../compiler/native/codegen_wire.ouro",
   "../compiler/native/codegen_buffers.ouro", "../compiler/native/codegen_piece.ouro",
-  "../compiler/native/codegen_encode_piece.ouro", "../compiler/native/codegen_roots.ouro",
-  "../compiler/native/mir_model.ouro", "../compiler/native/mir_managed.ouro",
+  "../compiler/native/codegen_encode_piece.ouro", "../compiler/native/mir.ouro", "../compiler/native/mir_model.ouro",
   "../compiler/native/nat_index.ouro", "../compiler/native/pe_model.ouro";
 
 private inductive DevRow : Type :=
   | DevRowOf : String -> List String -> DevPiece -> DevRow;
 
+private inductive DevMirCache : Type :=
+  | DevNoMir : DevMirCache
+  | DevSavedMir : List String -> MirProgram -> Bool -> DevMirCache;
+
 private inductive DevCacheData : Type :=
-  | DevCacheOf : String -> NatIndex DevRow -> DevCacheData;
+  | DevCacheOf : DevMirCache -> NatIndex DevRow -> DevCacheData;
 
 def DevCache : Type := DevCacheData;
 
-def empty_dev_cache : DevCache := DevCacheOf "" (NatIndexEmpty DevRow);
+def empty_dev_cache : DevCache := DevCacheOf DevNoMir (NatIndexEmpty DevRow);
+
+def dev_cache_mir_hit (cache : DevCache) : Bool :=
+    let (DevCacheOf saved _) := cache in
+    match saved with | DevNoMir => False | DevSavedMir _ _ hit => hit end;
 
 inductive DevProduct : Type :=
   | DevProductOf : DevCache -> String -> Nat -> Nat -> DevProduct;
@@ -36,26 +43,52 @@ private def dev_cached (rows : NatIndex DevRow) (id : Nat) (key : String) (reads
         else Nothing DevPiece
     end;
 
-private def dev_plan (program : MirProgram) (targets : NatIndex String) (rows : NatIndex DevRow) : DevPlan :=
+private def dev_policy_words (policy : NativeOptimization) : List Nat :=
+    let level := match native_opt_level policy with | NativeOpt0 => 0 | NativeOpt1 => 1 | NativeOpt2 => 2
+      | NativeOpt3 => 3 | NativeOptS => 4 | NativeOptZ => 5 end in
+    let lto := match native_opt_lto policy with | NativeLtoOff => 0 | NativeLtoThin => 1 | NativeLtoFat => 2 end in
+    [level,lto];
+
+private def dev_mir_key (policy : NativeOptimization) (program : MirProgram) : List String :=
+    let (MirProgramDef functions objects libraries entry) := program in
+    let header := dev_pack_words (Cons Nat entry (Cons Nat (length MirFunction functions) (dev_policy_words policy))) in
+    let function_key (function : MirFunction) : String :=
+      let (MirFunctionDef _ name _ _ _ _ _) := function in
+      dev_pack_words (Cons Nat (native_opt_weight policy name) (dev_function_words function)) in
+    -- MIR validation has checked that each data byte is in range.
+    let data_key (object : MirData) : String :=
+      let (MirDataDef id writable bytes) := object in
+      dev_join_parts [dev_pack_words [id,if writable then 1 else 0], str_of_codes bytes] in
+    Cons String header (Cons String (dev_pack_words (dev_libraries_words libraries))
+      (append String (map MirFunction String function_key functions) (map MirData String data_key objects)));
+
+private def dev_plan (policy : NativeOptimization) (program : MirProgram)
+    (targets : NatIndex String) (rows : NatIndex DevRow) : DevPlan :=
     let (MirProgramDef functions _ _ entry) := program in
-    let descriptors := if mir_managed_enabled program then
-      ([dev_pack_words (mir_managed_descriptors program), dev_pack_words (codegen_runtime_descriptors program)] : List String)
-      else ([] : List String) in
+    let tuning := dev_policy_words policy in
+    let incremental := native_opt_incremental policy in
+    let selected := if let NativeOpt0 := native_opt_level policy then NatIndexEmpty String else targets in
+    let dependencies := if incremental then dev_function_dependencies program selected
+      else fun (_ : Nat) (_ : MirFunction) => ([] : List String) in
+    -- Worker packets carry the default selector. Other policies use the local selector.
+    let worker_policy := match native_opt_level policy with | NativeOpt2 =>
+      if let NativeLtoOff := native_opt_lto policy then True else False
+      | NativeOpt0 | NativeOpt1 | NativeOpt3 | NativeOptS | NativeOptZ => False end in
     (fix plan (rest : List MirFunction) (jobs : List DevJob) (a b : List (Pair Nat String))
         (ordinal left_size right_size : Nat) : DevPlan :=
       match rest with
       | Nil => DevPlanOf (reverse_lin DevJob jobs) a b
       | Cons function tail =>
-        let id := mir_function_id function in
+        let (MirFunctionDef id name _ _ _ _ _) := function in
         let words := dev_function_words function in
         let key := dev_pack_words words in
-        let calls := dev_word_dependencies targets function in
-        let layout := if eq_nat id entry then append String descriptors calls else calls in
-        -- Only a shadow frame embeds this function's position in the descriptor table.
-        let reads := if mir_function_has_roots function then Cons String (dev_pack_words [ordinal]) layout else layout in
-        let hit := dev_cached rows id key reads in
+        let weight := native_opt_weight policy name in
+        let reads := if incremental then Cons String (dev_pack_words (Cons Nat weight tuning)) (dependencies ordinal function)
+          else [] in
+        let hit := if incremental then dev_cached rows id key reads else Nothing DevPiece in
         let next := Cons DevJob (DevJobOf function key reads hit) jobs in
-        if eq_nat id entry || (if let Just _ := hit then True else False) || notb (dev_wire_fits words) then
+        if notb worker_policy || notb (eq_nat weight 0) || eq_nat id entry ||
+            (if let Just _ := hit then True else False) || notb (dev_wire_fits words) then
           plan tail next a b (S ordinal) left_size right_size
         else let task := MkPair Nat String id key in
           if left_size <= right_size then
@@ -77,16 +110,17 @@ private def dev_obtain (selector : CodegenSelector) (workers : NatIndex DevPiece
       | Nothing => dev_local_piece selector function base
       end end;
 
-private def dev_link (program : MirProgram) (shared : String) (workers : NatIndex DevPiece)
+private def dev_link (policy : NativeOptimization) (program : MirProgram) (mir_cache : DevMirCache) (workers : NatIndex DevPiece)
     (jobs : List DevJob) (initial : CodegenBuffers) : IO (Either String DevProduct) :=
-    let selector := codegen_select_function program in
+    let selector := codegen_select_function_optimized policy program in
+    let incremental := native_opt_incremental policy in
     (fix place (remaining : List DevJob) (state : CodegenBuffers) (rows : NatIndex DevRow)
         (hits misses : Nat) : IO (Either String DevProduct) :=
       match remaining with
       | Nil => match codegen_buffers_end program (fun (libs : List PeLibrary) => libs) state with
         | Left error => dev_backend_failure error
         | Right bytes => io_pure (Either String DevProduct)
-            (Right String DevProduct (DevProductOf (DevCacheOf shared rows) bytes hits misses))
+            (Right String DevProduct (DevProductOf (DevCacheOf mir_cache rows) bytes hits misses))
         end
       | Cons job rest =>
         let (CodegenBuffersOf _ base _ _) := state in
@@ -99,7 +133,7 @@ private def dev_link (program : MirProgram) (shared : String) (workers : NatInde
             match codegen_buffers_add state fragment bytes with
             | Left error => dev_backend_failure error
             | Right next =>
-              let saved := nat_index_set DevRow (mir_function_id function) (DevRowOf key reads piece) rows in
+              let saved := if incremental then nat_index_set DevRow (mir_function_id function) (DevRowOf key reads piece) rows else rows in
               match hit with
               | Just _ => place rest next saved (S hits) misses
               | Nothing => place rest next saved hits (S misses)
@@ -107,10 +141,8 @@ private def dev_link (program : MirProgram) (shared : String) (workers : NatInde
             end end end
       end) jobs initial (NatIndexEmpty DevRow) 0 0;
 
-def dev_compile (cache : DevCache) (input : MirProgram) : IO (Either String DevProduct) :=
-    match codegen_verified_program native_compiler_limits input with
-    | Left error => dev_backend_failure error
-    | Right program => match codegen_buffers_begin with
+private def dev_emit (policy : NativeOptimization) (cache : DevCache) (program : MirProgram) : IO (Either String DevProduct) :=
+    match codegen_buffers_begin with
       | Left error => dev_backend_failure error
       | Right initial =>
         let (MirProgramDef _ _ libraries _) := program in
@@ -118,12 +150,39 @@ def dev_compile (cache : DevCache) (input : MirProgram) : IO (Either String DevP
           let (MirLibraryDef name _) := library in pe_library_equal name b"ouro-worker-v1.dll" in
         if any MirLibrary reserved libraries then
           io_pure (Either String DevProduct) (Left String DevProduct "reserved worker import")
-        else let (DevContextOf shared targets packet) := dev_context program in
-        let (DevCacheOf previous saved) := cache in
-        let rows := if prim_string_eq shared previous then saved else NatIndexEmpty DevRow in
-        let (DevPlanOf jobs a b) := dev_plan program targets rows in
+        else let (DevContextOf _ targets packet) := dev_context program in
+        let (DevCacheOf mir_cache rows) := cache in
+        let (DevPlanOf jobs a b) := dev_plan policy program targets rows in
         match! dev_dispatch packet (if str_null packet then [] else a) b with
         | Left cause => io_pure (Either String DevProduct) (Left String DevProduct cause)
-        | Right workers => dev_link program shared workers jobs initial
+        | Right workers => dev_link policy program mir_cache workers jobs initial
         end
-      end end;
+      end;
+
+def dev_compile_optimized (policy : NativeOptimization) (cache : DevCache) (input : MirProgram)
+    : IO (Either String DevProduct) :=
+    if notb (native_opt_incremental policy) then
+      match codegen_verified_program_with policy native_compiler_limits input with
+      | Left error => dev_backend_failure error
+      | Right program => dev_emit policy empty_dev_cache program end
+    else match mir_validate native_compiler_limits input with
+      | Left error => dev_backend_failure (NativeMirError error)
+      | Right checked =>
+        let (DevCacheOf previous rows) := cache in
+        let key := dev_mir_key policy input in
+        let found := match previous with | DevNoMir => Nothing MirProgram | DevSavedMir prior saved _ =>
+          if list_eq String prim_string_eq key prior then Just MirProgram saved else Nothing MirProgram end in
+        let optimized := match found with
+          | Nothing => codegen_optimize_profile policy ([] : List Nat) native_compiler_limits checked
+          | Just saved => match mir_validate native_compiler_limits saved with | Left error => Left MirError MirProgram error
+            | Right accepted => let (MirChecked verified) := accepted in Right MirError MirProgram verified end end in
+        match optimized with | Left error => dev_backend_failure (NativeMirError error)
+        | Right program => let hit := if let Just _ := found then True else False in
+          dev_emit policy (DevCacheOf (DevSavedMir key program hit) rows) program end end;
+
+def dev_compile (cache : DevCache) (input : MirProgram) : IO (Either String DevProduct) :=
+    match codegen_verified_program native_compiler_limits input with
+    | Left error => dev_backend_failure error
+    | Right program =>
+      let policy := NativeOptimizationOf NativeOpt2 NativeLtoOff True (fun (_ : List Nat) => 0) in
+      let (DevCacheOf _ rows) := cache in dev_emit policy (DevCacheOf DevNoMir rows) program end;

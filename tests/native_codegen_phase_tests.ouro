@@ -6,13 +6,17 @@ import "native_mir_optimize_support.ouro",
   "../std/test.ouro",
   "native_call_site_words.ouro";
 import "../std/num.ouro" exposing (nat_range_count);
+import "native_disk_piece_tests.ouro" as Disk;
+import "../std/collections.ouro" exposing (list_eq);
+import "../compiler/native/nat_index.ouro" exposing (NatIndexEmpty, nat_index_set);
 import "native_codegen_assembly_tests.ouro" as Assembly exposing (assembly_test_error, assembly_test_fixup, assembly_test_words);
 import "../compiler/native/codegen_assembly.ouro" exposing (CodegenBuffer, CodegenBufferOf, codegen_assemble_buffer,
   codegen_assemble_buffer_with);
 import "../compiler/native/codegen_dependencies.ouro" exposing (dev_function_words, dev_libraries_words);
 import "../compiler/native/codegen_packet.ouro" exposing (dev_read_function, dev_read_libraries);
 import "../compiler/native/codegen_wire.ouro" exposing (dev_pack_words, dev_unpack_words, dev_join_parts, dev_split_parts);
-import "../compiler/native/codegen_context.ouro" exposing (DevContext, DevContextOf, dev_context, dev_read_context);
+import "../compiler/native/codegen_context.ouro" exposing (DevContext, DevContextOf, dev_context, dev_read_context,
+  dev_function_dependencies);
 import "../compiler/native/codegen_piece.ouro" exposing (DevPiece, DevPieceOf, dev_pack_piece, dev_read_piece, dev_place_piece);
 import "../compiler/native/codegen_thread_stubs.ouro" exposing (codegen_thread_stubs);
 
@@ -722,8 +726,59 @@ private def phase_dev_context : Test :=
     assert_true "Dev context restores the selector and rejects duplicate functions or an invalid word target"
       (valid && rejected (dev_join_parts [duplicates,""]) && rejected (dev_join_parts [shared,invalid_target]));
 
+private def phase_dep_rows (program : MirProgram) : Nat -> MirFunction -> List String :=
+    let (DevContextOf _ targets _) := dev_context program in dev_function_dependencies program targets;
+
+private def phase_dep_caller (op : MirInstruction) : MirFunction :=
+    MirFunctionDef 7 b"caller" [] [MirLocalDef 0 MirRawPtr, MirLocalDef 1 MirU64] mir_fixture_void 0
+      [MirBlockDef 0 [op] MirTrap];
+
+private def phase_dep_calls : MirFunction :=
+    phase_dep_caller (MirCall MirNoGc (Just Nat 1) (MirDirect 200) [mir_fixture_nat MirU64 7]);
+
+private def phase_dep_address : MirFunction := phase_dep_caller (MirAddress 0 200);
+
+private def phase_dep_imports (id : Nat) (abi : Bool) : MirProgram :=
+    let signature := MirSignatureOf [MirU64] (Just MirType MirU64) in
+    let imported := if abi then MirExternBinary64Def MirNoGc id b"math" signature
+      else MirExternDef MirNoGc id b"math" signature in
+    let symbol := if eq_nat id 200 then phase_dep_calls else phase_dep_address in
+    let data : List MirData := if eq_nat id 200 then [] else [MirDataDef 200 False [0]] in
+    MirProgramDef [mir_fixture_clobber,symbol] data [MirLibraryDef b"sample.dll" [imported]] 3;
+
+private def phase_dep_same : List String -> List String -> Bool := list_eq String str_eq;
+
+private def phase_dev_imports : Test :=
+    let ordinary := phase_dep_rows (phase_dep_imports 200 False) 0 in
+    let binary := phase_dep_rows (phase_dep_imports 200 True) 0 in
+    let unrelated := phase_dep_rows (phase_dep_imports 201 False) 0 in
+    assert_true "Dev cache tracks imports read by direct calls and symbol addresses"
+      (notb (phase_dep_same (ordinary phase_dep_calls) (binary phase_dep_calls)) &&
+       notb (phase_dep_same (ordinary phase_dep_address) (unrelated phase_dep_address)) &&
+       phase_dep_same (ordinary mir_fixture_clobber) (unrelated mir_fixture_clobber));
+
+private def phase_dev_runtime : Test :=
+    let before := phase_dep_rows (gc_test_heap [gc_test_allocate] [] [] [] MirNoGc) in
+    let after := phase_dep_rows (gc_test_heap [gc_test_allocate] [] [] [gc_test_body 5 []] MirNoGc) in
+    let context := phase_dep_caller (MirManagedContext 0) in
+    let allocate := gc_test_body 7 [gc_test_allocate] in
+    assert_true "Dev cache tracks allocation budget and shadow ordinal independently"
+      (notb (phase_dep_same (before 1 allocate) (after 1 allocate)) &&
+       phase_dep_same (before 1 context) (after 1 context) &&
+       notb (phase_dep_same (before 1 allocate) (before 2 allocate)) &&
+       phase_dep_same (before 1 mir_fixture_clobber) (before 2 mir_fixture_clobber));
+
+private def phase_dev_words : Test :=
+    let select := dev_function_dependencies (phase_dep_imports 201 False) in
+    let absent := NatIndexEmpty String in
+    let present := nat_index_set String 200 "word" absent in
+    assert_true "Dev cache retains misses for eligible word calls"
+      (notb (phase_dep_same (select absent 1 phase_dep_calls) (select present 1 phase_dep_calls)) &&
+       phase_dep_same (select absent 1 phase_dep_address) (select present 1 phase_dep_address));
+
 def native_codegen_phase_tests : List Test :=
-    append Test (append Test phase_assembly_buffers
+    append Test (append Test (append Test (append Test Disk.native_disk_piece_tests phase_assembly_buffers)
+      [phase_dev_imports, phase_dev_runtime, phase_dev_words])
       (append Test phase_fragment_tests (append Test phase_root_plans phase_successor_facts)))
     [phase_dev_function_packet, phase_dev_library_packet, phase_dev_wire_packet,
       phase_dev_thread_stubs, phase_dev_piece, phase_dev_context,

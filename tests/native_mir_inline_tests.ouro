@@ -41,13 +41,15 @@ private def inline_test_changed (name : String) (program : MirProgram)
         let retained : Bool := match mir_find_function 2 functions with | Nothing => False | Just _ => True end in
         assert_true name (andb (compiler_bool_equal kept retained) (any MirBlock wanted blocks)) end end;
 
-private def inline_test_sub (instruction : MirInstruction) : Bool :=
+private def inline_test_sub_at (result lhs rhs : Nat) (instruction : MirInstruction) : Bool :=
     if let MirBinaryOp dest op left right := (instruction : MirInstruction) then
       if let MirSub := (op : MirBinary) then match left, right with
-        | MirUse first, MirUse second => andb (eq_nat dest 8) (andb (eq_nat first 8) (eq_nat second 12))
+        | MirUse first, MirUse second => eq_nat dest result && eq_nat first lhs && eq_nat second rhs
         | MirUse _, MirBits _ _ => False | MirBits _ _, MirUse _ => False | MirBits _ _, MirBits _ _ => False end
       else False
     else False;
+
+private def inline_test_sub : MirInstruction -> Bool := inline_test_sub_at 8 8 12;
 
 private def inline_test_indirect (instruction : MirInstruction) : Bool :=
     if let MirCall _ _ target _ := (instruction : MirInstruction) then
@@ -82,6 +84,173 @@ private def inline_test_size : Test :=
     | Right _, Left _ => test_fail name "optimized emission failed"
     | Left _, Left _ => test_fail name "both emissions failed" end;
 
+private def inline_test_policy (level : NativeOptLevel) (lto : NativeLto) (hot : String) : NativeOptimization :=
+    let bytes := str_codes hot in
+    NativeOptimizationOf level lto False (fun (symbol : List Nat) => if pe_bytes_equal symbol bytes then 17 else 0);
+
+private def inline_test_checked (name : String) (policy : NativeOptimization) (limits : MirLimits)
+    (program : MirProgram) (changed : Bool) (inspect : MirProgram -> Bool) : Test :=
+    match mir_validate limits program with | Left _ => test_fail name "original MIR validation failed"
+    | Right checked => match mir_inline_program_with policy limits checked with | Left _ => test_fail name "inline failed"
+      | Right candidate => match candidate with
+        | Nothing => assert_true name (notb changed && inspect program)
+        | Just updated => match mir_validate limits updated with | Left _ => test_fail name "rewritten MIR validation failed"
+          | Right _ => assert_true name (changed && inspect updated) end end end end;
+
+private def inline_test_caller (id count : Nat) (actuals : List MirValue) : MirFunction :=
+    let call := MirCall MirNoGc (Just Nat 8) (MirDirect 2) actuals in
+    let body := Cons MirInstruction (MirMove 8 (mir_fixture_nat MirU32 50))
+      (Cons MirInstruction (MirMove 12 (mir_fixture_nat MirU32 8)) (replicate MirInstruction call count)) in
+    MirFunctionDef id (str_codes (if eq_nat id 1 then "entry" else "other")) []
+      [MirLocalDef 8 MirU32, MirLocalDef 12 MirU32] (Just MirType MirU32) 0
+      [MirBlockDef 0 body (MirReturn (Just MirValue (MirUse 8)))];
+
+private def inline_test_inspect (id : Nat) (inspect : List MirLocal -> List MirInstruction -> Bool)
+    (program : MirProgram) : Bool :=
+    let (MirProgramDef functions _ _ _) := program in
+    match mir_find_function id functions with | Nothing => False
+    | Just function => let (MirFunctionDef _ _ _ locals _ _ blocks) := function in
+      inspect locals (concat_map MirBlock MirInstruction (fun (block : MirBlock) =>
+        let (MirBlockDef _ body _) := block in body) blocks) end;
+
+private def inline_test_call_count (target : Nat) : List MirInstruction -> Nat :=
+    count_if MirInstruction (fun (op : MirInstruction) =>
+      if let MirCall _ _ callee _ := op then
+        match callee with | MirDirect id => eq_nat id target | MirIndirect _ _ => False end
+      else False);
+
+private def inline_test_counts (target calls locals : Nat) (declared : List MirLocal) (body : List MirInstruction) : Bool :=
+    eq_nat (inline_test_call_count target body) calls && eq_nat (length MirLocal declared) locals;
+
+private def inline_test_repeated_leaf (count : Nat) : MirFunction :=
+    inline_test_leaf (replicate MirInstruction (inline_test_delta MirSub) count) (MirUse 8);
+
+private def inline_test_gate (name : String) (policy : NativeOptimization) (leaf : MirFunction) (gc : MirGc)
+    (expected : Bool) : Test :=
+    inline_test_checked name policy mir_default_limits (inline_test_program leaf gc False) expected
+      (inline_test_inspect 1 (fun (_ : List MirLocal) (body : List MirInstruction) =>
+        eq_nat (inline_test_call_count 2 body) (if expected then 0 else 1)));
+
+private def inline_test_alias_leaf : MirFunction :=
+    inline_test_leaf [MirBinaryOp 31 MirSub (MirUse 7) (MirUse 31),
+      MirBinaryOp 8 MirSub (MirUse 7) (MirUse 31), MirBinaryOp 7 MirSub (MirUse 7) (MirUse 8)] (MirUse 7);
+
+private def inline_test_alias_image (optimized : Bool) : Either NativeCodegenError NativeImage :=
+    let program := inline_test_program inline_test_alias_leaf MirNoGc False in
+    let level := if optimized then NativeOpt2 else NativeOpt0 in
+    match codegen_verified_program_with (inline_test_policy level NativeLtoThin "") mir_default_limits program with
+    | Left err => Left NativeCodegenError NativeImage err | Right verified => codegen_checked verified end;
+
+private def inline_test_alias (name : String) (source : Nat) : Test :=
+    let program := MirProgramDef [inline_test_caller 1 1 [MirUse source, MirUse 8], inline_test_alias_leaf] [] [] 1 in
+    let inspect (locals : List MirLocal) (body : List MirInstruction) : Bool :=
+      let temp (i : Nat) : Nat := mir_local_id (nth MirLocal (MirLocalDef 8 MirRawPtr) i locals) in
+      let op (i : Nat) : MirInstruction := nth MirInstruction (MirManagedContext 0) i body in
+      let first := temp 2 in
+      let second := temp 3 in
+      inline_test_counts 2 0 4 locals body &&
+        inline_test_sub_at first 8 source (op 2) &&
+        inline_test_sub_at second 8 first (op 3) &&
+        inline_test_sub_at 8 8 second (op 4) in
+    inline_test_checked name (inline_test_policy NativeOpt2 NativeLtoThin "") mir_default_limits program True
+      (inline_test_inspect 1 inspect);
+
+private def inline_test_earlier_return : Test :=
+    let leaf := inline_test_leaf [MirBinaryOp 31 MirSub (MirUse 7) (MirUse 31), inline_test_delta MirAdd] (MirUse 31) in
+    let program := MirProgramDef [inline_test_caller 1 1 inline_test_args, leaf] [] [] 1 in
+    let inspect (locals : List MirLocal) (body : List MirInstruction) : Bool :=
+      let saved := mir_local_id (nth MirLocal (MirLocalDef 8 MirRawPtr) 2 locals) in
+      let final_op := nth MirInstruction (MirManagedContext 0) 4 body in
+      if let MirMove dest value := (final_op : MirInstruction) then
+        if let MirUse id := (value : MirValue) then inline_test_counts 2 0 4 locals body && eq_nat dest 8 && eq_nat id saved
+        else False
+      else False in
+    inline_test_checked "The return reads the last write to its slot before a different result"
+      (inline_test_policy NativeOpt2 NativeLtoThin "") mir_default_limits program True (inline_test_inspect 1 inspect);
+
+private def inline_test_typed : Test :=
+    let leaf := MirFunctionDef 2 (str_codes "compare") inline_test_params [MirLocalDef 17 MirU8, MirLocalDef 8 MirU32]
+      (Just MirType MirU32) 0 [MirBlockDef 0 [MirCompare 17 MirLess (MirUse 31) (MirUse 7),
+        MirConvert 8 MirZeroExtend (MirUse 17)] (MirReturn (Just MirValue (MirUse 8)))] in
+    let program := MirProgramDef [inline_test_caller 1 1 inline_test_args, leaf] [] [] 1 in
+    inline_test_checked "A comparison temporary keeps its U8 type before a U32 conversion"
+      (inline_test_policy NativeOpt2 NativeLtoThin "") mir_default_limits program True
+      (inline_test_inspect 1 (fun (locals : List MirLocal) (body : List MirInstruction) =>
+        inline_test_counts 2 0 3 locals body &&
+          mir_type_equal (mir_local_type (nth MirLocal (MirLocalDef 0 MirRawPtr) 2 locals)) MirU8));
+
+private def inline_test_original_index : Test :=
+    let leaf := inline_test_repeated_leaf 2 in
+    let (MirFunctionDef _ _ args locals result entry blocks) := leaf in
+    let inner := MirFunctionDef 3 (str_codes "inner") args locals result entry blocks in
+    let wrapper := inline_test_leaf [MirCall MirNoGc (Just Nat 8) (MirDirect 3) [MirUse 31, MirUse 7]] (MirUse 8) in
+    let program := MirProgramDef [inner, wrapper, inline_test_caller 1 1 inline_test_args] [] [] 1 in
+    inline_test_checked "A newly inlined wrapper stays a call in the same pass"
+      (inline_test_policy NativeOpt3 NativeLtoFat "delta") mir_default_limits program True
+      (fun (updated : MirProgram) => inline_test_inspect 1 (inline_test_counts 2 1 2) updated &&
+        inline_test_inspect 2 (inline_test_counts 3 0 2) updated);
+
+private def inline_test_block_temps : Test :=
+    let call := MirCall MirNoGc (Just Nat 8) (MirDirect 2) [MirUse 9, MirUse 10] in
+    let wrapper := MirFunctionDef 3 (str_codes "wrapper") [MirLocalDef 9 MirU32, MirLocalDef 10 MirU32] [MirLocalDef 8 MirU32]
+      (Just MirType MirU32) 4 [MirBlockDef 4 [call] (MirJump 5), MirBlockDef 5 [call] (MirReturn (Just MirValue (MirUse 8)))] in
+    let program := MirProgramDef [inline_test_caller 1 0 inline_test_args, wrapper, inline_test_repeated_leaf 2] [] [] 1 in
+    inline_test_checked "Temporaries in consecutive blocks keep distinct IDs from each other and the parameters"
+      (inline_test_policy NativeOpt2 NativeLtoThin "") mir_default_limits program True
+      (inline_test_inspect 3 (inline_test_counts 2 0 3));
+
+private def inline_test_global_cap : Test :=
+    let program := MirProgramDef [inline_test_caller 1 11 inline_test_args, inline_test_caller 3 11 inline_test_args,
+      inline_test_repeated_leaf 4] [] [] 1 in
+    inline_test_checked "ThinLTO shares its 64 additional instructions across callers"
+      (inline_test_policy NativeOpt2 NativeLtoThin "") mir_default_limits program True
+      (fun (updated : MirProgram) => inline_test_inspect 1 (inline_test_counts 2 0 35) updated &&
+        inline_test_inspect 3 (inline_test_counts 2 1 32) updated);
+
+private def inline_test_node_room (name : String) (room calls : Nat) : Test :=
+    let functions : List MirFunction := [inline_test_caller 1 2 inline_test_args, inline_test_repeated_leaf 2] in
+    let program := MirProgramDef functions [] [] 1 in
+    let (MirLimitsWith nodes bytes flow) := mir_default_limits in
+    match mir_count_functions functions nodes with | Left _ => test_fail name "could not measure original nodes"
+    | Right spare => inline_test_checked name (inline_test_policy NativeOpt2 NativeLtoFat "")
+        (MirLimitsWith (add (sub nodes spare) room) bytes flow) program (ltb_nat calls 2)
+        (inline_test_inspect 1 (inline_test_counts 2 calls (add 2 (sub 2 calls)))) end;
+
+private def inline_test_wide_cases : List Test :=
+    let thin := inline_test_policy NativeOpt2 NativeLtoThin "" in
+    let fat := inline_test_policy NativeOpt2 NativeLtoFat "" in
+    let one := inline_test_repeated_leaf 1 in
+    let two := inline_test_repeated_leaf 2 in
+    let five := inline_test_repeated_leaf 5 in
+    let sub_op := inline_test_delta MirSub in
+    [inline_test_alias "Inlining reads the original result argument until the final write" 12,
+     inline_test_alias "Two formals with the same actual retain separate writes" 8,
+     inline_test_earlier_return, inline_test_typed, inline_test_original_index, inline_test_block_temps, inline_test_global_cap,
+     inline_test_node_room "Three remaining nodes keep both calls intact" 3 2,
+     inline_test_node_room "Four remaining nodes admit exactly one call expansion" 4 1,
+     inline_test_gate "ThinLTO leaves a cold five-operation call" thin five MirNoGc False,
+     inline_test_gate "FatLTO admits five operations" fat five MirNoGc True,
+     inline_test_gate "FatLTO bounds cold leaves at eight operations" fat (inline_test_repeated_leaf 9) MirNoGc False,
+     inline_test_gate "O3 admits two operations with LTO off" (inline_test_policy NativeOpt3 NativeLtoOff "") two MirNoGc True,
+     inline_test_gate "O3 widens the ThinLTO window" (inline_test_policy NativeOpt3 NativeLtoThin "") five MirNoGc True,
+     inline_test_gate "A nonzero weight for the callee widens its window"
+       (inline_test_policy NativeOpt2 NativeLtoThin "delta") five MirNoGc True,
+     inline_test_gate "An unrelated profile symbol leaves the callee cold"
+       (inline_test_policy NativeOpt2 NativeLtoThin "entry") five MirNoGc False,
+     inline_test_gate "O0 leaves a hot direct call intact under FatLTO"
+       (inline_test_policy NativeOpt0 NativeLtoFat "delta") one MirNoGc False,
+     inline_test_gate "Oz preserves calls under FatLTO"
+       (inline_test_policy NativeOptZ NativeLtoFat "delta") one MirNoGc False,
+     inline_test_gate "Os keeps the one-instruction replacement budget"
+       (inline_test_policy NativeOptS NativeLtoFat "delta") two MirNoGc False,
+     inline_test_gate "FatLTO retains a MayGc site" fat inline_test_alias_leaf MirMayGc False,
+     inline_test_gate "FatLTO retains a remainder trap"
+       fat (inline_test_leaf [sub_op, inline_test_delta MirRem] (MirUse 8)) MirNoGc False,
+     inline_test_gate "A floating-point bit cast keeps its call after an integer prefix"
+       fat (inline_test_leaf [sub_op, MirConvert 8 MirReinterpret (mir_fixture_nat MirF32 0)] (MirUse 8)) MirNoGc False,
+     inline_test_gate "FatLTO retains an observable store"
+       fat (inline_test_leaf [sub_op, MirStore (mir_fixture_nat MirRawPtr 0) (codegen_disp 0) (MirUse 8)] (MirUse 8)) MirNoGc False];
+
 def native_mir_inline_tests : List Test :=
     let sub_op : MirInstruction := inline_test_delta MirSub in
     let sub_leaf : MirFunction := inline_test_leaf [sub_op] (MirUse 8) in
@@ -94,7 +263,7 @@ def native_mir_inline_tests : List Test :=
       if let MirMove dest source := (instruction : MirInstruction) then
         if let MirUse source_id := (source : MirValue) then andb (eq_nat dest 8) (eq_nat source_id 12) else False
       else False in
-    [inline_test_changed "Inlining reads actual arguments before overwriting an aliased result" inline_test_input inline_test_sub False,
+    append Test [inline_test_changed "Inlining reads actual arguments before overwriting an aliased result" inline_test_input inline_test_sub False,
      inline_test_changed "A final copy can return the result through an overwritten parameter"
        (inline_test_program (inline_test_leaf [sub_op, copy_result] (MirUse 7)) MirNoGc False) inline_test_sub False,
      inline_test_changed "An address-taken leaf retains its callable body"
@@ -119,7 +288,7 @@ def native_mir_inline_tests : List Test :=
      inline_test_unchanged "A divide followed by a result copy retains the trap site"
        (inline_test_leaf [inline_test_delta MirDiv, copy_result] (MirUse 7)) MirNoGc,
      inline_test_unchanged "An extra stack local exceeds the leaf frame budget" extra_slot MirNoGc,
-     inline_test_size];
+     inline_test_size] inline_test_wide_cases;
 
 -- @entry main
 def main : IO Unit :=
@@ -127,9 +296,13 @@ def main : IO Unit :=
        match drop String 1 arguments with
        | Nil => test_run native_mir_inline_tests
        | Cons mode rest =>
-         if andb (nullb String rest) (orb (str_eq mode "--baseline") (str_eq mode "--inlined")) then
-           match inline_test_image (str_eq mode "--inlined") with
+         let inlined := str_eq mode "--inlined" in
+         let lto := str_eq mode "--lto" in
+         let alias_fixture := lto || str_eq mode "--lto-baseline" in
+         if nullb String rest && (str_eq mode "--baseline" || inlined || alias_fixture) then
+           let generated := if alias_fixture then inline_test_alias_image lto else inline_test_image inlined in
+           match generated with
            | Left _ => do eprintln "inline fixture PE generation failed"; exit 2
            | Right image => let (NativeImageOf pe _) := image in
              let (PeImageFile bytes _) := pe in println (str_join "," (map Nat String str_of_nat bytes)) end
-         else do eprintln "expected --baseline or --inlined"; exit 2 end;
+         else do eprintln "expected --baseline, --inlined, --lto-baseline or --lto"; exit 2 end;

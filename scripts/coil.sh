@@ -29,7 +29,7 @@ usage() {
 		"  coil lint [--deny] [--profile project|strict|release] [--family language|style|semantic] [PATH...]" \
 		"  coil test [PATH...]" \
 		"  coil doc [--check] [--out DIR] FILE..." \
-		"  coil build FILE.ouro [--backend native] [--target x86_64-windows|x86_64-windows-kernel] [--out FILE] [--noalloc NAME] [--tailrec NAME]" \
+		"  coil build FILE.ouro [--backend native] [--target x86_64-windows|x86_64-windows-kernel] [--out FILE] [--noalloc NAME] [--tailrec NAME] [--profile dev|release|dist] [--opt-level 0|1|2|3|s|z] [--lto off|thin|fat] [--incremental true|false] [--profile-file PATH] [--profile-use PATH]" \
 		"  coil build FILE.ouro --target wasm32 (--export NAME | --abi FILE) --out DIR [browser toolchain options]" \
 		"  coil build [--profile dev|release]" \
 		"  coil run FILE.ouro" \

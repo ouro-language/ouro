@@ -362,6 +362,77 @@ produce a `coil:` diagnostic and exit 1. Completed child exit codes, including
 259, are preserved. Process cancellation uses the inherited-process runtime's
 owned-job cleanup contract.
 
+### Native optimization profiles
+
+Use `--profile` with `coil build FILE.ouro` or `coil build --program NAME` for
+a Windows x86-64 user program. Without tuning options the builder retains
+the bootstrap pipeline and writes only the requested image.
+
+| Profile | `--opt-level` | `--lto` | `--incremental` |
+| --- | --- | --- | --- |
+| `dev` | `1` | `off` | `true` |
+| `release` | `3` | `thin` | `true` |
+| `dist` | `3` | `fat` | `false` |
+
+Individual flags override the selected profile. For example,
+`coil build tests/native_managed/source_static_arrays.ouro --profile release --lto fat --incremental false`
+uses level 3 and the whole-program specialization budget. With individual
+flags alone, the starting values are `2`, `off` and `false`.
+
+| Level | Main decisions |
+| --- | --- |
+| `0` | Validate and emit MIR. Skip the optional MIR passes and register reuse. |
+| `1` | Inline small leaves, remove unreachable functions, fold integer constants and discard dead scalar writes. |
+| `2` | Also unbox eligible folds, reuse scalar expressions and optimize guards and tail loops. |
+| `3` | Increase budgets, merge eligible blocks, unroll short even loops and use four volatile registers. |
+| `s` | Keep single-operation inlining and avoid loop expansion. |
+| `z` | Skip inlining and use a larger scalar cleanup budget. |
+
+Link-time optimization (LTO) uses the combined program MIR. `off` uses
+the local budget. `thin` and `fat` expand the budgets for inlining and
+scalar cleanup. `fat` can also share the cost of one scalar worker across
+several calls. The [pass rules](architecture.md#native-optimization-passes)
+limit both code growth and analysis work. Compare time and image size on
+your own input when choosing a level.
+
+Use `--profile-file PATH` to read a separate UTF-8 file. This selects
+`dev` unless `--profile` selects another table. The file accepts the three
+tables below, their literal keys and values, blank lines and `#` comments.
+Each table and each key in a table may occur once. Missing keys retain the
+preset. Unknown keys and tables fail even in an unselected profile.
+The limits are 64 KiB and 1,024 lines. The builder does not search for a
+file or change the format of `Ouro.seal`.
+
+```toml
+[profile.dev]
+opt-level = 1
+lto = "off"
+incremental = true
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+incremental = true
+
+[profile.dist]
+opt-level = 3
+lto = "fat"
+incremental = false
+```
+
+For profile-guided inlining, pass `--profile-use PATH` with execution
+counts from a representative run. Supply one exact MIR function name,
+one tab and its unsigned decimal count per line. Use printable ASCII names
+without spaces, up to 255 bytes. Counts fit in 64 bits and at most 20
+digits. The file has no header. It accepts LF or CRLF and at most 4,096
+rows and 1 MiB. Duplicate names fail. A positive count gives that leaf
+two additional instruction slots when the level permits expansion. Missing
+or zero counts add no slots. The compiler consumes external counts and
+does not instrument the program.
+
+Incremental builds can write `OUT.exe.ouro-cache` beside the executable.
+See [cache validation](build.md#native-function-cache) before sharing outputs.
+
 ### Windows x64 kernel image
 
 Select the experimental `x86_64-windows-kernel` target explicitly. With no
@@ -1662,6 +1733,9 @@ The probe must print `NATIVE_CODEGEN_THREADS_OK`. The last command builds
 immediately. Enter `build` after an edit and `quit` to exit with the last
 build status. The session accepts up to 64 builds. Omit `--watch` for one
 build. Use a separate output path and keep inputs stable during each build.
+Append [native optimization options](#native-optimization-profiles) after
+the output path. Each build reads the selected files again. The session
+uses in-memory caches. Setting `--incremental false` disables reuse.
 The session targets Windows user programs with the default entry and fuel.
 It prints the output path on success. On stderr, `DEV_WORKERS` counts
 accepted worker results and `DEV_CACHE` reports frontend and function reuse.

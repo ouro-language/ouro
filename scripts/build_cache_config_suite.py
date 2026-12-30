@@ -6356,6 +6356,10 @@ def test_hosted_build_target_selection(tmp: Path) -> None:
         (("--out", "first.exe", "--out", "second.exe"), 2, "ouro1: duplicate option --out"),
         (("--target", "--backend", "native"), 2, "ouro1: --target requires a value"),
         (("--out", ""), 2, "ouro1: --out requires a value"),
+        (("--profile", "release", "--profile", "dist"), 2, "ouro1: duplicate option --profile"),
+        (("--lto", "thin", "--lto", "off"), 2, "ouro1: duplicate option --lto"),
+        (("--incremental", ""), 2, "ouro1: --incremental requires a value"),
+        (("--profile-file", "--profile-use", "weights"), 2, "ouro1: --profile-file requires a value"),
     ):
         result = invoke(*options)
         assert (result.returncode, result.stdout, result.stderr) == (status, "", diagnostic + "\n"), result
@@ -6364,6 +6368,20 @@ def test_hosted_build_target_selection(tmp: Path) -> None:
     assert (default.returncode, default.stdout, default.stderr) == (0, "input.ouro input.exe\n", ""), default
     explicit = invoke("--backend", "native", "--target", "x86_64-windows", "--out", "selected.exe")
     assert (explicit.returncode, explicit.stdout, explicit.stderr) == (0, "input.ouro selected.exe\n", ""), explicit
+
+    tuning = (
+        ("--profile", "dist"), ("--opt-level", "z"), ("--lto", "thin"), ("--incremental", "false"),
+        ("--profile-file", "configs/release profile.toml"), ("--profile-use", "profiles/hot=counts"),
+    )
+    source_dispatch = ["--coil-dispatch", "build", "input.ouro", "--out", "tuned image.exe"]
+    for flag, value in tuning:
+        tuned = invoke(flag, value, "--out", "tuned image.exe")
+        assert (tuned.returncode, tuned.stderr) == (0, ""), tuned
+        assert tuned.stdout.splitlines() == [*source_dispatch, flag, value], tuned
+    arguments = [word for pair in tuning for word in pair]
+    tuned = invoke("--tailrec", "loop", *arguments, "--out", "tuned image.exe")
+    assert (tuned.returncode, tuned.stderr) == (0, ""), tuned
+    assert tuned.stdout.splitlines() == [*source_dispatch, "--tailrec", "loop", *arguments], tuned
 
     kernel_target = ("--target", "x86_64-windows-kernel")
     kernel = invoke(*kernel_target)
@@ -6391,6 +6409,22 @@ def test_hosted_build_target_selection(tmp: Path) -> None:
     assert named_words[:4] == ["--coil-dispatch", "build", "sample.ouro", "--out"], named_words
     assert len(named_words) == 7 and named_words[4].endswith("/_build/native/main.sys"), named_words
     assert named_words[5:] == list(kernel_target), named_words
+
+    caller = repo / "named project"
+    caller.mkdir()
+    shutil.copyfile(repo / "Ouro.seal", caller / "Ouro.seal")
+    (caller / "sample.ouro").touch()
+    tuned = subprocess.run(
+        [shell, "../scripts/ouro1.sh", "build", "--program", "main", *arguments, "--out", "tuned image.exe"],
+        cwd=caller, env=env, text=True, capture_output=True, timeout=30, check=False,
+    )
+    assert (tuned.returncode, tuned.stderr) == (0, ""), tuned
+    words = tuned.stdout.splitlines()
+    assert words[:4] == ["--coil-dispatch", "build", "named project/sample.ouro", "--out"], words
+    assert words[4].endswith("/named project/tuned image.exe"), words
+    assert words[5:-4] == arguments[:-4] and words[-4::2] == ["--profile-file", "--profile-use"], words
+    assert words[-3].endswith("/named project/configs/release profile.toml"), words
+    assert words[-1].endswith("/named project/profiles/hot=counts"), words
 
     (repo / "scripts/browser_wasm_build.py").write_text(
         "import json, sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="utf-8",

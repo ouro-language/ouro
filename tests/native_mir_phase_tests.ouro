@@ -1,5 +1,108 @@
 import "native_mir_phase_fixtures.ouro";
+import "native_mir_chain_tests.ouro" as Chains;
+import "native_optimization_tests.ouro" as Profiles;
 import "../std/num.ouro" exposing (nat_range_count);
+import "../compiler/native/mir_simplify.ouro" exposing (mir_simplify_program);
+import "../compiler/native/codegen_dependencies.ouro" exposing (dev_function_words);
+
+private def mir_simplify_leaf (args locals : List MirLocal) (result : MirType) (id : Nat)
+    (instructions : List MirInstruction) : MirFunction :=
+    MirFunctionDef 2 b"scalar" args locals (Just MirType result) 0
+      [MirBlockDef 0 instructions (MirReturn (Just MirValue (MirUse id)))];
+
+private def mir_simplify_law (name : String) (level : NativeOptLevel) (limits : MirLimits)
+    (original : MirFunction) (expected : Maybe MirFunction) : Test :=
+    let policy := NativeOptimizationOf level NativeLtoOff False (fun (_ : List Nat) => 0) in
+    let input := mir_phase_functions [mir_phase_good_function 1, original] 1 in
+    match mir_validate mir_default_limits input with | Left err => test_fail name (mir_test_error_text err)
+    | Right checked => match mir_simplify_program policy limits checked with
+      | Left err => test_fail name (mir_test_error_text err)
+      | Right update => match update, expected with
+        | Nothing, Nothing => assert_true name True
+        | Nothing, Just _ => test_fail name "missing MIR change"
+        | Just _, Nothing => test_fail name "unexpected MIR change"
+        | Just program, Just target => match mir_validate limits program with
+          | Left err => test_fail name (mir_test_error_text err)
+          | Right _ => let (MirProgramDef functions _ _ _) := program in
+            match mir_find_function 2 functions with | Nothing => test_fail name "missing function"
+            | Just actual => assert_true name (pe_bytes_equal (dev_function_words actual) (dev_function_words target)) end
+          end end end end;
+
+private def mir_simplify_tests : List Test :=
+    let check (name : String) (level : NativeOptLevel) : MirFunction -> Maybe MirFunction -> Test :=
+      mir_simplify_law name level mir_default_limits in
+    let u32 := mir_fixture_nat MirU32 in
+    let i8 := mir_fixture_nat MirI8 in
+    let narrow := mir_simplify_leaf [] [MirLocalDef 3 MirI8, MirLocalDef 4 MirI16] MirI16 4 in
+    let chain := narrow [MirMove 3 (i8 127), MirBinaryOp 3 MirAdd (MirUse 3) (i8 1),
+      MirBinaryOp 3 MirShr (MirUse 3) (u32 9), MirConvert 4 MirSignExtend (MirUse 3)] in
+    let flags (body : List MirInstruction) : MirFunction := MirFunctionDef 2 b"flags" [MirLocalDef 3 MirRawPtr]
+      [MirLocalDef 4 MirU8] mir_fixture_void 0 [MirBlockDef 0 body (MirReturn mir_fixture_no_value)] in
+    let store (offset : Nat) : MirInstruction := MirStore (MirUse 3) (codegen_disp offset) (MirUse 4) in
+    let unsigned := mir_fixture_nat MirU8 in
+    let relations := flags [MirCompare 4 MirLessEqual (i8 255) (i8 0), store 0,
+      MirCompare 4 MirGreaterEqual (i8 255) (i8 0), store 1, MirCompare 4 MirGreater (unsigned 255) (unsigned 0), store 2,
+      MirCompare 4 MirNotEqual (i8 42) (i8 42), store 3] in
+    let flag (value : Nat) : MirInstruction := MirMove 4 (unsigned value) in
+    let params := [MirLocalDef 3 MirU32, MirLocalDef 4 MirU32, MirLocalDef 5 MirU32] in
+    let scalar := mir_simplify_leaf params [MirLocalDef 6 MirU32, MirLocalDef 7 MirU32, MirLocalDef 8 MirU32] MirU32 8 in
+    let add_to (id : Nat) : MirInstruction := MirBinaryOp id MirAdd (MirUse 3) (MirUse 4) in
+    let combine := MirBinaryOp 8 MirSub (MirUse 6) (MirUse 7) in
+    let repeats := scalar [add_to 6, add_to 7, combine] in
+    let copied := scalar [MirMove 6 (u32 42), MirMove 7 (MirUse 6), MirMove 6 (u32 35), combine] in
+    let overwrite := MirMove 6 (MirUse 5) in
+    let alias := MirBinaryOp 8 MirSub (MirUse 3) (MirUse 7) in
+    let barrier := MirCall MirMayGc (Nothing Nat) (MirDirect 1) [] in
+    let scalar_call := scalar [add_to 6, barrier, add_to 7, combine] in
+    let convert := mir_simplify_leaf [MirLocalDef 3 MirU8]
+      [MirLocalDef 4 MirU16, MirLocalDef 5 MirU32, MirLocalDef 6 MirU32, MirLocalDef 7 MirU8] MirU8 7 in
+    let widths := convert [MirConvert 4 MirZeroExtend (MirUse 3), MirConvert 5 MirZeroExtend (MirUse 3),
+      MirConvert 6 MirZeroExtend (MirUse 4), MirCompare 7 MirEqual (MirUse 5) (MirUse 6)] in
+    let graph (blocks : List MirBlock) : MirFunction := MirFunctionDef 2 b"graph" [MirLocalDef 3 MirU8]
+      [MirLocalDef 4 MirU32, MirLocalDef 5 MirU32] (Just MirType MirU32) 0 blocks in
+    let diamond (prefix : List MirInstruction) : MirFunction := graph
+      [MirBlockDef 0 prefix (MirBranch (MirUse 3) 2 1),
+       MirBlockDef 1 [MirMove 4 (u32 11)] (MirJump 3), MirBlockDef 2 [MirMove 4 (u32 22)] (MirJump 3),
+       MirBlockDef 3 [MirBinaryOp 5 MirAdd (MirUse 4) (u32 1)] (MirReturn (Just MirValue (MirUse 5)))] in
+    let loop := graph [MirBlockDef 0 [MirMove 4 (u32 0)] (MirJump 1),
+      MirBlockDef 1 [MirBinaryOp 4 MirAdd (MirUse 4) (u32 1)] (MirBranch (MirUse 3) 1 2),
+      MirBlockDef 2 [] (MirReturn (Just MirValue (MirUse 4)))] in
+    let operands := [MirLocalDef 3 MirRawPtr, MirLocalDef 4 MirManagedPtr] in
+    let storage := [MirLocalDef 5 MirU32, MirLocalDef 6 MirI8, MirLocalDef 7 MirManagedPtr, MirLocalDef 8 MirF32] in
+    let float := mir_fixture_nat MirF32 0 in
+    let effects := MirFunctionDef 2 b"effects" operands storage mir_fixture_void 0
+      [MirBlockDef 0 [MirLoad 5 (MirUse 3) (codegen_disp 0), MirStore (MirUse 3) (codegen_disp 0) (u32 42),
+        MirBinaryOp 5 MirDiv (u32 3) (u32 0), MirBinaryOp 6 MirRem (i8 128) (i8 255),
+        MirMove 7 (MirUse 4), barrier, MirBinaryOp 8 MirAdd float float] (MirReturn mir_fixture_no_value)] in
+    [check "MIR O1 folds signed wrapping, masked shift and extension through overwritten locals" NativeOpt1 chain
+       (Just MirFunction (narrow [MirMove 4 (mir_fixture_nat MirI16 65472)])),
+     check "MIR O1 folds ordered integer comparisons with the declared signedness" NativeOpt1 relations
+       (Just MirFunction (flags [flag 1, store 0, flag 0, store 1, flag 1, store 2, flag 0, store 3])),
+     check "MIR O0 keeps constant operations" NativeOpt0 chain (Nothing MirFunction),
+     check "MIR O1 keeps live dynamic expressions" NativeOpt1 repeats (Nothing MirFunction),
+     check "MIR O2 reuses the result of a live repeated expression" NativeOpt2 repeats
+       (Just MirFunction (scalar [add_to 6, MirMove 7 (MirUse 6), combine])),
+     check "MIR keeps the copied value after the source changes" NativeOpt1 copied
+       (Just MirFunction (scalar [MirMove 8 (mir_fixture_u32 (X64Bytes32 249 255 255 255))])),
+     check "MIR invalidates an expression when an operand is reassigned" NativeOpt3
+       (scalar [add_to 6, MirMove 3 (MirUse 5), add_to 7, combine]) (Nothing MirFunction),
+     check "MIR discards the dead producer after its result is overwritten" NativeOptZ
+       (scalar [add_to 6, overwrite, add_to 7, combine]) (Just MirFunction (scalar [overwrite, add_to 7, combine])),
+     check "MIR keeps an expression that reads its previous destination" NativeOpt2
+       (scalar [add_to 3, add_to 7, alias]) (Nothing MirFunction),
+     check "MIR includes conversion result width in the expression key" NativeOptS widths (Nothing MirFunction),
+     check "MIR keeps distinct incoming values at a CFG join" NativeOpt2 (diamond [MirMove 4 (u32 99)])
+       (Just MirFunction (diamond [])),
+     check "MIR keeps loop-carried scalar writes" NativeOpt3 loop (Nothing MirFunction),
+     check "MIR clears available expressions at a collecting call" NativeOpt2 scalar_call (Nothing MirFunction),
+     check "MIR retains traps, memory operations, managed copies, floating arithmetic and calls" NativeOpt3 effects (Nothing MirFunction),
+     mir_simplify_law "MIR skips scalar optimization at the node limit" NativeOpt3 (MirLimitsWith 1 1000 1000)
+       chain (Nothing MirFunction),
+     check "MIR skips an oversized function as a unit" NativeOpt1
+       (narrow (append MirInstruction (replicate MirInstruction (MirMove 3 (i8 0)) 48)
+         [MirConvert 4 MirSignExtend (MirUse 3)])) (Nothing MirFunction),
+     mir_simplify_law "MIR skips the function when scalar liveness exhausts its budget" NativeOpt3 (MirLimitsWith 1000 1000 1)
+       (diamond [MirMove 4 (u32 99)]) (Nothing MirFunction)];
 
 private def mir_phase_late_target (target : Nat) : MirProgram :=
     let functions : List MirFunction := map Nat MirFunction mir_phase_good_function (nat_range_count 2 256) in
@@ -27,6 +130,9 @@ def native_mir_phase_tests : List Test :=
     let invalid_import : MirExtern := MirExternDef MirNoGc 19 ([0] : List Nat) signature in
     let bad_signature : MirExtern := MirExternDef MirNoGc 33 [66] (MirSignatureOf [MirF32] mir_fixture_void) in
     let pointer := mir_fixture_nat MirRawPtr 0 in
+    let profiles := map (Pair String Bool) Test (fun (law : Pair String Bool) =>
+      let (MkPair name ok) := law in assert_true name ok) Profiles.native_optimization_laws in
+    append Test (append Test profiles (append Test Chains.native_mir_chain_tests mir_simplify_tests))
     [mir_phase_same "MIR callback composition preserves control validation" mir_default_limits mir_fixture_control,
       mir_phase_same "MIR callback composition preserves arithmetic validation" mir_default_limits mir_fixture_arithmetic,
       mir_phase_same "MIR callback composition preserves memory validation" mir_default_limits mir_fixture_memory,

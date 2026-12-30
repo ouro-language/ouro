@@ -64,14 +64,22 @@ private def register_test_store (width : X64Width) (offset : Nat) (source : X64R
 private def register_test_use (instructions : List MirInstruction) (result : Nat) : MirBlock :=
     MirBlockDef 0 instructions (MirReturn (Just MirValue (MirUse result)));
 
-private def register_test_atoms (name : String) (locals : List MirLocal) (block : MirBlock)
+private def register_test_selector (level : Maybe NativeOptLevel) (name : String) (locals : List MirLocal) (block : MirBlock)
     (successors : List MirBlock) (holds : List CodegenAtom -> Bool) : Test :=
     let blocks : List MirBlock := Cons MirBlock block successors in
     let function : MirFunction := MirFunctionDef 1 [114] [] locals (Nothing MirType) 0 blocks in
+    let program : MirProgram := MirProgramDef [function] [] [] 1 in
     let (CodegenFrameOf allocation slots) := codegen_frame function in
-    match codegen_block (MirProgramDef [function] [] [] 1) slots allocation [] blocks block with
+    let result := match level with | Nothing => codegen_block program slots allocation [] blocks block
+      | Just selected => let policy := NativeOptimizationOf selected NativeLtoOff False (fun (_ : List Nat) => 0) in
+        codegen_select_blocks_optimized policy (codegen_index_slots slots) (codegen_list_symbols program)
+          (codegen_runtime_id program) (codegen_runtime_budget_offset program) slots allocation [] blocks block end in
+    match result with
     | Left _ => test_fail name "codegen rejected the block"
     | Right atoms => assert_true name (holds atoms) end;
+
+private def register_test_atoms : String -> List MirLocal -> MirBlock -> List MirBlock -> (List CodegenAtom -> Bool) -> Test :=
+    register_test_selector (Nothing NativeOptLevel);
 
 private def register_test_chain : Test :=
     register_test_atoms "Scalar live ranges share two registers through repeated reads and writes" register_test_locals
@@ -107,6 +115,54 @@ private def register_test_pressure : Test :=
         andb (any CodegenAtom (register_test_store X64Bits32 48 X64Rax) atoms)
           (andb (any CodegenAtom (register_test_load X64Bits32 48) atoms)
             (notb (any Nat (fun (offset : Nat) => any CodegenAtom (register_test_slot_access offset) atoms) [40,44]))));
+
+private def register_test_eviction : Test :=
+    register_test_atoms "Linear scan spills the longest idle range before three reads of a shorter range" register_test_locals
+      (register_test_use [
+        MirMove 2 (MirUse 0), MirMove 3 (MirUse 1), MirMove 4 (register_test_bits 17),
+        MirBinaryOp 5 MirAdd (MirUse 2) (MirUse 4), MirBinaryOp 5 MirXor (MirUse 5) (MirUse 4),
+        MirBinaryOp 6 MirSub (MirUse 5) (MirUse 4), MirBinaryOp 7 MirAdd (MirUse 6) (MirUse 3)] 7) []
+      (fun (atoms : List CodegenAtom) =>
+        let before_new (atom : CodegenAtom) := notb (register_test_instruction (X64MovImm32 X64R9 (pe_word32 17)) atom) in
+        let before := take_while CodegenAtom before_new atoms in
+        let after := drop_while CodegenAtom before_new atoms in
+        let binary (op : X64Arithmetic) := any CodegenAtom
+          (register_test_instruction (X64ArithmeticReg X64Bits32 op X64R8 X64R9)) after in
+        all Bool (fun (ok : Bool) => ok)
+          [any CodegenAtom (register_test_store X64Bits32 44 X64R9) before, any CodegenAtom (register_test_load X64Bits32 44) after,
+           binary X64Add, binary X64Xor, binary X64Subtract,
+           notb (any Nat (fun (offset : Nat) => any CodegenAtom (register_test_slot_access offset) atoms) [40,48,52,56,60])]);
+
+private def register_test_extended_span : Test :=
+    let add_one := MirBinaryOp 3 MirAdd (MirUse 3) (register_test_bits 1) in
+    let body := append MirInstruction [MirMove 2 (MirUse 0), MirMove 3 (MirUse 2)]
+      (append MirInstruction (replicate MirInstruction add_one 7) [MirBinaryOp 4 MirAdd (MirUse 3) (MirUse 2)]) in
+    register_test_atoms "A live range crosses the initial eight-instruction search without a spill" register_test_locals
+      (register_test_use body 4) [] (fun (atoms : List CodegenAtom) =>
+        any CodegenAtom (register_test_instruction (X64ArithmeticReg X64Bits32 X64Add X64Rax X64R8)) atoms &&
+        notb (any Nat (fun (offset : Nat) => any CodegenAtom (register_test_slot_access offset) atoms) [40,44,48]));
+
+private def register_test_policy_alias (level : NativeOptLevel) (name : String) (reg : X64Register) (stack : Bool) : Test :=
+    register_test_selector (Just NativeOptLevel level) name register_test_locals
+      (register_test_use [MirMove 2 (register_test_bits 20), MirMove 3 (register_test_bits 5), MirMove 4 (register_test_bits 3),
+        MirBinaryOp 4 MirSub (register_test_bits 17) (MirUse 4), MirBinaryOp 5 MirAdd (MirUse 2) (MirUse 3),
+        MirBinaryOp 6 MirXor (MirUse 4) (MirUse 5)] 6) [] (fun (atoms : List CodegenAtom) =>
+        any CodegenAtom (register_test_instruction (X64ArithmeticReg X64Bits32 X64Subtract X64Rax reg)) atoms &&
+        all Nat (fun (offset : Nat) => compiler_bool_equal stack (any CodegenAtom (register_test_slot_access offset) atoms)) [40,44,48]);
+
+private def register_test_o3_barrier (name : String) (barrier : MirInstruction) (clobber : CodegenAtom -> Bool) : Test :=
+    register_test_selector (Just NativeOptLevel NativeOpt3) name register_test_locals
+      (register_test_use [MirMove 2 (register_test_bits 2), MirMove 3 (register_test_bits 3),
+        MirMove 4 (register_test_bits 4), MirMove 5 (register_test_bits 5), MirBinaryOp 6 MirXor (MirUse 2) (MirUse 3),
+        MirBinaryOp 7 MirSub (MirUse 4) (MirUse 5), MirBinaryOp 8 MirAdd (MirUse 6) (MirUse 7),
+        barrier, MirBinaryOp 8 MirSub (MirUse 4) (MirUse 5)] 8) [] (fun (atoms : List CodegenAtom) =>
+        let pending (atom : CodegenAtom) := notb (clobber atom) in
+        let before := take_while CodegenAtom pending atoms in
+        let after := drop_while CodegenAtom pending atoms in
+        all Bool (fun (ok : Bool) => ok)
+          [any CodegenAtom (register_test_store X64Bits32 48 X64Rcx) before,
+           any CodegenAtom (register_test_store X64Bits32 52 X64Rdx) before,
+           any CodegenAtom (register_test_load X64Bits32 48) after, any CodegenAtom (register_test_load X64Bits32 52) after]);
 
 private def register_test_edge : Test :=
     let block : MirBlock := MirBlockDef 0 [
@@ -287,6 +343,15 @@ def native_codegen_register_tests : List Test :=
     let one := X64Words64 (pe_word32 1) codegen_zero in
     let sign_bit := X64Bytes32 0 0 0 128 in
     [register_test_chain, register_test_right_alias, register_test_pressure, register_test_edge,
+      register_test_eviction, register_test_extended_span,
+      register_test_policy_alias NativeOpt0 "O0 reloads the three operands from stack slots" X64R10 True,
+      register_test_policy_alias NativeOpt3 "O3 preserves the right operand when RCX is reused" X64Rcx False,
+      register_test_o3_barrier "O3 spills before a variable shift"
+        (MirBinaryOp 8 MirShl (MirUse 8) (MirUse 0))
+        (register_test_instruction (X64ShiftCL X64Bits32 X64ShiftLeft X64Rax)),
+      register_test_o3_barrier "O3 spills before a call"
+        (MirCall MirMayGc (Nothing Nat) (MirDirect 99) [MirUse 8])
+        (fun (atom : CodegenAtom) => if let CodegenImportCall _ := atom then True else False),
       register_loop_body_test "U32 recurrence carries both values across the backedge" MirU32 one True,
       register_loop_body_test "U64 recurrence carries both values across the backedge" MirU64 one True,
       register_loop_body_test "USize adds 0x7fffffff directly"

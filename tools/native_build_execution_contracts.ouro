@@ -1,6 +1,6 @@
 import "../compiler/native/codegen_kernel.ouro", "../compiler/native/lower.ouro",
   "../compiler/native/execution_contracts.ouro", "../compiler/native/managed_stdio_compile.ouro",
-  "../compiler/native/codegen.ouro", "../compiler/native/mir.ouro", "native_build_core.ouro",
+  "../compiler/native/codegen.ouro", "../compiler/native/mir.ouro", "../compiler/native/mir_model.ouro", "native_build_core.ouro",
   "../compiler/native/lower_model.ouro", "../compiler/native/errors_model.ouro", "../compiler/checked_program.ouro",
   "../compiler/source_text.ouro", "../compiler/pipeline_abi.ouro", "../std/listx.ouro";
 
@@ -60,17 +60,18 @@ private def execution_check_targets (limits : MirLimits) (program : MirProgram)
 def execution_backend_error (error : NativeCodegenError) : NativeBuildFailure :=
     NativeBuildSource (NativeSourceLowerError (LowerBackendFailure error));
 
-private def execution_compile (limits : MirLimits) (program : MirProgram) (targets : List ExecutionTarget)
-    : Either NativeBuildFailure NativeImage :=
-    let roots : List Nat := map ExecutionTarget Nat (fun (target : ExecutionTarget) =>
+private def execution_verify (optimize : List Nat -> MirLimits -> MirCheckedProgram -> Either MirError MirProgram)
+    (limits : MirLimits) (program : MirProgram) (targets : List ExecutionTarget)
+    : Either NativeBuildFailure MirProgram :=
+    let roots := map ExecutionTarget Nat (fun (target : ExecutionTarget) =>
       let (ExecutionTargetOf _ _ id) := target in id) targets in
     match mir_validate limits program with
-    | Left cause => Left NativeBuildFailure NativeImage (execution_backend_error (NativeMirError cause))
-    | Right checked => match codegen_optimize_with roots limits checked with
-      | Left cause => Left NativeBuildFailure NativeImage (execution_backend_error (NativeMirError cause))
+    | Left cause => Left NativeBuildFailure MirProgram (execution_backend_error (NativeMirError cause))
+    | Right checked => match optimize roots limits checked with
+      | Left cause => Left NativeBuildFailure MirProgram (execution_backend_error (NativeMirError cause))
       | Right verified => match execution_check_targets limits verified targets with
-        | Left error => Left NativeBuildFailure NativeImage error
-        | Right _ => mapLeft NativeCodegenError NativeImage NativeBuildFailure execution_backend_error (codegen_checked verified)
+        | Left error => Left NativeBuildFailure MirProgram error
+        | Right _ => Right NativeBuildFailure MirProgram verified
         end end end;
 
 private def execution_kernel (fuel : Nat) (contracts : NativeBuildContracts) (checked : CheckedProgram)
@@ -87,12 +88,34 @@ private def execution_kernel (fuel : Nat) (contracts : NativeBuildContracts) (ch
         end
     end;
 
-def native_build_lower_entry (request : NativeBuildRequest) (checked : CheckedProgram)
+private def native_build_lower_using (request : NativeBuildRequest)
+    (lower : Nat -> List Nat -> Either NativeSourceError NativeLoweredProgram)
     : Either NativeBuildFailure NativeLoweredProgram :=
     let entry : List Nat := prim_string_to_char_codes (native_build_request_entry request) in
-    let fuel := native_build_request_fuel request in
     mapLeft NativeSourceError NativeLoweredProgram NativeBuildFailure NativeBuildSource
-      (native_lower_checked_by_name fuel native_build_limits entry checked);
+      (lower (native_build_request_fuel request) entry);
+
+def native_build_lower_entry_with (policy : NativeOptimization) (request : NativeBuildRequest) (checked : CheckedProgram)
+    : Either NativeBuildFailure NativeLoweredProgram :=
+    native_build_lower_using request (fun (fuel : Nat) (entry : List Nat) =>
+      native_lower_checked_by_name_with policy fuel native_build_limits entry checked);
+
+def native_build_lower_entry (request : NativeBuildRequest) (checked : CheckedProgram)
+    : Either NativeBuildFailure NativeLoweredProgram :=
+    native_build_lower_using request (fun (fuel : Nat) (entry : List Nat) =>
+      native_lower_checked_by_name fuel native_build_limits entry checked);
+
+def native_build_verified (policy : NativeOptimization) (request : NativeBuildRequest) (checked : CheckedProgram)
+    : Either NativeBuildFailure MirProgram :=
+    if native_build_kernel_target (native_build_request_target request) then
+      Left NativeBuildFailure MirProgram (NativeBuildConfiguration "optimization profiles require a Windows user target")
+    else match native_build_lower_entry_with policy request checked with
+    | Left error => Left NativeBuildFailure MirProgram error
+    | Right lowered => match execution_targets lowered (native_build_request_contracts request) with
+      | Left error => Left NativeBuildFailure MirProgram error
+      | Right targets => let (NativeLoweredOf _ _ program) := lowered in
+          execution_verify (codegen_optimize_profile policy) native_build_limits program targets
+      end end;
 
 def native_build_checked_bytes (request : NativeBuildRequest) (checked : CheckedProgram)
     : Either NativeBuildFailure String :=
@@ -110,7 +133,11 @@ def native_build_checked_bytes (request : NativeBuildRequest) (checked : Checked
         if orb (specified noalloc) (specified tailrec) then
           match execution_targets lowered contracts with
           | Left error => Left NativeBuildFailure String error
-          | Right targets => finish (execution_compile native_build_limits program targets)
+          | Right targets => match execution_verify codegen_optimize_with native_build_limits program targets with
+            | Left error => Left NativeBuildFailure String error
+            | Right verified => finish (mapLeft NativeCodegenError NativeImage NativeBuildFailure
+                execution_backend_error (codegen_checked verified))
+            end
           end
         else mapLeft NativeCodegenError String NativeBuildFailure execution_backend_error
           (codegen_program_bytes native_build_limits program)

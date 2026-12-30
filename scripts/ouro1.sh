@@ -19,6 +19,9 @@ cd "$ROOT"
 ROOT=$(pwd -P)
 export OURO_ROOT="$ROOT"
 
+native_build_options="[--backend native] [--target x86_64-windows|x86_64-windows-kernel] [--out FILE] [--noalloc NAME] [--tailrec NAME]"
+native_build_options="$native_build_options [--profile dev|release|dist] [--opt-level 0|1|2|3|s|z] [--lto off|thin|fat] [--incremental true|false] [--profile-file PATH] [--profile-use PATH]"
+
 usage() {
 	printf '%s\n' "usage:" "  ouro1 <file.ouro> [fuel] [--module SUF] [--unit PATH]..." \
 		"  ouro1 check FILE [fuel] [--emit-checked-program FILE]" "  ouro1 collect FILE" \
@@ -36,7 +39,7 @@ usage() {
 		"  ouro1 test [PATH...]" \
 		"  ouro1 doc [--check] [--out DIR] FILE..." \
 		"  ouro1 lsp   (language server on stdio)" \
-		"  ouro1 build FILE.ouro [--backend native] [--target x86_64-windows|x86_64-windows-kernel] [--out FILE] [--noalloc NAME] [--tailrec NAME]" \
+		"  ouro1 build FILE.ouro $native_build_options" \
 		"  ouro1 build FILE.ouro --target wasm32 (--export NAME | --abi FILE) --out DIR [browser toolchain options]" \
 		"  ouro1 build [--profile dev|release]" "  ouro1 run FILE.ouro" \
 		"  ouro1 build|check|run --program NAME ..." \
@@ -624,11 +627,17 @@ EOF
 		target="x86_64-windows"
 		noalloc=""
 		tailrec=""
-		build_usage="usage: ouro1 build FILE.ouro [--backend native] [--target x86_64-windows|x86_64-windows-kernel] [--out FILE] [--noalloc NAME] [--tailrec NAME]"
+		profile=""
+		opt_level=""
+		lto=""
+		incremental=""
+		profile_file=""
+		profile_use=""
+		build_usage="usage: ouro1 build FILE.ouro $native_build_options"
 		seen_build_options=""
 		while [ "$#" -gt 0 ]; do
 			case "$1" in
-			--backend|--target|--out|--noalloc|--tailrec)
+			--backend|--target|--out|--noalloc|--tailrec|--profile|--opt-level|--lto|--incremental|--profile-file|--profile-use)
 				case "${2:-}" in
 				''|-*) echo "ouro1: $1 requires a value" >&2; exit 2 ;;
 				esac
@@ -642,6 +651,12 @@ EOF
 				--out) out=${2:-} ;;
 				--noalloc) noalloc=$2 ;;
 				--tailrec) tailrec=$2 ;;
+				--profile) profile=$2 ;;
+				--opt-level) opt_level=$2 ;;
+				--lto) lto=$2 ;;
+				--incremental) incremental=$2 ;;
+				--profile-file) profile_file=$2 ;;
+				--profile-use) profile_use=$2 ;;
 				esac
 				shift 2 || exit 2
 				;;
@@ -682,6 +697,8 @@ EOF
 		esac
 		if [ -n "$program" ]; then
 			out=$(make_abs "${out:-_build/native/${program}.$extension}" "$OLDPWD_OURO")
+			if [ -n "$profile_file" ]; then profile_file=$(make_abs "$profile_file" "$OLDPWD_OURO"); fi
+			if [ -n "$profile_use" ]; then profile_use=$(make_abs "$profile_use" "$OLDPWD_OURO"); fi
 		elif [ -z "$out" ]; then
 			stem=$(basename "$file")
 			case "$stem" in
@@ -690,12 +707,18 @@ EOF
 			out="$ROOT/_build/native/${stem}.$extension"
 		fi
 		ensure_native_build || exit 1
-		if [ "$target" = x86_64-windows-kernel ] || [ -n "$noalloc$tailrec" ]; then
+		if [ "$target" = x86_64-windows-kernel ] || [ -n "$noalloc$tailrec$profile$opt_level$lto$incremental$profile_file$profile_use" ]; then
 			file=$(normalize_ouro_source "$file") || exit 1
 			set -- --coil-dispatch build "$file" --out "$out"
 			if [ "$target" = x86_64-windows-kernel ]; then set -- "$@" --target "$target"; fi
 			if [ -n "$noalloc" ]; then set -- "$@" --noalloc "$noalloc"; fi
 			if [ -n "$tailrec" ]; then set -- "$@" --tailrec "$tailrec"; fi
+			if [ -n "$profile" ]; then set -- "$@" --profile "$profile"; fi
+			if [ -n "$opt_level" ]; then set -- "$@" --opt-level "$opt_level"; fi
+			if [ -n "$lto" ]; then set -- "$@" --lto "$lto"; fi
+			if [ -n "$incremental" ]; then set -- "$@" --incremental "$incremental"; fi
+			if [ -n "$profile_file" ]; then set -- "$@" --profile-file "$profile_file"; fi
+			if [ -n "$profile_use" ]; then set -- "$@" --profile-use "$profile_use"; fi
 			exec "$NATIVE_BUILD" "$@"
 		fi
 		native_build_program "$file" "$out"

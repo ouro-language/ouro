@@ -1,4 +1,4 @@
-import "../file_check_environment.ouro", "../file_elab_lookup.ouro",
+import "nat_index.ouro", "../file_check_environment.ouro", "../file_elab_lookup.ouro",
   "../primitive_contracts.ouro", "../../std/listx.ouro";
 
 private def managed_u32_intrinsic (environment : CheckEnvironment) (id : Nat)
@@ -162,3 +162,82 @@ def managed_u32_worker_shape (environment : CheckEnvironment) (fuel : Nat) (id :
             match progress with | ManagedU32WorkerProgressOf _ has_wrap _ =>
               if has_wrap then Just CoreTerm (managed_u32_worker_lambda annotations rewritten) else Nothing CoreTerm
             end end end end end;
+
+private inductive ManagedU32Sites : Type :=
+  | ManagedU32SitesOf : List CoreTerm -> EntryIndex -> NatIndex Nat -> ManagedU32Sites;
+
+private def managed_u32_count_call (counts : NatIndex Nat) (id : Nat) : NatIndex Nat :=
+    let sites := match nat_index_lookup Nat counts id with | Nothing => 1 | Just prior => add prior 1 end in
+    nat_index_set Nat id sites counts;
+
+private def managed_u32_saturated_sites (environment : CheckEnvironment) (raw : Nat -> Bool)
+    (id : Nat) (signature body : CoreTerm) (arguments : List CoreTerm) (rest : ManagedU32Sites)
+    : ManagedU32Sites :=
+    let arity := length CoreTerm arguments in
+    let (ManagedU32SitesOf pending visited counts) := rest in
+    match managed_u32_worker_parameters environment arity signature body [] with
+    | Nothing => rest
+    | Just parts =>
+        let strict := append CoreTerm arguments pending in
+        if raw id then ManagedU32SitesOf strict visited counts else
+        let candidate := compiler_le_nat 2 arity in
+        let updated := if candidate then managed_u32_count_call counts id else counts in
+        match entry_index_try_reserve id visited with
+        | Nothing => ManagedU32SitesOf strict visited updated
+        | Just known =>
+            -- A scalar worker can absorb its callees. Only a retained managed body can pay for them.
+            let folded := if candidate then
+              if let Just _ := managed_u32_worker_shape environment 32 id arity signature body then True else False
+              else False in
+            let (MkPair _ inner) := parts in
+            ManagedU32SitesOf (if folded then strict else Cons CoreTerm inner strict) known updated end end;
+
+private def managed_u32_application_sites (environment : CheckEnvironment) (raw : Nat -> Bool)
+    (term : CoreTerm) (rest : ManagedU32Sites) : ManagedU32Sites :=
+    if let Normalized spine := (app_spine_checked 5 term : NormalizeResult Spine) then
+      let (MkSpine head arguments) := spine in
+      if let CConst id := (head : CoreTerm) then
+        if let Just entry := (check_environment_lookup id environment : Maybe Entry) then
+          match entry with
+          | MkEntry _ signature definition => match definition with | Nothing => rest
+            | Just body => managed_u32_saturated_sites environment raw id signature body arguments rest end
+          | MkBoundEntry _ _ binding =>
+              let (ManagedU32SitesOf pending visited counts) := rest in
+              match arguments with | Nil => rest | Cons first tail => match tail with
+                | Nil => rest | Cons second extra => if nullb CoreTerm extra then
+                  if managed_u32_wrap_operator environment id then
+                    ManagedU32SitesOf (Cons CoreTerm first (Cons CoreTerm second pending)) visited counts
+                  else if let PrimitiveIntrinsicBinding primitive _ _ _ := (binding : PrimitiveBinding) then
+                    if primitive_id_equal primitive PrimitiveRuntimePure then
+                      ManagedU32SitesOf (Cons CoreTerm second pending) visited counts
+                    else rest
+                  else rest
+                else rest end end
+          | MkIndEntry _ _ | MkRoleEntry _ => rest end
+        else rest
+      else rest
+    else rest;
+
+-- Each strict source site pays once. Captured code, partial calls and conditional arms
+-- supply no evidence. At the work limit the counts are still lower bounds.
+def managed_u32_link_sites (environment : CheckEnvironment) (raw : Nat -> Bool) (entry : Nat) : NatIndex Nat :=
+    (fix scan (fuel : Nat) (work : ManagedU32Sites) : NatIndex Nat :=
+      let (ManagedU32SitesOf terms visited counts) := work in
+      match fuel with | Z => counts | S next => match terms with | Nil => counts
+      | Cons term pending =>
+          let rest := ManagedU32SitesOf pending visited counts in
+          let after := match term with
+            | CConst id => match entry_index_try_reserve id visited with | Nothing => rest
+              | Just known => match check_environment_const id environment with
+                | Just body => ManagedU32SitesOf (Cons CoreTerm body pending) known counts
+                | Nothing => rest end end
+            | CApp _ _ => managed_u32_application_sites environment raw term rest
+            | CLetIn value annotation inner =>
+                if managed_u32_type environment annotation then
+                  ManagedU32SitesOf (Cons CoreTerm value (Cons CoreTerm inner pending)) visited counts
+                else if let CPi _ _ := (annotation : CoreTerm) then
+                  ManagedU32SitesOf (Cons CoreTerm inner pending) visited counts
+                else rest
+            | CRel _ | CSort _ | CPi _ _ | CLam _ _ | CInd _ | CConstruct _ _ _
+            | CCase _ _ _ _ | CFix _ _ _ _ _ | CStrLit _ _ | CStrBytes _ _ => rest end in
+          scan next after end end) 512 (ManagedU32SitesOf [CConst entry] EntryIndexEmpty (NatIndexEmpty Nat));

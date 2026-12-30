@@ -1,0 +1,178 @@
+import "mir_model.ouro", "mir_flow.ouro", "mir_live.ouro", "mir_lookup.ouro", "mir.ouro",
+  "../../std/listx.ouro";
+import "../../std/collections.ouro" exposing (list_eq);
+import "mir_scalar_fold.ouro" exposing (lower_fold_binary, mir_fold_comparison, lower_fold_conversion, mir_scalar_value_equal);
+
+private inductive MirScalarOp : Type :=
+  | MirScalarOpOf : Nat -> MirType -> Nat -> MirScalarOp;
+
+private inductive MirScalarFact : Type :=
+  | MirScalarConstant : Nat -> MirValue -> MirScalarFact
+  | MirScalarAvailable : Nat -> Nat -> MirType -> List MirValue -> MirScalarFact;
+
+private def mir_scalar_uses (id : Nat) (value : MirValue) : Bool :=
+    match value with | MirUse source => eq_nat id source | MirBits _ _ => False end;
+
+-- A result type and an operation tag distinguish expressions with the same operands.
+private def mir_scalar_op (local : Nat -> Maybe MirType) (instruction : MirInstruction) : Maybe MirScalarOp :=
+    let keep (id tag : Nat) : Maybe MirScalarOp := mapMaybe MirType MirScalarOp
+      (fun (typ : MirType) => MirScalarOpOf id typ tag) (local id) in
+    let integer (value : MirValue) : Bool := match value with
+      | MirBits typ _ => mir_integer typ
+      | MirUse id => match local id with | Just _ => True | Nothing => False end end in
+    match instruction with
+    | MirMove id _ => keep id 0
+    | MirBinaryOp id op _ _ => match op with
+      | MirAdd => keep id 1 | MirSub => keep id 2 | MirMul => keep id 3
+      | MirAnd => keep id 4 | MirOr => keep id 5 | MirXor => keep id 6
+      | MirShl => keep id 7 | MirShr => keep id 8 | MirDiv | MirRem => Nothing MirScalarOp end
+    | MirCompare id op left _ => if integer left then keep id (match op with
+        | MirEqual => 9 | MirNotEqual => 10 | MirLess => 11 | MirLessEqual => 12
+        | MirGreater => 13 | MirGreaterEqual => 14 end) else Nothing MirScalarOp
+    | MirConvert id op value => if integer value then match op with
+      | MirNarrow => keep id 15 | MirZeroExtend => keep id 16 | MirSignExtend => keep id 17
+      | MirReinterpret => keep id 18
+      | MirRawToBits | MirRawFromBits | MirIntToFloat => Nothing MirScalarOp end else Nothing MirScalarOp
+    | MirAddress _ _ | MirPointerAdd _ _ _ | MirLoad _ _ _ | MirLoadAt _ _ _ => Nothing MirScalarOp
+    | MirStore _ _ _ | MirStoreAt _ _ _ | MirCall _ _ _ _ => Nothing MirScalarOp
+    | MirManagedAlloc _ _ _ _ _ | MirManagedContext _ => Nothing MirScalarOp end;
+
+private def mir_scalar_resolve (facts : List MirScalarFact) (value : MirValue) : MirValue :=
+    match value with | MirBits _ _ => value | MirUse id =>
+      (fix seek (remaining : List MirScalarFact) : MirValue := match remaining with
+        | Nil => value | Cons fact rest => match fact with
+          | MirScalarConstant owner literal => if eq_nat id owner then literal else seek rest
+          | MirScalarAvailable _ _ _ _ => seek rest end end) facts end;
+
+private def mir_scalar_preserved (dest : Nat) (fact : MirScalarFact) : Bool :=
+    match fact with | MirScalarConstant owner _ => notb (eq_nat dest owner)
+    | MirScalarAvailable owner _ _ reads => notb (eq_nat dest owner || any MirValue (mir_scalar_uses dest) reads) end;
+
+private def mir_scalar_available (tag : Nat) (typ : MirType) (reads : List MirValue)
+    : List MirScalarFact -> Maybe Nat :=
+  fix seek (facts : List MirScalarFact) : Maybe Nat := match facts with | Nil => Nothing Nat
+    | Cons fact rest => match fact with | MirScalarConstant _ _ => seek rest
+      | MirScalarAvailable owner previous result operands =>
+        if eq_nat tag previous && mir_type_equal typ result && list_eq MirValue mir_scalar_value_equal reads operands
+        then Just Nat owner else seek rest end end;
+
+private def mir_scalar_fold (facts : List MirScalarFact) (typ : MirType) (instruction : MirInstruction)
+    : Maybe MirValue :=
+    let resolve := mir_scalar_resolve facts in
+    let dest := Just MirType typ in
+    if let MirBinaryOp _ op a b := instruction then
+      let left := resolve a in match left with | MirUse _ => Nothing MirValue
+      | MirBits source _ => lower_fold_binary source op dest left (resolve b) end
+    else if let MirCompare _ op a b := instruction then
+      let left := resolve a in match left with | MirUse _ => Nothing MirValue
+      | MirBits source _ => mir_fold_comparison source op dest left (resolve b) end
+    else if let MirConvert _ op a := instruction then
+      let value := resolve a in match value with | MirUse _ => Nothing MirValue
+      | MirBits source _ => lower_fold_conversion op source dest value end
+    else Nothing MirValue;
+
+private def mir_scalar_step (reuse : Bool) (facts : List MirScalarFact) (op : MirScalarOp)
+    (instruction : MirInstruction) : Pair (List MirScalarFact) (Maybe MirInstruction) :=
+    let (MirScalarOpOf dest typ tag) := op in
+    let kept := filter MirScalarFact (mir_scalar_preserved dest) facts in
+    let remember (fact : MirScalarFact) : List MirScalarFact := Cons MirScalarFact fact (take MirScalarFact 15 kept) in
+    let done := MkPair (List MirScalarFact) (Maybe MirInstruction) in
+    let copy (value : MirValue) : Maybe MirInstruction := Just MirInstruction (MirMove dest value) in
+    if let MirMove _ source := instruction then
+      let resolved := mir_scalar_resolve facts source in match resolved with
+      | MirUse _ => done kept (Nothing MirInstruction)
+      | MirBits _ _ => done (remember (MirScalarConstant dest resolved))
+          (match source with | MirUse _ => copy resolved | MirBits _ _ => Nothing MirInstruction end) end
+    else match mir_scalar_fold facts typ instruction with
+    | Just literal => done (remember (MirScalarConstant dest literal)) (copy literal)
+    | Nothing => if reuse then
+        let reads := mir_reads instruction in
+        -- Reads observe the old destination. A self-update invalidates its own expression.
+        let next := if any MirValue (mir_scalar_uses dest) reads then kept
+          else remember (MirScalarAvailable dest tag typ reads) in
+        done next (mapMaybe Nat MirInstruction (fun (id : Nat) => MirMove dest (MirUse id))
+          (mir_scalar_available tag typ reads facts))
+      else done kept (Nothing MirInstruction) end;
+
+private inductive MirScalarBody : Type :=
+  | MirScalarBodyOf : List MirInstruction -> List Nat -> Bool -> MirScalarBody;
+
+-- Every reused value has a producer in this block. Original live-out sets cover all new reads across edges.
+private def mir_scalar_block (reuse : Bool) (local : Nat -> Maybe MirType) (scalar_ids : List Nat)
+    (after : List Nat) (block : MirBlock) : Maybe MirBlock :=
+    let (MirBlockDef label instructions term) := block in
+    let (MirScalarBodyOf body _ changed) :=
+      (fix visit (remaining : List MirInstruction) (facts : List MirScalarFact) : MirScalarBody :=
+        match remaining with | Nil => MirScalarBodyOf [] after False
+        | Cons instruction rest =>
+          let scalar := mir_scalar_op local instruction in
+          let (MkPair next replacement) := match scalar with
+            | Nothing => MkPair (List MirScalarFact) (Maybe MirInstruction) [] (Nothing MirInstruction)
+            | Just op => mir_scalar_step reuse facts op instruction end in
+          let emitted := fromMaybe MirInstruction instruction replacement in
+          let (MirScalarBodyOf tail live edited) := visit rest next in
+          let dead : Bool := match scalar with | Nothing => False | Just op =>
+            let (MirScalarOpOf id _ _) := op in notb (mir_has id live) ||
+              (if let MirMove _ source := emitted then mir_scalar_uses id source else False) end in
+          if dead then MirScalarBodyOf tail live True else
+            MirScalarBodyOf (Cons MirInstruction emitted tail) (mir_live_instruction scalar_ids live emitted)
+              (match replacement with | Just _ => True | Nothing => edited end) end) instructions [] in
+    if changed then Just MirBlock (MirBlockDef label body term) else Nothing MirBlock;
+
+private def mir_scalar_function (reuse : Bool) (flow : Nat) (function : MirFunction)
+    : Either MirError (Maybe MirFunction) :=
+    let (MirFunctionDef id name args locals result entry blocks) := function in
+    let scalars := filter MirLocal (fun (row : MirLocal) => mir_integer (mir_local_type row)) (append MirLocal args locals) in
+    let done := Right MirError (Maybe MirFunction) in
+    let rounds := S (length MirBlock blocks) in
+    -- Removing dead definitions can take more definite-assignment rounds during the required MIR recheck.
+    if nullb MirLocal scalars || flow < rounds then done (Nothing MirFunction) else
+    let scalar_ids := map MirLocal Nat mir_local_id scalars in
+    let local_at := mir_read_lookup MirLocal mir_local_id scalars in
+    let local (key : Nat) : Maybe MirType := mapMaybe MirLocal MirType mir_local_type (local_at key) in
+    let edges (block : MirBlock) : Bool := notb (nullb Nat (mir_successors block)) in
+    let live := if any MirBlock edges blocks then mir_live_facts rounds scalar_ids blocks
+      else Right MirError (List MirBlockFact) [] in
+    match live with | Left err => if let MirResourceExhausted := err then done (Nothing MirFunction)
+        else Left MirError (Maybe MirFunction) err
+    | Right facts =>
+      let after := mir_live_after_indexed (mir_id_membership scalar_ids) facts in
+      (fix rewrite (remaining : List MirBlock) (reversed : List MirBlock) (changed : Bool)
+          : Either MirError (Maybe MirFunction) := match remaining with
+        | Nil => if changed then done (Just MirFunction (MirFunctionDef id name args locals result entry
+            (reverse_lin MirBlock reversed))) else done (Nothing MirFunction)
+        | Cons block rest => match after block with | Left err => Left MirError (Maybe MirFunction) err
+          | Right outgoing => match mir_scalar_block reuse local scalar_ids outgoing block with
+            | Nothing => rewrite rest (Cons MirBlock block reversed) changed
+            | Just updated => rewrite rest (Cons MirBlock updated reversed) True end end end) blocks [] False end;
+
+def mir_simplify_program (policy : NativeOptimization) (limits : MirLimits) (checked : MirCheckedProgram)
+    : Either MirError (Maybe MirProgram) :=
+    let level := native_opt_level policy in
+    let cap : Nat := match level with | NativeOpt0 => 0 | NativeOpt1 => 96 | NativeOpt2 => 192
+      | NativeOpt3 | NativeOptZ => 384 | NativeOptS => 256 end in
+    let done := Right MirError (Maybe MirProgram) in
+    match cap with | Z => done (Nothing MirProgram) | S _ =>
+      let (MirChecked program) := checked in
+      let (MirProgramDef functions objects libraries entry) := program in
+      let (MirLimitsWith nodes _ flow) := limits in
+      let reuse := if let NativeOpt1 := level then False else True in
+      let count : Nat := match native_opt_lto policy with | NativeLtoOff => 32 | NativeLtoThin => 64 | NativeLtoFat => 128 end in
+      (fix visit (remaining : List MirFunction) (budget : Nat) (reversed : List MirFunction) (changed : Bool)
+          : Either MirError (Maybe MirProgram) :=
+        let finish (tail : List MirFunction) : Either MirError (Maybe MirProgram) :=
+          if changed then done (Just MirProgram (MirProgramDef (rev_append MirFunction reversed tail) objects libraries entry))
+          else done (Nothing MirProgram) in
+        match budget with | Z => finish remaining | S _ => match remaining with | Nil => finish []
+        | Cons function rest =>
+          let room := minNat budget cap in
+          match mir_count_functions [function] room with
+          -- An oversized function still consumes the budget spent examining its prefix.
+          | Left err => if let MirResourceExhausted := err then visit rest (budget - room) (Cons MirFunction function reversed) changed
+              else Left MirError (Maybe MirProgram) err
+          | Right unspent => match mir_scalar_function reuse flow function with
+            | Left err => Left MirError (Maybe MirProgram) err
+            | Right update => let next := budget - (room - unspent) in match update with
+              | Nothing => visit rest next (Cons MirFunction function reversed) changed
+              | Just updated => visit rest next (Cons MirFunction updated reversed) True end end end end end)
+        functions (minNat nodes (cap * count)) [] False end;
