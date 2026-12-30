@@ -14,6 +14,10 @@ private def array_fold_fixture_source : String :=
        intrinsic join_bits : U16 -> U16 -> U16 := "ouro.u16.or";
        intrinsic shift : U16 -> U32 -> U16 := "ouro.u16.shl";
        intrinsic plus : U16 -> U16 -> U16 := "ouro.u16.add.wrap";
+       intrinsic minus : U16 -> U16 -> U16 := "ouro.u16.sub.wrap";
+       intrinsic times : U16 -> U16 -> U16 := "ouro.u16.mul.wrap";
+       intrinsic mask_bits : U16 -> U16 -> U16 := "ouro.u16.and";
+       intrinsic flip_bits : U16 -> U16 -> U16 := "ouro.u16.xor";
        inductive PackedArray (Element : Type) (size : Nat) : Type :=
          | PackedArrayOf : String -> PackedArray Element size;
        def Array (Element : Type) (size : Nat) : Type := PackedArray Element size;
@@ -21,6 +25,18 @@ private def array_fold_fixture_source : String :=
          match table with | PackedArrayOf bytes => bytes end;
        static def words : Array U16 3 := PackedArrayOf U16 3 "abcdef";
        def fold_sum : U16 := for value in words with total := 0 do total + value end;
+       def fold_sum_rev : U16 := for value in words with total := 0 do value + total end;
+       def fold_sub : U16 := for value in words with total := 7 do minus total value end;
+       def fold_sub_rev : U16 := for value in words with total := 7 do minus value total end;
+       def fold_mul : U16 := for value in words with total := 1 do times total value end;
+       def fold_mul_rev : U16 := for value in words with total := 1 do times value total end;
+       def fold_and : U16 := for value in words with total := 7 do mask_bits total value end;
+       def fold_and_rev : U16 := for value in words with total := 7 do mask_bits value total end;
+       def fold_or : U16 := for value in words with total := 0 do join_bits total value end;
+       def fold_or_rev : U16 := for value in words with total := 0 do join_bits value total end;
+       def fold_xor : U16 := for value in words with total := 0 do flip_bits total value end;
+       def fold_xor_rev : U16 := for value in words with total := 0 do flip_bits value total end;
+       def fold_twice : U16 := for value in words with total := 7 do plus value value end;
        static def short_words : Array U16 3 := PackedArrayOf U16 3 "ab";
        def short_fold : U16 := for value in short_words with total := 0 do total + value end;
        static def empty_words : Array U16 0 := PackedArrayOf U16 0 "";
@@ -36,46 +52,87 @@ private def array_fold_fixture_address (base : Nat) (objects : List MirData) (bl
       if let MirAddress local symbol := instruction then andb (eqNat local base) (array_fold_fixture_payload symbol objects)
       else False) instructions;
 
+private def array_fold_fixture_size (size : Nat) (value : MirValue) : Bool :=
+    if let MirBits typ word := value then
+      match x64_word64_bytes word with | Left _ => False | Right bytes =>
+        mir_type_equal typ MirUSize && pe_bytes_equal bytes (pe_le64_rva size) end
+    else False;
+
 private def array_fold_fixture_stride (cursor : Nat) (instruction : MirInstruction) : Bool :=
     if let MirBinaryOp dest operation prior stride := instruction then
       if let MirAdd := (operation : MirBinary) then
-        if let MirBits typ word := (stride : MirValue) then
-          match x64_word64_bytes word with | Left _ => False | Right bytes =>
-            andb (andb (eqNat cursor dest) (checked_word_use cursor prior))
-              (andb (mir_type_equal typ MirUSize) (pe_bytes_equal bytes [2, 0, 0, 0, 0, 0, 0, 0])) end
-        else False
+        eqNat cursor dest && checked_word_use cursor prior && array_fold_fixture_size 2 stride
       else False
     else False;
 
-private def array_fold_fixture_loop (objects : List MirData) (locals : List MirLocal) (blocks : List MirBlock)
-    (block : MirBlock) : Bool :=
+private def array_fold_fixture_header (target body cursor : Nat) (block : MirBlock) : Bool :=
     let (MirBlockDef id instructions terminator) := block in
-    if let MirJump target := (terminator : MirTerminator) then
-      if andb (ltb_nat target id) (eqNat (length MirInstruction instructions) 3) then
-        any MirInstruction (fun (instruction : MirInstruction) =>
-          if let MirLoadAt loaded owner offset := instruction then
+    if let MirBranch condition repeat finish := (terminator : MirTerminator) then
+      eqNat id target && eqNat repeat body && notb (eqNat finish body) && notb (eqNat finish id) &&
+      eqNat (length MirInstruction instructions) 1 && any MirInstruction (fun (instruction : MirInstruction) =>
+        if let MirCompare flag comparison index bound := instruction then
+          if let MirLess := (comparison : MirComparison) then
+            checked_word_use flag condition && checked_word_use cursor index && array_fold_fixture_size 6 bound
+          else False
+        else False) instructions
+    else False;
+
+private def array_fold_fixture_operation (expected actual : MirBinary) : Bool :=
+    match expected with
+    | MirAdd => if let MirAdd := actual then True else False
+    | MirSub => if let MirSub := actual then True else False
+    | MirMul => if let MirMul := actual then True else False
+    | MirAnd => if let MirAnd := actual then True else False
+    | MirOr => if let MirOr := actual then True else False
+    | MirXor => if let MirXor := actual then True else False
+    | MirDiv | MirRem | MirShl | MirShr => False end;
+
+private def array_fold_fixture_update (expected : MirBinary) (reversed : Bool) (locals : List MirLocal)
+    (loaded : Nat) (instruction : MirInstruction) : Bool :=
+    if let MirBinaryOp acc operation left right := instruction then
+      match mir_type_of_local locals acc with | Left _ => False | Right typ =>
+        mir_type_equal typ MirU16 && notb (eqNat acc loaded) && array_fold_fixture_operation expected operation &&
+        checked_word_use (if reversed then loaded else acc) left &&
+        checked_word_use (if reversed then acc else loaded) right end
+    else False;
+
+private def array_fold_fixture_loop (expected : MirBinary) (reversed : Bool) (objects : List MirData)
+    (function : MirFunction) : Bool :=
+    let (MirFunctionDef _ _ args local_vars _ _ blocks) := function in
+    let locals : List MirLocal := append MirLocal args local_vars in
+    any MirBlock (fun (block : MirBlock) =>
+      let (MirBlockDef id instructions terminator) := block in
+      if let MirJump target := (terminator : MirTerminator) then
+        match instructions with | Nil => False | Cons first rest =>
+          if let MirLoadAt loaded owner offset := (first : MirInstruction) then
             if let MirUse base := (owner : MirValue) then
               if let MirUse cursor := (offset : MirValue) then
                 match mir_type_of_local locals loaded with | Left _ => False | Right typ =>
-                  andb (mir_type_equal typ MirU16) (andb (any MirBlock (array_fold_fixture_address base objects) blocks)
-                    (andb (any MirInstruction (array_fold_fixture_stride cursor) instructions)
-                      (any MirInstruction (fun (update : MirInstruction) =>
-                        if let MirBinaryOp acc operation prior value := update then
-                          if let MirAdd := (operation : MirBinary) then andb (checked_word_use acc prior) (checked_word_use loaded value)
-                          else False else False) instructions))) end
+                  ltb_nat target id && eqNat (length MirInstruction rest) 2 &&
+                  mir_type_equal typ MirU16 && any MirBlock (array_fold_fixture_address base objects) blocks &&
+                  any MirBlock (array_fold_fixture_header target id cursor) blocks &&
+                  any MirInstruction (array_fold_fixture_stride cursor) rest &&
+                  any MirInstruction (array_fold_fixture_update expected reversed locals loaded) rest end
               else False
             else False
-          else False) instructions
-      else False
-    else False;
+          else False end
+      else False) blocks;
 
-private def array_fold_fixture_sum (compiler : ManagedCompiler) : Bool :=
-    match compiler_test_name (managed_compiler_program compiler) "fold_sum" with
+private def array_fold_fixture_boxed (compiler : ManagedCompiler) (_ : List MirData) (function : MirFunction) : Bool :=
+    let (MirFunctionDef _ _ _ _ _ _ blocks) := function in
+    let descriptor : Nat := managed_descriptor compiler (managed_word_kind PrimitiveWordU16) in
+    any MirBlock (fun (block : MirBlock) => let (MirBlockDef _ instructions _) := block in
+      ltb_nat 0 (checked_word_allocations descriptor instructions) &&
+      any MirInstruction (fun (instruction : MirInstruction) =>
+        if let MirLoadAt _ _ _ := instruction then True else False) instructions) blocks;
+
+private def array_fold_fixture_check (compiler : ManagedCompiler) (name : String)
+    (check : List MirData -> MirFunction -> Bool) : Bool :=
+    match compiler_test_name (managed_compiler_program compiler) name with
     | Nothing => False | Just id => match managed_global_function compiler 3000 id (checked_word_state 0) with
         | Left _ => False | Right state => let (ManagedStateOf _ functions objects _ _ _ _) := state in
             match mir_find_function (managed_global_symbol compiler id) functions with | Nothing => False | Just function =>
-              let (MirFunctionDef _ _ args locals _ _ blocks) := function in
-              any MirBlock (array_fold_fixture_loop objects (append MirLocal args locals) blocks) blocks end end end;
+              check objects function end end end;
 
 private def array_fold_fixture_uses_seed (compiler : ManagedCompiler) (name : String) (empty : Bool) : Bool :=
     match compiler_test_name (managed_compiler_program compiler) name with
@@ -100,7 +157,17 @@ def native_array_fold_tests (_ : Unit) : List StartupTest :=
         | Right checked => match checked_word_source_compiler 3000 checked with
           | CErr _ => [startup_test_assert "array loop fixture classifies global types" False]
           | COk compiler =>
-            [startup_test_assert "static U16 fold loads one word and advances two bytes per addition" (array_fold_fixture_sum compiler),
+            let reduction (name : String) (operation : MirBinary) (reversed : Bool) : StartupTest :=
+              startup_test_assert (prim_string_concat "static U16 fold loads and reduces one word without boxing in " name)
+                (array_fold_fixture_check compiler name (array_fold_fixture_loop operation reversed)) in
+            [reduction "fold_sum" MirAdd False, reduction "fold_sum_rev" MirAdd True,
+             reduction "fold_sub" MirSub False, reduction "fold_sub_rev" MirSub True,
+             reduction "fold_mul" MirMul False, reduction "fold_mul_rev" MirMul True,
+             reduction "fold_and" MirAnd False, reduction "fold_and_rev" MirAnd True,
+             reduction "fold_or" MirOr False, reduction "fold_or_rev" MirOr True,
+             reduction "fold_xor" MirXor False, reduction "fold_xor_rev" MirXor True,
+             startup_test_assert "a repeated element keeps the boxed update"
+               (array_fold_fixture_check compiler "fold_twice" (array_fold_fixture_boxed compiler)),
              startup_test_assert "a short payload retains ordinary checked indexing" (array_fold_fixture_uses_seed compiler "short_fold" False),
              startup_test_assert "an empty array fold returns its seed without a data object" (array_fold_fixture_uses_seed compiler "empty_fold" True)]
           end end end;

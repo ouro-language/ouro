@@ -1,7 +1,7 @@
 import "managed_model.ouro", "managed_nat_arithmetic.ouro", "managed_nat.ouro", "managed_for_align.ouro",
   "managed_closures.ouro", "managed_string_lists.ouro", "../file_check_model.ouro",
   "lower_model.ouro", "lower_types.ouro", "lower_ops.ouro", "lower_raw.ouro", "lower_case.ouro",
-  "lower_loop.ouro", "mir_model.ouro", "../core.ouro", "../erasure.ouro",
+  "lower_loop.ouro", "lower_binary_nat.ouro", "mir_model.ouro", "../core.ouro", "../erasure.ouro",
   "../file_elab_core.ouro", "../primitive_model.ouro", "../../std/listx.ouro";
 
 def managed_for_independent : Nat -> Nat -> CoreTerm -> Bool :=
@@ -92,19 +92,61 @@ private def managed_for_backedge (count index accumulator header finish : Nat) (
         managed_then (managed_fresh MirManagedPtr (fun (saved : Nat) => MirMove saved advance) state) commit
       else commit advance state end;
 
+private def managed_for_literal (compiler : ManagedCompiler) (fuel : Nat) (term : CoreTerm) : Maybe MirValue :=
+    let roles := managed_compiler_roles compiler in
+    let miss := Nothing MirValue in
+    match lower_find_role roles PrimitiveNatRole (Nothing Nat) with
+    | Nothing => miss
+    | Just family => match managed_nat_literal family (minNat fuel managed_small_literal_fuel) term with
+        | Left _ => miss
+        | Right unary => match unary with
+            | Just count => Just MirValue (managed_bits MirU64 count)
+            | Nothing => if let CApp function zero := term then
+                -- Entering the count argument consumes one level before binary decoding.
+                if let Just bits := lower_binary_nat_literal roles (pred fuel) function zero then
+                  Just MirValue (MirBits MirU64 bits) else miss
+              else miss end end end;
+
+private def managed_for_count (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
+    (fuel : Nat) (terms : Pair CoreTerm CoreTerm) (remaining : CoreTerm) (state : ManagedState)
+    (next : Bool -> Nat -> ManagedState -> Either NativeLowerError ManagedResult)
+    : Either NativeLowerError ManagedResult :=
+    let ordinary (_ : Unit) : Either NativeLowerError ManagedResult :=
+      managed_for_argument step scope remaining state (next False) in
+    match managed_for_literal compiler fuel remaining with
+    | Nothing => ordinary MkUnit
+    | Just bits =>
+        let (MkPair advance update) := terms in
+        let independent (term : CoreTerm) : Bool :=
+          managed_for_independent fuel 0 term && managed_for_independent fuel 3 term in
+        if independent advance && independent update then
+          lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirU64 state)
+            (fun (cell : Pair Nat ManagedState) => let (MkPair local ready) := cell in
+              next True local (managed_emit (MirMove local bits) ready))
+        else ordinary MkUnit end;
+
 private def managed_for_loop (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
-    (terms : Pair CoreTerm CoreTerm) (count index accumulator : Nat) (state : ManagedState)
+    (terms : Pair CoreTerm CoreTerm) (scalar : Bool) (count index accumulator : Nat) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
     let (MkPair advance update) := terms in
     lower_bind LowerLoopBlocks ManagedResult (lower_loop_blocks (managed_flow state)) (fun (labels : LowerLoopBlocks) =>
       let (LowerLoopAt header body finish flow) := labels in
       let start : ManagedState := managed_switch_block header (MirJump header) (managed_with_flow state flow) in
-      managed_then (managed_nat_count compiler (MirUse count) start) (fun limbs checked =>
-        managed_then (managed_compare MirNotEqual limbs (managed_bits MirUSize 0) checked) (fun nonzero after_test =>
+      let measure := if scalar then Right NativeLowerError ManagedResult (ManagedResultOf (MirUse count) start)
+        else managed_nat_count compiler (MirUse count) start in
+      let zero := managed_bits (if scalar then MirU64 else MirUSize) 0 in
+      managed_then measure (fun size checked =>
+        managed_then (managed_compare MirNotEqual size zero checked) (fun nonzero after_test =>
           let entered : ManagedState := managed_switch_block body (MirBranch nonzero body finish) after_test in
-          managed_then (managed_nat_predecessor_nonzero compiler (MirUse count) limbs entered) (fun prior ready =>
-            let bindings := managed_for_scope (Cons (Maybe MirValue) (Nothing MirValue) scope)
-              prior (MirUse accumulator) (MirUse index) (MirUse count) in
+          let previous := if scalar then managed_binary MirU64 MirSub size (managed_bits MirU64 1) entered
+            else managed_nat_predecessor_nonzero compiler (MirUse count) size entered in
+          managed_then previous (fun prior ready =>
+            -- The scalar count and its predecessor must never enter a managed closure.
+            let erased := Nothing MirValue in
+            let bindings := if scalar then append (Maybe MirValue)
+                [erased, Just MirValue (MirUse accumulator), Just MirValue (MirUse index), erased, erased] scope
+              else managed_for_scope (Cons (Maybe MirValue) erased scope)
+                prior (MirUse accumulator) (MirUse index) (MirUse count) in
             managed_then (step bindings advance ready) (fun following after_index =>
               managed_then (step bindings update after_index) (fun value after_update =>
                 managed_for_backedge count index accumulator header finish prior following value after_update))))));
@@ -121,10 +163,10 @@ def managed_for_application (compiler : ManagedCompiler) (step : ManagedStep) (s
           match managed_for_shape compiler scope fuel function with | Nothing => ordinary MkUnit | Just terms =>
             if all CoreTerm (fun (term : CoreTerm) => notb (managed_erased_argument compiler scope term)) arguments then
               lower_three ManagedResult arguments (fun (remaining : CoreTerm) (index : CoreTerm) (initial : CoreTerm) =>
-                managed_for_argument step scope remaining state (fun count_cell after_count =>
+                managed_for_count compiler step scope fuel terms remaining state (fun scalar count_cell after_count =>
                   managed_for_argument step scope index after_count (fun index_cell after_index =>
                     managed_for_argument step scope initial after_index (fun accumulator ready =>
-                      managed_for_loop compiler step scope terms count_cell index_cell accumulator ready))))
+                      managed_for_loop compiler step scope terms scalar count_cell index_cell accumulator ready))))
             else ordinary MkUnit end
         else ordinary MkUnit
       else ordinary MkUnit
