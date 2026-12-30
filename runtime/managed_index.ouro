@@ -45,10 +45,11 @@ def managed_gc_index_hash (wanted : USize) : USize :=
         usize_xor units (managed_shift_right units (u32_literal 9))
     | False => usize_xor middle (managed_shift_right middle (u32_literal 8)) end;
 
--- Return the exact key's slot or the first empty slot. A full malformed table
--- is rejected before reading beyond capacity probes. wanted is never dereferenced.
-def managed_gc_index_slot (table : RawPtr U8) (capacity : USize) (wanted : USize)
-    (scratch => _scratch : RawPtr U8) : Runtime USize :=
+-- Active probes are below capacity. Add capacity to the final slot or
+-- lookup bit to stop the loop without reading the key twice. The sum fits
+-- because a nonzero power of two is at most 2^63. Never dereference wanted.
+private def managed_gc_index_probe (table : RawPtr U8) (capacity wanted : USize)
+    (lookup inserting : Bool) : Runtime USize :=
     let zero := usize_literal 0 in
     let one := usize_literal 1 in
     let mask : USize := usize_sub capacity one in
@@ -59,29 +60,38 @@ def managed_gc_index_slot (table : RawPtr U8) (capacity : USize) (wanted : USize
       -- A power-of-two table visits each slot once before returning to
       -- first. The predecessor is the last legal probe, even at capacity 1.
       let last : USize := usize_and (usize_sub first one) mask in
-      runtime_loop USize first
-        (fun (index : USize) => runtime_bind USize U8 (managed_read_word table index) (fun (key : USize) =>
-          match usize_equal key zero with | True => runtime_pure U8 (u8_literal 0)
-          | False => match usize_equal key wanted with | True => runtime_pure U8 (u8_literal 0)
-            | False => runtime_bind Unit U8 (managed_require (raw_bool_not (usize_equal index last)) wanted)
-                (fun (_bounded : Unit) => runtime_pure U8 (u8_literal 1)) end end))
-        (fun (index : USize) => runtime_pure USize (usize_and (usize_add index one) mask)));
+      runtime_bind USize USize (runtime_loop USize first
+        (fun (index : USize) => runtime_pure U8 (match usize_less index capacity with
+          | True => u8_literal 1 | False => u8_literal 0 end))
+        (fun (index : USize) => runtime_bind USize USize (managed_read_word table index) (fun (key : USize) =>
+          match usize_equal key zero with
+          | True => runtime_pure USize (match lookup with
+              | True => capacity | False => usize_add capacity index end)
+          | False => match usize_equal key wanted with
+            | True => match lookup with
+              | True => runtime_pure USize (usize_add capacity one)
+              | False => runtime_bind Unit USize (managed_require (raw_bool_not inserting) wanted)
+                  (fun (_unique : Unit) => runtime_pure USize (usize_add capacity index)) end
+            | False => runtime_bind Unit USize (managed_require (raw_bool_not (usize_equal index last)) wanted)
+                (fun (_bounded : Unit) => runtime_pure USize (usize_and (usize_add index one) mask)) end end)))
+        (fun (result : USize) => runtime_pure USize (usize_sub result capacity)));
+
+def managed_gc_index_slot (table : RawPtr U8) (capacity : USize) (wanted : USize)
+    (scratch => _scratch : RawPtr U8) : Runtime USize :=
+    managed_gc_index_probe table capacity wanted False False;
 
 def managed_gc_index_insert (table : RawPtr U8) (capacity : USize) (wanted : USize)
-    (scratch : RawPtr U8) : Runtime Unit :=
+    (scratch => _scratch : RawPtr U8) : Runtime Unit :=
     let zero := usize_literal 0 in
     runtime_bind Unit Unit (managed_require (usize_less zero wanted) wanted) (fun (_nonnull : Unit) =>
-      runtime_bind USize Unit (managed_gc_index_slot table capacity wanted scratch) (fun (index : USize) =>
-        runtime_bind USize Unit (managed_read_word table index) (fun (previous : USize) =>
-          runtime_bind Unit Unit (managed_require(usize_equal previous zero, wanted))
-            (fun (_unique : Unit) => managed_write_word table index wanted))));
+      runtime_bind USize Unit (managed_gc_index_probe table capacity wanted False True)
+        (fun (index : USize) => managed_write_word table index wanted));
 
 def managed_gc_index_contains (table : RawPtr U8) (capacity : USize) (wanted : USize)
-    (scratch : RawPtr U8) : Runtime Bool :=
+    (scratch => _scratch : RawPtr U8) : Runtime Bool :=
     match usize_equal(wanted, usize_literal 0) with | True => runtime_pure Bool False | False =>
-      runtime_bind USize Bool (managed_gc_index_slot table capacity wanted scratch) (fun (index : USize) =>
-        runtime_bind USize Bool (managed_read_word table index) (fun (key : USize) =>
-          runtime_pure(Bool, usize_equal key wanted))) end;
+      runtime_bind USize Bool (managed_gc_index_probe table capacity wanted True False)
+        (fun (found : USize) => runtime_pure Bool (usize_equal found (usize_literal 1))) end;
 
 def managed_gc_index_clear (table : RawPtr U8) (capacity : USize) : Runtime Unit :=
     let zero := usize_literal 0 in
@@ -95,33 +105,43 @@ def managed_gc_index_clear (table : RawPtr U8) (capacity : USize) : Runtime Unit
 
 -- The caller owns a reservation of managed_gc_index_bytes count capacity and
 -- has completed managed_gc_heap False. Links cannot change until sweep.
-def managed_gc_index_build (context : RawPtr U8) (scratch : RawPtr U8) (capacity : USize) : Runtime Unit :=
+def managed_gc_index_checked_table (context : RawPtr U8) (scratch : RawPtr U8)
+    (capacity : USize) : Runtime (RawPtr U8) :=
+    runtime_bind USize (RawPtr U8) (managed_read_word scratch (usize_literal 5)) (fun (count : USize) =>
+      runtime_bind USize (RawPtr U8) (managed_read_word context (usize_literal 2)) (fun (actual : USize) =>
+        runtime_bind Unit (RawPtr U8) (managed_require (raw_bool_and (usize_equal actual count)
+          (raw_bool_not (usize_equal (managed_gc_index_bytes count capacity) (usize_literal 0)))) capacity)
+          (fun (_sized : Unit) => managed_gc_index_table scratch count)));
+
+-- The checked table must be empty. Only the caller can publish it in
+-- scratch word 6 after the last link and the remaining count agree.
+def managed_gc_index_insert_heap (context : RawPtr U8) (table : RawPtr U8)
+    (capacity : USize) (scratch : RawPtr U8) : Runtime Unit :=
     let zero := usize_literal 0 in
     let one := usize_literal 1 in
     let two := usize_literal 2 in
     let five := usize_literal 5 in
-    let six := usize_literal 6 in
     let seven := usize_literal 7 in
     runtime_bind USize Unit (managed_read_word scratch five) (fun (count : USize) =>
-      runtime_bind USize Unit (managed_read_word context two) (fun (actual : USize) =>
-        runtime_bind Unit Unit (managed_require (raw_bool_and (usize_equal actual count)
-          (raw_bool_not (usize_equal(managed_gc_index_bytes count capacity, zero)))) capacity) (fun (_sized : Unit) =>
-          runtime_bind (RawPtr U8) Unit (managed_gc_index_table scratch count) (fun (table : RawPtr U8) =>
-            runtime_bind Unit Unit (managed_gc_index_clear table capacity) (fun (_cleared : Unit) =>
-              runtime_bind Unit Unit (managed_write_word scratch seven count) (fun (_bounded : Unit) =>
-                runtime_bind (RawPtr U8) Unit (managed_read_pointer context zero) (fun (first : RawPtr U8) =>
-                  runtime_bind (RawPtr U8) Unit (runtime_loop (RawPtr U8) first
-                      (fun (base : RawPtr U8) => runtime_bind Bool U8 (managed_pointer_is_null base)
-                        (fun (empty : Bool) => runtime_pure U8 (match empty with
-                          | True => u8_literal 0 | False => u8_literal 1 end)))
-                      (fun (base : RawPtr U8) => runtime_bind USize (RawPtr U8) (managed_read_word scratch seven)
-                        (fun (remaining : USize) => runtime_bind Unit (RawPtr U8)
-                          (managed_require (usize_less zero remaining) capacity) (fun (_budget : Unit) =>
-                            runtime_bind USize (RawPtr U8) (raw_to_bits U8 base) (fun (bits : USize) =>
-                              runtime_bind Unit (RawPtr U8) (managed_gc_index_insert table capacity bits scratch)
-                                (fun (_inserted : Unit) => runtime_bind Unit (RawPtr U8)
-                                  (managed_write_word scratch seven (usize_sub remaining one))
-                                  (fun (_spent : Unit) => managed_read_pointer base two)))))))
-                      (fun (_finished : RawPtr U8) => runtime_bind USize Unit (managed_read_word scratch seven)
-                        (fun (remaining : USize) => runtime_bind Unit Unit (managed_require(usize_equal remaining zero, capacity))
-                          (fun (_complete : Unit) => managed_write_word scratch six capacity))))))))));
+      runtime_bind Unit Unit (managed_write_word scratch seven count) (fun (_bounded : Unit) =>
+        runtime_bind (RawPtr U8) Unit (managed_read_pointer context zero) (fun (first : RawPtr U8) =>
+          runtime_bind (RawPtr U8) Unit (runtime_loop (RawPtr U8) first
+              (fun (base : RawPtr U8) => runtime_bind Bool U8 (managed_pointer_is_null base)
+                (fun (empty : Bool) => runtime_pure U8 (match empty with
+                  | True => u8_literal 0 | False => u8_literal 1 end)))
+              (fun (base : RawPtr U8) => runtime_bind USize (RawPtr U8) (managed_read_word scratch seven)
+                (fun (remaining : USize) => runtime_bind Unit (RawPtr U8)
+                  (managed_require (usize_less zero remaining) capacity) (fun (_budget : Unit) =>
+                    runtime_bind USize (RawPtr U8) (raw_to_bits U8 base) (fun (bits : USize) =>
+                      runtime_bind Unit (RawPtr U8) (managed_gc_index_insert table capacity bits scratch)
+                        (fun (_inserted : Unit) => runtime_bind Unit (RawPtr U8)
+                          (managed_write_word scratch seven (usize_sub remaining one))
+                          (fun (_spent : Unit) => managed_read_pointer base two)))))))
+              (fun (_finished : RawPtr U8) => runtime_bind USize Unit (managed_read_word scratch seven)
+                (fun (remaining : USize) => managed_require (usize_equal remaining zero) capacity)))));
+
+def managed_gc_index_build (context : RawPtr U8) (scratch : RawPtr U8) (capacity : USize) : Runtime Unit :=
+    runtime_bind (RawPtr U8) Unit (managed_gc_index_checked_table context scratch capacity) (fun (table : RawPtr U8) =>
+      runtime_bind Unit Unit (managed_gc_index_clear table capacity) (fun (_cleared : Unit) =>
+        runtime_bind Unit Unit (managed_gc_index_insert_heap context table capacity scratch)
+          (fun (_complete : Unit) => managed_write_word scratch (usize_literal 6) capacity)));

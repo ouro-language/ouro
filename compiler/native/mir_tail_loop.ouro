@@ -1,4 +1,4 @@
-import "mir_flow.ouro", "mir_managed.ouro", "mir_model.ouro",
+import "mir_flow.ouro", "mir_lookup.ouro", "mir_managed.ouro", "mir_model.ouro",
   "../file_check_environment.ouro", "../../std/listx.ouro";
 
 -- A tail continuation can copy the result and take unconditional jumps.
@@ -14,16 +14,20 @@ def mir_tail_moves (value : Nat) (instructions : List MirInstruction) : Maybe Na
         match mir_tail_move current instruction with | Nothing => Nothing Nat
         | Just copied => aliases tail copied end end) instructions value;
 
-def mir_tail_return (blocks : List MirBlock) : Nat -> Nat -> MirTerminator -> Bool :=
+private def mir_tail_return_with (lookup_block : Nat -> Maybe MirBlock) : Nat -> Nat -> MirTerminator -> Bool :=
   fix follow (fuel : Nat) (value : Nat) (term : MirTerminator) : Bool :=
     match fuel with | Z => False | S next => match term with
     | MirReturn result => match result with | Nothing => False
       | Just returned => match returned with | MirUse id => eq_nat id value | MirBits _ _ => False end end
-    | MirJump target => match find MirBlock (fun (block : MirBlock) => eq_nat(target, mir_block_id block)) blocks with
+    | MirJump target => match lookup_block target with
       | Nothing => False | Just block => match block with | MirBlockDef _ instructions finish =>
         match mir_tail_moves value instructions with | Nothing => False
         | Just copied => follow next copied finish end end end
     | MirBranch _ _ _ | MirTrap => False end end;
+
+def mir_tail_return (blocks : List MirBlock) : Nat -> Nat -> MirTerminator -> Bool :=
+    mir_tail_return_with (fun (target : Nat) =>
+      find MirBlock (fun (block : MirBlock) => eq_nat target (mir_block_id block)) blocks);
 
 def mir_tail_terminator (blocks : List MirBlock) (value : Nat) (term : MirTerminator) : Bool :=
     let fuel : Nat := match term with
@@ -31,29 +35,51 @@ def mir_tail_terminator (blocks : List MirBlock) (value : Nat) (term : MirTermin
       | MirReturn _ | MirBranch _ _ _ | MirTrap => 1 end in
     mir_tail_return blocks fuel value term;
 
+private def mir_tail_jump_call (block : MirBlock) : Bool :=
+    let (MirBlockDef _ instructions term) := block in
+    if let MirJump _ := term then
+      any MirInstruction (fun (instruction : MirInstruction) =>
+        if let MirCall _ _ _ _ := instruction then True else False) instructions
+    else False;
+
+-- Only calls before an unconditional jump can use the index. Keep the
+-- first block for each ID, including on unchecked selector inputs.
+def mir_tail_for_blocks (blocks : List MirBlock) : Nat -> MirTerminator -> Bool :=
+    if nullb MirBlock (drop MirBlock 7 blocks) || notb (any MirBlock mir_tail_jump_call blocks) then
+      mir_tail_terminator blocks
+    else
+      let follow := mir_tail_return_with (mir_read_lookup MirBlock mir_block_id blocks) in
+      let fuel := S (length MirBlock blocks) in
+      fun (value : Nat) (term : MirTerminator) =>
+        if let MirJump _ := term then follow fuel value term else follow 1 value term;
+
+private def mir_tail_result_with (finish : Nat -> MirTerminator -> Bool) (value : Nat)
+    (instructions : List MirInstruction) (term : MirTerminator) : Bool :=
+    match mir_tail_moves value instructions with | Nothing => False
+    | Just copied => finish copied term end;
+
 def mir_tail_result (blocks : List MirBlock) (value : Nat) (instructions : List MirInstruction)
     (term : MirTerminator) : Bool :=
-    match mir_tail_moves value instructions with | Nothing => False
-    | Just copied => mir_tail_terminator blocks copied term end;
+    mir_tail_result_with (mir_tail_terminator blocks) value instructions term;
 
-private def mir_tail_loop_arguments (id : Nat) (blocks : List MirBlock) (term : MirTerminator)
+private def mir_tail_loop_arguments (id : Nat) (finish : Nat -> MirTerminator -> Bool) (term : MirTerminator)
     (instruction : MirInstruction) (rest : List MirInstruction) : Maybe (List MirValue) :=
     let absent : Maybe (List MirValue) := Nothing (List MirValue) in
     if let MirCall gc dest target args := (instruction : MirInstruction) then
       match gc with | MirMayGc => absent
       | MirNoGc => match dest, target with
         | Just local, MirDirect callee => if eq_nat id callee then
-            if mir_tail_result blocks local rest term then Just (List MirValue) args else absent
+            if mir_tail_result_with finish local rest term then Just (List MirValue) args else absent
           else absent
         | Just _, MirIndirect _ _ => absent
         | Nothing, MirDirect _ => absent | Nothing, MirIndirect _ _ => absent end end
     else absent;
 
-private def mir_tail_loop_site (id : Nat) (blocks : List MirBlock) (term : MirTerminator)
+private def mir_tail_loop_site (id : Nat) (finish : Nat -> MirTerminator -> Bool) (term : MirTerminator)
     (instructions : List MirInstruction) : Maybe (Pair Nat (List MirValue)) :=
     (fix scan (remaining : List MirInstruction) (position : Nat) : Maybe (Pair Nat (List MirValue)) :=
       match remaining with | Nil => Nothing (Pair Nat (List MirValue))
-      | Cons instruction rest => match mir_tail_loop_arguments id blocks term instruction rest with
+      | Cons instruction rest => match mir_tail_loop_arguments id finish term instruction rest with
         | Nothing => scan rest (S position)
         | Just args => Just (Pair Nat (List MirValue)) (MkPair Nat (List MirValue) position args) end end)
       instructions 0;
@@ -113,13 +139,14 @@ private inductive MirTailLoopBlocks : Type :=
 
 private def mir_tail_loop_blocks (id : Nat) (entry : Nat) (parameters locals : List MirLocal)
     (blocks : List MirBlock) : Maybe MirTailLoopBlocks :=
+    let finish := mir_tail_for_blocks blocks in
     (fix rewrite (remaining : List MirBlock) (reversed : List MirBlock)
         (saved : EntryIndex) (offset : Nat) (removed_edge : Maybe Bool) : Maybe MirTailLoopBlocks :=
       match remaining with | Nil => match removed_edge with | Nothing => Nothing MirTailLoopBlocks
         | Just prune => Just MirTailLoopBlocks
             (MirTailLoopBlocksOf(reverse_lin MirBlock reversed, saved, offset, prune)) end
       | Cons block rest => match block with | MirBlockDef label instructions term =>
-        match mir_tail_loop_site id blocks term instructions with
+        match mir_tail_loop_site id finish term instructions with
         | Nothing => rewrite rest (Cons MirBlock block reversed) saved offset removed_edge
         | Just site => match site with | MkPair position args =>
           let temp_offset : Nat := match removed_edge with
