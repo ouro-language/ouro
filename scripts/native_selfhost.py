@@ -523,9 +523,14 @@ SOURCE_API_FRAGMENTS = {
     "quality/api_surface/practical-workflow-tables-validation.tsv",
     "quality/api_surface/practical-workflow-workspace.tsv",
 }
+SOURCE_RUNTIME_MODULES = (
+    "runtime/platform/windows_atomics.ouro", "runtime/platform/windows_d3d12.ouro",
+    "runtime/platform/windows_simd.ouro", "runtime/platform/windows_threads.ouro", "runtime/win64_value.ouro",
+)
+SOURCE_RUNTIME_ADAPTERS = {"runtime/windows_atomics.c", "runtime/windows_d3d12.c", "runtime/windows_simd.c"}
 SOURCE_METADATA = {"LICENSE", "Ouro.seal", "docs/native_seed.json", SOURCE_MANIFEST, "docs/tcb.md",
                    "quality/api_surface.tsv", "quality/clippy_grade_rules.json", "quality/diagnostics.json",
-                   *SOURCE_API_FRAGMENTS}
+                   *SOURCE_API_FRAGMENTS, *SOURCE_RUNTIME_ADAPTERS}
 SOURCE_RETIRED = {"compiler/backend.ouro", "compiler/checked_program_c.ouro", "compiler/extract.ouro",
                   "compiler/jsir.ouro", "compiler/pipeline.ouro", "compiler/print_c.ouro"}
 
@@ -590,7 +595,7 @@ def source_inventory(root: Path) -> dict[str, str]:
     # from user programs, with the same import and path checks on every root.
     library = sorted(path.relative_to(root).as_posix() for path in (root / "std").rglob("*.ouro"))
     require(library, "missing native standard library")
-    for entry in [evidence.NATIVE_ENTRY, *(name for _, name in entries), *library]:
+    for entry in [evidence.NATIVE_ENTRY, *(name for _, name in entries), *SOURCE_RUNTIME_MODULES, *library]:
         units.update(collect_units(entry, imports=imports, cycle_error=lambda path: f"cyclic source: {path}"))
     require(SOURCE_CATALOG in units and set(digests) == units, "incomplete native import capture")
     folder = root / "quality/api_surface"

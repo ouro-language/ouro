@@ -29,7 +29,7 @@ def cli_oracle():
     laws, main = laws.split("def main : IO Unit")
     names = (labels(laws) + labels(source("native_cli_type_locations.ouro")) + labels(main)
              + labels(work) + labels(source("native_cli_work_erasure.ouro")))
-    if len(set(names)) != len(names) or len(names) != 92:
+    if len(set(names)) != len(names) or len(names) != 93:
         raise ValueError("unexpected native CLI laws")
     lines = [f"PRECISION_OK {name}" for name in names]
     lines.append(f"PRECISION_SUITE native-cli-check rows={len(names)}")
@@ -242,33 +242,34 @@ class PlanTests(unittest.TestCase):
 class RebuildTransferTests(unittest.TestCase):
     """Run the actual receiver on a fixture outside the real stage directories."""
 
-    def observe(self, case, *, retired_unit=None, missing_metadata=None):
+    def observe(self, case, *, retired_unit=None, missing_required=None):
         with tempfile.TemporaryDirectory(prefix="native transfer ") as folder:
             root = Path(folder)
             source = root / "source"
-            for name in ("tools", "docs", "quality/api_surface"):
-                (source / name).mkdir(parents=True)
             observer = root / "observe.ps1"
             observer.write_bytes((ROOT / ".github/scripts/native-rebuild.ps1").read_bytes())
             entry = "tools/native_build.ouro"
             order = root / "compiler.units"
             order.write_bytes((entry + "\n").encode())
             manifest = source / stage.SOURCE_MANIFEST
-            names = sorted((stage.SOURCE_METADATA - {stage.SOURCE_MANIFEST}) | {entry})
-            if missing_metadata is not None:
-                names.remove(missing_metadata)
+            names = sorted((stage.SOURCE_METADATA - {stage.SOURCE_MANIFEST}) | {entry, *stage.SOURCE_RUNTIME_MODULES})
+            if missing_required is not None:
+                names.remove(missing_required)
             if case == "unknown fragment":
                 names.append("quality/api_surface/practical-workflow-extra.tsv")
                 names.sort()
+            if case == "unlisted adapter":
+                names.append("runtime/windows_extra.c")
+                names.sort()
             if retired_unit is not None:
-                (source / retired_unit).parent.mkdir(parents=True, exist_ok=True)
                 names.append(retired_unit)
                 names.sort()
             for name in names:
+                (source / name).parent.mkdir(parents=True, exist_ok=True)
                 (source / name).write_bytes(b"fixture\n")
             manifest.write_bytes("".join(f"{stage.sha256_file(source / name)}  {name}\n" for name in names).encode())
             seed = root / "N1.exe"
-            inputs_only = case in {"inputs", "missing metadata", "retired unit"}
+            inputs_only = case in {"inputs", "missing member", "retired unit", "unlisted adapter"}
             if inputs_only:
                 seed.write_bytes(b"input fixture\n")
             else:
@@ -301,9 +302,12 @@ class RebuildTransferTests(unittest.TestCase):
                 self.assertFalse((root / "Inputs.exe").exists() or (root / "Inputs.json").exists())
                 if retired_unit is not None:
                     self.assertIn(f"Retired native source {retired_unit}", probe.stderr)
-                if missing_metadata is not None:
-                    self.assertIn("Missing required metadata", probe.stderr)
-                    self.assertIn(missing_metadata, probe.stderr)
+                if missing_required is not None:
+                    reason = ("Missing runtime module" if missing_required in stage.SOURCE_RUNTIME_MODULES
+                              else "Missing required metadata")
+                    self.assertIn(f"{reason} {missing_required}", probe.stderr)
+                if case == "unlisted adapter":
+                    self.assertIn("Malformed source manifest row", probe.stderr)
                 if inputs_only:
                     return
             for name in ("N2", "N3"):
@@ -336,9 +340,11 @@ class RebuildTransferTests(unittest.TestCase):
 
     def test_inputs_require_metadata_in_matching_manifest(self):
         self.observe("inputs")
-        for name in ("Ouro.seal", "quality/diagnostics.json", "quality/api_surface/practical-capability.tsv"):
+        for name in ("Ouro.seal", "quality/diagnostics.json", "quality/api_surface/practical-capability.tsv",
+                     "runtime/windows_d3d12.c", "runtime/platform/windows_d3d12.ouro"):
             with self.subTest(name=name):
-                self.observe("missing metadata", missing_metadata=name)
+                self.observe("missing member", missing_required=name)
+        self.observe("unlisted adapter")
 
     def test_reject_retired_units_in_matching_manifest(self):
         for name in (*sorted(stage.SOURCE_RETIRED), "compiler/BackEnd.ouro", "compiler/STAGE0/a.ouro",

@@ -1,0 +1,102 @@
+import "mir_bit_solver.ouro", "mir_bitvector.ouro", "mir_model.ouro", "../../std/num.ouro";
+import "mir_integer_eval.ouro" exposing (mir_eval_read, mir_eval_pack);
+import "mir_scalar_fold.ouro" exposing (mir_scalar_value_equal);
+
+inductive MirSmtNode : Type :=
+  | MirSmtDef : Nat -> MirType -> MirInstruction -> MirSmtNode;
+
+private def SmtTypes : Type := Nat -> Maybe MirType;
+private def SmtWord : Type := Pair MirType (List BvBit);
+private def SmtWords : Type := List (Pair Nat SmtWord);
+private def SmtEquation : Type := Pair MirValue MirValue;
+
+-- One slot per possible word bit keeps differently sized inputs disjoint.
+private def smt_input (id : Nat) (typ : MirType) : SmtWord :=
+    MkPair MirType (List BvBit) typ
+      (map Nat BvBit BitInput (nat_range_count (64 * id) (mir_type_bits typ)));
+
+private def smt_literal (typ : MirType) (number : Nat) : SmtWord :=
+    let bits := (fix unpack (width n : Nat) : List BvBit :=
+      match width with | Z => [] | S rest =>
+        let (MkPair high low) := divmod_nat n 2 in
+        Cons BvBit (BitLit (eq_nat low 1)) (unpack rest high) end) (mir_type_bits typ) number in
+    MkPair MirType (List BvBit) typ bits;
+
+private def smt_read (local : SmtTypes) (words : SmtWords) (value : MirValue) : Maybe SmtWord :=
+    match value with
+    | MirBits typ _ => mapMaybe Nat SmtWord (smt_literal typ) (mir_eval_read typ value)
+    | MirUse symbol =>
+      let (MkPair id tag) := divmod_nat symbol 3 in
+      if eq_nat tag 0 then match local id with
+        | Just typ => if mir_integer typ then Just SmtWord (smt_input id typ) else Nothing SmtWord
+        | Nothing => Nothing SmtWord end
+      else lookup Nat SmtWord eq_nat symbol words end;
+
+private def smt_compile (local : SmtTypes) (nodes : List MirSmtNode) : Maybe SmtWords :=
+    let logic := BvLogicOf BvBit BitLit bv_choose in
+    let fail := Nothing SmtWords in
+    (fix build (remaining : List MirSmtNode) (budget : Nat) (words : SmtWords) : Maybe SmtWords :=
+      match remaining with
+      | Nil => Just SmtWords words
+      | Cons item rest =>
+        let (MirSmtDef symbol typ op) := item in
+        let width := mir_type_bits typ in
+        let cost := if let MirBinaryOp _ kind _ _ := op then
+          if let MirMul := (kind : MirBinary) then width * width else width
+        else width in
+        if budget < cost then fail else
+        match bv_mir_eval BvBit logic (smt_read local words) typ op with
+        | Nothing => fail
+        | Just bits =>
+          let word := MkPair MirType (List BvBit) typ bits in
+          build rest (budget - cost) (Cons (Pair Nat SmtWord) (MkPair Nat SmtWord symbol word) words)
+        end end) (reverse_lin MirSmtNode nodes) 8192 (Nil (Pair Nat SmtWord));
+
+private def smt_distinct (x y : BvBit) : BvBit :=
+    bv_choose x (bv_choose y (BitLit False) (BitLit True)) y;
+
+private def smt_word_equal (fuel : Nat) (first second : SmtWord) : BvVerdict :=
+    let (MkPair a left) := first in
+    let (MkPair b right) := second in
+    if notb (mir_type_equal a b) then BvUnknown else
+    (fix check (xs ys : List BvBit) (room : Nat) : BvVerdict :=
+      match xs, ys with
+      | Nil, Nil => BvUnsat room
+      | Nil, Cons _ _ => BvUnknown | Cons _ _, Nil => BvUnknown
+      | Cons x tail, Cons y more =>
+        let decision := bv_solve (smt_distinct x y) room in
+        match decision with
+        | BvUnsat left_over => check tail more left_over
+        | BvSat _ | BvUnknown => decision end
+      end) left right fuel;
+
+-- Only equations discharged for this exact pair of symbolic values can
+-- reuse a result. The table expires with the shared translation graph.
+def mir_smt_compare (local : SmtTypes) (nodes : List MirSmtNode)
+    (before after : List MirValue) : BvVerdict :=
+    match smt_compile local nodes with | Nothing => BvUnknown | Just symbols =>
+      let read : MirValue -> Maybe SmtWord := smt_read local symbols in
+      (fix compare (xs ys : List MirValue) (room : Nat) (proved : List SmtEquation) : BvVerdict :=
+        match xs, ys with
+        | Nil, Nil => BvUnsat room
+        | Nil, Cons _ _ => BvUnknown | Cons _ _, Nil => BvUnknown
+        | Cons x rest, Cons y more =>
+          let same (row : SmtEquation) : Bool := let (MkPair a b) := row in
+            mir_scalar_value_equal a x && mir_scalar_value_equal b y in
+          if mir_scalar_value_equal x y || any SmtEquation same proved then compare rest more room proved else
+          match read x with | Nothing => BvUnknown | Just left =>
+          match read y with | Nothing => BvUnknown | Just right =>
+            let answer : BvVerdict := smt_word_equal room left right in
+            match answer with
+            | BvUnsat left_over => compare rest more left_over
+                (Cons SmtEquation (MkPair MirValue MirValue x y) proved)
+            | BvSat _ | BvUnknown => answer end end end
+        end) before after (32 * 1024) [] end;
+
+def mir_smt_input (model : List Nat) (local : SmtTypes) (id : Nat) : MirValue :=
+    let symbol := MirUse (3 * id) in
+    match local id with | Nothing => symbol | Just typ =>
+      if notb (mir_integer typ) then symbol else
+      let digit (sum key : Nat) : Nat := let (MkPair owner bit) := divmod_nat key 64 in
+        if eq_nat owner id then sum + pow_nat 2 bit else sum in
+      mir_eval_pack typ (foldl Nat Nat digit 0 model) end;

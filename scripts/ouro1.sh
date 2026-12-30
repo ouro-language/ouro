@@ -31,8 +31,8 @@ usage() {
 		"  ouro1 lab (collections|specialize|ornament|cost|euclid|simplify) ..." \
 		"  ouro1 test --why FILE [--root NAME] [--against FILE | --ask]" \
 		"  ouro1 eval FILE (--eval EXPR | --print NAME) [--type TYPE]" \
-		"  ouro1 rebuild" "  ouro1 analyze [--strict] [--dump-facts] [--enable-FAMILY|--enable-style|--enable-light|--enable-heavy|--enable-all] [--scope PATH]..." \
-		"  ouro1 lint [--deny] [--profile project|strict|release] [--family language|style|semantic] [PATH...]" \
+		"  ouro1 rebuild" "  ouro1 analyze [--project DIR] [--strict] [--dump-facts] [--enable-FAMILY|--enable-style|--enable-light|--enable-heavy|--enable-all] [--scope PATH]..." \
+		"  ouro1 lint [--project DIR] [--deny] [--profile project|strict|release] [--family language|style|semantic] [PATH...]" \
 		"  ouro1 fmt [--check | --write] FILE..." \
 		"  ouro1 fix [--check | --write] FILE..." \
 		"  ouro1 pkg (init | add NAME | remove NAME | install | lock | update | list | verify)" \
@@ -820,41 +820,54 @@ EOF
 		;;
 	analyze)
 		shift
+		project_mode=0
+		if [ "${1:-}" = --project ]; then
+			project_mode=1
+			[ -n "${2:-}" ] || { echo "ANALYZE_FAIL: --project requires a directory" >&2; exit 2; }
+		fi
 		# A profile is a union of existing native families, not another runner.
 		# Rotate the original argv once so quoted paths and option values remain
 		# intact. Values named --enable-style are paths, never profile switches.
-		style_value=0
+		arg_mode=options
+		want_drive=0
 		for a do
 			shift
-			if [ "$style_value" -eq 1 ]; then
+			if [ "$arg_mode" = positional ]; then
 				set -- "$@" "$a"
-				style_value=0
+			elif [ "$arg_mode" = value ]; then
+				set -- "$@" "$a"
+				arg_mode=options
 			else
 				case "$a" in
-				--scope|--api-baseline)
+				--project|--scope|--api-baseline)
 					set -- "$@" "$a"
-					style_value=1
+					arg_mode=value
+					;;
+				--)
+					set -- "$@" "$a"
+					arg_mode=positional
 					;;
 				--enable-style)
 					set -- "$@" --enable-dataflow --enable-metrics \
 						--enable-simplify --enable-perf --enable-naming
+					want_drive=1
+					;;
+				--enable-effects|--enable-capability|--enable-extract|--enable-match|--enable-cfg|--enable-dataflow|--enable-semantic|--enable-property|--enable-absint|--enable-symexec|--enable-taint|--enable-contracts|--enable-metrics|--enable-duplication|--enable-trust|--enable-simplify|--enable-perf|--enable-redundant-work|--enable-naming|--enable-errors|--enable-light|--enable-heavy|--enable-strict|--enable-all)
+					set -- "$@" "$a"
+					want_drive=1
 					;;
 				*) set -- "$@" "$a" ;;
 				esac
 			fi
 		done
 		BIN=$(prepare_tool tools/analyze/main.ouro "$C_BUILD_DIR/ouro-analyze" native)
-		want_drive=0
-		for a in "$@"; do
-			case "$a" in
-			--enable-effects|--enable-capability|--enable-extract|--enable-match|--enable-cfg|--enable-dataflow|--enable-semantic|--enable-property|--enable-absint|--enable-symexec|--enable-taint|--enable-contracts|--enable-metrics|--enable-duplication|--enable-trust|--enable-simplify|--enable-perf|--enable-redundant-work|--enable-naming|--enable-errors|--enable-light|--enable-heavy|--enable-strict|--enable-all)
-				want_drive=1
-				;;
-			esac
-		done
 		cd "$OLDPWD_OURO"
 		# shellcheck source=scripts/python.sh
 		. "$ROOT/scripts/python.sh"
+		if [ -z "${PYTHON:-}" ] && [ "$project_mode" -eq 1 ]; then
+			echo "ANALYZE_FAIL: --project requires the bounded Python supervisor" >&2
+			exit 2
+		fi
 		if [ -z "${PYTHON:-}" ] && \
 			[ "${OURO_ANALYZE_ALLOW_UNBOUNDED:-0}" != "1" ]; then
 			echo "ANALYZE_FAIL: bounded analyzer runner requires Python; install Python or set OURO_ANALYZE_ALLOW_UNBOUNDED=1 on a dedicated host" >&2
@@ -863,7 +876,14 @@ EOF
 		# Nested IO can drop the `exit n` thunk. Map shown diagnostics
 		# to a non-zero status so packaged analyze matches the suite
 		# contract (any OURO-* line means failure).
-		tmp="$ROOT/_build/analyze.last.out"
+		if [ "$project_mode" -eq 1 ]; then
+			tmp=$(mktemp)
+			drive_tmp=$(mktemp) || { rm -f "$tmp"; exit 1; }
+			trap 'rm -f "$tmp" "$drive_tmp"' EXIT
+		else
+			tmp="$ROOT/_build/analyze.last.out"
+			drive_tmp="$ROOT/_build/analyze.last.drive.out"
+		fi
 		set +e
 		# The extracted runtime owns a process-lifetime arena. Large safe
 		# profiles therefore run one native analyzer process per file plus
@@ -875,7 +895,10 @@ EOF
 			"$BIN" "$@" >"$tmp"
 		fi
 		st=$?
-		drive_tmp="$ROOT/_build/analyze.last.drive.out"
+		if [ "$project_mode" -eq 1 ] && [ "$st" -eq 2 ]; then
+			cat "$tmp"
+			exit 2
+		fi
 		: >"$drive_tmp"
 		st2=0
 		if [ "$want_drive" -eq 1 ] && [ "$st" -ne 2 ]; then
@@ -957,14 +980,14 @@ EOF
 				prev=""
 				continue
 				;;
-			--profile|--shard|--subshard)
+			--project|--profile|--shard|--subshard)
 				prev=""
 				continue
 				;;
 			esac
 			case "$arg" in
 			--) break ;;
-			--family|--profile|--shard|--subshard) prev=$arg ;;
+			--project|--family|--profile|--shard|--subshard) prev=$arg ;;
 			esac
 		done
 		lint_bundle=all

@@ -10,6 +10,7 @@ type annotation, see [shorthand and type inference](language/ergonomic_syntax.md
 | Define a function or supply its arguments | [Dependent functions](#definitions-and-dependent-functions) · [Application and pipes](#application-and-the-pipe-operator) |
 | Represent and inspect data | [Inductives and matching](#inductive-data-and-pattern-matching) · [Lists](#lists) · [Records](#records) |
 | Generate definitions or compute a value at build time | [Source directives](#source-directives) · [Packed static arrays](#packed-static-arrays) |
+| Check a rule over a finite set of inputs | [Finite properties](#finite-properties) |
 | Check a recursive or type-level definition | [Structural recursion](#structural-recursion) · [Universes, axioms, and holes](#universes-axioms-and-holes) |
 | Work with literals and host operations | [Numbers and strings](#numbers-and-strings) · [IO](#io-and-do) · [Native declarations](#experimental-native-declarations) |
 
@@ -172,6 +173,58 @@ This includes type aliases and unused bindings. Evaluation
 uses the [checker resource limits](kernel_design.md#resource-limits).
 Exhaustion is a compile error. Backends receive the computed value in the
 ordinary representation for its type.
+
+### Finite properties
+
+A `property` declaration defines a Boolean value over one or more finite
+domains. Give each domain a distinct name and a nonempty list of values.
+The conditions after `where` must hold for every combination. Use
+`#assert` to make a false result fail the build.
+
+```ouro
+import "std/prelude.ouro";
+
+def agrees (a b : Bool) : Bool := if a then b else notb b;
+
+property and_laws
+  value : Bool := [True, False]
+  other := [False, True]
+where
+  agrees (andb value True) value
+  agrees (andb value other) (andb other value);
+
+#assert and_laws;
+```
+
+The example checks two conditions on each of four assignments. An
+explicit annotation such as `value : Bool` checks the type of each
+listed value. Without an annotation the checker infers a common type
+for the domain. A domain can use a preceding binder. For example,
+`first := [True, False] second := [first]` checks two assignments.
+
+Separate conditions with a newline or a comma. Parenthesize a condition
+that continues on another line. End the last condition with `;`.
+All listed expressions and conditions undergo ordinary name resolution
+and type checking. A property with a false result can still be used as a
+value. Use `private property` for a module-local rule. See
+[compile-time assertions](#compile-time-expressions-and-assertions) for
+the proof check performed by `#assert`.
+When building a native executable with `#assert`, import
+[`runtime/managed.ouro`](../runtime/managed.ouro). The scalar backend
+can lower a Boolean property on its own. It cannot represent the private
+inductive proof that an assertion adds.
+Evaluating the assertion also uses the checker's
+[normalization budget](kernel_design.md#resource-limits). To return the
+first failing input and its index, use
+[`property_cases`](api/std_property.md#def-property_cases) or
+[`property_pairs`](api/std_property.md#def-property_pairs).
+
+A declaration accepts up to 256 combinations, 256 domains, 256 values
+per domain and 256 conditions. The combined expansion of properties in
+a source file may contain up to 262,144 bytes. A malformed declaration
+or domain, including an empty domain or a repeated binder, reports
+`OURO-PROP-001`. An expansion that exceeds its budget reports
+`OURO-META-004`.
 
 ### Source directives
 

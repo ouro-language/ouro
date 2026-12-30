@@ -190,7 +190,8 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
             entries = [("coil", "tools/coil.ouro"), ("tools", "tools/native_tools.ouro"), *workers]
             groups.write_bytes("".join(f'"ouro-{name}" = "{path}"\n' for name, path in workers).encode())
             model = "tools/native_tools_model.ouro"
-            names = sorted([*stages.SOURCE_METADATA, stages.SOURCE_CATALOG, stages.evidence.NATIVE_ENTRY, model,
+            names = sorted([*stages.SOURCE_METADATA, *stages.SOURCE_RUNTIME_MODULES, stages.SOURCE_CATALOG,
+                            stages.evidence.NATIVE_ENTRY, model, "runtime/application_dependency.ouro",
                             "std/string.ouro", "std/user_only.ouro", *(path for _, path in entries)])
             for name in names:
                 path = root / name
@@ -203,6 +204,7 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
             shared = b'import "native_source_catalog.ouro";\n'
             compiler.write_bytes(shared)
             coil.write_bytes(shared)
+            (root / "runtime/win64_value.ouro").write_bytes(b'import "application_dependency.ouro";\n')
             (root / "tools/worker0.ouro").write_bytes(b'import "coil.ouro";\n')
             catalog = root / stages.SOURCE_CATALOG
             catalog.write_bytes(stages.source_catalog(names))
@@ -223,8 +225,10 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
             with patch("selfhost_module_cache.collect_units", trace):
                 self.assertEqual(list(stages.source_inventory(root)), names)
             self.assertEqual(list(walks), [stages.evidence.NATIVE_ENTRY, *(path for _, path in entries),
-                                           "std/string.ouro", "std/user_only.ouro"])
+                                           *stages.SOURCE_RUNTIME_MODULES, "std/string.ouro", "std/user_only.ouro"])
             self.assertEqual(walks["tools/coil.ouro"], [stages.SOURCE_CATALOG, "tools/coil.ouro"])
+            self.assertEqual(walks["runtime/win64_value.ouro"],
+                             ["runtime/application_dependency.ouro", "runtime/win64_value.ouro"])
             coil.write_bytes(shared + b'import "worker0.ouro";\n')
             with self.assertRaisesRegex(SystemExit, r"^cyclic source: tools/coil\.ouro$"):
                 stages.source_inventory(root)
@@ -249,7 +253,7 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
                 stages.source_inventory(root)
             moved.rename(extra.parent)
             for policy in ("quality/diagnostics.json", "quality/clippy_grade_rules.json", "quality/api_surface.tsv",
-                           *sorted(stages.SOURCE_API_FRAGMENTS)):
+                           *sorted(stages.SOURCE_API_FRAGMENTS), *sorted(stages.SOURCE_RUNTIME_ADAPTERS)):
                 with self.subTest(policy=policy):
                     path = root / policy
                     saved = path.read_bytes()
@@ -290,7 +294,7 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
                      "runtime/platform/windows_x64.ouro", "tools/native_build.ouro"):
             self.assertTrue(stages.source_unit_allowed(name), name)
         for name in (*stages.SOURCE_RETIRED, "compiler/STAGE0/example.ouro", "tools/Hosted/a.ouro",
-                     "compiler/bootstrap/b.ouro", "runtime/hosted/c.ouro", "runtime/ouro_rt.c",
+                     "compiler/bootstrap/b.ouro", "runtime/hosted/c.ouro", "runtime/ouro_rt.c", *stages.SOURCE_RUNTIME_ADAPTERS,
                      "tools/../compiler/pipeline.ouro", "scripts/wrapper.ouro", "std/colon:name.ouro",
                      "std/.ouro", "std/two.parts.ouro", "std/future-module.ouro", "std/雪.ouro",
                      "std/CON.ouro", "tools/Lpt9/client.ouro"):

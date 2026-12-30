@@ -1,0 +1,113 @@
+import "native_mir_phase_fixtures.ouro";
+import "../compiler/native/mir_validation.ouro" exposing (mir_validate_scalar_rewrite, mir_validate_inline_rewrite);
+import "../compiler/native/mir_bit_solver.ouro";
+
+private def translation_fixture (code : List MirInstruction) : MirFunction :=
+    MirFunctionDef 2 b"sub" [MirLocalDef 3 MirU32, MirLocalDef 4 MirU32] [MirLocalDef 5 MirU32]
+      (Just MirType MirU32) 7 [MirBlockDef 7 code (MirReturn (Just MirValue (MirUse 5)))];
+
+private def translation_well_typed (code : List MirInstruction) : Bool :=
+    let program := mir_phase_functions [mir_phase_good_function 1, translation_fixture code] 1 in
+    match mir_validate mir_default_limits program with | Left _ => False | Right _ => True end;
+
+private def translation_verdict (result : Either MirError Bool) : String :=
+    match result with
+    | Left err => mir_test_error_text err
+    | Right proved => if proved then "proved" else "unknown" end;
+
+private def translation_scalar (before after : List MirInstruction) : String :=
+    translation_verdict (mir_validate_scalar_rewrite 2 7 (fun (_ : Nat) => Just MirType MirU32)
+      [3,4] [5] before after);
+
+private def translation_mutants : List Test :=
+    let a := MirUse 3 in
+    let b := MirUse 4 in
+    let zero := mir_fixture_nat MirU32 0 in
+    let original : List MirInstruction := [MirBinaryOp 5 MirSub a b] in
+    let reversed : List MirInstruction := [MirBinaryOp 5 MirSub b a] in
+    let call := MirCall MirMayGc (Nothing Nat) (MirDirect 1) [] in
+    let chain := replicate MirInstruction (MirBinaryOp 5 MirAdd (MirUse 5) (MirUse 5)) 54 in
+    let shared := Cons MirInstruction (MirMove 5 a) chain in
+    let budget (kind : MirBinary) (count : Nat) (expected : MirValue) : String :=
+      let step := MirBinaryOp 5 kind zero (MirUse 5) in
+      translation_scalar (Cons MirInstruction (MirMove 5 a) (replicate MirInstruction step count))
+        [MirMove 5 expected] in
+    [assert_true "MIR typing alone accepts both directions of subtraction"
+       (translation_well_typed original && translation_well_typed reversed),
+     assert_eq "Swapped subtraction gives the witness local 3 = 1"
+       (translation_scalar original reversed) "rewrite:2:7:4",
+     assert_eq "SMT refutes x*y = 0 with both inputs set even when all single probes agree"
+       (translation_scalar [MirBinaryOp 5 MirMul a b] [MirMove 5 zero]) "witness:2:7:256,192:1:0",
+     assert_eq "SMT proves dynamic XOR cancellation"
+       (translation_scalar [MirBinaryOp 5 MirXor a a] [MirMove 5 zero]) "proved",
+     assert_eq "SMT proves nested pointwise cancellation without unfolding the input word"
+       (translation_scalar [MirBinaryOp 5 MirXor a b, MirBinaryOp 5 MirXor (MirUse 5) b] [MirMove 5 a]) "proved",
+     assert_eq "A wrong constant fold has a concrete counterexample"
+       (translation_scalar [MirBinaryOp 5 MirSub zero (mir_fixture_nat MirU32 1)] [MirMove 5 zero]) "rewrite:2:7:0",
+     assert_eq "Effect order and potentially trapping instructions cannot disappear"
+       (translation_scalar [call, MirBinaryOp 5 MirDiv zero zero] [MirMove 5 zero]) "unknown",
+     assert_eq "CSE compares shared expressions by value across temporary names"
+       (translation_scalar [MirBinaryOp 5 MirAdd a b, MirBinaryOp 6 MirAdd a b, MirMove 5 (MirUse 6)]
+          [MirBinaryOp 5 MirAdd a b]) "proved",
+     assert_eq "Repeated self-addition keeps a bounded expression graph"
+       (translation_scalar shared shared) "proved",
+     assert_eq "Nine U32 OR operations fit the linear circuit budget"
+       (budget MirOr 9 a) "proved",
+     assert_eq "Eight U32 multiplications fit the circuit budget exactly"
+       (budget MirMul 8 zero) "proved",
+     assert_eq "A ninth U32 multiplication exhausts the circuit budget"
+       (budget MirMul 9 zero) "unknown",
+     assert_eq "A proof outside the region budget retains the original instructions"
+       (translation_scalar (replicate MirInstruction (MirMove 5 a) 65) [MirMove 5 a]) "unknown"];
+
+private def translation_boundaries : List Test :=
+    let types (id : Nat) : Maybe MirType := Just MirType
+      (if eq_nat id 6 then MirU8 else if eq_nat id 7 then MirU16 else
+       if eq_nat id 8 then MirRawPtr else MirU32) in
+    let compare (first second : List MirInstruction) := translation_verdict
+      (mir_validate_scalar_rewrite 2 7 types [3,4] [5] first second) in
+    let narrow (slot : Nat) : List MirInstruction :=
+      [MirConvert slot MirNarrow (MirUse 3), MirConvert 5 MirZeroExtend (MirUse slot)] in
+    let negative := mir_fixture_nat MirI8 255 in
+    let store := MirStore (MirUse 8) (codegen_disp 0) (MirUse 5) in
+    let first := MirMove 5 (MirUse 3) in
+    let second := MirMove 5 (MirUse 4) in
+    [assert_eq "The expression cache separates narrowing to U8 from narrowing to U16"
+       (compare (narrow 6) (narrow 7)) "witness:2:7:200:0:256",
+     assert_eq "A sign extension folded as a zero extension produces a witness"
+       (compare [MirConvert 5 MirSignExtend negative] [MirMove 5 (mir_fixture_nat MirU32 255)]) "rewrite:2:7:0",
+     assert_eq "An identical store must observe the same value before a later overwrite"
+       (compare [first, store, second] [second, store, second]) "unknown",
+     assert_eq "A dead write can disappear before an unchanged observable store"
+       (compare [second, first, store] [first, store]) "proved"];
+
+private def translation_inline_cases : List Test :=
+    let callee := translation_fixture [MirBinaryOp 5 MirSub (MirUse 3) (MirUse 4)] in
+    let check (temps : List MirLocal) (code : List MirInstruction) : String :=
+      translation_verdict (mir_validate_inline_rewrite 6 8 11 callee [MirUse 11, MirUse 10] temps code) in
+    [assert_eq "Inline proof reads actuals before overwriting an argument"
+       (check [] [MirBinaryOp 11 MirSub (MirUse 11) (MirUse 10)]) "proved",
+     assert_eq "An inline mutation that reverses arguments gives a concrete witness"
+       (check [] [MirBinaryOp 11 MirSub (MirUse 10) (MirUse 11)]) "rewrite:6:8:11",
+     assert_eq "An inline expansion cannot overwrite another caller local"
+       (check [] [MirMove 42 (MirUse 10), MirBinaryOp 11 MirSub (MirUse 11) (MirUse 10)]) "unknown",
+     assert_eq "Fresh typed locals can hold intermediate inline values"
+       (check [MirLocalDef 20 MirU32] [MirMove 20 (MirUse 10), MirBinaryOp 11 MirSub (MirUse 11) (MirUse 20)]) "proved"];
+
+private def translation_certificates : List Test :=
+    let input := BitInput 7 in
+    let contradiction := BitBranch input (BitLit False) input in
+    let refuted (goal : BvBit) (proof : BvRefutation) : Bool :=
+      if let Just _ := bv_check_unsat goal 80 proof then True else False in
+    let split := BvSplit 7 BvClosed BvClosed in
+    [assert_true "A checked split covers both assignments to the first open bit"
+       (refuted contradiction split),
+     assert_true "The proof checker rejects a missing split, a foreign bit and a false leaf"
+       (notb (refuted contradiction BvClosed) &&
+        notb (refuted contradiction (BvSplit 8 BvClosed BvClosed)) && notb (refuted input split)),
+     assert_true "Exhaustion cannot prove a contradiction or invent a satisfying assignment"
+       (if let BvUnknown := bv_solve contradiction 1 then True else False)];
+
+def native_translation_tests : List Test :=
+    append Test translation_mutants (append Test translation_boundaries
+      (append Test translation_inline_cases translation_certificates));

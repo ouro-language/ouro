@@ -61,7 +61,7 @@ Layout, effects and alias analysis
 | `REQ-OPT-VIEW` Read immutable bytes as words | `CON-OPT-VIEW` Retain the original immutable `String` in every nonempty view. Check word alignment, extent and index under one format definition for the views. Keep construction private and return typed errors for rejected extents. | Binary byte and little-endian word fixtures, extent and index boundaries, and a private-constructor rejection. |
 | `REQ-OPT-INDEX` Reuse checked index evidence | `CON-OPT-INDEX` Construct `Index extent` only after checking `index < extent` and target representability. Construct `IndexedU32View extent` only after checking the entire immutable range. A read needs matching extents at checking time and can reuse the element bound. Individual String byte accesses retain their checks. | Boundary reads on two views sharing an extent, and rejection of private constructors and mismatched extents. |
 | `REQ-PERF-COST` Sum a dense `U32` view | `CON-PERF-COST-01` Sum the initialized little-endian words modulo 2^32. Recheck backing length, alignment and extent before an indexed load. An empty range has sum zero. The native loop has no call or allocation and uses a fixed frame. | Managed MIR laws, C runtime laws, Windows byte and checksum fixtures, and the independent benchmark oracle. |
-| `REQ-OPT-SSE2` Reduce complete vector lanes | `CON-OPT-SSE2` For a recognized dense `U32` reduction, Win64 combines full 16-byte groups by wrapping addition, XOR, OR or AND. Combine the lanes with the original accumulator and process remaining words on the scalar path. The C runtime uses SSE2 for wrapping sums on supported hosts. [Win64 selector](../../compiler/native/codegen_u32_sum.ouro) | Check different starting accumulators, byte alignments, lane and tail boundaries, addition wraparound and a protected following page. Exercise both targets separately. |
+| `REQ-OPT-SSE2` Reduce complete vector lanes | `CON-OPT-SSE2` For a recognized dense `U32` reduction, Win64 combines full 16-byte groups by wrapping addition, XOR, OR or AND. Combine the lanes with the original accumulator and process remaining words on the scalar path. The C runtime uses SSE2 for wrapping sums on supported hosts. [Win64 selector](../../compiler/native/codegen_u32_sum.ouro) | Check different starting accumulators, byte alignments, lane and tail boundaries, addition wraparound and a protected following page. Check both operand orders and the [static array](../../tests/native_managed/source_static_arrays.ouro) address and size guards. Exercise both targets separately. |
 | `REQ-OPT-SHA256` Read a complete SHA-256 block from its source | `CON-OPT-SHA256` Use the existing byte access and compression logic on complete 64-byte blocks. Keep stream counts and partial tails unchanged. | Streaming hash regression with binary data, a block-crossing split, an empty update and final bytes. |
 
 ## Proposal inventory
@@ -186,6 +186,8 @@ sh scripts/bootstrap.sh
 sh scripts/build_tool.sh tests/native_lower_tests.ouro _build/opt-validation/native-lower
 sh scripts/build_tool.sh tests/native_linux_source_tests.ouro _build/opt-validation/linux-source
 sh scripts/build_tool.sh tests/native_managed_phase_tests.ouro _build/opt-validation/managed-phase
+sh scripts/build_tool.sh tests/native_mir_phase_tests.ouro _build/opt-validation/mir-phase
+sh scripts/build_tool.sh tests/native_mir_inline_tests.ouro _build/opt-validation/inline
 sh scripts/build_tool.sh tests/native_mir_tests.ouro _build/opt-validation/native-mir
 sh scripts/build_tool.sh tests/native_mir_dominating_guards_tests.ouro _build/opt-validation/guards
 sh scripts/build_tool.sh tests/native_tail_tests.ouro _build/opt-validation/tails
@@ -195,6 +197,8 @@ sh scripts/build_tool.sh tests/native_small_nat_boundary_tests.ouro _build/opt-v
 _build/opt-validation/native-lower
 _build/opt-validation/linux-source
 _build/opt-validation/managed-phase
+_build/opt-validation/mir-phase
+_build/opt-validation/inline
 _build/opt-validation/native-mir
 _build/opt-validation/guards
 _build/opt-validation/tails
@@ -202,6 +206,27 @@ _build/opt-validation/worker-replay
 _build/opt-validation/small-nat-shapes
 _build/opt-validation/small-nat-boundary
 ```
+
+The [fold property](../../tests/native_array_fold_properties.ouro) generates
+checked array reductions from four unsigned widths, six operations and both
+operand orders. It checks the scalar accumulator and allocation-free loop,
+then compares the lowered body with an arithmetic reference on two packed
+elements and a boundary input. Each width must cover all 12 combinations.
+The original U16 test and the property must both detect reversed subtraction,
+addition in place of subtraction, a wrong byte stride and an allocation
+inside the loop. This comparison covers four faults in one reduction.
+Retain the manual cases until their other obligations are covered.
+
+The [translation tests](../../tests/native_translation_tests.ouro) check
+equivalence, counterexamples, incomplete refutations and conservative
+fallback. The [bitvector tests](../../tests/native_bitvector_tests.ouro)
+compare Boolean circuits with the integer evaluator. The
+[XOR theorem](../../tests/native_xor_theorem.ouro) covers every finite
+bit list by induction. Use [finite properties](../syntax.md#finite-properties)
+for enumerated domains and `#assert` for obligations that must hold at
+compile time. Run the
+[Anvil matrix](../ouro_smith.md#compare-native-optimization-levels) to
+compare real executables with an independent U32 evaluator.
 
 For the [x64 assembler](../../compiler/native/codegen_assembly.ouro), run
 the direct calls to `codegen_measure` and `codegen_emit_measured` in the

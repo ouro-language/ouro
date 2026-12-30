@@ -37,6 +37,39 @@ _Static_assert(offsetof(struct layout_sample, owner) == 16, "pointer alignment")
 _Static_assert(offsetof(struct layout_sample, coefficients) == 24, "array alignment");
 _Static_assert(offsetof(struct layout_sample, flags) == 40, "flags offset");
 
+union layout_union {
+    uint8_t bytes[9];
+    uint32_t word;
+};
+
+#pragma pack(push, 2)
+union layout_pack2_union {
+    uint8_t bytes[9];
+    uint32_t word;
+};
+struct layout_pack2_outer {
+    uint8_t tag;
+    union layout_union value;
+    uint8_t tail;
+};
+#pragma pack(pop)
+
+#pragma pack(push, 1)
+struct layout_pack1 {
+    uint8_t tag;
+    uint32_t word;
+    uint8_t tail;
+};
+#pragma pack(pop)
+
+_Static_assert(sizeof(union layout_union) == 12 && _Alignof(union layout_union) == 4, "union padding");
+_Static_assert(offsetof(union layout_union, bytes) == 0 && offsetof(union layout_union, word) == 0, "union members");
+_Static_assert(sizeof(union layout_pack2_union) == 10 && _Alignof(union layout_pack2_union) == 2, "packed union");
+_Static_assert(sizeof(struct layout_pack2_outer) == 16 && _Alignof(struct layout_pack2_outer) == 2, "nested packing");
+_Static_assert(offsetof(struct layout_pack2_outer, value) == 2 && offsetof(struct layout_pack2_outer, tail) == 14, "union extent");
+_Static_assert(sizeof(struct layout_pack1) == 6 && _Alignof(struct layout_pack1) == 1, "packed array stride");
+_Static_assert(offsetof(struct layout_pack1, word) == 1 && offsetof(struct layout_pack1, tail) == 5, "unaligned word");
+
 int main(void)
 {
     WIN32_FILE_ATTRIBUTE_DATA metadata;

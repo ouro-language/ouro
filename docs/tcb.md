@@ -652,6 +652,14 @@ termination and provider-internal copies require separate evidence.
 
 ### Native lowering and PE validation
 
+The [Win64 application adapters](architecture.md#win64-application-apis)
+use the existing scalar foreign call boundary. Programs that use them
+depend on the selected DLL, the Win64 ABI, live unmanaged storage and the
+caller's synchronization. A foreign thread cannot enter managed Ouro code
+or retain a managed heap address. The checker does not verify the contents
+of DLLs, COM reference counts, the active union member or buffer lifetimes.
+The compiler and proof checker do not load the application DLL.
+
 The experimental [Windows kernel target](tooling.md#windows-x64-kernel-image)
 retains source checking, declaration replay and execution erasure. Replay
 compares the extern target. Lowering checks every extern before pruning and

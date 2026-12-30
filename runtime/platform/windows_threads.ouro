@@ -1,0 +1,65 @@
+import "windows_thread_worker.ouro", "windows_process_base.ouro", "../managed.ouro";
+
+inductive WindowsThreadError : Type :=
+  | WindowsThreadNullEntry : WindowsThreadError
+  | WindowsThreadNoStorage : WindowsThreadError
+  | WindowsThreadStartFailed : U32 -> WindowsThreadError
+  | WindowsThreadExitQueryFailed : U32 -> WindowsThreadError;
+
+-- The two words hold the Windows thread ID and its exit code.
+inductive WindowsThreadResult (A : Type) : Type :=
+  | WindowsThreadJoined : U32 -> U32 -> A -> WindowsThreadResult A;
+
+def WindowsThreadRun (A : Type) : Type := Either WindowsThreadError (WindowsThreadResult A);
+
+private def windows_thread_failure (A : Type) (cause : WindowsThreadError) : Runtime (WindowsThreadRun A) :=
+    runtime_pure (WindowsThreadRun A) (Left WindowsThreadError (WindowsThreadResult A) cause);
+
+-- Returning from a failed wait would let the caller release a live worker's context.
+private def windows_thread_wait (thread : RawPtr U8) : Runtime Unit :=
+    let infinite := u32_sub (u32_literal 0) (u32_literal 1) in
+    do let! status := windows_wait_process thread infinite;
+       if u32_equal status (u32_literal 0) then runtime_pure Unit MkUnit
+       else if u32_equal status infinite then
+         do let! failure := raw_windows_last_failure (usize_literal 1);
+            raw_windows_panic_code failure
+       else raw_windows_panic_code status;
+
+private def windows_thread_joined (A : Type) (thread : RawPtr U8) (cell : RawPtr U32)
+    (id : U32) (value : A) : Runtime (WindowsThreadRun A) :=
+    do windows_thread_wait thread;
+       let! queried := parallel_thread_exit_code thread cell;
+       let! status := raw_windows_bool_status queried (usize_literal 1);
+       let! closed := raw_windows_file_close thread;
+       raw_process_require_cleanup closed;
+       if u32_equal status (u32_literal 0) then
+         do let! code := raw_load_u32 cell;
+            runtime_pure (WindowsThreadRun A) (Right WindowsThreadError (WindowsThreadResult A)
+              (WindowsThreadJoined A id code value))
+       else windows_thread_failure A (WindowsThreadExitQueryFailed status);
+
+private def windows_thread_scoped_run (A : Type) (entry context : RawPtr U8) (cell : RawPtr U32)
+    (foreground : Unit -> Runtime A) : Runtime (WindowsThreadRun A) :=
+    do let! thread := windows_thread_start_raw entry context cell;
+       let! missing := managed_pointer_is_null thread;
+       if missing then
+         do let! failure := raw_windows_last_failure (usize_literal 1);
+            windows_thread_failure A (WindowsThreadStartFailed failure)
+       else do let! id := raw_load_u32 cell;
+               let! value := foreground MkUnit;
+               windows_thread_joined A thread cell id value;
+
+-- Entry must be a live DWORD WINAPI(void*) function. Its unmanaged context
+-- must stay valid until return. Synchronize shared writes in both threads.
+-- Foreground runs on the calling thread and may start another scoped worker.
+def windows_thread_with (A : Type) (entry context : RawPtr U8)
+    (foreground : Unit -> Runtime A) : Runtime (WindowsThreadRun A) :=
+    do let! invalid := managed_pointer_is_null entry;
+       if invalid then windows_thread_failure A WindowsThreadNullEntry
+       else do let! storage := raw_pages_allocate (usize_literal 4) (usize_literal 4);
+               let! missing := managed_pointer_is_null storage;
+               if missing then windows_thread_failure A WindowsThreadNoStorage
+               else do let! cell := raw_cast U8 U32 storage;
+                       let! result := windows_thread_scoped_run A entry context cell foreground;
+                       raw_process_release storage (usize_literal 1);
+                       runtime_pure (WindowsThreadRun A) result;

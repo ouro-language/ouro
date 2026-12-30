@@ -2845,6 +2845,7 @@ def run() -> int:
     from ourosmith.checker_fault_selftest import CheckerFaultTests
     from ourosmith.native_inputs_test import ManifestBatchesTests
     from ourosmith.producer_selftest import ProducerTests
+    from ourosmith.optimization_test import OptimizationTests
     from ourosmith import compiler_evidence_test
 
     suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
@@ -2852,6 +2853,7 @@ def run() -> int:
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(CheckerFaultTests))
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ManifestBatchesTests))
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ProducerTests))
+    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(OptimizationTests))
     suite.addTests(unittest.defaultTestLoader.loadTestsFromModule(compiler_evidence_test))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     path = ROOT / "_build/smith/selftest/report.json"

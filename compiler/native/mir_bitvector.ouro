@@ -1,0 +1,121 @@
+import "mir_model.ouro", "mir_types.ouro", "../../std/listx.ouro";
+
+inductive BvLogic (B : Type) : Type :=
+  | BvLogicOf : (Bool -> B) -> (B -> B -> B -> B) -> BvLogic B;
+
+def bv_xor (B : Type) (logic : BvLogic B) (a b : B) : B :=
+    let (BvLogicOf bit ite) := logic in ite a (ite b (bit False) (bit True)) b;
+
+private def bv_add (B : Type) (logic : BvLogic B) (initial : B) (left right : List B) : List B :=
+    let (BvLogicOf _ ite) := logic in
+    (fix add_bits (xs ys : List B) (carry : B) : List B :=
+      match xs with | Nil => Nil B | Cons a tail =>
+        match ys with | Nil => Nil B | Cons b rest =>
+          -- Equal inputs set the carry to a. Different inputs pass the incoming carry.
+          let parity := bv_xor B logic a b in
+          Cons B (bv_xor B logic parity carry) (add_bits tail rest (ite parity carry a)) end end) left right initial;
+
+private def bv_mul (B : Type) (logic : BvLogic B) : List B -> List B -> List B :=
+    let (BvLogicOf bit ite) := logic in
+    let zero := bit False in
+    fix product (left right : List B) : List B :=
+      match left with | Nil => Nil B | Cons a xs =>
+        let row := map B B (fun (b : B) => ite a b zero) right in
+        let high := product xs (take B (length B xs) right) in
+        bv_add B logic zero row (Cons B zero high) end;
+
+private def bv_shift (B : Type) (logic : BvLogic B) (left signed : Bool) (bits count : List B) : List B :=
+    let (BvLogicOf bit ite) := logic in
+    let zero := bit False in
+    let fill := if signed && notb left then last B zero bits else zero in
+    let width := length B bits in
+    (fix stage (digits : List B) (stride : Nat) (current : List B) : List B :=
+      match digits with | Nil => current | Cons flag rest =>
+        -- Stride doubles at each stage. Higher count bits have no effect.
+        if width <= stride then current else
+        let padding := replicate B fill stride in
+        let shifted := if left then append B padding (take B (width - stride) current)
+          else append B (drop B stride current) padding in
+        stage rest (stride + stride) (zip_with B B B (ite flag) shifted current) end) count 1 bits;
+
+private def bv_less (B : Type) (logic : BvLogic B) (signed : Bool) (left right : List B) : B :=
+    let (BvLogicOf bit ite) := logic in
+    (fix compare_bits (xs ys : List B) (less : B) : B :=
+      match xs with | Nil => less | Cons a tail =>
+        match ys with | Nil => less | Cons b rest =>
+          let lower := if signed && nullb B tail then a else b in
+          compare_bits tail rest (ite (bv_xor B logic a b) lower less) end end) left right (bit False);
+
+private def bv_compare (B : Type) (logic : BvLogic B) (typ : MirType) (op : MirComparison)
+    (left right : List B) : List B :=
+    let (BvLogicOf bit ite) := logic in
+    let invert (a : B) := ite a (bit False) (bit True) in
+    let equal (_ : Unit) := foldl B B (fun (acc different : B) => ite different (bit False) acc) (bit True)
+      (zip_with B B B (bv_xor B logic) left right) in
+    let less := bv_less B logic (mir_type_signed typ) in
+    let flag := match op with
+      | MirEqual => equal MkUnit | MirNotEqual => invert (equal MkUnit)
+      | MirLess => less left right | MirGreater => less right left
+      | MirLessEqual => invert (less right left) | MirGreaterEqual => invert (less left right) end in
+    Cons B flag (replicate B (bit False) 7);
+
+private def bv_binary (B : Type) (logic : BvLogic B) (typ : MirType) (op : MirBinary)
+    (left right : List B) : Maybe (List B) :=
+    let (BvLogicOf bit ite) := logic in
+    let yes := Just (List B) in
+    let combine := zip_with B B B in
+    match op with
+    | MirAdd => yes (bv_add B logic (bit False) left right)
+    | MirSub => yes (bv_add B logic (bit True) left (map B B (fun (b : B) => ite b (bit False) (bit True)) right))
+    | MirMul => yes (bv_mul B logic left right)
+    | MirAnd => yes (combine (fun (a b : B) => ite a b (bit False)) left right)
+    | MirOr => yes (combine (fun (a b : B) => ite a (bit True) b) left right)
+    | MirXor => yes (combine (bv_xor B logic) left right)
+    | MirShl => yes (bv_shift B logic True False left right)
+    | MirShr => yes (bv_shift B logic False (mir_type_signed typ) left right)
+    | MirDiv | MirRem => Nothing (List B) end;
+
+private def bv_operand (B : Type) (read : MirValue -> Maybe (Pair MirType (List B))) (value : MirValue)
+    : Maybe (Pair MirType (List B)) :=
+    let absent := Nothing (Pair MirType (List B)) in
+    match read value with | Nothing => absent | Just pair =>
+      let (MkPair typ bits) := pair in
+      let valid := if let MirUse _ := value then True else match mir_expect_value [] 0 typ value with
+        | Left _ => False | Right _ => True end in
+      if valid && mir_integer typ then
+        match drop B (mir_type_bits typ - 1) bits with | Nil => absent
+        | Cons _ rest => if nullb B rest then Just (Pair MirType (List B)) pair else absent end
+      else absent end;
+
+-- The reader supplies the least significant bit first for both literals and locals.
+def bv_mir_eval (B : Type) (logic : BvLogic B) (read : MirValue -> Maybe (Pair MirType (List B)))
+    (result : MirType) (instruction : MirInstruction) : Maybe (List B) :=
+    let absent := Nothing (List B) in
+    let operand := bv_operand B read in
+    let expect (typ : MirType) (value : MirValue) := match operand value with | Nothing => absent
+      | Just item => let (MkPair actual bits) := item in
+          if mir_type_equal typ actual then Just (List B) bits else absent end in
+    if notb (mir_integer result) then absent else
+    match instruction with
+    | MirMove _ value => expect result value
+    | MirBinaryOp _ op a b =>
+      let count := if let MirShl := op then MirU32 else if let MirShr := op then MirU32 else result in
+      match expect result a with | Nothing => absent | Just left =>
+        match expect count b with | Nothing => absent | Just right => bv_binary B logic result op left right end end
+    | MirCompare _ op a b => if notb (mir_type_equal result MirU8) then absent else
+      match operand a with | Nothing => absent | Just item =>
+        let (MkPair typ left) := item in
+        match expect typ b with | Nothing => absent
+        | Just right => Just (List B) (bv_compare B logic typ op left right) end end
+    | MirConvert _ op value =>
+      match operand value with | Nothing => absent | Just item =>
+        let (MkPair typ bits) := item in
+        if mir_conversion_valid op typ result then
+          let (BvLogicOf bit _) := logic in
+          let fill := if let MirSignExtend := op then last B (bit False) bits else bit False in
+          let width := mir_type_bits result in
+          Just (List B) (append B (take B width bits) (replicate B fill (width - mir_type_bits typ)))
+        else absent end
+    | MirAddress _ _ | MirPointerAdd _ _ _ | MirLoad _ _ _ | MirLoadAt _ _ _ => absent
+    | MirStore _ _ _ | MirStoreAt _ _ _ | MirCall _ _ _ _ | MirManagedAlloc _ _ _ _ _ | MirManagedContext _ => absent
+    end;

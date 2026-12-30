@@ -1,0 +1,153 @@
+import "../runtime/win64_value.ouro", "../std/test.ouro";
+
+private extern probe_one : U64 -> Runtime U64 := "windows-x86_64" "win64" "ouro-value-test.dll" "value_bytes1" "nogc";
+private extern probe_two : U64 -> Runtime U64 := "windows-x86_64" "win64" "ouro-value-test.dll" "value_bytes2" "nogc";
+private extern probe_four : U64 -> Runtime U64 := "windows-x86_64" "win64" "ouro-value-test.dll" "value_bytes4" "nogc";
+private extern probe_eight : U64 -> Runtime U64 := "windows-x86_64" "win64" "ouro-value-test.dll" "value_bytes8" "nogc";
+private extern probe_union : U64 -> Runtime U64 := "windows-x86_64" "win64" "ouro-value-test.dll" "value_union8" "nogc";
+private extern probe_three : RawPtr U8 -> RawPtr U8 -> Runtime (RawPtr U8) :=
+    "windows-x86_64" "win64" "ouro-value-test.dll" "value_bytes3" "nogc";
+private extern probe_packed : RawPtr U8 -> RawPtr U8 -> Runtime (RawPtr U8) :=
+    "windows-x86_64" "win64" "ouro-value-test.dll" "value_packed5" "nogc";
+private extern probe_triple : RawPtr U8 -> U64 -> RawPtr U8 -> U64 -> U64 -> U64 -> Runtime (RawPtr U8) :=
+    "windows-x86_64" "win64" "ouro-value-test.dll" "value_triple" "nogc";
+
+private def value_test_bytes (width : USize) : Either Win64LayoutError Win64Layout :=
+    match win64_array_layout (win64_scalar_layout Win64U8) width with
+    | Left issue => Left Win64LayoutError Win64Layout issue
+    | Right bytes => win64_struct_layout [bytes] end;
+
+private def value_test_seed (base : RawPtr U8) : List Nat -> USize -> IO Unit :=
+    fix write (bytes : List Nat) (index : USize) : IO Unit := match bytes with
+      | Nil => io_pure Unit MkUnit
+      | Cons first rest => if let Just byte := u8_from_nat first then
+          do let! cell := raw_add U8 base index;
+             raw_store_u8 cell byte;
+             write rest (usize_add index (usize_literal 1))
+          else exit 79
+      end;
+
+private def value_test_expect (base : RawPtr U8) : List Nat -> USize -> IO Bool :=
+    fix read (bytes : List Nat) (index : USize) : IO Bool := match bytes with
+      | Nil => io_pure Bool True
+      | Cons first rest => if let Just expected := u8_from_nat first then
+          do let! cell := raw_add U8 base index;
+             let! actual := raw_load_u8 cell;
+             if u8_equal actual expected then read rest (usize_add index (usize_literal 1)) else io_pure Bool False
+          else io_pure Bool False
+      end;
+
+private def value_test_register (source dest : RawPtr U8) (schema : Either Win64LayoutError Win64Layout) (expected : List Nat)
+    (call : U64 -> IO U64) : IO Bool :=
+    match schema with
+    | Left _ => io_pure Bool False
+    | Right layout => let width := win64_layout_size layout in
+                      do let! filled := raw_buffer_fill dest (usize_literal 9) (u8_literal 113);
+                         match! win64_value_read_register layout source width with
+                         | Left _ => io_pure Bool False
+                         | Right argument => do let! result := call argument;
+                                                match! win64_value_write_register layout dest width result with
+                                                | Left _ => io_pure Bool False
+                                                | Right _ => if filled then value_test_expect dest
+                                                    (append Nat expected [113]) (usize_literal 0) else io_pure Bool False
+                                                end
+                         end
+    end;
+
+private def value_test_indirect (source temp dest : RawPtr U8) (schema : Either Win64LayoutError Win64Layout)
+    (expected : List Nat) (call : RawPtr U8 -> RawPtr U8 -> IO (RawPtr U8)) : IO Bool :=
+    match schema with
+    | Left _ => io_pure Bool False
+    | Right layout => let width := win64_layout_size layout in
+        match! win64_value_copy_argument layout source width temp width with
+        | Left _ => io_pure Bool False
+        | Right input => match! win64_value_receive_indirect layout dest width
+              (fun (out : RawPtr U8) => call out input) with
+            | Left _ => io_pure Bool False
+            | Right _ => do let! clean := value_test_expect source [16, 32, 48, 64, 80, 96, 112, 128] (usize_literal 0);
+                            if clean then value_test_expect dest expected (usize_literal 0) else io_pure Bool False
+            end end end;
+
+private def value_test_triple (layout : Win64Layout) (source temp dest : RawPtr U8) : IO Bool :=
+    let width := usize_literal 24 in
+    do raw_store_size_at source (usize_literal 0) (usize_literal 30);
+       raw_store_size_at source (usize_literal 8) (usize_literal 39);
+       raw_store_size_at source (usize_literal 16) (usize_literal 99);
+       match! win64_value_copy_argument layout source width temp width with
+       | Left _ => io_pure Bool False
+       | Right input => match! win64_value_receive_indirect layout dest width (fun (out : RawPtr U8) =>
+             probe_triple out (u64_literal 11) input (u64_literal 13) (u64_literal 19) (u64_literal 23)) with
+           | Left _ => io_pure Bool False
+           | Right _ => do let! a := raw_load_size_at dest (usize_literal 0);
+                           let! b := raw_load_size_at dest (usize_literal 8);
+                           let! c := raw_load_size_at dest (usize_literal 16);
+                           let! original := raw_load_size_at source (usize_literal 0);
+                           io_pure Bool (usize_equal a (usize_literal 64) && usize_equal b (usize_literal 42) &&
+                             usize_equal c (usize_literal 80) && usize_equal original (usize_literal 30))
+           end end;
+
+private def value_test_refused (A : Type) (result : Either Win64ValueError A) (matches : Win64ValueError -> Bool) : Bool :=
+    match result with | Left issue => matches issue | Right _ => False end;
+
+private def value_test_guards (layout : Win64Layout) (base temp dest : RawPtr U8) : IO Bool :=
+    let width := usize_literal 24 in
+    let rejected := value_test_refused (RawPtr U8) in
+    let aliased (error : Win64ValueError) := if let Win64ValueAliasedCopy := error then True else False in
+    let layout_error (issue : Win64ValueError) := if let Win64ValueStorage _ := issue then True else False in
+    do let! partial := raw_add U8 base (usize_literal 16);
+       let! odd := raw_add U8 temp (usize_literal 8);
+       let! same := win64_value_copy_argument layout base width base width;
+       let! overlap := win64_value_copy_argument layout base width partial width;
+       let! unaligned := win64_value_copy_argument layout base width odd width;
+       let! short := win64_value_copy_argument layout base width temp (usize_literal 23);
+       let! wrong := win64_value_read_register layout base width;
+       let! bad_return := win64_value_receive_indirect layout dest width (fun (_ : RawPtr U8) => io_pure (RawPtr U8) (raw_null U8));
+       io_pure Bool (rejected same aliased && rejected overlap aliased && rejected unaligned layout_error &&
+         rejected short layout_error && value_test_refused U64 wrong
+           (fun (e : Win64ValueError) => if let Win64ValueWrongClass := e then True else False) &&
+         value_test_refused Unit bad_return (fun (e : Win64ValueError) => if let Win64ValueWrongReturnAddress := e then True else False));
+
+private def value_test_classes : Bool :=
+    let byte := win64_scalar_layout Win64U8 in
+    let rejected (layout : Win64Layout) := value_test_refused Win64ValueClass (win64_value_class layout)
+        (fun (e : Win64ValueError) => if let Win64ValueExpectedRecord := e then True else False) in
+    match win64_array_layout byte (usize_literal 4) with
+    | Left _ => False | Right array => rejected byte && rejected array end;
+
+private def value_test_run (base : RawPtr U8) (layout : Win64Layout) : IO (List Test) :=
+    let union := win64_union_layout [win64_scalar_layout Win64U64, win64_scalar_layout Win64F64] in
+    let packed := win64_packed_struct_layout (usize_literal 1) [win64_scalar_layout Win64U8, win64_scalar_layout Win64U32] in
+    let initial := ([16, 32, 48, 64, 80, 96, 112, 128] : List Nat) in
+    do let! source := raw_add U8 base (usize_literal 1);
+       let! temp := raw_add U8 base (usize_literal 32);
+       let! dest := raw_add U8 base (usize_literal 64);
+       let! unaligned := raw_add U8 dest (usize_literal 1);
+       value_test_seed source initial (usize_literal 0);
+       let! one := value_test_register source unaligned (value_test_bytes (usize_literal 1)) [145] probe_one;
+       let! two := value_test_register source unaligned (value_test_bytes (usize_literal 2)) [145, 168] probe_two;
+       let! four := value_test_register source unaligned (value_test_bytes (usize_literal 4)) [145, 168, 191, 214] probe_four;
+       let! eight := value_test_register source unaligned (value_test_bytes (usize_literal 8))
+           [145, 168, 191, 214, 205, 196, 219, 50] probe_eight;
+       let! three := value_test_indirect source temp unaligned (value_test_bytes (usize_literal 3)) [145, 168, 191] probe_three;
+       let! five := value_test_indirect source temp unaligned packed [17, 32, 207, 64, 175] probe_packed;
+       value_test_seed base initial (usize_literal 0);
+       let! composite := value_test_register base dest union [16, 223, 48, 191, 80, 159, 112, 127] probe_union;
+       let! triple := value_test_triple layout base temp dest;
+       let! guards := value_test_guards layout base temp dest;
+       io_pure (List Test) [assert_true "1 byte by value" one, assert_true "2 bytes by value" two,
+         assert_true "4 bytes by value" four, assert_true "8 bytes by value" eight,
+         assert_true "3 bytes by value" three, assert_true "packed struct by value" five,
+         assert_true "union by value" composite, assert_true "24 bytes by value with stack arguments" triple,
+         assert_true "value buffer and ABI guards" guards, assert_true "record classification" value_test_classes];
+
+def main : IO Unit :=
+    let word := win64_scalar_layout Win64U64 in
+    match win64_struct_layout [word, word, word] with
+    | Left _ => test_run [test_fail "triple layout" "invalid schema"]
+    | Right layout => do let! base := raw_pages_allocate (usize_literal 96) (usize_literal 16);
+                         let! address := raw_to_bits U8 base;
+                         if usize_equal address (usize_literal 0) then test_run [test_fail "storage" "allocation failed"]
+                         else do let! cases := value_test_run base layout;
+                                 let! released := raw_pages_release base;
+                                 test_run (append Test cases [assert_true "released value storage" released])
+    end;

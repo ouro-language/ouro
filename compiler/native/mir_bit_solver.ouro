@@ -1,0 +1,90 @@
+import "mir_bit_proof.ouro", "../../std/listx.ouro", "../../std/natx.ouro";
+
+inductive BvRefutation : Type :=
+  | BvClosed : BvRefutation
+  | BvSplit : Nat -> BvRefutation -> BvRefutation -> BvRefutation;
+
+inductive BvVerdict : Type :=
+  | BvUnsat : Nat -> BvVerdict
+  | BvSat : List Nat -> BvVerdict
+  | BvUnknown : BvVerdict;
+
+private def BvAssignment : Type := List (Pair Nat Bool);
+
+private inductive BvStep : Type :=
+  | BvValue : Bool -> Nat -> BvStep
+  | BvOpen : Nat -> Nat -> BvStep
+  | BvLimit : BvStep;
+
+private def bv_partition (id : Nat) (prior : BvAssignment) : Pair BvAssignment BvAssignment :=
+    let extend (value : Bool) := Cons (Pair Nat Bool) (MkPair Nat Bool id value) prior in
+    MkPair BvAssignment BvAssignment (extend True) (extend False);
+
+-- A partial valuation stops at the first unread input. Only the selected
+-- arm can affect the result. Depth and work are bounded separately.
+private def bv_partial (env : BvAssignment) (budget : Nat) (goal : BvBit) : BvStep :=
+    (fix visit (depth fuel : Nat) (term : BvBit) : BvStep :=
+      match depth with | Z => BvLimit | S next =>
+      match fuel with | Z => BvLimit | S left =>
+        match term with
+        | BitLit value => BvValue value left
+        | BitInput key => match lookup Nat Bool eq_nat key env with
+          | Nothing => BvOpen key left | Just value => BvValue value left end
+        | BitBranch guard yes no =>
+          let decision := visit next left guard in
+          match decision with
+          | BvValue selected rest => visit next rest (if selected then yes else no)
+          | BvLimit | BvOpen _ _ => decision end
+        end end end) 256 budget goal;
+
+private inductive BvSearch : Type :=
+  | BvFound : BvAssignment -> BvSearch
+  | BvNone : Nat -> BvRefutation -> BvSearch
+  | BvStopped : BvSearch;
+
+private def bv_search (goal : BvBit) (budget : Nat) : BvSearch :=
+    (fix visit (depth fuel : Nat) (env : BvAssignment) : BvSearch :=
+      match bv_partial env fuel goal with
+      | BvLimit => BvStopped
+      | BvValue value left => if value then BvFound env else BvNone left BvClosed
+      | BvOpen key left =>
+        match depth with | Z => BvStopped | S next =>
+          let (MkPair high low) := bv_partition key env in
+          let first := visit next left high in
+          match first with
+          | BvFound _ | BvStopped => first
+          | BvNone room yes =>
+            let second := visit next room low in
+            match second with
+            | BvFound _ | BvStopped => second
+            | BvNone rest no => BvNone rest (BvSplit key yes no)
+            end end end
+      end) 96 budget (Nil (Pair Nat Bool));
+
+-- A split must bind exactly the next open input, and cover both values.
+-- This rejects incomplete trees and attempts to shadow a prior choice.
+def bv_check_unsat (goal : BvBit) (budget : Nat) (certificate : BvRefutation) : Maybe Nat :=
+    let fail := Nothing Nat in
+    (fix verify (tree : BvRefutation) (fuel : Nat) (env : BvAssignment) : Maybe Nat :=
+      match tree with
+      | BvClosed => match bv_partial env fuel goal with
+        | BvValue value left => if value then fail else Just Nat left
+        | BvLimit | BvOpen _ _ => fail end
+      | BvSplit key yes no =>
+        match bv_partial env fuel goal with
+        | BvLimit | BvValue _ _ => fail
+        | BvOpen id left => if notb (eq_nat key id) then fail else
+          let (MkPair high low) := bv_partition key env in
+          match verify yes left high with
+          | Nothing => fail
+          | Just room => verify no room low end end
+      end) certificate budget (Nil (Pair Nat Bool));
+
+def bv_solve (goal : BvBit) (budget : Nat) : BvVerdict :=
+    match bv_search goal budget with
+    | BvStopped => BvUnknown
+    | BvFound env => BvSat (foldr (Pair Nat Bool) (List Nat)
+        (fun (item : Pair Nat Bool) (tail : List Nat) => let (MkPair id set) := item in
+          if set then Cons Nat id tail else tail) [] env)
+    | BvNone _ proof => match bv_check_unsat goal budget proof with
+      | Just left => BvUnsat left | Nothing => BvUnknown end end;

@@ -765,6 +765,11 @@ static void rec_print_err(const char *path, ouro_v *src_codes,
 		msg = "malformed #assert or #eval expression";
 		hint = "Write #assert expression; or enclose the #eval expression in parentheses.";
 		break;
+	case 46:
+		cname = "OURO-PROP-001";
+		msg = "malformed property declaration";
+		hint = "Declare distinct domains with at least one value each and a where condition.";
+		break;
 	default:
 		break;
 	}
@@ -790,7 +795,7 @@ static int cerr_det(ouro_v *r)
 
 static int is_directive_error(unsigned long code)
 {
-	return code >= 111 && code <= 115;
+	return code >= 111 && code <= 116;
 }
 
 static int decl_name_from_intern(int id, char *buf, int cap)

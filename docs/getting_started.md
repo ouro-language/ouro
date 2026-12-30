@@ -148,6 +148,11 @@ builds and runs [two assertions](../samples/examples/test_demo.ouro) and
 ends a successful run with `test: ok`. The last command writes a local
 preview of the IO API under `_build/api/`.
 
+To check your own code, open your project directory and run
+`coil lint --project .` and `coil analyze --project . --strict`.
+See [Checking your own project](tooling.md#checking-your-own-project) for
+source selection and installation details.
+
 The repository also provides analyzers, a linter, a local package manager, an
 experimental language server, and a VS Code extension. See
 [Tooling](tooling.md), including the [documentation generator](tooling.md#documentation-generator),

@@ -1,0 +1,93 @@
+import "../runtime/platform/windows_simd.ouro", "../runtime/platform/windows_x64.ouro",
+  "../runtime/numeric_types.ouro", "../std/io.ouro", "../std/test.ouro";
+
+private def simd_write (base : RawPtr U8) (words : List U32) : IO Unit :=
+    (fix write (items : List U32) (offset : USize) : IO Unit := match items with
+      | Nil => io_unit
+      | Cons word rest => do raw_store_word_at base offset word;
+                             write rest (usize_add offset (usize_literal 4))
+      end) words (usize_literal 0);
+
+private def simd_matches (base : RawPtr U8) (words : List U32) : IO Bool :=
+    (fix compare (items : List U32) (offset : USize) : IO Bool := match items with
+      | Nil => io_pure Bool True
+      | Cons word rest => do let! actual := raw_load_word_at base offset;
+                             if u32_equal actual word then compare rest (usize_add offset (usize_literal 4))
+                             else io_pure Bool False
+      end) words (usize_literal 0);
+
+private def simd_case (a b out : RawPtr U8) (capacity count : USize) (label : String)
+    (operation : Simd128Op) (expected : List U32) : IO Test :=
+    match! simd128_apply operation count (Simd128Bytes a capacity) (Simd128Bytes b capacity)
+        (Simd128Bytes out capacity) with
+    | Left _ => io_pure Test (test_fail label "operation rejected")
+    | Right _ => do let! correct := simd_matches out expected; io_pure Test (assert_true label correct)
+    end;
+
+private def simd_float_bits (values : List F32) : List U32 :=
+    map F32 U32 (fun (value : F32) => f32_to_bits value) values;
+
+private def simd_arithmetic (a b out : RawPtr U8) : IO (List Test) :=
+    let ints := simd_case a b out (usize_literal 32) (usize_literal 2) in
+    let floats (label : String) (op : Simd128Op) (values : List F32) :=
+      simd_case a b out (usize_literal 16) (usize_literal 1) label op (simd_float_bits values) in
+    do simd_write a [0xFFFF_FFFF, 2, 4, 8, 16, 32, 64, 128];
+       simd_write b [2, 3, 4, 5, 6, 7, 8, 9];
+       let! add := ints "SIMD U32 add wraps" SimdU32x4Add [1, 5, 8, 13, 22, 39, 72, 137];
+       let! sub := ints "SIMD U32 subtract wraps" SimdU32x4Sub [0xFFFF_FFFD, 0xFFFF_FFFF, 0, 3, 10, 25, 56, 119];
+       let! mul := ints "SIMD U32 multiply wraps in all lanes" SimdU32x4Mul [0xFFFF_FFFE, 6, 16, 40, 96, 224, 512, 1152];
+       let! band := ints "SIMD U32 and" SimdU32x4And [2, 2, 4, 0, 0, 0, 0, 0];
+       let! bor := ints "SIMD U32 or" SimdU32x4Or [0xFFFF_FFFF, 3, 4, 13, 22, 39, 72, 137];
+       let! xor := simd_case a b a (usize_literal 32) (usize_literal 2) "SIMD U32 xor in place"
+         SimdU32x4Xor [0xFFFF_FFFD, 1, 0, 13, 22, 39, 72, 137];
+       simd_write a (simd_float_bits [2.0, 4.0, 6.0, 8.0]);
+       simd_write b (simd_float_bits [2.0, 2.0, 2.0, 2.0]);
+       let! fadd := floats "SIMD F32 add" SimdF32x4Add [4.0, 6.0, 8.0, 10.0];
+       let! fsub := floats "SIMD F32 subtract" SimdF32x4Sub [0.0, 2.0, 4.0, 6.0];
+       let! fmul := floats "SIMD F32 multiply" SimdF32x4Mul [4.0, 8.0, 12.0, 16.0];
+       let! fdiv := floats "SIMD F32 divide" SimdF32x4Div [1.0, 2.0, 3.0, 4.0];
+       io_pure (List Test) [add, sub, mul, band, bor, xor, fadd, fsub, fmul, fdiv];
+
+private def simd_boundaries (a b out : RawPtr U8) : IO (List Test) :=
+    let buf := fun (p : RawPtr U8) => Simd128Bytes p (usize_literal 16) in
+    let null := Simd128Bytes (raw_null U8) (usize_literal 0) in
+    let sum := simd128_apply SimdU32x4Add in
+    let one := usize_literal 1 in
+    do let! overlap := raw_add U8 a one;
+       let! empty := sum (usize_literal 0) null null null;
+       let! overflow := sum (usize_sub (usize_literal 0) one) null null null;
+       let! invalid_left := sum one null (buf b) (buf out);
+       let! invalid_right := sum one (buf a) null (buf out);
+       simd_write out [11, 12, 13, 14];
+       let! short := sum one (buf a) (buf b) (Simd128Bytes out (usize_literal 15));
+       let! unchanged := simd_matches out [11, 12, 13, 14];
+       let! partial := sum one (buf a) (buf b) (buf overlap);
+       let! shifted := raw_add U8 out one;
+       simd_write out [0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF];
+       let! unaligned := simd128_apply SimdU32x4Xor one (buf overlap) (buf overlap) (buf shifted);
+       let! guards := simd_matches out [0x0000_00FF, 0, 0, 0, 0xFFFF_FF00];
+       io_pure (List Test) [
+         assert_true "SIMD empty buffers" (if let Right _ := empty then True else False),
+         assert_true "SIMD count overflow" (if let Left e := overflow then
+           if let SimdCountOverflow := (e : Simd128Error) then True else False else False),
+         assert_true "SIMD invalid left" (if let Left e := invalid_left then
+           if let SimdInvalidLeft := (e : Simd128Error) then True else False else False),
+         assert_true "SIMD invalid right" (if let Left e := invalid_right then
+           if let SimdInvalidRight := (e : Simd128Error) then True else False else False),
+         assert_true "SIMD short output retains original bytes" (if let Left e := short then
+           if let SimdInvalidOutput := (e : Simd128Error) then unchanged else False else False),
+         assert_true "SIMD partial overlap" (if let Left e := partial then
+           if let SimdPartialOverlap := (e : Simd128Error) then True else False else False),
+         assert_true "SIMD byte-aligned buffers preserve adjacent bytes" (if let Right _ := unaligned then guards else False)];
+
+def main : IO Unit :=
+    do let! base := raw_pages_allocate (usize_literal 128) (usize_literal 16);
+       let! bits := raw_to_bits U8 base;
+       if usize_equal bits (usize_literal 0) then test_run [test_fail "SIMD buffers" "allocation failed"]
+       else do let! a := raw_add U8 base (usize_literal 4);
+               let! b := raw_add U8 base (usize_literal 44);
+               let! out := raw_add U8 base (usize_literal 84);
+               let! arithmetic := simd_arithmetic a b out;
+               let! bounds := simd_boundaries a b out;
+               let! freed := raw_pages_release base;
+               test_run (append Test arithmetic (Cons Test (assert_true "SIMD buffer release" freed) bounds));

@@ -1,9 +1,10 @@
-"""Check the Win64 file metadata adapter against the Windows headers and API."""
+"""Check Win64 layouts and by-value calls against a C compiler and the Windows API."""
 
 import argparse
 import os
 from pathlib import Path
 import re
+import stat
 import struct
 import subprocess
 import sys
@@ -42,6 +43,19 @@ def check_signature(builder, work):
         raise ValueError(f"expected a private layout constructor error: {forged.stderr[:1500]!r}")
 
 
+def exclusive_sample(path, flags):
+    import _winapi
+    import msvcrt
+
+    create_new = 1
+    handle = _winapi.CreateFile(path, _winapi.GENERIC_WRITE, 0, 0, create_new, stat.FILE_ATTRIBUTE_NORMAL, 0)
+    try:
+        return msvcrt.open_osfhandle(handle, flags)
+    except OSError:
+        _winapi.CloseHandle(handle)
+        raise
+
+
 def check_metadata(cc, builder, work):
     oracle = work / "sdk.exe"
     image = work / "metadata.exe"
@@ -53,12 +67,16 @@ def check_metadata(cc, builder, work):
         if missing.stdout or missing.stderr:
             raise ValueError(f"{program}: missing file produced output")
     sample = work / "f"
-    sample.write_bytes(bytes(range(251)) + b"sample")
-    os.utime(sample, (1630000000, 1700000000))
-    expected = [int(field) for field in run([oracle], cwd=work).stdout.splitlines()]
-    if len(expected) != 9 or expected[-2:] != [0, sample.stat().st_size] or expected[3:5] == expected[5:7]:
-        raise ValueError(f"{oracle}: unexpected fields for the sample file: {expected}")
-    actual = run([image], cwd=work).stdout
+    payload = bytes(range(251)) + b"sample"
+    # A data read can change the last-access time between the two metadata queries.
+    with open(sample, "xb", opener=exclusive_sample) as stream:
+        stream.write(payload)
+        stream.flush()
+        os.utime(sample, (1630000000, 1700000000))
+        expected = [int(field) for field in run([oracle], cwd=work).stdout.splitlines()]
+        if len(expected) != 9 or expected[-2:] != [0, len(payload)] or expected[3:5] == expected[5:7]:
+            raise ValueError(f"{oracle}: unexpected fields for the sample file: {expected}")
+        actual = run([image], cwd=work).stdout
     if actual != struct.pack("<9I", *expected):
         raise ValueError(f"{SOURCE}: metadata {actual.hex()} differs from the Windows fields {expected}")
 
@@ -70,6 +88,25 @@ def check_layout(builder, work):
     lines = run([image], cwd=work).stdout.splitlines()
     if not lines or any(not line.startswith(b"ok ") for line in lines):
         raise ValueError(f"{source}: incomplete test report: {lines!r}")
+    return len(lines)
+
+
+def check_values(cc, builder, work):
+    source = "tests/win64_value.ouro"
+    image = work / "value-probe.exe"
+    library = work / "ouro-value-test.dll"
+    run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared",
+         str(ROOT / "tests/win64_value.c"), "-o", str(library)], timeout=60)
+    run([builder, source, image.relative_to(ROOT).as_posix()], timeout=240)
+    expected = [
+        "1 byte by value", "2 bytes by value", "4 bytes by value", "8 bytes by value",
+        "3 bytes by value", "packed struct by value", "union by value",
+        "24 bytes by value with stack arguments", "value buffer and ABI guards",
+        "record classification", "released value storage",
+    ]
+    lines = run([image], cwd=work).stdout.decode("ascii").splitlines()
+    if lines != [f"ok {name}" for name in expected]:
+        raise ValueError(f"{source}: incomplete C ABI probe: {lines!r}")
     return len(lines)
 
 
@@ -91,11 +128,12 @@ def main():
             check_signature(builder, work)
             check_metadata(args.cc, builder, work)
             cases = check_layout(builder, work)
+            values = check_values(args.cc, builder, work)
     except (OSError, ValueError, subprocess.TimeoutExpired, struct.error) as error:
         print(f"WIN32_FILE_LAYOUT: FAIL {error}", file=sys.stderr)
         return 1
     print(f"WIN32_FILE_LAYOUT: OK {cases} layout tests, 9 metadata words, missing file, "
-          "by-value and private constructor rejections")
+          f"managed aggregate and private constructor rejections, {values} C ABI checks")
     return 0
 
 

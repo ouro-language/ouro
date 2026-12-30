@@ -56,7 +56,8 @@ function Assert-Inputs([switch]$Built) {
         'quality/api_surface.tsv', 'quality/clippy_grade_rules.json', 'quality/diagnostics.json',
         'quality/api_surface/practical-capability.tsv', 'quality/api_surface/practical-workflow-config-data.tsv',
         'quality/api_surface/practical-workflow-lines.tsv', 'quality/api_surface/practical-workflow-process-report.tsv',
-        'quality/api_surface/practical-workflow-tables-validation.tsv', 'quality/api_surface/practical-workflow-workspace.tsv'
+        'quality/api_surface/practical-workflow-tables-validation.tsv', 'quality/api_surface/practical-workflow-workspace.tsv',
+        'runtime/windows_atomics.c', 'runtime/windows_d3d12.c', 'runtime/windows_simd.c'
     )
     $metadataPattern = ($metadata | ForEach-Object { [Regex]::Escape($_) }) -join '|'
     $unit = '(?:compiler|runtime|std|tools)/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.ouro'
@@ -79,6 +80,10 @@ function Assert-Inputs([switch]$Built) {
     }
     foreach ($name in $metadata) {
         if (!$wanted.ContainsKey($name)) { throw "Missing required metadata $name" }
+    }
+    foreach ($name in 'runtime/platform/windows_atomics.ouro', 'runtime/platform/windows_d3d12.ouro',
+                      'runtime/platform/windows_simd.ouro', 'runtime/platform/windows_threads.ouro', 'runtime/win64_value.ouro') {
+        if (!$wanted.ContainsKey($name)) { throw "Missing runtime module $name" }
     }
     foreach ($unit in $units) {
         if (!$wanted.ContainsKey($unit) -or !$unit.EndsWith('.ouro', [StringComparison]::Ordinal)) {

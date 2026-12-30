@@ -106,6 +106,7 @@ def {name} : Nat := (Full Nat {number}) ?? True;
                  + "\n".join(f"#reflect Shade as shade{i};" for i in range(65)), ("OURO-META-004",)),
         Mutation("assert-empty-expression", prefix + "#assert ;", ("OURO-META-005",)),
         Mutation("eval-empty-expression", prefix + f"def {name} : Nat := #eval();", ("OURO-META-005",)),
+        Mutation("property-empty-domain", prefix + f"property {name} x := [] where True;", ("OURO-PROP-001",)),
     ]
     for kind, target, abi in (("target", "unsupported-host", "win64"),
                               ("abi", "windows-x86_64", "unsupported-abi")):

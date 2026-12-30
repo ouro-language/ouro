@@ -572,6 +572,10 @@ def hosted_windows_input(path: str) -> bool:
         "scripts/windows_targeted.sh", "scripts/windows_kernel_artifact.py",
         "scripts/frontend_native_process.py", "scripts/native_binary64_suite.py",
         "scripts/windows_targeted_producer.py", "scripts/windows_targeted_producer_test.py",
+        "scripts/win32_file_layout.py", "tests/win32_file_layout.c", "tests/win32_file_layout.ouro",
+        "tests/win32_file_layout_by_value.ouro", "tests/win64_layout_tests.ouro", "tests/win64_layout_private.ouro",
+        "tests/win64_value.c", "tests/win64_value.ouro", "tests/windows_atomics.ouro",
+        "tests/windows_threads.c", "tests/windows_threads.ouro", "tests/windows_simd.ouro", "tests/windows_d3d12.ouro",
         "compiler/pipeline_abi.ouro", "tests/native_binary64_abi_mir_tests.ouro", "tests/compiler_abi_tests.ouro",
         *HOSTED_SYSTEM_STDLIB,
     }

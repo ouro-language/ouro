@@ -983,6 +983,37 @@ worker loads the diagnostic registry once per group of up to 16 files.
 A malformed file produces an error and later paths are still checked.
 The launcher preserves input order and repeated diagnostics.
 
+### Checking your own project
+
+Put `--project DIR` first after `lint` or `analyze`. The directory can be a
+standalone source tree without an Ouro checkout, a seal or a policy directory.
+The installed tools resolve `DIR` from the caller's working directory. With
+no paths they scan that tree. Scope paths are relative to `DIR`. Absolute
+paths must also be inside it. Quote paths that contain spaces.
+
+```sh
+coil lint --project .
+coil lint --project ../app --profile strict --family semantic -- src
+coil analyze --project ../app --strict --enable-cfg --scope src
+coil analyze --project . --include-fixtures --scope tests
+```
+
+Lint runs the language, style and semantic checks by default. Discovery
+skips generated folders and test fixtures. Pass a test file or directory
+explicitly to lint it. For analysis, use `--include-fixtures` to include
+fixtures. Use `--api-baseline PATH` for a project API snapshot. An explicit
+snapshot must exist inside the project. Without that option the analyzer
+looks for the project's own `quality/api_surface.tsv`. Bounded native analysis
+needs write access to `DIR/_build/analyze-bounded`.
+
+Keep the provisioned `quality/diagnostics.json` and
+`quality/clippy_grade_rules.json` beside the native tools in their
+`quality` directory. The hosted `ouro` commands accept the same project
+option and read lint rules from the installation. Hosted analysis uses
+the Python supervisor. Omitting `--project` keeps the repository defaults.
+
+### Checking changed repository files
+
 From the checkout root, use `coil lint --changed --list -- PATH ...` to
 select production sources from a list of changed Git paths. Supply repository
 paths with forward slashes. The command sorts and deduplicates the live files,
@@ -1289,7 +1320,7 @@ client streams. Only the sample and compiler suites accept `--shard`.
 | `retained-native` | 55 retained compiler laws and the process wall-time budget |
 | `repo-controls-native` | Seven repository fixture checks and seven manifest runner checks |
 | `ergonomics-native` | 482 Anvil language and record cases in 35 selections and 44 child processes |
-| `check-manifest-native` | 59 negative Anvil checker examples, with diagnostic codes and metadata |
+| `check-manifest-native` | 60 negative Anvil checker examples, with diagnostic codes and metadata |
 | `platform-native` | Windows rename and invalid path conversion |
 | `shed-laws-native` | Semantic report coverage, diagnostics and SARIF interchange |
 | `structural-report-native` | Structural report acceptance and mutation tests |
@@ -2322,8 +2353,9 @@ one. The server ignores a change older than or equal to the retained version.
 A full edit over the source byte limit makes that open document unavailable.
 Checks that reach it fail until the client sends a valid newer edit or closes it.
 
-The native checker reports `OURO-META-001` through `OURO-META-005` at
-the original directive location when it can identify the source uniquely.
+The native checker reports `OURO-META-001` through `OURO-META-005` for
+directives and `OURO-PROP-001` for malformed properties. When it can
+identify the source uniquely, it reports the position in the original file.
 If an import fails, the importing document receives a check failure naming
 the dependency. The server converts source byte positions to UTF-16 columns
 in the affected document. Each check starts a separate process.
