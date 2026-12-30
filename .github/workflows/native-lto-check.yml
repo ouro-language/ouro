@@ -15,134 +15,6 @@ env:
   OURO_C_BUILD_DIR: _build/c
   OURO_CCACHE: disabled
 jobs:
-  hosted:
-    runs-on: ubuntu-latest
-    timeout-minutes: 70
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-          ref: 91d8b17ec0239bb3265ba3dae44aabc03c32f66c
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-          path: _build/change
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: host-compiler-52692821715-1
-          run-id: '52692821715'
-          github-token: ${{ github.token }}
-          path: _build/ci
-      - name: Verify the sealed main compiler
-        run: |
-          set -euo pipefail
-          python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
-          python3 scripts/ci_gate.py --compiler-artifact import --compiler-sha256 9e8f12909b0db23a1eafa66011748077eab80e23a6d0181459de4bb680e0e82a
-      - name: Build and verify the producer
-        working-directory: _build/change
-        run: |
-          set -euo pipefail
-          ulimit -s unlimited
-          build=(python3 -B scripts/native_tool_build.py tools/native_build.ouro _build/dev/P --compiler ../c/ouro1 --fuel 60000 --cache --jobs 4)
-          "${build[@]}"
-          "${build[@]}" --verify-published
-          sha256sum _build/dev/P
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: verified-host
-          path: _build/change/_build/dev/P
-          if-no-files-found: error
-          retention-days: 3
-      - name: Untuned program
-        working-directory: _build/change
-        run: |
-          set -euo pipefail
-          ulimit -s unlimited
-          mkdir -p _build/check
-          cat >tests/native_managed/lto_sample.ouro <<'PROGRAM'
-          import "../../runtime/array.ouro", "../../runtime/operators.ouro", "source_values.ouro";
-
-          private static def inputs : Array U32 512 := array_repeat_u32 512 1;
-
-          private def fold_words (start : U32) : U32 :=
-              for value in inputs with total := start do total * 3 + value end;
-
-          private def repeat_fold : Nat -> U32 -> U32 :=
-            fix spin (remaining : Nat) (state : U32) : U32 :=
-              match remaining with | Z => state | S rest => spin rest (fold_words state) end;
-
-          def main : Runtime U32 := runtime_bind U32 U32 source_zero (fun (zero : U32) =>
-              runtime_pure U32 (source_answer zero (u32_equal (repeat_fold 4096 zero) 0x8f40_0000)));
-          PROGRAM
-          sha256sum tests/native_managed/lto_sample.ouro
-          echo 'f9cd90a3ac4ec86305d2b7bb740c141000de1f10a64d18e24d6dd06eec645812  tests/native_managed/lto_sample.ouro' | sha256sum -c
-          time _build/dev/P tests/native_managed/lto_sample.ouro _build/check/untuned.exe
-      - name: Repeated builds
-        working-directory: _build/change
-        run: |
-          set -euo pipefail
-          ulimit -s unlimited
-          python3 - <<'PY'
-          from pathlib import Path
-          import os, subprocess, statistics, time
-          target = Path('_build/check/release.exe')
-          cache = Path(str(target) + '.ouro-cache')
-          cmd = ['_build/dev/P','--coil-dispatch','build','tests/native_managed/lto_sample.ouro','--out',str(target),'--profile','release']
-          samples = {'cold': [], 'warm': [], 'serial': []}
-          expected = None
-          for i in range(6):
-              modes = ['serial','cold','warm'] if i%2 else ['cold','warm','serial']
-              for mode in modes:
-                  if mode == 'cold' and cache.exists():
-                      cache.unlink()
-                  if mode == 'warm' and not cache.stat().st_size:
-                      raise SystemExit('empty sidecar')
-                  if mode == 'warm':
-                      os.utime(cache, (1000000000, 1000000000))
-                      before = (cache.stat().st_ino, cache.stat().st_mtime_ns, cache.read_bytes())
-                  start = time.monotonic_ns()
-                  subprocess.run(cmd + (['--incremental','false'] if mode=='serial' else []), check=True, timeout=300)
-                  took = (time.monotonic_ns()-start)/1e6
-                  if mode == 'warm' and before != (cache.stat().st_ino, cache.stat().st_mtime_ns, cache.read_bytes()):
-                      raise SystemExit('warm build replaced an identical sidecar')
-                  data = target.read_bytes()
-                  if not data or expected is not None and data != expected:
-                      raise SystemExit('different images')
-                  expected = data
-                  if i:
-                      samples[mode].append(took)
-          for mode, times in samples.items():
-              print('COMPILE', mode, 'ms', statistics.median(times), times)
-          print('CACHE BYTES', cache.stat().st_size)
-          correct = cache.read_bytes()
-          def rebuild():
-              subprocess.run(cmd, check=True, timeout=300)
-              if target.read_bytes() != expected:
-                  raise SystemExit('incorrect image after sidecar change')
-          altered = bytearray(correct)
-          altered[36] ^= 1
-          for invalid in [altered, correct[:34]]:
-              cache.write_bytes(invalid)
-              rebuild()
-              if cache.read_bytes() != correct:
-                  raise SystemExit('failed to repair sidecar')
-          cache.write_bytes(b'foreign')
-          rebuild()
-          if cache.read_bytes() != b'foreign':
-              raise SystemExit('clobbered unrelated file')
-          print('CACHE no-op writes, invalid packet recovery and foreign sidecar passed')
-          PY
-          sha256sum _build/check/*.exe
-          echo '79c1d8c2beeb863a74480b1865f6195d53668c8621cca6afea71fab503197bec  _build/check/release.exe' | sha256sum -c
-          echo 'd4db216b84a59d81c9230965bad3751fda09ede45308fe9c0554fd5a18ad40ab  _build/check/untuned.exe' | sha256sum -c
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        if: always()
-        with:
-          name: checked-bench
-          path: _build/change/_build/check/*.exe
-          if-no-files-found: error
-          retention-days: 3
-
   inventory:
     runs-on: windows-2025
     timeout-minutes: 80
@@ -152,14 +24,14 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          name: reference
-          run-id: '52701329923'
+          name: checked-tooling
+          run-id: '52706506829'
           github-token: ${{ github.token }}
           path: _build/bin/
       - name: Regenerate and compare
         run: |
-          if ((Get-FileHash _build/bin/coil.exe).Hash -ne 'd620cd2863182650c2892c6932ede8a9f633d92ac9c6c49cf4502736329f049f') { throw 'coil' }
-          if ((Get-FileHash _build/bin/ouro-toolchain.exe).Hash -ne 'fea22c843a537d48df0ac687fb77d0d23c2eee4b4e06b74f68cc98511f8d7cdc') { throw 'toolchain' }
+          if ((Get-FileHash _build/bin/coil.exe).Hash -ne '4b6b43a08427b3426bdaca9b89596a6d379a4d76084b1de6a7b4ff0dcf6bc34a') { throw 'coil' }
+          if ((Get-FileHash _build/bin/ouro-toolchain.exe).Hash -ne '4e6b5aeaa693a174e39151893d00dfa8c415d1fdee9996552f078091485f6bfc') { throw 'toolchain' }
           foreach ($dir in 'first','second') {
             & ./_build/bin/coil.exe toolchain sources --inventory --source . --out "_build/$dir"
             if ($LASTEXITCODE -ne 0) { throw "Cannot generate inventory in $dir" }
@@ -168,6 +40,8 @@ jobs:
             $first = [IO.File]::ReadAllBytes("_build/first/$file")
             $second = [IO.File]::ReadAllBytes("_build/second/$file")
             if (![Linq.Enumerable]::SequenceEqual[byte]($first, $second)) { throw "Different copies of $file" }
+            if ((Get-FileHash $file).Hash -ne (Get-FileHash "_build/first/$file").Hash) { throw "Stale $file" }
+            Write-Host "MATCH $file $((Get-FileHash $file).Hash)"
           }
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
