@@ -84,7 +84,7 @@ jobs:
           ulimit -s unlimited
           python3 - <<'PY'
           from pathlib import Path
-          import subprocess, statistics, time
+          import os, subprocess, statistics, time
           target = Path('_build/check/release.exe')
           cache = Path(str(target) + '.ouro-cache')
           cmd = ['_build/dev/P','--coil-dispatch','build','tests/native_managed/lto_sample.ouro','--out',str(target),'--profile','release']
@@ -97,9 +97,14 @@ jobs:
                       cache.unlink()
                   if mode == 'warm' and not cache.stat().st_size:
                       raise SystemExit('empty sidecar')
+                  if mode == 'warm':
+                      os.utime(cache, (1000000000, 1000000000))
+                      before = (cache.stat().st_ino, cache.stat().st_mtime_ns, cache.read_bytes())
                   start = time.monotonic_ns()
                   subprocess.run(cmd + (['--incremental','false'] if mode=='serial' else []), check=True, timeout=300)
                   took = (time.monotonic_ns()-start)/1e6
+                  if mode == 'warm' and before != (cache.stat().st_ino, cache.stat().st_mtime_ns, cache.read_bytes()):
+                      raise SystemExit('warm build replaced an identical sidecar')
                   data = target.read_bytes()
                   if not data or expected is not None and data != expected:
                       raise SystemExit('different images')
@@ -109,8 +114,27 @@ jobs:
           for mode, times in samples.items():
               print('COMPILE', mode, 'ms', statistics.median(times), times)
           print('CACHE BYTES', cache.stat().st_size)
+          correct = cache.read_bytes()
+          def rebuild():
+              subprocess.run(cmd, check=True, timeout=300)
+              if target.read_bytes() != expected:
+                  raise SystemExit('incorrect image after sidecar change')
+          altered = bytearray(correct)
+          altered[36] ^= 1
+          for invalid in [altered, correct[:34]]:
+              cache.write_bytes(invalid)
+              rebuild()
+              if cache.read_bytes() != correct:
+                  raise SystemExit('failed to repair sidecar')
+          cache.write_bytes(b'foreign')
+          rebuild()
+          if cache.read_bytes() != b'foreign':
+              raise SystemExit('clobbered unrelated file')
+          print('CACHE no-op writes, invalid packet recovery and foreign sidecar passed')
           PY
           sha256sum _build/check/*.exe
+          echo '79c1d8c2beeb863a74480b1865f6195d53668c8621cca6afea71fab503197bec  _build/check/release.exe' | sha256sum -c
+          echo 'd4db216b84a59d81c9230965bad3751fda09ede45308fe9c0554fd5a18ad40ab  _build/check/untuned.exe' | sha256sum -c
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:
@@ -118,47 +142,36 @@ jobs:
           path: _build/change/_build/check/*.exe
           if-no-files-found: error
           retention-days: 3
-  windows:
+
+  inventory:
     runs-on: windows-2025
     timeout-minutes: 80
-    needs: hosted
-    if: always() && !cancelled()
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          pattern: checked-*
-          merge-multiple: true
-          path: _build/bin/
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: reference-benchmark
-          run-id: '52705289098'
+          name: reference
+          run-id: '52701329923'
           github-token: ${{ github.token }}
           path: _build/bin/
-      - name: Time the same fold in alternating order
-        if: always()
+      - name: Regenerate and compare
         run: |
-          if ((Get-FileHash _build/bin/main.exe).Hash -ne '461a02f5ade2381c881a0f495dd4c02ad032f244de4c157459e08e29c6e3be60') { throw 'reference digest' }
-          $cases = @('main','untuned','release')
-          $results = @{}
-          foreach ($case in $cases) { $results[$case] = @() }
-          foreach ($iteration in 0..8) {
-            foreach ($case in $cases) {
-              $file = Get-Item "_build/bin/$case.exe"
-              $timer = [Diagnostics.Stopwatch]::StartNew()
-              $child = [Diagnostics.Process]::Start($file.FullName)
-              if (!$child.WaitForExit(60000)) { throw "$case stalled" }
-              $timer.Stop()
-              if ($child.ExitCode -ne 42) { throw "$case returned $($child.ExitCode)" }
-              if ($iteration -gt 0) { $results[$case] += $timer.Elapsed.TotalMilliseconds }
-            }
-            [array]::Reverse($cases)
+          if ((Get-FileHash _build/bin/coil.exe).Hash -ne 'd620cd2863182650c2892c6932ede8a9f633d92ac9c6c49cf4502736329f049f') { throw 'coil' }
+          if ((Get-FileHash _build/bin/ouro-toolchain.exe).Hash -ne 'fea22c843a537d48df0ac687fb77d0d23c2eee4b4e06b74f68cc98511f8d7cdc') { throw 'toolchain' }
+          foreach ($dir in 'first','second') {
+            & ./_build/bin/coil.exe toolchain sources --inventory --source . --out "_build/$dir"
+            if ($LASTEXITCODE -ne 0) { throw "Cannot generate inventory in $dir" }
           }
-          foreach ($case in $cases) {
-            $times = @($results[$case] | Sort-Object)
-            $median = ($times[3] + $times[4]) / 2
-            Write-Host "FOLD $case bytes=$((Get-Item _build/bin/$case.exe).Length) elapsed_ms=$median samples=$times"
+          foreach ($file in 'docs/native_source.tsv','tools/native_source_catalog.ouro') {
+            $first = [IO.File]::ReadAllBytes("_build/first/$file")
+            $second = [IO.File]::ReadAllBytes("_build/second/$file")
+            if (![Linq.Enumerable]::SequenceEqual[byte]($first, $second)) { throw "Different copies of $file" }
           }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: generated-inventory
+          path: _build/first/
+          if-no-files-found: error
+          retention-days: 3

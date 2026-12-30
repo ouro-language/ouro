@@ -1040,8 +1040,9 @@ and all relative fixups. A mismatch causes fresh encoding. A hit saves
 body assembly and packing. The linker rebuilds addresses and PE metadata.
 
 The builder skips an unrelated file at the sidecar path. It publishes
-the executable first, then stages and verifies the optional cache before
-replacement. A failed cache write leaves the successful image usable.
+the executable first. It leaves an identical cache in place and stages and
+verifies a changed cache before replacement. A failed cache write leaves
+the successful image usable.
 The [development session](architecture.md#development-code-generation)
 keeps its own frontend, MIR and function records in memory.
 
