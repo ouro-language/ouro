@@ -1,0 +1,153 @@
+name: Check native optimization
+on:
+  push:
+    branches: [ feat/native-lto ]
+permissions:
+  contents: read
+  actions: read
+env:
+  OURO_CI: "1"
+  OURO_REPRODUCIBLE: "1"
+  OURO_PACK_STRICT: "1"
+  OURO_JOBS: "auto"
+  OURO_CACHE_DIR: _cache/ouro
+  OURO_BUILD_DIR: _build
+  OURO_C_BUILD_DIR: _build/c
+  OURO_CCACHE: disabled
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [producer, codegen, dev]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 91d8b17ec0239bb3265ba3dae44aabc03c32f66c
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: _build/change
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: host-compiler-52692821715-1
+          run-id: '52692821715'
+          github-token: ${{ github.token }}
+          path: _build/ci
+      - name: Verify the sealed main compiler
+        run: |
+          set -euo pipefail
+          python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
+          python3 scripts/ci_gate.py --compiler-artifact import --compiler-sha256 9e8f12909b0db23a1eafa66011748077eab80e23a6d0181459de4bb680e0e82a
+      - name: Check the updated source closures
+        working-directory: _build/change
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          set -euo pipefail
+          ulimit -s unlimited
+          python3 -B - <<'PY'
+          import sys,subprocess,os
+          sys.path.insert(0,'scripts')
+          from selfhost_module_cache import collect_units
+          groups = dict(producer=['tools/native_build'],
+            mir=['tests/native_mir_phase_tests','tests/native_mir_inline_tests'],
+            managed=['tests/native_managed_phase_tests','tests/native_managed/source_static_arrays'],
+            codegen=['tests/native_codegen_register_tests','tests/native_codegen_phase_tests','tests/native_codegen_thread_probe'],
+            algorithms=['compiler/native/mir_chains','compiler/native/mir_simplify','compiler/native/mir_inline','compiler/native/managed_array_fold','compiler/native/managed_u32_worker'],
+            dev=['tools/native_dev','tools/native_dev_builder'])
+          failed = False
+          for label in groups[os.environ['GROUP']]:
+              root = label+'.ouro'
+              units = collect_units(root)
+              print(root,len(units),flush=True)
+              command = ['../c/ouro1','check',root,'60000']
+              for unit in units:
+                  command.extend(['--unit',unit])
+              result = subprocess.run(command)
+              failed |= result.returncode != 0
+          sys.exit(failed)
+          PY
+      - name: Check production routes against the native source gate
+        if: matrix.group == 'producer'
+        working-directory: _build/change
+        run: |
+          set -euo pipefail
+          ulimit -s unlimited
+          cat >tests/verify_native_routes.ouro <<'PROGRAM'
+          import "../tools/native_source_gate.ouro", "../std/fs.ouro", "../std/io.ouro";
+          private def verify_route (route : SourceGateRoute) : IO Unit :=
+              let file := SourceGateRoute_owner route in
+              match! fs_read_checked file with
+              | Left _ => do eprintln file; exit 1
+              | Right source => match source_gate_wiring_issue route source with
+                | Nothing => println (str_concat "ROUTE_OK " file)
+                | Just reason => do eprintln reason; exit 1
+                end
+              end;
+          -- @entry main
+          def main : IO Unit := io_foreach SourceGateRoute verify_route source_gate_routes;
+          PROGRAM
+          python3 -B scripts/native_tool_build.py tests/verify_native_routes.ouro _build/verify-routes --compiler ../c/ouro1 --fuel 60000 --cache --jobs 4
+          _build/verify-routes | tee _build/routes.log
+          test "$(grep -c '^ROUTE_OK ' _build/routes.log)" = 12
+      - name: Check cached code and register allocation
+        if: matrix.group == 'codegen'
+        working-directory: _build/change
+        run: |
+          set -euo pipefail
+          ulimit -s unlimited
+          for suite in codegen_phase mir; do
+            python3 -B scripts/native_tool_build.py "tests/native_${suite}_tests.ouro" "_build/$suite" --compiler ../c/ouro1 --fuel 60000 --cache --jobs 4
+            "_build/$suite"
+          done
+  structural:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Run the blocking Fast Host structural gate
+        run: python3 -B scripts/strict_quality_firewall.py --structural
+
+  inventory:
+    runs-on: windows-2025
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: checked-tooling
+          run-id: '52706506829'
+          github-token: ${{ github.token }}
+          path: _build/bin/
+      - name: Regenerate and compare
+        run: |
+          if ((Get-FileHash _build/bin/coil.exe).Hash -ne '4b6b43a08427b3426bdaca9b89596a6d379a4d76084b1de6a7b4ff0dcf6bc34a') { throw 'coil' }
+          if ((Get-FileHash _build/bin/ouro-toolchain.exe).Hash -ne '4e6b5aeaa693a174e39151893d00dfa8c415d1fdee9996552f078091485f6bfc') { throw 'toolchain' }
+          foreach ($dir in 'first','second') {
+            & ./_build/bin/coil.exe toolchain sources --inventory --source . --out "_build/$dir"
+            if ($LASTEXITCODE -ne 0) { throw "Cannot generate inventory in $dir" }
+          }
+          foreach ($file in 'docs/native_source.tsv','tools/native_source_catalog.ouro') {
+            $first = [IO.File]::ReadAllBytes("_build/first/$file")
+            $second = [IO.File]::ReadAllBytes("_build/second/$file")
+            if (![Linq.Enumerable]::SequenceEqual[byte]($first, $second)) { throw "Different copies of $file" }
+            if ($file -eq "tools/native_source_catalog.ouro" -and (Get-FileHash $file).Hash -ne (Get-FileHash "_build/first/$file").Hash) { throw "Unexpected source list change" }
+            Write-Host "GENERATED $file $((Get-FileHash "_build/first/$file").Hash)"
+          }
+          foreach ($line in Get-Content _build/first/docs/native_source.tsv) {
+            $path = $line.Substring(66)
+            if ((Get-FileHash -LiteralPath $path).Hash -ne $line.Substring(0,64)) { throw "Digest mismatch $path" }
+          }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: generated-inventory
+          path: _build/first/
+          if-no-files-found: error
+          retention-days: 3
