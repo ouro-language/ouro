@@ -3048,7 +3048,6 @@ ouro_v *ouro_wrap_mir_check_function(ouro_v *raw)
 	return ouro_clos(cf_program, 0);
 }
 
-static ouro_v *g_raw_prepare_step;
 static unsigned long g_prep_count;
 static unsigned long g_codegen_timing_step;
 static unsigned long g_codegen_timing_blocks;
@@ -3302,7 +3301,7 @@ static ouro_v *ps_state(ouro_env *env, ouro_v *state)
 	ouro_heap_mark();
 	if (final)
 		codegen_phase_timing("codegen-final-state-ready");
-	r = ouro_apply(ouro_apply(g_raw_prepare_step, ouro_get(env, 0)), state);
+	r = ouro_apply(ouro_get(env, 0), state);
 	if (final)
 		codegen_phase_timing("codegen-final-prepare-return");
 	codegen_timing("step-retain");
@@ -3315,22 +3314,29 @@ static ouro_v *ps_state(ouro_env *env, ouro_v *state)
 	return r;
 }
 
-static ouro_v *ps_program(ouro_env *env, ouro_v *program)
+static ouro_v *ps_pin_program(ouro_v *program)
 {
-	(void)env;
 	if (g_perm_cg_program == 0 || g_source_cg_program != program) {
 		cgn_reset_program_indexes();
 		g_source_cg_program = program;
 		g_perm_cg_program = ouro_clone_perm(program);
 	}
-	return ouro_clos(ps_state, ouro_cons(g_perm_cg_program, 0));
+	return g_perm_cg_program;
+}
+
+/* Each continuation owns its selector and word-target index. A later
+   program can replace the host indexes while this step is still live. */
+static ouro_v *ps_program(ouro_env *env, ouro_v *program)
+{
+	ouro_v *pinned = ps_pin_program(program);
+	ouro_v *step = bounded_call(ouro_get(env, 0), 1, &pinned, ouro_clone_perm);
+	return ouro_clos(ps_state, ouro_cons(step, 0));
 }
 
 ouro_v *ouro_wrap_codegen_prepare_step(ouro_v *raw)
 {
-	g_raw_prepare_step = raw;
 	g_prep_count = 0;
-	return ouro_clos(ps_program, 0);
+	return ouro_clos(ps_program, ouro_cons(raw, 0));
 }
 
 /* Host x64_encode. Constructor tags follow declaration order in

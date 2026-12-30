@@ -108,9 +108,16 @@ def managed_nat_predecessor_body (compiler : ManagedCompiler) (value : MirValue)
         lower_bind ManagedState ManagedResult (managed_guard nonzero after)
           (managed_nat_adjust compiler False value count)));
 
+private def managed_nat_successor_symbol (compiler : ManagedCompiler) : Nat := managed_descriptor compiler 28;
+private def managed_nat_prior_symbol (compiler : ManagedCompiler) : Nat := managed_descriptor compiler 29;
+
 def managed_nat_successor (compiler : ManagedCompiler) (value : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    managed_nat_helper b"ouro_nat_successor"
+    if managed_compiler_linked compiler then
+      lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_symbol state)
+        (fun (fresh : Pair Nat ManagedState) => let (MkPair _ reserved) := fresh in
+          managed_nat_shared_call (managed_nat_successor_symbol compiler) [value] MirManagedPtr reserved)
+    else managed_nat_helper b"ouro_nat_successor"
       ([MirLocalDef 0 MirManagedPtr] : List MirLocal) ([value] : List MirValue) MirManagedPtr
       (managed_nat_successor_body(compiler, MirUse 0)) state;
 
@@ -123,9 +130,65 @@ def managed_nat_predecessor (compiler : ManagedCompiler) (value : MirValue) (sta
 -- Use only on the nonzero edge of managed_nat_count for this immutable value.
 def managed_nat_predecessor_nonzero (compiler : ManagedCompiler) (value count : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    managed_nat_helper b"ouro_nat_predecessor"
+    if managed_compiler_linked compiler then
+      managed_nat_shared_call (managed_nat_prior_symbol compiler) [value, count] MirManagedPtr state
+    else managed_nat_helper b"ouro_nat_predecessor"
       [MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirUSize] [value, count] MirManagedPtr
       (managed_nat_adjust compiler False (MirUse 0) (MirUse 1)) state;
+
+private def managed_nat_caller (symbol : Nat) (function : MirFunction) : Bool :=
+    let (MirFunctionDef _ _ _ _ _ _ blocks) := function in
+    any MirBlock (fun (block : MirBlock) =>
+      let (MirBlockDef _ instructions _) := block in
+      any MirInstruction (fun (operation : MirInstruction) =>
+        if let MirCall _ _ target _ := operation then
+          if let MirDirect id := (target : MirCallTarget) then eqNat symbol id else False
+        else False) instructions) blocks;
+
+private def managed_nat_origin (symbol : Nat) (functions : List MirFunction) (rows : List NativeFunctionOrigin)
+    : Maybe Nat :=
+    (fix scan (remaining : List MirFunction) (origins : List NativeFunctionOrigin) (owner : Maybe Nat) : Maybe Nat :=
+      match remaining with | Nil => owner
+      | Cons function rest => match origins with | Nil => Nothing Nat
+        | Cons row tail => let (NativeFunctionOriginOf id source) := row in
+          if notb (eqNat id (mir_function_id function)) then Nothing Nat
+          else if managed_nat_caller symbol function then
+            if let NativeFunctionSource parent _ := (source : NativeFunctionOwner) then
+              match owner with
+              | Nothing => scan rest tail (Just Nat parent)
+              | Just previous => if eqNat parent previous then scan rest tail owner else Nothing Nat
+              end
+            else Nothing Nat
+          else scan rest tail owner
+        end end) functions rows (Nothing Nat);
+
+private def managed_nat_support (symbol : Nat) (name : List Nat) (parameters : List MirLocal)
+    (result_type : MirType) (body : ManagedState -> Either NativeLowerError ManagedResult)
+    (state : ManagedState) : Either NativeLowerError ManagedState :=
+    let (ManagedStateOf _ functions _ _ _ _ capture) := state in
+    if any MirFunction (managed_nat_caller symbol) functions then
+      let owner := match capture with
+        | NativeOriginsDisabled => Nothing Nat
+        | NativeOriginsEnabled _ rows => managed_nat_origin symbol functions rows end in
+      lower_map ManagedState ManagedState
+        (fun (ready : ManagedState) => managed_with_origin_parent ready (native_origins_parent capture))
+        (managed_nat_define symbol name parameters result_type body (managed_with_origin_parent state owner))
+    else Right NativeLowerError ManagedState state;
+
+def managed_nat_link (compiler : ManagedCompiler) (state : ManagedState) : Either NativeLowerError ManagedState :=
+    let count := managed_nat_count_symbol compiler in
+    let next (entered : ManagedState) : Either NativeLowerError ManagedResult :=
+      managed_then (managed_nat_call count [MirUse 0] MirUSize entered)
+        (fun limbs ready => managed_nat_adjust compiler True (MirUse 0) limbs ready) in
+    lower_bind ManagedState ManagedState
+      (managed_nat_support (managed_nat_successor_symbol compiler) b"ouro_nat_successor"
+        [MirLocalDef 0 MirManagedPtr] MirManagedPtr next state)
+      (fun (after : ManagedState) => lower_bind ManagedState ManagedState
+        (managed_nat_support (managed_nat_prior_symbol compiler) b"ouro_nat_predecessor"
+          [MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirUSize] MirManagedPtr
+          (managed_nat_adjust compiler False (MirUse 0) (MirUse 1)) after)
+        (managed_nat_support count b"ouro_nat_count" [MirLocalDef 0 MirManagedPtr] MirUSize
+          (managed_nat_count_body compiler (MirUse 0))));
 
 def managed_binary_nat_application (compiler : ManagedCompiler) (fuel : Nat) (function : CoreTerm) (argument : CoreTerm)
     (ordinary : Unit -> Either NativeLowerError ManagedResult) (state : ManagedState) : Either NativeLowerError ManagedResult :=

@@ -71,6 +71,39 @@ static int preparation_context_check(void)
 	return 0;
 }
 
+static int selector_builds;
+
+static ouro_v *selector_step(ouro_env *env, ouro_v *state)
+{
+	ouro_v *capture = ouro_get(env, 0);
+	return ouro_ctor(0, 2, (ouro_v *[]){OURO_F(capture, 0), state});
+}
+
+static ouro_v *selector_prepare(ouro_env *env, ouro_v *program)
+{
+	(void)env;
+	selector_builds++;
+	return ouro_clos(selector_step, ouro_cons(ouro_ctor(0, 1, &program), 0));
+}
+
+static int selector_context_check(void)
+{
+	ouro_v *prepare = ouro_wrap_codegen_prepare_step(ouro_clos(selector_prepare, 0));
+	ouro_v *first = ouro_apply(prepare, ouro_nat(17));
+	ouro_v *second = ouro_apply(prepare, ouro_nat(23));
+	int i;
+
+	for (i = 0; i < 8; ++i) {
+		ouro_v *result = ouro_apply(i % 2 == 0 ? first : second, ouro_nat((unsigned long)i));
+		if (result == 0 || result->tag != 0 || result->n != 2 ||
+		    as_nat(OURO_F(result, 0)) != (i % 2 == 0 ? 17UL : 23UL) ||
+		    as_nat(OURO_F(result, 1)) != (unsigned long)i)
+			return 1;
+	}
+	ouro_fe_reset_mir_pins();
+	return selector_builds != 2;
+}
+
 static ouro_v *meta_program(void)
 {
 	unsigned long ids[] = {65536UL, 65535UL, 1000000UL, 65536UL};
@@ -593,8 +626,7 @@ static int function_index_check(void)
 		functions[i] = ouro_ctor(0, 7, fields);
 	}
 	OURO_F(program, 0) = cgasm_list(functions, 4);
-	(void)ps_program(0, program);
-	pinned = g_perm_cg_program;
+	pinned = ps_pin_program(program);
 	if (cgn_refresh_meta(pinned) != 0
 	    || !cgn_find_pinned_function(pinned, 65536UL, &position) || position != 0
 	    || !cgn_find_pinned_function(pinned, 1000002UL, &position) || position != -1
@@ -602,7 +634,7 @@ static int function_index_check(void)
 	    || cgn_has_function(pinned, 17UL) != 1 || cgn_has_function(pinned, 1UL) != 0)
 		return 1;
 
-	(void)ps_program(0, meta_program());
+	ps_pin_program(meta_program());
 	if (cgn_find_pinned_function(pinned, 65536UL, &position)
 	    || cgb_fn_index(pinned, 65536UL, &ordinal) != 0 || ordinal != 0UL)
 		return 1;
@@ -695,8 +727,7 @@ static int extern_index_check(void)
 	OURO_F(program, 2) = cgn_cat(cgasm_list(&left, 1), cgasm_list(&right, 1));
 	if (meta_address_kind(program, 2000050UL) != 0 || meta_address_kind(program, 65535UL) != 1)
 		return 1;
-	(void)ps_program(0, program);
-	pinned = g_perm_cg_program;
+	pinned = ps_pin_program(program);
 	if (cgn_refresh_meta(pinned) != 0 || g_cgn_runtime_id != 2000091UL ||
 	    !g_cgn_externs.available || g_cgn_externs.count != 104 ||
 	    cgn_has_extern(pinned, 2000000UL) != 1 || cgn_has_extern(pinned, 2000089UL) != 1 ||
@@ -707,7 +738,7 @@ static int extern_index_check(void)
 	right = meta_extern_library(3000000UL, 1);
 	OURO_F(right, 1) = cgn_cat(OURO_F(right, 1), ouro_ctor(77, 0, 0));
 	OURO_F(invalid, 2) = cgasm_list((ouro_v *[]){left, right}, 2);
-	(void)ps_program(0, invalid);
+	ps_pin_program(invalid);
 	if (g_cgn_externs.available || cgn_has_extern(pinned, 2000089UL) != 1 ||
 	    cgn_refresh_meta(g_perm_cg_program) == 0 || g_cgn_meta_ok || g_cgn_externs.available ||
 	    g_cgn_function_index_ready || g_cgn_function_positions != 0 ||
@@ -715,8 +746,7 @@ static int extern_index_check(void)
 	    cgn_has_extern(g_perm_cg_program, 3000000UL) != -1)
 		return 1;
 
-	(void)ps_program(0, program);
-	pinned = g_perm_cg_program;
+	pinned = ps_pin_program(program);
 	if (cgn_refresh_meta(pinned) != 0 || !g_cgn_externs.available)
 		return 1;
 	ouro_fe_reset_mir_pins();
@@ -732,6 +762,10 @@ int main(int argc, char **argv)
 		return 2;
 	if (preparation_context_check() != 0) {
 		fputs("FRONTEND_CODEGEN_META: preparation context failed\n", stderr);
+		return 1;
+	}
+	if (selector_context_check() != 0) {
+		fputs("FRONTEND_CODEGEN_META: selector context failed\n", stderr);
 		return 1;
 	}
 	if (metadata_check() != 0)
