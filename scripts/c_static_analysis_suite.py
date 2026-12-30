@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 from typing import Optional, Sequence
 
@@ -356,33 +357,26 @@ def run_suite(args: argparse.Namespace) -> tuple[dict[str, object], int]:
     if not sources:
         issues.append("no handwritten C sources found under runtime")
 
+    run = partial(run_check, checks, out=out, timeout=args.timeout_seconds)
     if gcc is not None and good.is_file() and bad.is_file():
-        run_check(
-            checks,
-            out=out,
+        run(
             name="gcc-fixture-good",
             engine="gcc-fanalyzer",
             command=gcc_command(gcc, good, out / "objects" / "gcc" / "fixture-good.o"),
             expectation="pass",
-            timeout=args.timeout_seconds,
         )
-        run_check(
-            checks,
-            out=out,
+        run(
             name="gcc-fixture-bad",
             engine="gcc-fanalyzer",
             command=gcc_command(gcc, bad, out / "objects" / "gcc" / "fixture-bad.o"),
             expectation="deny",
             markers=("use-after-free", "use after 'free'"),
-            timeout=args.timeout_seconds,
         )
         for source in sources:
             timeout = args.timeout_seconds
             if timeout is None and source.name == "frontend_codegen_selftest.c":
                 timeout = 300.0
-            run_check(
-                checks,
-                out=out,
+            run(
                 name=f"gcc-{source.stem}",
                 engine="gcc-fanalyzer",
                 command=gcc_command(gcc, source, out / "objects" / "gcc" / f"{source.stem}.o"),
@@ -392,124 +386,84 @@ def run_suite(args: argparse.Namespace) -> tuple[dict[str, object], int]:
 
     if gcc is not None and os.name == "nt":
         allocation_exe = out / "bounded-capture-allocation.exe"
-        allocation_built = run_check(
-            checks, out=out, name="bounded-capture-allocation-build", engine="gcc-runtime",
+        allocation_built = run(
+            name="bounded-capture-allocation-build", engine="gcc-runtime",
             command=[gcc, *COMMON_FLAGS, "-O1", "runtime/ouro_rt.c",
                      rel(allocation_fixture), "-o", rel(allocation_exe)],
-            expectation="pass", timeout=args.timeout_seconds,
+            expectation="pass",
         )
         if allocation_built:
-            run_check(
-                checks, out=out, name="bounded-capture-allocation-run", engine="gcc-runtime",
+            run(
+                name="bounded-capture-allocation-run", engine="gcc-runtime",
                 command=[str(allocation_exe), str(out / "empty-capture")],
                 expectation="pass", markers=("BOUNDED_CAPTURE_ALLOCATION: PASS",),
-                timeout=args.timeout_seconds,
             )
 
     if clang is not None and good.is_file() and bad.is_file():
         target = windows_clang_target(gcc) if gcc is not None else []
-        run_check(
-            checks,
-            out=out,
+        run(
             name="clang-fixture-good",
             engine="clang-static-analyzer",
             command=clang_command(clang, target, clang_exclusions, good),
             expectation="pass",
-            timeout=args.timeout_seconds,
         )
-        run_check(
-            checks,
-            out=out,
+        run(
             name="clang-fixture-bad",
             engine="clang-static-analyzer",
             command=clang_command(clang, target, clang_exclusions, bad),
             expectation="deny",
             markers=("[unix.Malloc]",),
-            timeout=args.timeout_seconds,
         )
         for source in sources:
-            run_check(
-                checks,
-                out=out,
+            run(
                 name=f"clang-{source.stem}",
                 engine="clang-static-analyzer",
                 command=clang_command(clang, target, clang_exclusions, source),
                 expectation="pass",
-                timeout=args.timeout_seconds,
             )
 
-        san_env = sanitizer_env(clang)
+        run_sanitized = partial(run, engine="asan-ubsan", env=sanitizer_env(clang))
         good_exe = out / "sanitizers" / ("fixture-good.exe" if os.name == "nt" else "fixture-good")
         bad_exe = out / "sanitizers" / ("fixture-bad.exe" if os.name == "nt" else "fixture-bad")
-        good_built = run_check(
-            checks,
-            out=out,
+        good_built = run_sanitized(
             name="sanitizer-fixture-good-build",
-            engine="asan-ubsan",
             command=sanitizer_command(clang, [good], good_exe),
             expectation="pass",
-            timeout=args.timeout_seconds,
-            env=san_env,
         )
         if good_built:
-            run_check(
-                checks,
-                out=out,
+            run_sanitized(
                 name="sanitizer-fixture-good-run",
-                engine="asan-ubsan",
                 command=[str(good_exe)],
                 expectation="pass",
-                timeout=args.timeout_seconds,
-                env=san_env,
             )
-        bad_built = run_check(
-            checks,
-            out=out,
+        bad_built = run_sanitized(
             name="sanitizer-fixture-bad-build",
-            engine="asan-ubsan",
             command=sanitizer_command(clang, [bad], bad_exe),
             expectation="pass",
-            timeout=args.timeout_seconds,
-            env=san_env,
         )
         if bad_built:
-            run_check(
-                checks,
-                out=out,
+            run_sanitized(
                 name="sanitizer-fixture-bad-run",
-                engine="asan-ubsan",
                 command=[str(bad_exe)],
                 expectation="deny",
                 markers=("AddressSanitizer", "runtime error:"),
-                timeout=args.timeout_seconds,
-                env=san_env,
             )
 
         runtime_exe = out / "sanitizers" / ("rt-selftest.exe" if os.name == "nt" else "rt-selftest")
-        runtime_built = run_check(
-            checks,
-            out=out,
+        runtime_built = run_sanitized(
             name="sanitizer-runtime-build",
-            engine="asan-ubsan",
             command=sanitizer_command(
                 clang,
                 [ROOT / "runtime/ouro_rt.c", ROOT / "runtime/rt_selftest.c"],
                 runtime_exe,
             ),
             expectation="pass",
-            timeout=args.timeout_seconds,
-            env=san_env,
         )
         if runtime_built:
-            run_check(
-                checks,
-                out=out,
+            run_sanitized(
                 name="sanitizer-runtime-run",
-                engine="asan-ubsan",
                 command=[str(runtime_exe)],
                 expectation="pass",
-                timeout=args.timeout_seconds,
-                env=san_env,
             )
             for invalid, marker in (
                 ("app-null", "ouro_rt: apply of non-function"),
@@ -521,23 +475,16 @@ def run_suite(args: argparse.Namespace) -> tuple[dict[str, object], int]:
                 ("alloc-overflow-perm0", "ouro_rt: out of memory (allocation-size want="),
                 ("alloc-overflow-perm1", "ouro_rt: out of memory (allocation-size want="),
             ):
-                run_check(
-                    checks,
-                    out=out,
+                run_sanitized(
                     name="sanitizer-runtime-" + invalid,
-                    engine="asan-ubsan",
                     command=[str(runtime_exe), invalid],
                     expectation="deny",
                     markers=(marker,),
-                    timeout=args.timeout_seconds,
-                    env=san_env,
                 )
 
         if os.name != "nt":
             io_exe = out / "sanitizers" / "io-selftest"
-            io_built = run_check(
-                checks,
-                out=out,
+            io_built = run(
                 name="sanitizer-io-build",
                 engine="asan-ubsan",
                 command=sanitizer_command(
@@ -550,46 +497,34 @@ def run_suite(args: argparse.Namespace) -> tuple[dict[str, object], int]:
                     io_exe,
                 ),
                 expectation="pass",
-                timeout=args.timeout_seconds,
             )
             if io_built:
                 with tempfile.TemporaryDirectory(prefix="ouro-sanitizer-io-") as directory:
-                    run_check(
-                        checks,
-                        out=out,
+                    run_sanitized(
                         name="sanitizer-io-run",
-                        engine="asan-ubsan",
                         command=[str(io_exe)],
                         expectation="pass",
-                        timeout=args.timeout_seconds,
                         cwd=Path(directory),
-                        env=san_env,
                     )
                 for invalid in ("u8", "loop"):
-                    run_check(
-                        checks,
-                        out=out,
+                    run_sanitized(
                         name="sanitizer-io-invalid-" + invalid,
-                        engine="asan-ubsan",
                         command=[str(io_exe), "--invalid-" + invalid],
                         expectation="deny",
                         markers=("ouro run: invalid U8 runtime value",),
-                        timeout=args.timeout_seconds,
-                        env=san_env,
                     )
 
     if clang is not None and good.is_file() and bad.is_file() and clone_fixture.is_file():
         clone_exe = out / "sanitizers" / ("clone-tab.exe" if os.name == "nt" else "clone-tab")
-        clone_built = run_check(
-            checks, out=out, name="sanitizer-clone-tab-build", engine="asan-ubsan",
+        clone_built = run_sanitized(
+            name="sanitizer-clone-tab-build",
             command=sanitizer_command(clang, [clone_fixture], clone_exe),
-            expectation="pass", timeout=args.timeout_seconds, env=san_env,
+            expectation="pass",
         )
         if clone_built:
-            run_check(
-                checks, out=out, name="sanitizer-clone-tab-run", engine="asan-ubsan",
+            run_sanitized(
+                name="sanitizer-clone-tab-run",
                 command=[str(clone_exe)], expectation="pass",
-                timeout=args.timeout_seconds, env=san_env,
             )
             for mode, marker in (
                 ("fatal-init", "ouro_rt: out of memory (clone-tab want=64 "),
@@ -597,10 +532,9 @@ def run_suite(args: argparse.Namespace) -> tuple[dict[str, object], int]:
                 ("fatal-index", "ouro_rt: out of memory (clone-tab-index want=4294967295 "),
                 ("fatal-cycle", "ouro_rt: out of memory (clone-tab-index want=1 "),
             ):
-                run_check(
-                    checks, out=out, name="sanitizer-clone-tab-" + mode, engine="asan-ubsan",
+                run_sanitized(
+                    name="sanitizer-clone-tab-" + mode,
                     command=[str(clone_exe), mode], expectation="deny", markers=(marker,),
-                    timeout=args.timeout_seconds, env=san_env,
                 )
 
     failed_checks = [check.name for check in checks if check.status != "pass"]

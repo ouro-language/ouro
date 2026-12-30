@@ -2167,6 +2167,7 @@ static int test_u32_immediate_dispatch(void)
 	ouro_v *literal = test_u32_literal(0x80000000UL);
 	ouro_v *backedge = ouro_ctor(0, 1, (ouro_v *[]){ouro_nat(1)});
 	ouro_v *update = ouro_ctor(1, 4, (ouro_v *[]){ouro_nat(1), cgn_unit(0), test_use(1), literal});
+	ouro_v *short_block[] = {update, 0};
 	ouro_v *instructions[] = {
 		ouro_ctor(2, 4, (ouro_v *[]){ouro_nat(2), cgn_unit(2), test_use(0), literal}),
 		ouro_ctor(1, 4, (ouro_v *[]){ouro_nat(1), cgn_unit(0), test_use(0), literal})
@@ -2180,6 +2181,8 @@ static int test_u32_immediate_dispatch(void)
 		return test_fail("instruction hook missing");
 	if (!cgb_may_select(&update, 1, backedge) || cgb_may_select(&instructions[1], 1, backedge))
 		return test_fail("single counter update dispatch");
+	if (cgb_may_select(short_block + 1, 1, backedge) || cgb_may_select(short_block, 2, backedge))
+		return test_fail("null counter update tail");
 	for (i = 0; i < sizeof instructions / sizeof instructions[0]; i++) {
 		unsigned long fast_count = g_cgi_count;
 		ouro_v *selected;
