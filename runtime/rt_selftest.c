@@ -245,6 +245,62 @@ static int pair_matches(ouro_v *value, ouro_v *left, ouro_v *right)
 		OURO_F(value, 0) == left && OURO_F(value, 1) == right;
 }
 
+static ouro_v *return_argument(ouro_env *env, ouro_v *arg)
+{
+	if (env != 0)
+		(void)ouro_alloc(64UL * 1024UL);
+	(void)ouro_ctor(9, 2, (ouro_v *[]){arg, arg});
+	return arg;
+}
+
+static ouro_v *return_nested(ouro_env *env, ouro_v *arg)
+{
+	ouro_v *child = ouro_ctor(9, 2, (ouro_v *[]){arg, arg});
+	(void)env;
+	(void)ouro_ctor(20, 2, (ouro_v *[]){arg, arg});
+	return ouro_ctor(9, 2, (ouro_v *[]){arg, child});
+}
+
+static void check_call_result_lifetime(void)
+{
+	ouro_heap_context *context = ouro_heap_context_enter();
+	ouro_v *left = ouro_nat(3), *right = ouro_nat(5);
+	ouro_v *caller = ouro_ctor(9, 2, (ouro_v *[]){left, right});
+	ouro_env *capture = ouro_cons(caller, 0);
+	ouro_v *result;
+	unsigned long long before;
+	void *bump;
+	ouro_heap_mark();
+	bump = ouro_alloc(0);
+	before = ouro_heap_reclaimed_bytes();
+	result = ouro_app(ouro_clos(return_argument, 0), caller);
+	if (result != caller || ouro_alloc(0) != bump ||
+	    ouro_heap_reclaimed_bytes() - before != 2UL * sizeof(ouro_v)) {
+		fputs("rt_selftest: borrowed result changed the phase position or count\n", stderr);
+		exit(1);
+	}
+	result = ouro_app(ouro_clos(return_argument, capture), caller);
+	if (result != caller || ouro_alloc(0) != bump || !pair_matches(caller, left, right)) {
+		fputs("rt_selftest: borrowed result across a block boundary\n", stderr);
+		exit(1);
+	}
+	before = ouro_heap_reclaimed_bytes();
+	result = ouro_app(ouro_clos(discard_temps, 0), caller);
+	if ((void *)result != bump || result->tag != 4 || result->n != 2 ||
+	    OURO_F(result, 0) != caller || OURO_F(result, 1) != caller ||
+	    ouro_heap_reclaimed_bytes() - before != 10UL * sizeof(ouro_v)) {
+		fputs("rt_selftest: flat result did not retain both borrowed fields\n", stderr);
+		exit(1);
+	}
+	result = ouro_app(ouro_clos(return_nested, 0), caller);
+	if (result == 0 || result->tag != 9 || result->n != 2 || OURO_F(result, 0) != caller ||
+	    !pair_matches(OURO_F(result, 1), caller, caller) || !pair_matches(caller, left, right)) {
+		fputs("rt_selftest: fresh child lost during result compaction\n", stderr);
+		exit(1);
+	}
+	(void)ouro_heap_context_leave(context, 0);
+}
+
 static void check_cloned_call_env(void)
 {
 	ouro_v *a = ouro_nat(3), *b = ouro_nat(5), *c = ouro_nat(7);
@@ -1630,6 +1686,7 @@ int main(int argc, char **argv)
 	ouro_show_line(ouro_g_four());
 	check_phase_apply();
 	check_call_env_reclaim();
+	check_call_result_lifetime();
 	check_null_call_env();
 	check_cloned_call_env();
 	check_list_lookup();

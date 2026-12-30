@@ -1340,12 +1340,19 @@ ouro_v *ouro_ctor(int tag, int n, ouro_v **fields)
 	return v;
 }
 
-ouro_v *ouro_clos(ouro_v *(*fn)(ouro_env *, ouro_v *), ouro_env *env)
+static OURO_ALWAYS_INLINE ouro_v *new_callable(int tag, ouro_v *(*fn)(ouro_env *, ouro_v *), ouro_env *env)
 {
-	ouro_v *v = ouro_new(OURO_TAG_CLOS, 0);
+	ouro_v *v = (ouro_v *)alloc_fast(sizeof(ouro_v));
+	v->tag = tag;
+	v->n = 0;
 	v->u.c.fn = fn;
 	v->u.c.env = env;
 	return v;
+}
+
+ouro_v *ouro_clos(ouro_v *(*fn)(ouro_env *, ouro_v *), ouro_env *env)
+{
+	return new_callable(OURO_TAG_CLOS, fn, env);
 }
 
 ouro_v *ouro_fix(ouro_v *(*fn)(ouro_env *, ouro_v *), ouro_env *env)
@@ -1357,9 +1364,7 @@ ouro_v *ouro_fix(ouro_v *(*fn)(ouro_env *, ouro_v *), ouro_env *env)
 
 ouro_v *ouro_thunk(ouro_v *(*fn)(ouro_env *, ouro_v *), ouro_env *env)
 {
-	ouro_v *v = ouro_clos(fn, env);
-	v->tag = OURO_TAG_THUNK;
-	return v;
+	return new_callable(OURO_TAG_THUNK, fn, env);
 }
 
 /* Phase string cells allocated during one ouro_app. finish_call_env refuses
@@ -1741,7 +1746,30 @@ static ouro_v *finish_call_env(unsigned long nb0, char *block0, unsigned long u0
 	if (curry_envs > 0 && u_base >= env_bytes &&
 	    (nb0 > ouro_mark_n || u_base - env_bytes >= ouro_mark_used))
 		u_base -= env_bytes;
-	if (!ptr_in_since(res, nb0, u_base)) {
+	/* In the same block, a borrowed result needs only a bump rewind.
+	   A flat cell with borrowed fields can move without a graph walk. */
+	if (ouro_nblocks == nb0 && ouro_block == block0 && ouro_used >= u_base) {
+		unsigned long bytes = ouro_used - u_base;
+		char *base = block0 + u_base;
+		if (bytes == 0)
+			return res;
+		if (!ptr_in_block(res, base, bytes)) {
+			phase_pop(bytes);
+			return res;
+		}
+		if (bytes <= sizeof(*res))
+			return res;
+		if (has_fields(res) && res->n <= OURO_INLINE_FIELDS &&
+		    (res->n < 1 || !ptr_in_block(res->u.inl[0], base, bytes)) &&
+		    (res->n < 2 || !ptr_in_block(res->u.inl[1], base, bytes))) {
+			ouro_v copy = *res;
+			ouro_v *dst;
+			phase_pop(bytes);
+			dst = (ouro_v *)alloc_fast(sizeof(*dst));
+			*dst = copy;
+			return dst;
+		}
+	} else if (!ptr_in_since(res, nb0, u_base)) {
 		phase_rewind_to(nb0, u_base);
 		return res;
 	}

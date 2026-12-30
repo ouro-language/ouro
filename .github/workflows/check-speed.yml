@@ -15,13 +15,28 @@ env:
   OURO_C_BUILD_DIR: _build/c
   OURO_CCACHE: disabled
 jobs:
-  profile:
+  trial:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: 4fbb4a51495c0fa0a91bb80ad60a864e42da6307
           persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: _build/changes
+          persist-credentials: false
+      - name: Verify runtime invariants on both implementations
+        run: |
+          for runtime in runtime _build/changes/runtime; do
+            for cc in gcc clang; do
+              "$cc" -std=c99 -D_POSIX_C_SOURCE=200809L -O1 -Werror=implicit-function-declaration "$runtime/ouro_rt.c" _build/changes/runtime/rt_selftest.c -o "$RUNNER_TEMP/rt"
+              "$RUNNER_TEMP/rt"
+            done
+          done
+          clang -O1 -std=c99 -D_POSIX_C_SOURCE=200809L -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer _build/changes/runtime/{ouro_rt,rt_selftest}.c -o "$RUNNER_TEMP/sanitized"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/sanitized"
       - run: python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
       - id: inputs
         run: python3 scripts/ci_gate.py --compiler-artifact key >> "$GITHUB_OUTPUT"
@@ -40,32 +55,39 @@ jobs:
           python3 scripts/ouro_build.py build --verbosity normal --bootstrap-report _build/bootstrap/build-timing.json
           sh scripts/build_tool.sh tools/collect.ouro _build/c/ouro-collect
           sha256sum _build/c/ouro1
-      - name: Measure source phases
+      - name: Compare live calls and compiler results
         run: |
           python3 -u - <<'PY'
-          import os, pathlib, subprocess, time, sys
-          sys.path.insert(0, "scripts")
-          import compiler_shards as s
-          roots = s.fixture_plan(s.ROOT)["compiler-checking-9"]
-          assert len(roots) == 12
-          for root in (roots[0], roots[-1], roots[7]):
-              env = dict(os.environ, OURO_MEM_TRACE="1", OURO1_COMPILER=str(s.ROOT / "_build/c/ouro1"),
-                         OURO_PREPARED_COLLECTOR=str(s.ROOT / "_build/c/ouro-collect"))
-              start = prev = time.monotonic()
-              print(root)
-              with subprocess.Popen(["sh", "scripts/ouro1.sh", "check", root, "999999"], env=env,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as p:
-                  ok = False
-                  for line in p.stdout:
-                      if line.startswith("OURO_MEM_HEAP"):
-                          if "unit " in line:
-                              continue
-                          now = time.monotonic()
-                          print(f"{now-start:.3f}s +{now-prev:.3f}s", line.strip())
-                          prev = now
-                      else:
-                          print(line.strip())
-                          ok |= line.strip() == "CHECK_OK"
-                  assert p.wait() == 0 and ok
-              print("total", time.monotonic()-start)
+          import argparse, hashlib, json, os, pathlib, subprocess, sys, time
+          sys.path.insert(0,"scripts")
+          import stage_loop as stage, compiler_shards as s
+          root = stage.ROOT
+          work = root / "_build/changes"
+          c = root / "_build/c"
+          p2 = pathlib.Path(json.loads((c / "ouro1.bootstrap.json").read_text())["work"]) / "out/p2"
+          cfg = stage.build_config(argparse.Namespace(promote=False))
+          sources, report = stage.GCS.materialize_generated_c_shards(frontend_c=p2/"driver_u.c", backend_c=p2/"backend_u.c",
+              out_dir=cfg.work/"bench-c", label_prefix="stage1", cache_enabled=True, report_path=cfg.work/"bench-c.json")
+          assert (root/"runtime/ouro_rt.h").read_bytes() == (work/"runtime/ouro_rt.h").read_bytes()
+          variants = [("base",root,[]), ("fast",work,[]), ("baseO2",root,["-O2"]), ("fastO2",work,["-O2"])]
+          for name, repo, flags in variants:
+              runtime = [(key, (repo if key == "static/ouro_rt" else root)/path) for key,path in stage.C_LINK_SOURCES.items()]
+              result = stage.OB.build_c_executable(cfg.build_cfg, name="source_bench", sources=list(sources)+runtime,
+                  output=c/name, object_dir=cfg.work/"comparisons", include_dirs=[root/"runtime"],
+                  extra_cflags=["-Werror=implicit-function-declaration"], source_cflags={"static/ouro_rt":flags},
+                  jobs=stage.OB.jobs_value(cfg.build_cfg), report_path=cfg.work/(name+".json"))
+              print(name, hashlib.sha256((c/name).read_bytes()).hexdigest(), result["compile_misses"])
+          roots = s.fixture_plan(root)["compiler-checking-9"]
+          times = {key:0. for key,_,_ in variants}
+          for shift,idx in enumerate((8, 1, 5, 6)):
+              fixture = roots[idx]
+              for name in (list(times)[shift:] + list(times)[:shift]):
+                  env = dict(os.environ, OURO1_COMPILER=str(c/name), OURO_PREPARED_COLLECTOR=str(c/"ouro-collect"))
+                  start = time.perf_counter()
+                  p = subprocess.run(["sh", "scripts/ouro1.sh", "check", fixture, "999999"], env=env, capture_output=True, timeout=1800)
+                  seconds = time.perf_counter()-start
+                  assert (p.returncode, p.stdout, p.stderr)==(0,b"CHECK_OK\n",b""), (fixture,name,p.returncode,p.stdout,p.stderr[-1000:])
+                  times[name] += seconds
+                  print("CHECK", fixture, name, round(seconds,3))
+          print("TOTAL",times)
           PY
