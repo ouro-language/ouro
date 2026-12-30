@@ -378,6 +378,54 @@ and in size profiles it also reuses expressions within a block. Calls,
 memory operations, floating-point operations and possible traps break
 the chain of reusable facts.
 
+The [translation validator](../compiler/native/mir_validation.ouro)
+checks each proposed scalar block and each integer leaf expansion before
+the pass commits it. It compares symbolic results for live locals, including
+terminator reads, and the ordered sequence of observable operations with
+their inputs. For a call it binds the original parameters to the caller's
+arguments, evaluates the original body and compares the return value with
+the expansion. Writes must target the call result or a fresh temporary.
+
+Both sides share a local cache keyed by the exact typed operation and
+ordered operands. An [independent evaluator](../compiler/native/mir_integer_eval.ouro)
+computes integer constants, comparisons and conversions. Matching symbolic
+results establish equivalence in this model. When the expressions differ
+in a pure region, the validator looks for cheap counterexamples with
+all-zero inputs and one nonzero input at a time for up to eight locals.
+Matching samples alone cannot authorize a change.
+
+The [fixed-width solver](../compiler/native/mir_smt.ouro) then asks
+whether any observed result bit can differ. It builds
+[Boolean circuits](../compiler/native/mir_bitvector.ouro) for wrapping
+arithmetic, bitwise operations, masked shifts, integer comparisons and
+integer casts. It shares subexpressions and reuses a proved equation
+only within the current graph. The [search](../compiler/native/mir_bit_solver.ouro)
+splits on the first open input bit. A refutation must replay both arms
+of each split and end in false at every leaf. A satisfying assignment
+must reproduce a difference in the independent integer evaluator.
+The `mir:rewrite` diagnostic identifies the function, block and input.
+For a solver witness, `ones=v3[8]` sets bit 8 of local 3 and leaves
+every other bit clear. The last two fields give the original and
+proposed values as unsigned bit patterns.
+
+The kernel checks [the branch reductions](../compiler/native/mir_bit_proof.ouro)
+for any assignment. A [separate induction](../tests/native_xor_theorem.ouro)
+proves that the circuit's pointwise XOR of a word with itself gives
+an all-zero word of the same length. The scalar pass proposes that
+rewrite for dynamic integer operands. These theorems cover the named
+rules. The translation from MIR to circuits and the search implementation
+still need independent tests.
+
+Unknown results retain the original block or call. This includes changed
+effects and regions over 64 instructions for a scalar block or 16 for a
+leaf or expansion. The solver limits circuit construction to 8192 units,
+charging the square of the width for multiplication and the width for
+other nodes. Search has 32768 node visits, 96 splits per path and an
+evaluation depth of 256. Exhaustion retains the original code.
+These checks cover local rewrites only. The compiler
+still checks the complete MIR after each changed pass. See also the
+[Anvil execution matrix](ouro_smith.md#compare-native-optimization-levels).
+
 The backend follows symbol references from the entry function and any
 functions named by execution checks. It follows direct calls, addresses
 taken for indirect calls and the allocator and collector used by managed

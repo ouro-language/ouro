@@ -60,7 +60,7 @@ try {
             throw 'Anvil surface inputs differ from the reference'
         }
         $cases = @(Get-Content "$out/inputs.json" -Raw | ConvertFrom-Json | Where-Object tool -CEQ $Tool)
-        $count = if ($Tool -ceq 'check') { 170 } else { 46 }
+        $count = if ($Tool -ceq 'check') { 172 } else { 46 }
         $summary = "ANVIL_NEGATIVE_RUN: PASS tool=$Tool cases=$count"
     }
     $lines = @(Get-Content "$log.log")

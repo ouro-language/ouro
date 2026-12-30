@@ -1,0 +1,95 @@
+import "../compiler/native/mir_integer_eval.ouro", "../compiler/native/mir_model.ouro",
+  "../compiler/native/x64.ouro", "../compiler/native/pe_model.ouro", "../std/property.ouro";
+import "../std/num.ouro" exposing (nat_range_count);
+
+-- Avoid constructing large successor chains for Nat literals on the C host.
+private def eval_test_bit31 : Nat := pow_nat 2 31;
+private def eval_test_max32 : Nat := pow_nat 2 32 - 1;
+
+private def eval_test_word (typ : MirType) (low high : Nat) : MirValue :=
+    MirBits typ (X64Words64 (pe_word32 low) (pe_word32 high));
+
+private def eval_test_same (expected : MirValue) (found : Maybe MirValue) : Bool :=
+    match found with | Nothing => False | Just value =>
+      if let MirBits typ actual := value then if let MirBits wanted bits := expected then
+        match x64_word64_bytes bits with | Left _ => False | Right a =>
+          match x64_word64_bytes actual with | Left _ => False | Right b =>
+            mir_type_equal typ wanted && pe_bytes_equal a b end end
+      else False else False end;
+
+private def eval_test_byte (x : Nat) : MirValue := eval_test_word MirU8 x 0;
+
+private def eval_test_byte_law (x : Nat) : Bool :=
+    let a := eval_test_byte x in
+    let b := eval_test_byte 19 in
+    let holds (op : MirBinary) (expected : Nat) :=
+      eval_test_same (eval_test_byte expected) (mir_integer_eval MirU8 (MirBinaryOp 0 op a b)) in
+    holds MirAdd ((x + 19) % 256) && holds MirSub ((x + 237) % 256) &&
+      holds MirMul ((x * 19) % 256) &&
+      eval_test_same (eval_test_byte (if x < 128 then x + 128 else x - 128))
+        (mir_integer_eval MirU8 (MirBinaryOp 0 MirXor a (eval_test_byte 128)));
+
+private def eval_test_wide : Test :=
+    let wide := eval_test_word MirU64 in
+    let maximum := wide eval_test_max32 eval_test_max32 in
+    let holds (op : MirBinary) (a b expected : MirValue) :=
+      eval_test_same expected (mir_integer_eval MirU64 (MirBinaryOp 0 op a b)) in
+    assert_true "Integer evaluation preserves carries, products and both halves of bitwise operands"
+      (eval_test_same (eval_test_word MirUSize 7 11)
+         (mir_integer_eval MirUSize (MirMove 0 (eval_test_word MirUSize 7 11))) &&
+       holds MirAdd maximum (wide 1 0) (wide 0 0) &&
+       holds MirSub (wide 0 1) (wide 1 0) (wide eval_test_max32 0) &&
+       holds MirMul (wide 1 1) (wide 1 1) (wide 1 2) &&
+       holds MirMul maximum maximum (wide 1 0) &&
+       holds MirAnd (wide 0xa5 0xa5) (wide 0x3c 0x3c) (wide 0x24 0x24) &&
+       holds MirOr (wide 0xa5 0xa5) (wide 0x3c 0x3c) (wide 0xbd 0xbd));
+
+private def eval_test_shifts : Test :=
+    let holds (typ : MirType) (op : MirBinary) (a : MirValue) (count : Nat) (expected : MirValue) :=
+      eval_test_same expected (mir_integer_eval typ (MirBinaryOp 0 op a (eval_test_word MirU32 count 0))) in
+    let signed := eval_test_word MirI64 0 eval_test_bit31 in
+    assert_true "Integer shifts mask U32 counts at the operand width and propagate the signed high bit"
+      (holds MirI64 MirShr signed eval_test_max32 (eval_test_word MirI64 eval_test_max32 eval_test_max32) &&
+       holds MirI64 MirShr signed 64 signed &&
+       holds MirU8 MirShr (eval_test_byte 128) 9 (eval_test_byte 64) &&
+       holds MirU64 MirShl (eval_test_word MirU64 1 0) 63 (eval_test_word MirU64 0 eval_test_bit31));
+
+private def eval_test_compare : Test :=
+    let maximum := pow_nat 2 16 - 1 in
+    let compare (typ : MirType) (op : MirComparison) (x y expected : Nat) :=
+      eval_test_same (eval_test_byte expected) (mir_integer_eval MirU8
+        (MirCompare 0 op (eval_test_word typ x 0) (eval_test_word typ y 0))) in
+    assert_true "MIR comparisons use the operand type for ordering and return a canonical U8 flag"
+      (compare MirI8 MirLess 255 0 1 && compare MirU8 MirLess 255 0 0 &&
+       compare MirI16 MirGreater 0 maximum 1 && compare MirU16 MirGreaterEqual 0 maximum 0 &&
+       compare MirU32 MirEqual 99 99 1 && compare MirI8 MirNotEqual 128 128 0 &&
+       compare MirI8 MirLessEqual 128 128 1);
+
+private def eval_test_conversions : Test :=
+    let cast (typ : MirType) (op : MirConversion) (x want : MirValue) :=
+      eval_test_same want (mir_integer_eval typ (MirConvert 0 op x)) in
+    assert_true "Integer conversion truncates and extends bits according to the source sign"
+      (cast MirU64 MirZeroExtend (eval_test_byte 255) (eval_test_word MirU64 255 0) &&
+       cast MirI64 MirSignExtend (eval_test_word MirI8 128 0) (eval_test_word MirI64 (eval_test_max32 - 127) eval_test_max32) &&
+       cast MirU16 MirNarrow (MirBits MirU64 (X64Words64 (X64Bytes32 152 186 220 254) (X64Bytes32 16 50 84 118)))
+         (MirBits MirU16 (X64Words64 (X64Bytes32 152 186 0 0) (pe_word32 0))) &&
+       cast MirU8 MirReinterpret (eval_test_word MirI8 255 0) (eval_test_byte 255));
+
+private def eval_test_rejections : Test :=
+    let reject (typ : MirType) (op : MirInstruction) :=
+      if let Nothing := mir_integer_eval typ op then True else False in
+    let one := eval_test_byte 1 in
+    assert_true "The integer evaluator declines nonliteral, malformed, trapping and effectful instructions"
+      (reject MirU8 (MirMove 0 (MirUse 1)) && reject MirU8 (MirMove 0 (eval_test_word MirU8 0 1)) &&
+       reject MirU8 (MirMove 0 (MirBits MirU8 (X64Words64 (X64Bytes32 256 0 0 0) (pe_word32 0)))) &&
+       reject MirI8 (MirMove 0 one) && reject MirU8 (MirBinaryOp 0 MirDiv one one) &&
+       reject MirU8 (MirBinaryOp 0 MirRem one one) && reject MirU8 (MirBinaryOp 0 MirShl one one) &&
+       reject MirU8 (MirConvert 0 MirZeroExtend one) &&
+       reject MirU8 (MirCompare 0 MirEqual (eval_test_word MirRawPtr 0 0) (eval_test_word MirRawPtr 0 0)) &&
+       reject MirU32 (MirConvert 0 MirReinterpret (eval_test_word MirF32 0 0)) &&
+       reject MirU8 (MirCall MirNoGc (Just Nat 0) (MirDirect 12) []) && reject MirU8 (MirManagedContext 0));
+
+def native_integer_eval_tests : List Test :=
+    [property_test Nat "U8 arithmetic and high-bit XOR agree across all 256 inputs" str_of_nat
+       (property_cases Nat 256 (nat_range_count 0 256) eval_test_byte_law),
+     eval_test_wide, eval_test_shifts, eval_test_compare, eval_test_conversions, eval_test_rejections];

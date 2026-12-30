@@ -1,0 +1,214 @@
+import "mir_model.ouro", "x64.ouro", "../../std/listx.ouro";
+import "../../std/collections.ouro" exposing (list_eq, filter_map);
+import "mir_scalar_fold.ouro" exposing (mir_scalar_value_equal);
+import "mir_integer_eval.ouro" exposing (mir_integer_eval, mir_eval_read);
+import "mir_smt.ouro" exposing (MirSmtNode, MirSmtDef, mir_smt_compare, mir_smt_input);
+import "mir_bit_solver.ouro" exposing (BvVerdict, BvUnknown, BvSat, BvUnsat);
+import "codegen_dependencies.ouro" exposing (dev_instruction_words);
+
+private def TranslationTypes : Type := Nat -> Maybe MirType;
+private def TranslationEnv : Type := Nat -> MirValue;
+private def TranslationNode : Type := Pair (List Nat) MirValue;
+private def TranslationEvent : Type := Pair (List Nat) (List MirValue);
+
+private inductive TranslationCache : Type :=
+  | TranslationCacheOf : Nat -> List TranslationNode -> List MirSmtNode -> TranslationCache;
+
+private inductive TranslationResult : Type :=
+  | TranslationResultOf : TranslationCache -> List TranslationEvent -> List MirValue -> TranslationResult;
+
+private def translation_read (env : TranslationEnv) (value : MirValue) : MirValue :=
+    match value with | MirBits _ _ => value | MirUse id => env id end;
+
+-- MirUse carries a private symbol here. Inputs, computed values and barrier
+-- results occupy separate residue classes. No symbol enters emitted MIR.
+private def translation_input (sample : Maybe Nat) (local : TranslationTypes) (id : Nat) : MirValue :=
+    let symbol := MirUse (3 * id) in
+    match sample with | Nothing => symbol | Just pivot =>
+      match local id with | Nothing => symbol | Just typ =>
+        if notb (mir_integer typ) then symbol else
+        let bit : Nat := if eq_nat pivot (S id) then 1 else 0 in
+        MirBits typ (X64Words64 (X64Bytes32 bit 0 0 0) (X64Bytes32 0 0 0 0)) end end;
+
+private def translation_operation (local : TranslationTypes) (env : TranslationEnv)
+    (op : MirInstruction) : Maybe MirInstruction :=
+    let read : MirValue -> MirValue := translation_read env in
+    let integer (v : MirValue) : Bool := match v with | MirBits typ _ => mir_integer typ
+      | MirUse id => match local id with | Nothing => False | Just ty => mir_integer ty end end in
+    let skip : Maybe MirInstruction := Nothing MirInstruction in
+    match op with
+    | MirMove _ a => Just MirInstruction (MirMove 0 (read a))
+    | MirBinaryOp _ kind a b => match kind with
+      | MirDiv | MirRem => skip
+      | MirAdd | MirSub | MirMul | MirAnd | MirOr | MirXor | MirShl | MirShr =>
+        Just MirInstruction (MirBinaryOp 0 kind (read a) (read b)) end
+    | MirCompare _ kind a b => if integer a then Just MirInstruction (MirCompare 0 kind (read a) (read b)) else skip
+    | MirConvert _ kind a => if integer a then match kind with
+      | MirNarrow | MirZeroExtend | MirSignExtend | MirReinterpret => Just MirInstruction (MirConvert 0 kind (read a))
+      | MirRawToBits | MirRawFromBits | MirIntToFloat => skip end else skip
+    | MirAddress _ _ | MirPointerAdd _ _ _ | MirLoad _ _ _ | MirLoadAt _ _ _ => skip
+    | MirStore _ _ _ | MirStoreAt _ _ _ | MirCall _ _ _ _ | MirManagedAlloc _ _ _ _ _ | MirManagedContext _ => skip end;
+
+-- Both sides share one table. The full typed key includes operand order.
+-- Reusing a row also avoids expanding a shared expression into a tree.
+private def translation_intern (cache : TranslationCache) (typ : MirType) (op : MirInstruction)
+    : Pair TranslationCache MirValue :=
+    let result := MkPair TranslationCache MirValue in
+    if let MirMove _ value := op then result cache value else
+    let (TranslationCacheOf next rows definitions) := cache in
+    let key := Cons Nat (mir_type_code typ) (dev_instruction_words op []) in
+    let same (row : TranslationNode) : Bool := let (MkPair prior _) := row in list_eq Nat eq_nat key prior in
+    match find TranslationNode same rows with
+    | Just found => let (MkPair _ value) := found in result cache value
+    | Nothing =>
+      let value := fromMaybe MirValue (MirUse (3 * next + 1)) (mir_integer_eval typ op) in
+      let updated := Cons TranslationNode (MkPair (List Nat) MirValue key value) rows in
+      let terms := match value with | MirBits _ _ => definitions
+        | MirUse symbol => Cons MirSmtNode (MirSmtDef symbol typ op) definitions end in
+      result (TranslationCacheOf (S next) updated terms) value
+    end;
+
+private def translation_run (local : TranslationTypes) (initial : TranslationEnv) (code : List MirInstruction)
+    (outputs : List MirValue) (cache : TranslationCache) : TranslationResult :=
+    (fix run (ops : List MirInstruction) (env : TranslationEnv) (nodes : TranslationCache)
+        (events : List TranslationEvent) (count : Nat) : TranslationResult :=
+      match ops with
+      | Nil => TranslationResultOf nodes events (map MirValue MirValue (translation_read env) outputs)
+      | Cons op rest =>
+        let dest := mir_destination op in
+        let save (value : MirValue) : TranslationEnv := match dest with | Nothing => env | Just owner =>
+          fun (id : Nat) => if eq_nat owner id then value else env id end in
+        let barrier (_ : Unit) : TranslationResult :=
+          let inputs := map MirValue MirValue (translation_read env) (mir_reads op) in
+          let event_row := MkPair (List Nat) (List MirValue) (dev_instruction_words op []) inputs in
+          run rest (save (MirUse (3 * count + 2))) nodes (Cons TranslationEvent event_row events) (S count) in
+        match dest with | Nothing => barrier MkUnit | Just id =>
+          match local id with | Nothing => barrier MkUnit | Just typ =>
+            if notb (mir_integer typ) then barrier MkUnit else
+            match translation_operation local env op with
+            | Nothing => barrier MkUnit
+            | Just expression => let (MkPair updated value) := translation_intern nodes typ expression in
+              run rest (save value) updated events count end end end end) code initial cache [] 0;
+
+private def TranslationTrial : Type := TranslationEnv -> Pair TranslationResult TranslationResult;
+
+private def translation_events_equal (left right : TranslationEvent) : Bool :=
+    let (MkPair first inputs) := left in
+    let (MkPair second arguments) := right in
+    list_eq Nat eq_nat first second && list_eq MirValue mir_scalar_value_equal inputs arguments;
+
+private def translation_witness (owner block : Nat) (model : List Nat)
+    (replay : Pair TranslationResult TranslationResult) : Either MirError Bool :=
+    let (MkPair first second) := replay in
+    let (TranslationResultOf _ _ left) := first in
+    let (TranslationResultOf _ _ right) := second in
+    let skip := Right MirError Bool False in
+    let number (value : MirValue) : Maybe Nat := match value with
+      | MirBits typ _ => mir_eval_read typ value | MirUse _ => Nothing Nat end in
+    (fix compare (xs ys : List MirValue) : Either MirError Bool :=
+      match xs, ys with
+      | Cons x rest, Cons y more =>
+        if mir_scalar_value_equal x y then compare rest more else
+        match number x with | Nothing => skip | Just a =>
+        match number y with | Nothing => skip | Just b =>
+          if eq_nat a b then skip else Left MirError Bool (MirRewriteWitness owner block model a b)
+        end end
+      | Nil, Nil => skip | Nil, Cons _ _ => skip | Cons _ _, Nil => skip end) left right;
+
+private def translation_compare (owner block : Nat) (local : TranslationTypes) (trial : TranslationTrial)
+    (inputs : List Nat) : Either MirError Bool :=
+    let done := Right MirError Bool in
+    let (MkPair before after) := trial (translation_input (Nothing Nat) local) in
+    let (TranslationResultOf _ trace original) := before in
+    let (TranslationResultOf cache changed candidate) := after in
+    if notb (list_eq TranslationEvent translation_events_equal trace changed) then done False else
+    if list_eq MirValue mir_scalar_value_equal original candidate then done True else
+    if notb (nullb TranslationEvent trace) then done False else
+    let solve (_ : Unit) : Either MirError Bool :=
+      let (TranslationCacheOf _ _ definitions) := cache in
+      match mir_smt_compare local definitions original candidate with
+      | BvUnsat _ => done True
+      | BvUnknown => done False
+      | BvSat model => translation_witness owner block model (trial (mir_smt_input model local))
+      end in
+    let concrete (value : MirValue) : Bool := if let MirBits _ _ := value then True else False in
+    (fix search (choices : List Nat) : Either MirError Bool :=
+      match choices with | Nil => solve MkUnit | Cons sample rest =>
+        let (MkPair a b) := trial (translation_input (Just Nat sample) local) in
+        let (TranslationResultOf _ _ left) := a in
+        let (TranslationResultOf _ _ right) := b in
+        if all MirValue concrete left && all MirValue concrete right &&
+            notb (list_eq MirValue mir_scalar_value_equal left right) then
+          Left MirError Bool (MirRewriteMismatch owner block sample)
+        else search rest end) (Cons Nat 0 (map Nat Nat S (take Nat 8 inputs)));
+
+-- The scalar pass retains the terminator. Its reads are included in live.
+def mir_validate_scalar_rewrite (owner block : Nat) (local : TranslationTypes) (inputs live : List Nat)
+    (before after : List MirInstruction) : Either MirError Bool :=
+    if 64 < length MirInstruction before || 64 < length MirInstruction after then Right MirError Bool False else
+    let outputs := map Nat MirValue MirUse live in
+    let trial (env : TranslationEnv) : Pair TranslationResult TranslationResult :=
+      let left := translation_run local env before outputs (TranslationCacheOf 0 [] []) in
+      let (TranslationResultOf nodes _ _) := left in
+      let right := translation_run local env after outputs nodes in
+      MkPair TranslationResult TranslationResult left right in
+    translation_compare owner block local trial inputs;
+
+private def TranslationBinding : Type := Pair MirLocal MirValue;
+
+private def translation_arguments (formals : List MirLocal) (args : List MirValue)
+    : Maybe (List (Pair MirLocal MirValue)) :=
+    (fix collect (ps : List MirLocal) (values : List MirValue) (rev : List TranslationBinding)
+        : Maybe (List TranslationBinding) :=
+      match ps, values with
+      | Nil, Nil => Just (List TranslationBinding) rev
+      | Cons formal rest, Cons arg tail =>
+        collect rest tail (Cons TranslationBinding (MkPair MirLocal MirValue formal arg) rev)
+      | Nil, Cons _ _ => Nothing (List TranslationBinding)
+      | Cons _ _, Nil => Nothing (List TranslationBinding)
+      end) formals args [];
+
+private def translation_inline_body (owner block dest : Nat) (result : MirType) (formals locals : List MirLocal)
+    (code : List MirInstruction) (returned : MirValue) (args : List MirValue)
+    (temps : List MirLocal) (expansion : List MirInstruction) : Either MirError Bool :=
+    let skip := Right MirError Bool False in
+    match translation_arguments formals args with | Nothing => skip | Just bindings =>
+      let declared := append MirLocal formals locals in
+      let types (rows : List MirLocal) (id : Nat) := mapMaybe MirLocal MirType mir_local_type (mir_find_local id rows) in
+      let parameter (row : TranslationBinding) : Maybe MirLocal :=
+        let (MkPair formal arg) := row in
+        if let MirUse id := (arg : MirValue) then Just MirLocal (MirLocalDef id (mir_local_type formal)) else Nothing MirLocal in
+      let inputs := filter_map TranslationBinding MirLocal parameter bindings in
+      let target := types (Cons MirLocal (MirLocalDef dest result) (append MirLocal temps inputs)) in
+      let writes (op : MirInstruction) : Bool :=
+        match mir_destination op with | Nothing => False | Just id =>
+          if eq_nat id dest then True else
+          match mir_find_local id temps with | Nothing => False | Just _ => True end end in
+      if notb (all MirInstruction writes expansion) then skip else
+      let trial (caller : TranslationEnv) : Pair TranslationResult TranslationResult :=
+        let actual (id : Nat) : MirValue :=
+          let same (row : TranslationBinding) : Bool := let (MkPair formal _) := row in eq_nat id (mir_local_id formal) in
+          match find TranslationBinding same bindings with
+          | Nothing => MirUse (3 * id)
+          | Just pair => let (MkPair _ arg) := pair in translation_read caller arg end in
+        let left := translation_run (types declared) actual code [returned] (TranslationCacheOf 0 [] []) in
+        let (TranslationResultOf nodes _ _) := left in
+        let right := translation_run target caller expansion [MirUse dest] nodes in
+        MkPair TranslationResult TranslationResult left right in
+      translation_compare owner block target trial (map MirLocal Nat mir_local_id inputs)
+    end;
+
+def mir_validate_inline_rewrite (owner block dest : Nat) (callee : MirFunction)
+    (args : List MirValue) (temps : List MirLocal) (expansion : List MirInstruction) : Either MirError Bool :=
+    let (MirFunctionDef _ _ formals locals result _ blocks) := callee in
+    let skip := Right MirError Bool False in
+    if 16 < length MirInstruction expansion then skip else
+    match blocks, result with
+    | Cons first rest, Just typ =>
+      let (MirBlockDef _ code term) := first in
+      if notb (nullb MirBlock rest && mir_integer typ) || 16 < length MirInstruction code then skip else
+      if let MirReturn value := (term : MirTerminator) then match value with
+        | Nothing => skip
+        | Just output => translation_inline_body owner block dest typ formals locals code output args temps expansion
+        end else skip
+    | Nil, Just _ => skip | Nil, Nothing => skip | Cons _ _, Nothing => skip end;

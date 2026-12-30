@@ -1,0 +1,267 @@
+import "../compiler/native/managed_terms.ouro", "../compiler/native/mir_types.ouro",
+  "../compiler/native/mir_scalar_fold.ouro", "native_word_checked_fixtures.ouro", "compiler_startup_test_support.ouro";
+import "../std/property.ouro" as Finite;
+import "../std/string.ouro" exposing (str_join, str_concat, str_cat3);
+
+private inductive FoldWidth : Type :=
+  | FoldWidthOf : String -> String -> MirType -> FoldWidth;
+
+private inductive FoldOp : Type :=
+  | FoldOpOf : String -> String -> MirBinary -> FoldOp;
+
+private def fold_widths : List FoldWidth :=
+    [FoldWidthOf "U8" "u8" MirU8, FoldWidthOf "U16" "u16" MirU16,
+     FoldWidthOf "U32" "u32" MirU32, FoldWidthOf "U64" "u64" MirU64];
+
+private def fold_ops : List FoldOp :=
+    [FoldOpOf "sum" "add.wrap" MirAdd, FoldOpOf "difference" "sub.wrap" MirSub,
+     FoldOpOf "product" "mul.wrap" MirMul, FoldOpOf "mask" "and" MirAnd,
+     FoldOpOf "union" "or" MirOr, FoldOpOf "flip" "xor" MirXor];
+
+private def fold_case_name (operation : FoldOp) (reversed : Bool) : String :=
+    let (FoldOpOf name _ _) := operation in str_cat3 "reduce_" name (if reversed then "_right" else "_left");
+
+private def fold_input (typ : MirType) : List Nat := take Nat (2 * mir_type_bytes typ) b"ABCDEFGHIJKLMNOP";
+
+private def fold_intrinsic (width : FoldWidth) (operation : FoldOp) : String :=
+    let (FoldWidthOf word key _) := width in
+    let (FoldOpOf name suffix _) := operation in
+    str_join " " ["intrinsic", str_concat "step_" name, ":", word, "->", word, "->", word,
+      ":=", str_join "" ["\"ouro.", key, ".", suffix, "\";"]];
+
+private def fold_decl (word : String) (operation : FoldOp) : String :=
+    let (FoldOpOf name _ _) := operation in
+    let entry (reversed : Bool) := str_join " "
+      ["def", fold_case_name operation reversed, ":", word, ":= for value in words with total := 37 do",
+       str_concat "step_" name, if reversed then "value total" else "total value", "end;"] in
+    str_join " " [entry False, entry True];
+
+private def fold_source (width : FoldWidth) : String :=
+    let (FoldWidthOf word key typ) := width in
+    let prelude := r#"inductive Nat : Type := | Z : Nat | S : Nat -> Nat;
+      representation Nat := "ouro.nat";
+      intrinsic String : Type := "ouro.string";
+      intrinsic at_byte : String -> Nat -> Nat := "ouro.string.byte_at";
+      intrinsic U32 : Type := "ouro.u32";
+      intrinsic bits : Nat -> U32 := "ouro.u32.literal";
+      inductive PackedArray (Element : Type) (size : Nat) : Type :=
+        | PackedArrayOf : String -> PackedArray Element size;
+      def Array (Element : Type) (size : Nat) : Type := PackedArray Element size;
+      def array_bytes (Element : Type) (size : Nat) (table : Array Element size) : String :=
+        match table with | PackedArrayOf bytes => bytes end;"# in
+    let declare := if mir_type_equal typ MirU32 then "" else str_join " "
+      ["intrinsic", word, ": Type :=", str_cat3 "\"ouro." key "\";", "intrinsic word_literal : Nat ->", word, ":=",
+       str_cat3 "\"ouro." key ".literal\";"] in
+    let shift := str_join " " ["intrinsic shift :", word, "-> U32 ->", word, ":=", str_cat3 "\"ouro." key ".shl\";"] in
+    let data := str_join " " ["static def words : Array", word, "2 := PackedArrayOf", word, "2",
+      str_cat3 "\"" (prim_string_of_char_codes (fold_input typ)) "\";"] in
+    str_join " " [prelude, declare, shift, data, str_join " " (map FoldOp String (fold_intrinsic width) fold_ops),
+      str_join " " (map FoldOp String (fold_decl word) fold_ops)];
+
+private def fold_number (bytes : List Nat) : Nat :=
+    foldr Nat Nat (fun (digit high : Nat) => digit + 256 * high) 0 bytes;
+
+private def fold_bits (typ : MirType) (bytes : List Nat) : MirValue :=
+    MirBits typ (X64Words64 (pe_word32 (fold_number (take Nat 4 bytes))) (pe_word32 (fold_number (drop Nat 4 bytes))));
+
+private def fold_bitwise (keep : Bool -> Bool -> Bool) : Nat -> Nat -> Nat -> Nat :=
+    fix bits (remaining left right : Nat) : Nat := match remaining with
+      | Z => 0
+      | S rest =>
+        let (MkPair a low) := divmod_nat left 2 in
+        let (MkPair b bit) := divmod_nat right 2 in
+        let digit := if keep (eqNat low 1) (eqNat bit 1) then 1 else 0 in
+        digit + 2 * bits rest a b
+      end;
+
+private def fold_reference (bits : Nat) (operation : MirBinary) (reversed : Bool) (start item : Nat) : Nat :=
+    let left := if reversed then item else start in
+    let right := if reversed then start else item in
+    let modulus := pow_nat 2 bits in
+    match operation with
+    | MirAdd => mod_nat (left + right) modulus
+    | MirSub => mod_nat (left + modulus - right) modulus
+    | MirMul => mod_nat (left * right) modulus
+    | MirAnd => fold_bitwise andb bits left right
+    | MirOr => fold_bitwise orb bits left right
+    | MirXor => fold_bitwise (fun (a b : Bool) => if a then notb b else b) bits left right
+    | MirDiv | MirRem | MirShl | MirShr => 0 end;
+
+private def FoldValues : Type := List (Pair Nat MirValue);
+
+private def fold_read (values : FoldValues) (operand : MirValue) : Maybe MirValue :=
+    match operand with | MirUse id => lookup Nat MirValue eqNat id values
+    | MirBits _ _ => Just MirValue operand end;
+
+private def fold_instruction (typ : MirType) (locals : List MirLocal) (cursor : Nat) (values : FoldValues)
+    (instruction : MirInstruction) : Maybe FoldValues :=
+    let save (dest : Nat) (word : MirValue) := Just FoldValues
+      (Cons (Pair Nat MirValue) (MkPair Nat MirValue dest word) values) in
+    match instruction with
+    | MirMove dest source => match mir_type_of_local locals dest with
+      | Right actual => if mir_type_equal actual typ then maybe_bind MirValue FoldValues (fold_read values source) (save dest)
+          else Nothing FoldValues
+      | Left _ => Nothing FoldValues end
+    | MirBinaryOp dest operation left right => match mir_type_of_local locals dest with
+      | Left _ => Nothing FoldValues
+      | Right actual => if eqNat dest cursor then Just FoldValues values else
+        if notb (mir_type_equal actual typ) then Nothing FoldValues else
+        maybe_bind MirValue FoldValues (fold_read values left) (fun lhs =>
+          maybe_bind MirValue FoldValues (fold_read values right) (fun rhs =>
+            maybe_bind MirValue FoldValues (lower_fold_binary typ operation (Just MirType typ) lhs rhs) (save dest)))
+      end
+    | MirCompare _ _ _ _ | MirConvert _ _ _ | MirLoad _ _ _ | MirStore _ _ _ | MirLoadAt _ _ _ | MirStoreAt _ _ _
+    | MirAddress _ _ | MirPointerAdd _ _ _ | MirCall _ _ _ _ | MirManagedAlloc _ _ _ _ _ | MirManagedContext _ => Nothing FoldValues
+    end;
+
+private def fold_body (typ : MirType) (locals : List MirLocal) (cursor acc loaded : Nat) (instructions : List MirInstruction)
+    (prior value : MirValue) : Maybe MirValue :=
+    let initial := [MkPair Nat MirValue acc prior, MkPair Nat MirValue loaded value] in
+    let step (state : Maybe FoldValues) (op : MirInstruction) :=
+      maybe_bind FoldValues FoldValues state (fun values => fold_instruction typ locals cursor values op) in
+    maybe_bind FoldValues MirValue (foldl MirInstruction (Maybe FoldValues) step (Just FoldValues initial) instructions)
+      (fun values => fold_read values (MirUse acc));
+
+private def fold_result (typ : MirType) (operation : MirBinary) (reversed : Bool)
+    (run : MirValue -> MirValue -> Maybe MirValue) : Bool :=
+    let size := mir_type_bytes typ in
+    let bytes := fold_input typ in
+    let first := take Nat size bytes in
+    let second := drop Nat size bytes in
+    let update := fold_reference (8 * size) operation reversed in
+    let equals (expected : Nat) (actual : Maybe MirValue) : Bool := match actual with
+      | Nothing => False
+      | Just answer => if let MirBits kind word := (answer : MirValue) then
+          match x64_word64_bytes word with | Left _ => False
+          | Right result => mir_type_equal kind typ && eqNat expected (fold_number result) end
+        else False end in
+    let halfway := update 37 (fold_number first) in
+    let start := run (managed_bits typ 37) (fold_bits typ first) in
+    let final := maybe_bind MirValue MirValue start (fun intermediate => run intermediate (fold_bits typ second)) in
+    let maximum := replicate Nat 255 size in
+    equals halfway start && equals (update halfway (fold_number second)) final &&
+      equals (update (fold_number maximum) 1) (run (fold_bits typ maximum) (managed_bits typ 1));
+
+private def FoldInspect : Type := MirType -> List Nat -> (Nat -> Nat -> List MirLocal -> Nat -> List MirInstruction -> Bool)
+    -> List MirData -> MirFunction -> Bool;
+
+private def fold_payload_offset (offset : X64Displacement) : Bool :=
+    match x64_displacement_bytes offset with
+    | Left _ => False | Right bytes => pe_bytes_equal bytes [32, 0, 0, 0] end;
+
+private def fold_starts (word : MirType) (header cursor acc : Nat) (blocks : List MirBlock) : Bool :=
+    let seed := managed_bits word 37 in
+    let stores_seed (box : MirValue) (block : MirBlock) : Bool :=
+      let (MirBlockDef _ ops _) := block in any MirInstruction (fun op =>
+        if let MirStore base offset value := (op : MirInstruction) then
+          mir_scalar_value_equal base box && fold_payload_offset offset && mir_scalar_value_equal seed value
+        else False) ops in
+    let preheader (block : MirBlock) : Bool :=
+      let (MirBlockDef _ ops term) := block in
+      if let MirJump target := (term : MirTerminator) then
+        let loads_seed (value : MirValue) := mir_scalar_value_equal value seed || any MirInstruction (fun op =>
+          if let MirLoad dest box offset := (op : MirInstruction) then
+            checked_word_use dest value && fold_payload_offset offset && any MirBlock (stores_seed box) blocks
+          else False) ops in
+        let moved (id : Nat) (holds : MirValue -> Bool) :=
+          any MirInstruction (fun op => if let MirMove dest value := (op : MirInstruction) then
+            eqNat id dest && holds value else False) ops in
+        eqNat target header && moved cursor (mir_scalar_value_equal (managed_bits MirUSize 0)) && moved acc loads_seed
+      else False in
+    any MirBlock preheader blocks;
+
+private def fold_exits (header finish : Nat) (block : MirBlock) : Bool :=
+    let (MirBlockDef id _ term) := block in
+    if let MirBranch _ _ exit_block := (term : MirTerminator) then eqNat id header && eqNat exit_block finish else False;
+
+private def fold_observed (inspect : FoldInspect) (typ : MirType) (operation : MirBinary) (reversed : Bool)
+    (objects : List MirData) (function : MirFunction) : Bool :=
+    let (MirFunctionDef _ _ _ _ _ _ blocks) := function in
+    let accepts (header cursor : Nat) (locals : List MirLocal) (loaded : Nat) (body : List MirInstruction) : Bool :=
+      let advances := filter MirInstruction (fun (op : MirInstruction) =>
+        if let Just id := mir_destination op then eqNat cursor id else False) body in
+      let returned (block : MirBlock) : Bool :=
+        let (MirBlockDef finish ops term) := block in
+        if let MirReturn result := (term : MirTerminator) then
+          if let Just boxed := (result : Maybe MirValue) then any MirInstruction (fun op =>
+            if let MirStore base offset value := (op : MirInstruction) then
+              if let MirUse acc := (value : MirValue) then
+                match mir_type_of_local locals acc with | Left _ => False | Right actual =>
+                  mir_scalar_value_equal base boxed && fold_payload_offset offset && notb (eqNat acc loaded) &&
+                    mir_type_equal typ actual && any MirBlock (fold_exits header finish) blocks &&
+                    fold_starts typ header cursor acc blocks &&
+                    fold_result typ operation reversed (fold_body typ locals cursor acc loaded body) end
+              else False
+            else False) ops else False
+        else False in
+      eqNat (length MirInstruction advances) 1 && any MirBlock returned blocks in
+    inspect typ (fold_input typ) accepts objects function;
+
+private def FoldCheck : Type := ManagedCompiler -> String -> (List MirData -> MirFunction -> Bool) -> Bool;
+
+private inductive FoldMutation : Type :=
+  | FoldSwapOperands : FoldMutation | FoldAddInstead : FoldMutation
+  | FoldOneByteStride : FoldMutation | FoldAllocate : FoldMutation;
+
+private def fold_mutate (fault : FoldMutation) (allocation : MirInstruction) (function : MirFunction) : MirFunction :=
+    let (MirFunctionDef id name args locals result entry blocks) := function in
+    let change (op : MirInstruction) : List MirInstruction :=
+      if let MirLoadAt _ _ _ := op then
+        if let FoldAllocate := fault then [op, allocation] else [op]
+      else if let MirBinaryOp dest binary left right := (op : MirInstruction) then
+        if let MirSub := (binary : MirBinary) then match fault with
+          | FoldSwapOperands => [MirBinaryOp dest MirSub right left]
+          | FoldAddInstead => [MirBinaryOp dest MirAdd left right]
+          | FoldOneByteStride | FoldAllocate => [op] end
+        else if let FoldOneByteStride := fault then
+          if mir_scalar_value_equal right (managed_bits MirUSize 2) then
+            [MirBinaryOp dest binary left (managed_bits MirUSize 1)] else [op]
+        else [op]
+      else [op] in
+    let edit (block : MirBlock) := let (MirBlockDef label ops term) := block in
+      MirBlockDef label (concat_map MirInstruction MirInstruction change ops) term in
+    MirFunctionDef id name args locals result entry (map MirBlock MirBlock edit blocks);
+
+private def fold_mutation_test (check : FoldCheck) (inspect : FoldInspect) (manual : List MirData -> MirFunction -> Bool)
+    (compiler : ManagedCompiler) : StartupTest :=
+    let compare (objects : List MirData) (function : MirFunction) : Bool :=
+      let property := fold_observed inspect MirU16 MirSub False objects in
+      let (MirFunctionDef _ _ _ _ _ _ blocks) := function in
+      let instructions := concat_map MirBlock MirInstruction (fun block => let (MirBlockDef _ ops _) := block in ops) blocks in
+      let allocates (op : MirInstruction) := if let MirManagedAlloc _ _ _ _ _ := op then True else False in
+      match find MirInstruction allocates instructions with
+      | Nothing => False
+      | Just allocation => manual objects function && property function && all FoldMutation (fun fault =>
+          let mutant := fold_mutate fault allocation function in notb (manual objects mutant) && notb (property mutant))
+          [FoldSwapOperands, FoldAddInstead, FoldOneByteStride, FoldAllocate]
+      end in
+    startup_test_assert "Manual and generated U16 fold checks both reject four MIR mutations"
+      (check compiler "reduce_difference_left" compare);
+
+private def fold_checked (check : FoldCheck) (inspect : FoldInspect) (width : FoldWidth) (compiler : ManagedCompiler) : StartupTest :=
+    let (FoldWidthOf word _ typ) := width in
+    let name := str_cat3 "array fold properties for " word " cover both operand orders of six word operations" in
+    let holds (operation : FoldOp) (reversed : Bool) : Bool :=
+      let (FoldOpOf _ _ binary) := operation in
+      check compiler (fold_case_name operation reversed) (fold_observed inspect typ binary reversed) in
+    match Finite.property_pairs FoldOp Bool 12 fold_ops [False, True] holds with
+    | Finite.PropertyPassed count => startup_test_assert name (eqNat count 12)
+    | Finite.PropertyFailed _ point => let (MkPair operation reversed) := point in
+        StartupTestOf name False (fold_case_name operation reversed)
+    | Finite.PropertyEmpty | Finite.PropertyLimit _ => StartupTestOf name False "incomplete domain"
+    end;
+
+def array_fold_properties (check : FoldCheck) (inspect : FoldInspect)
+    (manual : List MirData -> MirFunction -> Bool) : List StartupTest :=
+    concat_map FoldWidth StartupTest (fun width =>
+      let (FoldWidthOf word _ typ) := width in
+      let failure (phase : String) : List StartupTest := [StartupTestOf (str_concat "array fold properties for " word) False phase] in
+      match compile_checked_source 6000 (prim_string_to_char_codes (fold_source width)) with
+      | CErr _ => failure "source checking"
+      | COk program => match lower_recheck_program 6000 program with
+        | Left _ => failure "native replay"
+        | Right checked => match checked_word_source_compiler 6000 checked with
+          | CErr _ => failure "global types"
+          | COk compiler => let law := fold_checked check inspect width compiler in
+            if mir_type_equal typ MirU16 then [law, fold_mutation_test check inspect manual compiler] else [law]
+          end end end) fold_widths;

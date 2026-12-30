@@ -442,6 +442,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     selftest = sub.add_parser("self-test", help="exercise the harness, its oracles, CLI, and process limits")
     selftest.set_defaults(func=cmd_selftest)
 
+    optimization = sub.add_parser("optimization", help="compare optimized Win64 programs with a U32 oracle")
+    optimization.add_argument("--producer", required=True, help="repository-local native build producer")
+    optimization.add_argument("--z3", help="explicit local z3 executable or libz3.dll for universal QF_BV checks")
+    inputs = optimization.add_mutually_exclusive_group()
+    inputs.add_argument("--seed", type=int, help="first generated seed (default 1)")
+    inputs.add_argument("--replay", help="saved optimization regression JSON")
+    optimization.add_argument("--seeds", type=int, help="number of generated seeds (default 1)")
+    optimization.add_argument("--out", default=str(ROOT / "_build/smith/optimization"))
+    optimization.add_argument("--timeout", type=float, default=120, help="seconds per build or execution")
+    optimization.add_argument("--memory-mb", type=int, default=4096, help="memory limit per process tree")
+    optimization.add_argument("--shrink-budget", type=int, default=24, help="maximum additional profile matrices per finding")
+    from ourosmith.optimization import run as optimization_run
+
+    optimization.set_defaults(func=optimization_run)
+
     prepare = sub.add_parser("prepare", help="materialize generated inputs for native tool selftests")
     from ourosmith.native_inputs import GROUPS
 

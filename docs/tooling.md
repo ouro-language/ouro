@@ -1289,7 +1289,7 @@ client streams. Only the sample and compiler suites accept `--shard`.
 | `retained-native` | 55 retained compiler laws and the process wall-time budget |
 | `repo-controls-native` | Seven repository fixture checks and seven manifest runner checks |
 | `ergonomics-native` | 482 Anvil language and record cases in 35 selections and 44 child processes |
-| `check-manifest-native` | 59 negative Anvil checker examples, with diagnostic codes and metadata |
+| `check-manifest-native` | 60 negative Anvil checker examples, with diagnostic codes and metadata |
 | `platform-native` | Windows rename and invalid path conversion |
 | `shed-laws-native` | Semantic report coverage, diagnostics and SARIF interchange |
 | `structural-report-native` | Structural report acceptance and mutation tests |
@@ -2322,8 +2322,9 @@ one. The server ignores a change older than or equal to the retained version.
 A full edit over the source byte limit makes that open document unavailable.
 Checks that reach it fail until the client sends a valid newer edit or closes it.
 
-The native checker reports `OURO-META-001` through `OURO-META-005` at
-the original directive location when it can identify the source uniquely.
+The native checker reports `OURO-META-001` through `OURO-META-005` for
+directives and `OURO-PROP-001` for malformed properties. When it can
+identify the source uniquely, it reports the position in the original file.
 If an import fails, the importing document receives a check failure naming
 the dependency. The server converts source byte positions to UTF-16 columns
 in the affected document. Each check starts a separate process.

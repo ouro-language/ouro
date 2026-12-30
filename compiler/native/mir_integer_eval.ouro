@@ -1,0 +1,86 @@
+import "mir_model.ouro", "mir_types.ouro", "pe_model.ouro", "x64.ouro", "../../std/natx.ouro";
+
+private def mir_eval_word32 (word : X64Word32) : Nat :=
+    let (X64Bytes32 a b c d) := word in a + 256 * (b + 256 * (c + 256 * d));
+
+private def mir_eval_radix32 : Nat := native_byte_base * pe_byte3_place;
+
+def mir_eval_read (typ : MirType) (value : MirValue) : Maybe Nat :=
+    match value with | MirUse _ => Nothing Nat | MirBits _ word =>
+      if mir_integer typ then match mir_expect_value [] 0 typ value with
+        | Left _ => Nothing Nat
+        | Right _ => let (X64Words64 low high) := word in
+            Just Nat (mir_eval_word32 low + mir_eval_radix32 * mir_eval_word32 high)
+        end else Nothing Nat end;
+
+def mir_eval_pack (typ : MirType) (value : Nat) : MirValue :=
+    let (MkPair high low) := divmod_nat value mir_eval_radix32 in
+    MirBits typ (X64Words64 (pe_word32 low) (pe_word32 high));
+
+private def mir_eval_pair (a b : MirType) (left right : MirValue) (apply : Nat -> Nat -> Maybe MirValue)
+    : Maybe MirValue :=
+    match mir_eval_read a left with | Nothing => Nothing MirValue | Just x =>
+      match mir_eval_read b right with | Nothing => Nothing MirValue | Just y => apply x y end end;
+
+private def mir_eval_bitwise (keep : Bool -> Bool -> Bool) : Nat -> Nat -> Nat -> Nat :=
+    fix bits (remaining x y : Nat) : Nat := match remaining with | Z => 0 | S next =>
+      if eq_nat x 0 && eq_nat y 0 then 0 else
+      let (MkPair u a) := divmod_nat x 2 in
+      let (MkPair v b) := divmod_nat y 2 in
+      (if keep (eq_nat a 1) (eq_nat b 1) then 1 else 0) + 2 * bits next u v end;
+
+private def mir_eval_binary (typ : MirType) (op : MirBinary) (x y : Nat) : Maybe MirValue :=
+    let width := mir_type_bits typ in
+    let bound := pow_nat 2 width in
+    let done (n : Nat) := Just MirValue (mir_eval_pack typ n) in
+    let mask (n : Nat) := done (mod_nat n bound) in
+    let scale (_ : Unit) := pow_nat 2 (mod_nat y width) in
+    match op with
+    | MirAdd => mask (x + y) | MirSub => mask (bound + x - y) | MirMul => mask (x * y)
+    | MirAnd => done (mir_eval_bitwise andb width x y)
+    | MirOr => done (mir_eval_bitwise orb width x y)
+    | MirXor => done (mir_eval_bitwise (fun (a b : Bool) => if a then notb b else b) width x y)
+    | MirShl => mask (x * scale MkUnit)
+    | MirShr => let factor := scale MkUnit in
+        -- A negative input fills the vacated high bits with ones.
+        let fill := if mir_type_signed typ && bound <= 2 * x then bound - div_nat bound factor else 0 in
+        done (fill + div_nat x factor)
+    | MirDiv | MirRem => Nothing MirValue end;
+
+private def mir_eval_compare (typ : MirType) (op : MirComparison) (x y : Nat) : Maybe MirValue :=
+    let sign := pow_nat 2 (mir_type_bits typ - 1) in
+    let negative (n : Nat) := mir_type_signed typ && sign <= n in
+    let less := if negative x then notb (negative y) || x < y else notb (negative y) && x < y in
+    let equal := eq_nat x y in
+    let truth := match op with | MirEqual => equal | MirNotEqual => notb equal
+      | MirLess => less | MirLessEqual => less || equal
+      | MirGreater => notb (less || equal) | MirGreaterEqual => notb less end in
+    Just MirValue (mir_eval_pack MirU8 (if truth then 1 else 0));
+
+private def mir_eval_convert (source dest : MirType) (op : MirConversion) (x : Nat) : Maybe MirValue :=
+    let bound := pow_nat 2 (mir_type_bits dest) in
+    let extended := if let MirSignExtend := op then
+      let modulus := pow_nat 2 (mir_type_bits source) in
+      if modulus <= 2 * x then x + (bound - modulus) else x
+    else x in
+    if mir_conversion_valid op source dest then Just MirValue (mir_eval_pack dest (mod_nat extended bound))
+    else Nothing MirValue;
+
+def mir_integer_eval (result : MirType) (instruction : MirInstruction) : Maybe MirValue :=
+    let absent := Nothing MirValue in
+    if notb (mir_integer result) then absent else
+    match instruction with
+    | MirMove _ value => match mir_eval_read result value with | Just _ => Just MirValue value | Nothing => absent end
+    | MirBinaryOp _ op a b =>
+        let right := match op with | MirShl | MirShr => MirU32
+          | MirAdd | MirSub | MirMul | MirAnd | MirOr | MirXor | MirDiv | MirRem => result end in
+        mir_eval_pair result right a b (mir_eval_binary result op)
+    | MirCompare _ op a b => if let MirBits typ _ := a then
+        if mir_type_equal result MirU8 then mir_eval_pair typ typ a b (mir_eval_compare typ op) else absent
+        else absent
+    | MirConvert _ op value => if let MirBits source _ := value then
+        match mir_eval_read source value with | Nothing => absent | Just x => mir_eval_convert source result op x end
+        else absent
+    | MirAddress _ _ | MirPointerAdd _ _ _ | MirLoad _ _ _ | MirLoadAt _ _ _ => absent
+    | MirStore _ _ _ | MirStoreAt _ _ _ | MirCall _ _ _ _ | MirManagedAlloc _ _ _ _ _ | MirManagedContext _ => absent
+    end;

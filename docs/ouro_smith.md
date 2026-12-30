@@ -54,6 +54,63 @@ available for existing scripts.
 Profiles use the Ouro checker. Missing tools, exhausted resources, incomplete
 protocols, and stale build receipts prevent a passing report.
 
+## Compare native optimization levels
+
+On Windows x86-64, use a checkout-local native build producer compiled
+from the sources under test. Run this command from the repository root.
+
+```powershell
+python -B scripts/anvil.py optimization --producer _build/native/ouro-native-build.exe --seed 17 --seeds 4 --out _build/smith/optimization
+```
+
+For each seed, Anvil builds and runs the same terminating U32 program at
+`O0`, `O1`, `O2`, `O3` and `O3` with fat LTO. The first four builds disable
+LTO. All five disable incremental reuse. Two reads of the process ID
+provide a dynamic zero. The generator varies wrapping arithmetic, bitwise
+operations, operand order and calls to small functions. An independent
+Python evaluator masks each step to 32 bits. A reversible XOR keeps the
+expected exit status clear of Win32 exceptions and preserves all result
+bits. The report records both the status and the decoded word.
+
+For an additional proof over every starting word, pass `--z3` with
+the path to a trusted local Z3 executable or `libz3.dll`. The library
+runs in a separate process under the same time and memory limits.
+The compiler itself needs no external solver.
+
+```powershell
+python -B scripts/anvil.py optimization --producer _build/native/ouro-native-build.exe --z3 C:\tools\z3.exe --seed 17 --seeds 4 --out _build/smith/optimization-smt
+```
+
+Anvil checks a separate simplification of the generated arithmetic chain.
+It encodes the original steps at 32 bits and the simplified steps with
+wider intermediates and explicit truncation. The query also checks the
+Python reference on the concrete seed. The `z3_controls` report includes
+a valid equation, reversed subtraction and a wrong reference value.
+Each case records an `smt` verdict. Anvil replays counterexamples locally.
+An inconclusive response or solver failure prevents a passing report.
+
+The `smt-cache/` directory stores successful queries under the output
+directory. A cache hit needs the same query, solver identity and limits.
+Anvil also checks both symbolic maps and the concrete answer independently.
+When replaying an SMT finding, supply the solver path explicitly.
+
+Inspect `report.json` in the output directory. On the first failure Anvil
+saves a recipe, source, expected word, profile results and a replay
+command in `findings/seed-N.json`, with the source beside it in
+`findings/seed-N.ouro`. For a wrong result or Windows exception it tries
+to remove operations and simplify constants while preserving the failure
+in the same profiles. Build errors and resource failures stop the run
+without reduction. The default `--shrink-budget` permits 24 additional
+matrices. Each process tree has a 120-second and 4096 MiB limit unless
+overridden with `--timeout` and `--memory-mb`.
+
+To replay a saved case, replace `--seed` and `--seeds` with
+`--replay _build/smith/optimization/findings/seed-17.json` and choose a
+fresh output directory. Anvil regenerates the source and recomputes the
+expectation from the validated recipe before running all five builds.
+The [MIR checks](architecture.md#native-optimization-passes) run inside
+the compiler. This separate execution check covers the generated inputs.
+
 ## Profiles and expectations
 
 The [seed registry](../quality/smith/seeds.json) defines the inclusive

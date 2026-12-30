@@ -893,7 +893,7 @@ The [import suite](../tests/native_imports_suite.ouro) checks all 37 Anvil
 cases and preserves the hosted expectations separately. The six cases with
 a different native diagnostic format check the corresponding source code,
 position and metadata. The [checker suite](../tests/native_check_manifest.ouro)
-requires failure for all 59 negative cases. It checks 52 source diagnostics,
+requires failure for all 60 negative cases. It checks 53 source diagnostics,
 six metadata errors and one malformed import caught during source collection.
 Both suites write the seed 1 inputs, the hosted and native manifests and the
 per-batch reports. They select up to 29 cases per batch, check the selected
@@ -1024,7 +1024,7 @@ The producer and observer still own freshness, provenance, execution
 of the individual checks and verification of the full fingerprint.
 
 The [negative input generator](../tests/native_anvil_surface_negative.ouro)
-prints 216 cases with `--negative-inputs`. It checks the full surface
+prints 218 cases with `--negative-inputs`. It checks the full surface
 layer of the [strategy registry](../quality/smith/strategies.json) against
 the [native policy](../tests/native_anvil_surface_policy.ouro) and the
 [diagnostic owners](../tests/native_anvil_surface_strategies.ouro).
@@ -1033,7 +1033,7 @@ The native templates must also match the
 Development builds compare each
 program, dependency list, target tool, fuel and diagnostic list with the
 hosted PR generator. The [native runner](../tests/native_anvil_surface_run.ouro)
-executes the 170 compiler cases with the [checker](../tests/native_anvil_surface_check.ouro)
+executes the 172 compiler cases with the [checker](../tests/native_anvil_surface_check.ouro)
 and the 46 lint cases with the public lint command. Each child has its
 own directory, one CPU, 20 seconds, 2048 MiB and 16 MiB per output stream.
 A rejection requires exit code 1, an expected diagnostic and no checked
@@ -1051,8 +1051,8 @@ joins the check, lint and surface archives from the same run. Its
 [observer](../.github/scripts/native-anvil-seed-cases.ps1) checks the
 checkout, assembly receipt, 40 runtime builds and input hashes. With
 an empty `PATH`, the native client checks 400 frontend calls, 160 checked
-programs, 40 executions and all 216 rejections. It reconstructs the
-256 ordered entries of `seed_cases` from the 40 seeds and their mutations.
+programs, 40 executions and all 218 rejections. It reconstructs the
+258 ordered entries of `seed_cases` from the 40 seeds and their mutations.
 The client treats recorded paths as data. It opens only local files at
 the expected locations. The companion [coverage report](../tests/native_anvil_seed_coverage.ouro)
 counts the features, mutation kinds and properties exercised by those
@@ -1142,7 +1142,7 @@ across one and four jobs. These five observations cover 13 properties.
 After all thirteen reports match their expected hashes, the observer locks
 their files and runs `ouro-suite-anvil-surface.exe --coverage`. The
 [coverage check](../tests/native_anvil_totals.ouro) combines the counters
-and checks the 256 seed IDs, the negative strategies, generator features
+and checks the 258 seed IDs, the negative strategies, generator features
 and source inventory against the PR registry. It rejects missing reports,
 duplicate JSON keys and inconsistent counts. The hosted Anvil verdict
 still owns checks that require independent compilers, the kernel run

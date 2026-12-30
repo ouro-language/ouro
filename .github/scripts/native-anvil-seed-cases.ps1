@@ -339,7 +339,7 @@ function Confirm-SeedImages {
 function Confirm-SeedReport {
     $report = Get-Content -LiteralPath "$log.json" -Raw | ConvertFrom-Json -AsHashtable
     if ($report.Count -ne 1 -or $report.seed_cases -isnot [Collections.IDictionary] -or
-        $report.seed_cases.Count -ne 256) { throw 'Incomplete seed report' }
+        $report.seed_cases.Count -ne 258) { throw 'Incomplete seed report' }
     foreach ($count in $report.seed_cases.Values) {
         if ($count -isnot [long] -or $count -ne 1) { throw 'Wrong seed count' }
     }

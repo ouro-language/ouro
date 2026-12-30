@@ -1,0 +1,180 @@
+import "meta_model.ouro", "meta_static_tokens.ouro";
+
+private def PropertyPiece : Type := Pair (List Nat) (List Nat);
+private def PropertyTerms : Type := Pair (List (List Nat)) (List Nat);
+
+private inductive PropertyDomain : Type :=
+  | PropertyDomainOf : List Nat -> List Nat -> List (List Nat) -> PropertyDomain;
+
+private def property_keyword : List Nat := b"property";
+private def property_limit : Nat := 256;
+private def property_byte_limit : Nat := mul 256 1024;
+private def property_error : Nat := 46;
+
+private def property_join (parts : List (List Nat)) : List Nat := flatten Nat parts;
+
+private def property_parts (source : List Nat) (stop : Nat -> List Nat -> Bool) : Maybe PropertyPiece :=
+    (fix scan (fuel input acc stack : List Nat) (prior : Bool) : Maybe PropertyPiece :=
+      match fuel with | Nil => Nothing PropertyPiece | Cons _ left =>
+      match input with | Nil => Nothing PropertyPiece | Cons byte rest =>
+        if andb (nullb Nat stack) (stop byte input) then
+          let term := trim_bytes (reverse_lin Nat acc) in
+          if nullb Nat term then Nothing PropertyPiece else Just PropertyPiece (MkPair (List Nat) (List Nat) term input)
+        else if source_is_comment_after_head byte rest then scan left (source_skip_line rest) (Cons Nat 32 acc) stack False
+        else match source_copy_literal_at prior acc input with
+          | Just copied => let (MkPair bytes tail) := copied in scan left tail bytes stack False
+          | Nothing =>
+            let push (expected : Nat) := scan left rest (Cons Nat byte acc) (Cons Nat expected stack) False in
+            if eqNat byte 40 then push 41 else if eqNat byte 91 then push 93 else if eqNat byte 123 then push 125
+            else if orb (eqNat byte 41) (orb (eqNat byte 93) (eqNat byte 125)) then match stack with
+              | Nil => Nothing PropertyPiece | Cons wanted more => if eqNat byte wanted then
+                scan left rest (Cons Nat byte acc) more False else Nothing PropertyPiece end
+            else if andb (eqNat byte 59) (nullb Nat stack) then Nothing PropertyPiece
+            else scan left rest (Cons Nat byte acc) stack (source_is_ident_char byte) end
+      end end) source source [] [] False;
+
+private def property_expressions (predicate : Bool) (source : List Nat) : Either Nat PropertyTerms :=
+    let close := if predicate then 59 else 93 in
+    let stop (byte : Nat) (_ : List Nat) := orb (orb (eqNat byte close) (eqNat byte 44))
+      (andb predicate (orb (eqNat byte source_ch_lf) (eqNat byte source_ch_cr))) in
+    (fix collect (fuel : Nat) (input : List Nat) (rev : List (List Nat)) : Either Nat PropertyTerms :=
+      match fuel with | Z => Left Nat PropertyTerms 44 | S left =>
+        match property_parts (source_skip_ws input) stop with | Nothing => Left Nat PropertyTerms property_error
+        | Just pair => let (MkPair term after) := pair in
+          let terms := Cons (List Nat) term rev in
+          let done (tail : List Nat) := Right Nat PropertyTerms (MkPair (List (List Nat)) (List Nat)
+            (reverse_lin (List Nat) terms) tail) in
+          match (after : List Nat) with | Nil => Left Nat PropertyTerms property_error | Cons delimiter tail =>
+            if eqNat delimiter close then done tail else
+            let next := source_skip_ws tail in
+            if eqNat delimiter 44 then collect left next terms else
+            if source_starts [close] next then done (drop Nat 1 next) else collect left next terms end
+        end end) property_limit source [];
+
+private def property_annotation (input : List Nat) : Maybe PropertyPiece :=
+    let xs := source_skip_ws input in
+    if source_starts b":=" xs then Just PropertyPiece (MkPair (List Nat) (List Nat) [] (drop Nat 2 xs))
+    else if source_starts b":" xs then
+      match property_parts (source_skip_ws (drop Nat 1 xs)) (fun (_ : Nat) (tail : List Nat) => source_starts b":=" tail) with
+      | Nothing => Nothing PropertyPiece | Just pair => let (MkPair typ tail) := pair in
+          Just PropertyPiece (MkPair (List Nat) (List Nat) typ (drop Nat 2 tail)) end
+    else Nothing PropertyPiece;
+
+private def property_axis (guard : List Nat) (axis : PropertyDomain) (body : List Nat) (budget : Nat)
+    : Maybe (List Nat) :=
+    let (PropertyDomainOf name typ values) := axis in
+    match values with | Nil => Nothing (List Nat) | Cons anchor rest =>
+      let bind := property_join [b"(let ", name,
+        if nullb Nat typ then [] else property_join [b" : (", typ, b")"], b" := ("] in
+      let suffix := property_join [b") in (", body, b"))"] in
+      let branch (value : List Nat) := property_join [bind, value, suffix] in
+      let size := add (length Nat bind) (length Nat suffix) in
+      let first := add size (length Nat anchor) in
+      if ltb_nat budget first then Nothing (List Nat) else
+      if nullb (List Nat) rest then Just (List Nat) (branch anchor) else
+      let joined := nullb Nat typ in
+      let start := if joined then property_join [b"(let ", guard, b" := "] else [] in
+      let middle := if joined then property_join
+        [b" in let ", guard, b"Check := if ", guard, b" then ("] else [] in
+      let finish := if joined then property_join
+        [b") else (", anchor, b") in ", guard, b")"] else [] in
+      let fixed := add (add size 4) (length Nat (property_join [start, middle, finish])) in
+      let cost := foldl (List Nat) Nat (fun total value =>
+        add total (add fixed (mul (if joined then 2 else 1) (length Nat value)))) first rest in
+      if ltb_nat budget cost then Nothing (List Nat) else
+      -- Both arms must have one type. Use the current case as the condition.
+      -- A reference to a prior case here repeats its normalization at each use.
+      let more (value : List Nat) := property_join
+        [b" && ", start, branch value, middle, if joined then value else [], finish] in
+      Just (List Nat) (property_join [branch anchor, property_join (map (List Nat) (List Nat) more rest)])
+    end;
+
+private def property_emit (guard name : List Nat) (reversed : List PropertyDomain) (terms : List (List Nat))
+    (budget : Nat) : Maybe (List Nat) :=
+    let wrap (term : List Nat) := property_join [b"(", term, b")"] in
+    let body := property_join (intersperse (List Nat) b" && " (map (List Nat) (List Nat) wrap terms)) in
+    let compose (prior : Maybe (List Nat)) (axis : PropertyDomain) := match prior with
+      | Nothing => Nothing (List Nat) | Just nested => property_axis guard axis nested budget end in
+    match foldl PropertyDomain (Maybe (List Nat)) compose (Just (List Nat) body) reversed with
+    | Nothing => Nothing (List Nat) | Just expanded =>
+      let output := property_join [meta_def_prefix, name, b" : Bool := let ",
+        guard, b" := (", expanded, b") in ", guard, b" && ", guard, b";"] in
+      if ltb_nat budget (length Nat output) then Nothing (List Nat) else Just (List Nat) output end;
+
+private def property_decl (guard : List Nat) (budget : Nat) (src : List Nat)
+    : Either (Pair Nat (List Nat)) PropertyPiece :=
+    let (MkPair name rest) := source_take_ident (source_skip_ws src) in
+    let fail (code : Nat) (at_pos : List Nat) := Left (Pair Nat (List Nat)) PropertyPiece (MkPair Nat (List Nat) code at_pos) in
+    if notb (meta_identifier name) then fail property_error src else
+    (fix domains (fuel : Nat) (input : List Nat) (axes : List PropertyDomain) (seen : List (List Nat))
+        (count : Nat) : Either (Pair Nat (List Nat)) PropertyPiece :=
+      let xs := source_skip_ws input in
+      if source_word_at w_where xs then
+        if nullb PropertyDomain axes then fail property_error xs else
+        match property_expressions True (source_drop_prefix w_where xs) with
+        | Left code => fail code xs | Right pair => let (MkPair terms tail) := pair in
+          match property_emit guard name axes terms budget with | Nothing => fail 44 xs | Just output =>
+            Right (Pair Nat (List Nat)) PropertyPiece (MkPair (List Nat) (List Nat) output tail) end end
+      else match fuel with | Z => fail 44 xs | S left =>
+        let (MkPair id tail) := source_take_ident xs in
+        if orb (notb (meta_identifier id)) (name_in id seen) then fail property_error xs else
+        match property_annotation tail with | Nothing => fail property_error tail | Just pair =>
+          let (MkPair typ after) := pair in let items := source_skip_ws after in
+          if notb (source_starts b"[" items) then fail property_error items else
+          match property_expressions False (drop Nat 1 items) with | Left code => fail code items
+          | Right parsed => let (MkPair values next) := parsed in
+            let product := mul count (length (List Nat) values) in
+            if ltb_nat property_limit product then fail 44 xs else
+            domains left next (Cons PropertyDomain (PropertyDomainOf id typ values) axes)
+              (Cons (List Nat) id seen) product end end end) property_limit rest [] [] 1;
+
+private def property_guard (source : List Nat) : List Nat :=
+    let base : List Nat := b"OuroPropertyChoice" in
+    if notb (meta_static_contains base source) then base else
+    let choose (stem : List Nat) (token : MetaStaticToken) :=
+      foldl (List Nat) (List Nat) (fun candidate word =>
+        if source_starts candidate word then append Nat word b"_" else candidate)
+        stem (meta_static_mentions token) in
+    foldl MetaStaticToken (List Nat) choose base (meta_static_tokens source);
+
+private def property_head (input : List Nat) : Bool :=
+    if notb (source_word_at property_keyword input) then False else
+    let tail := source_skip_ws (source_drop_prefix property_keyword input) in
+    let (MkPair name after) := source_take_ident tail in
+    let next := source_skip_ws after in
+    let (MkPair binder rest) := source_take_ident next in
+    let separator := source_skip_ws rest in
+    if orb (nullb Nat name) (nullb Nat binder) then False else
+    if source_bytes_equal binder w_where then notb (source_word_at w_let_p separator) else
+    if source_starts b":=" separator then True else
+    if source_starts b":" separator then
+      match property_annotation separator with | Just _ => True | Nothing => False end else False;
+
+def property_requested (source : List Nat) : Bool :=
+    let first := head Nat Z property_keyword in
+    (fix seek (input : List Nat) : Bool := match input with | Nil => False | Cons byte rest =>
+      if eqNat byte first then if property_head input then True else seek rest else seek rest end) source;
+
+def property_expand (retain : Bool) (reg : RecReg) (source : List Nat)
+    : Pair (Pair RecReg PrepResult) (Either SourceOriginError (Maybe OriginalSourceMap)) :=
+    let size := length Nat source in
+    let guard := property_guard source in
+    record_origin_finish source
+      ((fix scan (fuel input acc : List Nat) (prior head : Bool) (budget : Nat) (capture : OriginalCapture)
+          : Pair (Pair RecReg PrepResult) OriginalCapture :=
+        match input with | Nil => record_origin_result reg (PrepOk (reverse_lin Nat acc)) capture | Cons byte rest =>
+          match fuel with | Nil => record_origin_result reg (PrepErr 44 (sub size (length Nat input))) capture | Cons _ left =>
+            match source_copy_comment_or_literal_at prior acc input with | Just parsed =>
+              let (MkPair output tail) := parsed in scan left tail output False (andb head (source_is_comment input)) budget capture
+            | Nothing => if andb head (property_head input) then
+                match property_decl guard budget (source_drop_prefix property_keyword input) with
+                | Left failure => let (MkPair code tail) := failure in
+                  record_origin_result reg (PrepErr code (sub size (length Nat tail))) capture
+                | Right pair => let (MkPair code tail) := pair in let output := source_emit_reversed acc code in
+                  scan left tail output False True (sub budget (length Nat code))
+                    (original_capture_change capture input tail acc output True) end
+              else if andb head (source_word_at w_private_p input) then
+                scan left (source_drop_prefix w_private_p input) (source_emit_reversed acc w_private_p) True True budget capture
+              else scan left rest (Cons Nat byte acc) (source_is_ident_char byte)
+                (if source_is_ws byte then head else eqNat byte ch_semi_p) budget capture
+            end end end) source source [] False True property_byte_limit (original_capture_start retain));

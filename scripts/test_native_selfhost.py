@@ -29,7 +29,7 @@ def cli_oracle():
     laws, main = laws.split("def main : IO Unit")
     names = (labels(laws) + labels(source("native_cli_type_locations.ouro")) + labels(main)
              + labels(work) + labels(source("native_cli_work_erasure.ouro")))
-    if len(set(names)) != len(names) or len(names) != 92:
+    if len(set(names)) != len(names) or len(names) != 93:
         raise ValueError("unexpected native CLI laws")
     lines = [f"PRECISION_OK {name}" for name in names]
     lines.append(f"PRECISION_SUITE native-cli-check rows={len(names)}")

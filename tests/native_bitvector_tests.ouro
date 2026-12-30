@@ -1,0 +1,92 @@
+import "../compiler/native/mir_bitvector.ouro", "../compiler/native/mir_integer_eval.ouro",
+  "../compiler/native/mir_model.ouro", "../compiler/native/x64.ouro", "../compiler/native/pe_model.ouro",
+  "../std/property.ouro", "../std/listx.ouro";
+import "../compiler/base.ouro" exposing (compiler_bool_equal);
+import "../std/collections.ouro" exposing (list_eq);
+import "native_xor_theorem.ouro" as XorProof exposing (xor_concrete_logic);
+
+private def bv_test_byte (n : Nat) : List Bool :=
+    (fix digits (size x : Nat) : List Bool := match size with | Z => Nil Bool | S k =>
+      let (MkPair high low) := divmod_nat x 2 in Cons Bool (eq_nat low 1) (digits k high) end) 8 n;
+
+private def bv_test_read (value : MirValue) : Maybe (Pair MirType (List Bool)) :=
+    let absent := Nothing (Pair MirType (List Bool)) in
+    match value with | MirUse _ => absent | MirBits typ word =>
+      match x64_word64_bytes word with | Left _ => absent | Right bytes =>
+        Just (Pair MirType (List Bool)) (MkPair MirType (List Bool) typ
+          (concat_map Nat Bool bv_test_byte (take Nat (mir_type_bytes typ) bytes))) end end;
+
+private def bv_test_matches (read : MirValue -> Maybe (Pair MirType (List Bool))) (result : MirType)
+    (instruction literal : MirInstruction) : Bool :=
+    match mir_integer_eval result literal with | Nothing => False | Just value =>
+      match bv_test_read value with | Nothing => False | Just pair =>
+        let (MkPair typ expected) := pair in
+        match bv_mir_eval Bool xor_concrete_logic read result instruction with | Nothing => False | Just actual =>
+          mir_type_equal typ result && list_eq Bool compiler_bool_equal expected actual end end end;
+
+private def bv_test_word (typ : MirType) (low high : Nat) : MirValue :=
+    MirBits typ (X64Words64 (pe_word32 low) (pe_word32 high));
+
+private def bv_top_bit : Nat := pow_nat 2 31;
+private def bv_max_word : Nat := pow_nat 2 32 - 1;
+
+private def bv_test_numeric (typ : MirType) : Bool :=
+    let width := mir_type_bits typ in
+    let a := if eq_nat width 64 then bv_test_word typ (bv_max_word - 90) bv_top_bit
+      else bv_test_word typ (pow_nat 2 (width - 1) + 37) 0 in
+    let b := bv_test_word typ 11 (if eq_nat width 64 then 7 else 0) in
+    let check (dest : MirType) (op : MirInstruction) := bv_test_matches bv_test_read dest op op in
+    let binary (op : MirBinary) := check typ (MirBinaryOp 1 op a b) in
+    let shift (count : Nat) := let k := bv_test_word MirU32 count 0 in
+      check typ (MirBinaryOp 1 MirShl a k) && check typ (MirBinaryOp 1 MirShr a k) in
+    let compare (op : MirComparison) := check MirU8 (MirCompare 2 op a b) && check MirU8 (MirCompare 2 op b b) in
+    check typ (MirMove 1 a) &&
+      all MirBinary binary [MirAdd,MirSub,MirMul,MirAnd,MirOr,MirXor] &&
+      all Nat shift [0,1,width - 1,width,bv_max_word] &&
+      all MirComparison compare [MirEqual,MirNotEqual,MirLess,MirLessEqual,MirGreater,MirGreaterEqual];
+
+private def bv_test_casts : Test :=
+    let compare (dest : MirType) (op : MirConversion) (input : MirValue) :=
+      let code := MirConvert 1 op input in bv_test_matches bv_test_read dest code code in
+    assert_true "Bitvector extensions, truncation and reinterpretation agree with integer evaluation"
+      (compare MirI64 MirSignExtend (bv_test_word MirI16 (128 * 256 + 3) 0) &&
+       compare MirU64 MirSignExtend (bv_test_word MirI8 123 0) &&
+       compare MirU32 MirZeroExtend (bv_test_word MirU8 250 0) &&
+       compare MirI8 MirNarrow (bv_test_word MirU64 (254 * pe_byte3_place + 220 * pe_byte2_place + 186 * 256 + 152) bv_max_word) &&
+       compare MirUSize MirReinterpret (bv_test_word MirI64 (171 * 256 + 205) bv_top_bit));
+
+private def bv_test_symbols : Test :=
+    let a := bv_test_word MirU16 813 0 in
+    let b := bv_test_word MirU16 (138 * 256 + 83) 0 in
+    let read (v : MirValue) : Maybe (Pair MirType (List Bool)) :=
+      match v with | MirUse id => bv_test_read (if eq_nat id 1 then a else b)
+      | MirBits _ _ => bv_test_read v end in
+    let compare (first second expected_first expected_second : MirValue) : Bool :=
+      bv_test_matches read MirU16 (MirBinaryOp 0 MirSub first second)
+        (MirBinaryOp 0 MirSub expected_first expected_second) in
+    assert_true "Bitvector circuits preserve symbolic argument identities and operand order"
+      (compare (MirUse 1) (MirUse 7) a b && compare (MirUse 7) (MirUse 1) b a &&
+       compare (MirUse 1) (MirUse 1) a a);
+
+private def bv_test_invalid : Test :=
+    let malformed (typ : MirType) (width : Nat) (_ : MirValue) := Just (Pair MirType (List Bool))
+      (MkPair MirType (List Bool) typ (replicate Bool False width)) in
+    let rejects (read : MirValue -> Maybe (Pair MirType (List Bool))) (typ : MirType) (op : MirInstruction) :=
+      if let Nothing := bv_mir_eval Bool xor_concrete_logic read typ op then True else False in
+    let a := bv_test_word MirU8 1 0 in
+    let from := MirMove 1 (MirUse 2) in
+    assert_true "Bitvector evaluation rejects malformed widths, types, shift counts, traps and effects"
+      (rejects (malformed MirU8 7) MirU8 from && rejects (malformed MirU8 9) MirU8 from &&
+       rejects (malformed MirF32 32) MirF32 from && rejects (malformed MirI8 8) MirI8 (MirMove 0 a) &&
+       rejects bv_test_read MirU8 from && rejects bv_test_read MirU8 (MirMove 0 (bv_test_word MirU8 256 0)) &&
+       rejects bv_test_read MirU8 (MirBinaryOp 0 MirShl a a) &&
+       rejects bv_test_read MirU8 (MirBinaryOp 0 MirDiv a a) &&
+       rejects bv_test_read MirI16 (MirConvert 1 MirSignExtend a) &&
+       rejects bv_test_read MirU16 (MirCompare 0 MirEqual a a) &&
+       rejects bv_test_read MirU8 (MirCall MirNoGc (Just Nat 0) (MirDirect 12) []));
+
+def native_bitvector_tests : List Test :=
+    [property_test MirType "Bitvector MIR arithmetic, shifts and comparisons agree on every integer type"
+       (fun (typ : MirType) => str_of_nat (mir_type_code typ))
+       (property_cases MirType 9 [MirU8,MirI8,MirU16,MirI16,MirU32,MirI32,MirU64,MirI64,MirUSize] bv_test_numeric),
+     bv_test_casts, bv_test_symbols, bv_test_invalid];
