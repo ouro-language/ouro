@@ -1,5 +1,6 @@
 import "native_build_core.ouro", "native_build_execution_contracts.ouro", "native_dev_codegen.ouro", "native_path.ouro",
-  "../compiler/pipeline_support.ouro", "../compiler/native/lower_model.ouro";
+  "../compiler/pipeline_support.ouro", "../compiler/native/lower_model.ouro",
+  "../compiler/native/mir_model.ouro", "native_cli_args.ouro", "native_optimization.ouro";
 import "../compiler/incremental_units.ouro" as Reuse exposing (SourceUnitCache, empty_source_unit_cache,
   source_unit_cache_hits, compile_source_packet_cached);
 
@@ -63,20 +64,23 @@ private def dev_session_stats (sources : SourceUnitCache) (hits misses : Nat) : 
       str_concat "parsed_hits=" (str_of_nat parsed), str_concat "function_hits=" (str_of_nat hits),
       str_concat "function_misses=" (str_of_nat misses)] : List String);
 
-private def dev_build_files (request : NativeBuildRequest) (previous : DevSessionState)
+private def dev_build_files (request : NativeBuildRequest) (policy : NativeOptimization) (previous : DevSessionState)
     (root : String) (files : NativeBuildFiles) : IO (Either String DevSessionState) :=
     let (DevSessionStateOf sources functions) := previous in
     let fuel := native_build_request_fuel request in
-    let (MkPair next observed) := Reuse.compile_source_packet_cached sources fuel
+    let tuned := native_tuning_specified (native_build_request_tuning request) in
+    let active := if tuned && notb (native_opt_incremental policy) then Reuse.empty_source_unit_cache else sources in
+    let compile := if tuned then dev_compile_optimized policy else dev_compile in
+    let (MkPair next observed) := Reuse.compile_source_packet_cached active fuel
       (str_codes (native_build_normalize root)) files in
     let (MkPair result state) := observed in
     match result with
     | SourceErr failure => dev_session_error DevSessionState (native_build_error_message
         (NativeBuildCheck failure state (native_build_check_excerpt fuel files failure state)))
-    | SourceOk packet => match native_build_lower_entry request (checked_source_packet_program packet) with
+    | SourceOk packet => match native_build_lower_entry_with policy request (checked_source_packet_program packet) with
       | Left cause => dev_session_error DevSessionState (native_build_error_message cause)
       | Right lowered => let (NativeLoweredOf _ _ program) := lowered in
-          match! dev_compile functions program with
+          match! compile functions program with
           | Left cause => dev_session_error DevSessionState cause
           | Right product => let (DevProductOf saved bytes hits misses) := product in
               let output := native_build_request_out request in
@@ -95,7 +99,10 @@ private def dev_build_once (request : NativeBuildRequest) (previous : DevSession
     | Right _ => match! native_build_load_source (native_build_request_source request) with
       | Left error => dev_session_error DevSessionState (native_build_error_message error)
       | Right snapshot => let (MkPair root files) := snapshot in
-          dev_build_files request previous root files
+          match! native_resolve_optimization (native_build_request_tuning request) with
+          | Left cause => dev_session_error DevSessionState cause
+          | Right policy => dev_build_files request policy previous root files
+          end
       end
     end;
 
@@ -139,7 +146,7 @@ def native_dev_session (request : NativeBuildRequest) (watch : Bool) : IO Unit :
     else dev_run_session request watch;
 
 private def dev_command_usage : IO Unit :=
-    do eprintln "usage: ouro-native-dev [--watch] ROOT.ouro OUT.exe"; exit 2;
+    do eprintln "usage: ouro-native-dev [--watch] ROOT.ouro OUT.exe [build options]"; exit 2;
 
 def native_dev_command (words : List String) : IO Unit :=
     let watch := str_eq (head String "" words) "--watch" in
@@ -147,8 +154,13 @@ def native_dev_command (words : List String) : IO Unit :=
     match paths with | Nil => dev_command_usage | Cons root rest => match rest with
       | Nil => dev_command_usage | Cons output extra =>
         let invalid (path : String) : Bool := str_null path || str_starts path "-" in
-        if invalid root || invalid output || notb (str_ends (str_lower output) ".exe") ||
-            notb (nullb String extra) then dev_command_usage
-        else native_dev_session (MkNativeBuildRequest native_build_backend_native native_build_default_target
-          root output native_build_default_entry native_build_fuel native_build_default_contracts) watch
+        if invalid root || invalid output || notb (str_ends (str_lower output) ".exe") then dev_command_usage
+        else if nullb String extra then
+          native_dev_session (MkNativeBuildRequest native_build_backend_native native_build_default_target
+            root output native_build_default_entry native_build_fuel native_build_default_contracts) watch
+        else match native_cli_parse (append String ["build", root, "--out", output] extra) with
+          | Left error => do eprintln (native_cli_error_message error); exit 2
+          | Right command => if let NativeCliBuild request := command then native_dev_session request watch
+              else dev_command_usage
+          end
       end end;

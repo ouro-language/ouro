@@ -1,0 +1,124 @@
+import "analyze/precision/assertions.ouro", "../tools/native_optimization.ouro";
+
+private def optimization_test_fields (policy : NativeOptimization) : String :=
+    let level := match native_opt_level policy with
+      | NativeOpt0 => "0" | NativeOpt1 => "1" | NativeOpt2 => "2" | NativeOpt3 => "3"
+      | NativeOptS => "s" | NativeOptZ => "z" end in
+    let lto := match native_opt_lto policy with | NativeLtoOff => "off"
+      | NativeLtoThin => "thin" | NativeLtoFat => "fat" end in
+    str_join "/" [level, lto, if native_opt_incremental policy then "true" else "false"];
+
+private def optimization_test_matches (result : Either String NativeOptimization) (expected : String) : Bool :=
+    match result with | Left _ => False | Right policy => str_eq (optimization_test_fields policy) expected end;
+
+private def optimization_test_error (result : Either String NativeOptimization) (expected : String) : Bool :=
+    match result with | Right _ => False | Left cause => str_eq cause expected end;
+
+private def optimization_test_config : String :=
+    str_concat "# profile settings\r\n[profile.dev] # local\r\n\topt-level = 0\r\n"
+      "[profile.release]\nlto = 'fat' # links\nopt-level = \"s\"\nincremental = false";
+
+private def optimization_profile_laws : List (Pair String Bool) :=
+    let check := MkPair String Bool in
+    let some := Just String in
+    let none := Nothing String in
+    let matches (profile config : Maybe String) (expected : String) :=
+      optimization_test_matches (native_optimization_profile profile config) expected in
+    let invalid (text expected : String) :=
+      optimization_test_error (native_optimization_profile none (some text)) expected in
+    [ check "profiles/legacy-default" (matches none none (optimization_test_fields native_opt_default))
+    , check "profiles/dev" (matches (some "dev") none "1/off/true")
+    , check "profiles/release" (matches (some "release") none "3/thin/true")
+    , check "profiles/dist" (matches (some "dist") none "3/fat/false")
+    , check "profiles/unknown-preset" (optimization_test_error (native_optimization_profile (some "fast") none)
+        "unknown --profile: fast")
+    , check "profiles/file-selects-dev" (matches none (some optimization_test_config) "0/off/true")
+    , check "profiles/selected-table" (matches (some "release") (some optimization_test_config) "s/fat/false")
+    , check "profiles/absent-table" (matches (some "dist") (some optimization_test_config) "3/fat/false")
+    , check "profiles/empty-file" (matches none (some "") "1/off/true")
+    , check "profiles/file-double-quoted-lto" (matches none (some "[profile.dev]\nlto=\"thin\"\n") "1/thin/true")
+    , check "profiles/file-literal-size" (matches none (some "[profile.dev]\nopt-level='z'") "z/off/true")
+    , check "profiles/unknown-table" (invalid "[profile.fast]" "line 1: unknown profile table: [profile.fast]")
+    , check "profiles/no-table" (invalid "opt-level = 1" "line 1: expected a profile table before its keys")
+    , check "profiles/missing-assignment" (invalid "[profile.dev]\nlto" "line 2: expected key = value")
+    , check "profiles/duplicate-table" (invalid "[profile.dev]\n[profile.release]\n[profile.dev]"
+        "line 3: duplicate table: [profile.dev]")
+    , check "profiles/inactive-duplicate-key" (invalid "[profile.release]\nopt-level=3\nopt-level=2"
+        "line 3: duplicate key: opt-level")
+    , check "profiles/inactive-bad-value" (invalid "[profile.release]\nlto='Thin'" "line 2: invalid lto value: 'Thin'")
+    , check "profiles/inactive-unknown-key" (invalid "[profile.dist]\nunknown=true" "line 2: unknown key: unknown")
+    , check "profiles/file-bare-lto" (invalid "[profile.dev]\nlto=thin" "line 2: invalid lto value: thin")
+    , check "profiles/file-bare-size" (invalid "[profile.dev]\nopt-level=s" "line 2: invalid opt-level value: s")
+    , check "profiles/file-quoted-integer" (invalid "[profile.dev]\nopt-level='2'" "line 2: invalid opt-level value: '2'")
+    , check "profiles/file-quoted-bool" (invalid "[profile.dev]\nincremental='true'" "line 2: invalid incremental value: 'true'")
+    , check "profiles/invalid-comment-byte" (invalid (str_of_codes [35, 0]) "line 1: invalid control byte")
+    , check "profiles/invalid-utf8" (invalid (str_of_codes [35, 255]) "line 1: invalid UTF-8")
+    , check "profiles/embedded-cr" (invalid "[profile.dev]\r\r\n" "line 1: invalid control byte")
+    , check "profiles/exact-row-limit" (matches none (some (str_repeat "\n" 1024)) "1/off/true")
+    , check "profiles/row-limit" (invalid (str_repeat "\n" 1025) "row limit exceeded")
+    , check "profiles/byte-limit" (invalid (str_repeat "#" (S (64 * 1024))) "byte limit exceeded")
+    ];
+
+private def optimization_override_laws : List (Pair String Bool) :=
+    let check := MkPair String Bool in
+    let some := Just String in
+    let none := Nothing String in
+    let base := native_optimization_profile (some "release") (some optimization_test_config) in
+    let apply (level lto incremental : Maybe String) : Either String NativeOptimization :=
+      match base with
+      | Left cause => Left String NativeOptimization cause
+      | Right policy => native_optimization_overrides (NativeBuildTuningOf none level lto incremental none none) policy
+      end in
+    [ check "profiles/cli-keeps-fields" (optimization_test_matches (apply none none none) "s/fat/false")
+    , check "profiles/cli-level-only" (optimization_test_matches (apply (some "0") none none) "0/fat/false")
+    , check "profiles/cli-lto-only" (optimization_test_matches (apply none (some "thin") none) "s/thin/false")
+    , check "profiles/cli-incremental-only" (optimization_test_matches (apply none none (some "true")) "s/fat/true")
+    , check "profiles/cli-all-fields" (optimization_test_matches (apply (some "z") (some "off") (some "true")) "z/off/true")
+    , check "profiles/cli-over-legacy" (optimization_test_matches
+        (native_optimization_overrides (NativeBuildTuningOf none (some "1") none none none none) native_opt_default)
+        "1/off/false")
+    , check "profiles/cli-invalid-level" (optimization_test_error (apply (some "4") none none) "invalid opt-level value: 4")
+    , check "profiles/cli-invalid-lto" (optimization_test_error (apply none (some "'off'") none) "invalid lto value: 'off'")
+    , check "profiles/cli-invalid-incremental" (optimization_test_error (apply none none (some "1")) "invalid incremental value: 1")
+    ];
+
+private def optimization_count_laws : List (Pair String Bool) :=
+    let check := MkPair String Bool in
+    let base := NativeOptimizationOf NativeOpt3 NativeLtoThin True (fun (_ : List Nat) => 0) in
+    let read := native_optimization_counts base in
+    let invalid (text expected : String) := optimization_test_error (read text) expected in
+    let number_error := "line 1: expected an unsigned 64-bit decimal count" in
+    let max_count := "18446744073709551615" in
+    let wide := str_repeat "n" 255 in
+    [ check "profiles/counts-exact-name" (match read "warm\t23\r\n_hot.$func\t0004\nWarm\t0" with
+        | Left _ => False
+        | Right policy =>
+          str_eq (optimization_test_fields policy) "3/thin/true" && eq_nat (native_opt_weight policy b"warm") 23 &&
+            eq_nat (native_opt_weight policy b"_hot.$func") 4 && eq_nat (native_opt_weight policy b"Warm") 0 &&
+            eq_nat (native_opt_weight policy b"other") 0
+        end)
+    , check "profiles/counts-empty" (match read "" with | Left _ => False
+        | Right policy => eq_nat (native_opt_weight policy b"main") 0 end)
+    , check "profiles/counts-maximum" (match read (str_cat3 wide "\t" max_count) with | Left _ => False
+        | Right policy => str_eq (str_of_nat (native_opt_weight policy (str_codes wide))) max_count end)
+    , check "profiles/counts-overflow" (invalid "run\t18446744073709551616" number_error)
+    , check "profiles/counts-digit-limit" (invalid "run\t000000000000000000001" number_error)
+    , check "profiles/counts-negative" (invalid "run\t-1" number_error)
+    , check "profiles/counts-sign" (invalid "run\t+1" number_error)
+    , check "profiles/counts-extra-tab" (invalid "run\t5\t0" number_error)
+    , check "profiles/counts-no-count" (invalid "run\t" number_error)
+    , check "profiles/counts-no-tab" (invalid "run" "line 1: expected NAME<TAB>COUNT")
+    , check "profiles/counts-no-name" (invalid "\t0" "line 1: invalid function name length")
+    , check "profiles/counts-long-name" (invalid (str_concat wide "x\t0") "line 1: invalid function name length")
+    , check "profiles/counts-name-whitespace" (invalid "run now\t1"
+        "line 1: expected a printable ASCII function name without spaces")
+    , check "profiles/counts-duplicate" (invalid "run\t0\r\nrun\t9\n" "line 2: duplicate function: run")
+    , check "profiles/counts-empty-row" (invalid "run\t1\n\n" "line 2: expected NAME<TAB>COUNT")
+    , check "profiles/counts-terminal-cr" (invalid "run\t1\r" number_error)
+    , check "profiles/counts-byte-limit" (invalid (str_repeat "x" (S (1024 * 1024))) "byte limit exceeded")
+    ];
+
+-- @entry main
+def main : IO Unit := precision_run "native-optimization"
+    (append (Pair String Bool) optimization_profile_laws
+      (append (Pair String Bool) optimization_override_laws optimization_count_laws));

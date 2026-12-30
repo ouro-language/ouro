@@ -1,6 +1,6 @@
 import "codegen.ouro", "codegen_model.ouro", "codegen_roots.ouro", "codegen_word_access.ouro",
   "codegen_dependencies.ouro", "codegen_packet.ouro", "codegen_wire.ouro", "mir.ouro", "mir_model.ouro",
-  "mir_lookup.ouro", "nat_index.ouro", "x64.ouro", "pe_model.ouro", "../../std/listx.ouro";
+  "mir_lookup.ouro", "mir_managed.ouro", "mir_gc.ouro", "nat_index.ouro", "x64.ouro", "pe_model.ouro", "../../std/listx.ouro";
 import "../../std/string_prims.ouro" exposing (String);
 
 inductive DevContext : Type :=
@@ -34,17 +34,59 @@ def dev_context (program : MirProgram) : DevContext :=
           end end) functions [] (NatIndexEmpty String) []
             (runtime_id <= pe_max_rva && budget_offset <= pe_max_rva && dev_wire_fits lib_words);
 
-def dev_word_dependencies (word_targets : NatIndex String) (function : MirFunction) : List String :=
+private def dev_target_read (targets : NatIndex String) (id : Nat) : String :=
+    match nat_index_lookup String targets id with | Nothing => "" | Just row => row end;
+
+private def dev_function_reads (visit : List String -> MirInstruction -> List String)
+    (function : MirFunction) (initial : List String) : List String :=
     let (MirFunctionDef _ _ _ _ _ _ blocks) := function in
-    let visit (rows : List String) (instruction : MirInstruction) : List String :=
-      if let MirCall _ _ target _ := (instruction : MirInstruction) then
-        if let MirDirect id := (target : MirCallTarget) then
-          Cons String (match nat_index_lookup String word_targets id with | Nothing => "" | Just row => row end) rows
-        else rows
-      else rows in
     reverse_lin String (foldl MirBlock (List String)
       (fun (rows : List String) (block : MirBlock) => let (MirBlockDef _ instructions _) := block in
-        foldl MirInstruction (List String) visit rows instructions) [] blocks);
+        foldl MirInstruction (List String) visit rows instructions) initial blocks);
+
+def dev_word_dependencies (word_targets : NatIndex String) (function : MirFunction) : List String :=
+    let visit (rows : List String) (instruction : MirInstruction) : List String :=
+      if let MirCall _ _ target _ := (instruction : MirInstruction) then
+        if let MirDirect id := (target : MirCallTarget) then Cons String (dev_target_read word_targets id) rows else rows
+      else rows in
+    dev_function_reads visit function [];
+
+private def dev_import_rows (libraries : List MirLibrary) : NatIndex String :=
+    foldl MirLibrary (NatIndex String) (fun (rows : NatIndex String) (library : MirLibrary) =>
+      let (MirLibraryDef name externs) := library in
+      foldl MirExtern (NatIndex String) (fun (index : NatIndex String) (item : MirExtern) =>
+        nat_index_insert String False (mir_extern_id item)
+          (dev_pack_words (dev_libraries_words [MirLibraryDef name [item]])) index) rows externs)
+      (NatIndexEmpty String) libraries;
+
+-- The linker resolves data contents and symbol addresses from the current program.
+-- Keep the inputs that can change the selected instructions and their fixups.
+def dev_function_dependencies (program : MirProgram) (targets : NatIndex String)
+    : Nat -> MirFunction -> List String :=
+    let (MirProgramDef _ _ libraries entry) := program in
+    let imports := dev_import_rows libraries in
+    let (CodegenRuntimeAt runtime_id budget_offset _) := codegen_runtime_layout program in
+    let runtime := dev_pack_words [runtime_id] in
+    let allocation := dev_pack_words [runtime_id,budget_offset] in
+    let initialization := if mir_managed_enabled program then
+      dev_join_parts [runtime, dev_pack_words (mir_managed_descriptors program),
+        dev_pack_words (codegen_runtime_descriptors program)] else "" in
+    let visit (rows : List String) (instruction : MirInstruction) : List String :=
+      match instruction with
+      | MirAddress _ id => Cons String (dev_target_read imports id) rows
+      | MirCall gc _ target _ => match target with | MirIndirect _ _ => rows
+        | MirDirect id =>
+          let called := Cons String (dev_target_read imports id) rows in
+          if mir_gc_is_no_gc gc then Cons String (dev_target_read targets id) called else called end
+      | MirManagedContext _ => Cons String runtime rows
+      | MirManagedAlloc _ _ _ _ _ => Cons String allocation rows
+      | MirMove _ _ | MirBinaryOp _ _ _ _ | MirCompare _ _ _ _ | MirConvert _ _ _ | MirLoad _ _ _
+      | MirStore _ _ _ | MirLoadAt _ _ _ | MirStoreAt _ _ _ | MirPointerAdd _ _ _ => rows end in
+    fun (ordinal : Nat) (function : MirFunction) =>
+      let id := mir_function_id function in
+      let frame := if mir_function_has_roots function then dev_pack_words [runtime_id,ordinal] else "" in
+      let startup := if eq_nat id entry then initialization else "" in
+      dev_function_reads visit function [dev_target_read targets id,frame,startup];
 
 private def dev_context_two (A R : Type) (read : A -> A -> Maybe R) (items : List A) : Maybe R :=
     let fail := Nothing R in

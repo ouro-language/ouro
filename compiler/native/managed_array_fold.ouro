@@ -1,5 +1,6 @@
 import "managed_array_fold_shape.ouro", "managed_static_array.ouro", "managed_strings.ouro",
-  "managed_model.ouro", "lower_model.ouro", "lower_loop.ouro", "lower_ops.ouro", "mir_model.ouro",
+  "managed_model.ouro", "managed_nat_arithmetic.ouro", "lower_constants.ouro", "lower_types.ouro",
+  "lower_model.ouro", "lower_loop.ouro", "lower_ops.ouro", "mir_model.ouro",
   "../base.ouro", "../core.ouro", "../file_check_environment.ouro",
   "../file_elab_core.ouro", "../primitive_contracts.ouro", "../primitive_model.ouro";
 
@@ -15,20 +16,83 @@ private def managed_fold_binary (word : PrimitiveWord) (id : PrimitiveId) : Mayb
       else miss
     else miss;
 
-private def managed_fold_operation (environment : CheckEnvironment) (word : PrimitiveWord)
-    (update : CoreTerm) : Maybe (Pair MirBinary Bool) :=
-    let miss := Nothing (Pair MirBinary Bool) in
-    if let CApp partial right := update then
-      if let CApp head left := (partial : CoreTerm) then
-        match managed_array_intrinsic environment head with | Nothing => miss
-        | Just id => match managed_fold_binary word id with | Nothing => miss
-          | Just binary =>
-              let found (reversed : Bool) : Maybe (Pair MirBinary Bool) :=
-                Just (Pair MirBinary Bool) (MkPair MirBinary Bool binary reversed) in
-              if eqTerm 2 left (CRel 2) && eqTerm 2 right (CRel 0) then found False
-              else if eqTerm 2 left (CRel 0) && eqTerm 2 right (CRel 2) then found True else miss end end
-      else miss
-    else miss;
+private inductive ManagedFoldTerm : Type :=
+  | ManagedFoldAccumulator : ManagedFoldTerm
+  | ManagedFoldElement : ManagedFoldTerm
+  | ManagedFoldLiteral : MirValue -> ManagedFoldTerm
+  | ManagedFoldBinary : MirBinary -> ManagedFoldTerm -> ManagedFoldTerm -> ManagedFoldTerm;
+
+private def managed_fold_literal (compiler : ManagedCompiler) (word : PrimitiveWord) (fuel : Nat)
+    (term : CoreTerm) : Maybe ManagedFoldTerm :=
+    let miss := Nothing ManagedFoldTerm in
+    let roles := managed_compiler_roles compiler in
+    let budget := minNat fuel managed_small_literal_fuel in
+    match lower_find_role roles PrimitiveNatRole (Nothing Nat) with | Nothing => miss
+    | Just family => if let Just compact := lower_compact_nat roles family budget term then
+        Just ManagedFoldTerm (ManagedFoldLiteral (lower_word_low_bits word compact))
+      else if let Right unary := managed_nat_literal family budget term then
+        if let Just value := (unary : Maybe Nat) then
+          if compiler_le_nat value 255 then Just ManagedFoldTerm (ManagedFoldLiteral (managed_bits (lower_word word) value))
+          else miss
+        else miss
+      else miss end;
+
+private def managed_fold_term (compiler : ManagedCompiler) (word : PrimitiveWord)
+    : Nat -> Nat -> CoreTerm -> Maybe ManagedFoldTerm :=
+    let environment := managed_compiler_environment compiler in
+    let miss := Nothing ManagedFoldTerm in
+    fix read (depth fuel : Nat) (term : CoreTerm) : Maybe ManagedFoldTerm :=
+      match depth with | Z => miss | S next => match fuel with | Z => miss | S remaining =>
+        if let CRel slot := term then
+          if eqNat slot 0 then Just ManagedFoldTerm ManagedFoldElement
+          else if eqNat slot 2 then Just ManagedFoldTerm ManagedFoldAccumulator else miss
+        else if let CApp partial right := term then
+          if let CApp head left := (partial : CoreTerm) then
+            -- Ordinary lowering charges the full application spine before it evaluates the operands.
+            if compiler_lt_nat remaining 3 then miss else
+            match managed_array_intrinsic environment head with | Nothing => miss | Just id =>
+              match managed_fold_binary word id with | Nothing => miss | Just operation =>
+                match read next remaining left with | Nothing => miss | Just lhs =>
+                  mapMaybe ManagedFoldTerm ManagedFoldTerm (ManagedFoldBinary operation lhs)
+                    (read next remaining right) end end end
+          else if compiler_lt_nat remaining 2 then miss else
+            match managed_array_intrinsic environment partial with | Nothing => miss | Just id =>
+              if primitive_id_equal id (PrimitiveWordLiteral word) then managed_fold_literal compiler word remaining right
+              else miss end
+        else miss end end;
+
+private def managed_fold_inputs : ManagedFoldTerm -> Pair Nat Nat :=
+  fix count (term : ManagedFoldTerm) : Pair Nat Nat := match term with
+    | ManagedFoldAccumulator => MkPair Nat Nat 1 0
+    | ManagedFoldElement => MkPair Nat Nat 0 1
+    | ManagedFoldLiteral _ => MkPair Nat Nat 0 0
+    | ManagedFoldBinary _ left right =>
+        let (MkPair left_acc left_element) := count left in
+        let (MkPair right_acc right_element) := count right in
+        MkPair Nat Nat (add left_acc right_acc) (add left_element right_element) end;
+
+private def managed_fold_operation (compiler : ManagedCompiler) (word : PrimitiveWord) (fuel : Nat)
+    (update : CoreTerm) : Maybe ManagedFoldTerm :=
+    -- The depth includes the leaves. Four levels admit at most seven binary operations.
+    let depth := if native_opt_unbox (managed_compiler_optimization compiler) then 4 else 2 in
+    match managed_fold_term compiler word depth fuel update with | Nothing => Nothing ManagedFoldTerm
+    | Just term => let (MkPair acc element) := managed_fold_inputs term in
+        if eqNat acc 1 && eqNat element 1 then Just ManagedFoldTerm term else Nothing ManagedFoldTerm end;
+
+private def managed_fold_emit (typ : MirType) (acc : Nat) (element : MirValue)
+    : ManagedFoldTerm -> Bool -> ManagedState -> Either NativeLowerError ManagedResult :=
+  fix emit (term : ManagedFoldTerm) (root : Bool) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    let value (bits : MirValue) := Right NativeLowerError ManagedResult (ManagedResultOf bits state) in
+    match term with
+    | ManagedFoldAccumulator => value (MirUse acc)
+    | ManagedFoldElement => value element
+    | ManagedFoldLiteral bits => value bits
+    | ManagedFoldBinary operation left right => managed_then (emit left False state) (fun lhs next =>
+        managed_then (emit right False next) (fun rhs ready =>
+          -- Both operands see the old accumulator until the root writes its result.
+          if root then Right NativeLowerError ManagedResult
+            (ManagedResultOf (MirUse acc) (managed_emit (MirBinaryOp acc operation lhs rhs) ready))
+          else managed_binary typ operation lhs rhs ready)) end;
 
 private def managed_fold_extent (compiler : ManagedCompiler) (scope : ManagedScope) (fuel : Nat)
     (typ extent body : CoreTerm) : Maybe ManagedArrayFold :=
@@ -100,16 +164,15 @@ private def managed_fold_boxed_update (compiler : ManagedCompiler) (step : Manag
         managed_emit (MirMove acc value) after) (step binders update boxed));
 
 private def managed_fold_words (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
-    (word : PrimitiveWord) (length : Nat) (update : CoreTerm) (base initial : MirValue)
+    (word : PrimitiveWord) (fuel length : Nat) (update : CoreTerm) (base initial : MirValue)
     (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    match managed_fold_operation (managed_compiler_environment compiler) word update with
+    match managed_fold_operation compiler word fuel update with
     | Nothing => managed_fold_loop word MirManagedPtr length base initial
         (managed_fold_boxed_update compiler step scope word update) state
-    | Just reduction => let (MkPair operation reversed) := reduction in
+    | Just reduction =>
       let reduce (acc : Nat) (element : MirValue) (ready : ManagedState) : Either NativeLowerError ManagedState :=
-        let instruction := if reversed then MirBinaryOp acc operation element (MirUse acc)
-          else MirBinaryOp acc operation (MirUse acc) element in
-        Right NativeLowerError ManagedState (managed_emit instruction ready) in
+        lower_map ManagedResult ManagedState (fun (result : ManagedResult) => let (ManagedResultOf _ after) := result in after)
+          (managed_fold_emit (lower_word word) acc element reduction True ready) in
       managed_then (managed_unbox_word compiler word initial state) (fun start ready =>
         managed_then (managed_fold_loop word (lower_word word) length base start reduce ready)
           (managed_box_word compiler word))
@@ -135,7 +198,7 @@ def managed_array_fold_let (compiler : ManagedCompiler) (step : ManagedStep) (sc
                   lower_bind (Pair Nat ManagedState) ManagedResult (managed_static_payload bytes ready)
                     (fun (data : Pair Nat ManagedState) => let (MkPair symbol saved) := data in
                       managed_then (managed_address symbol saved)
-                        (fun base located => managed_fold_words compiler step scope word length update base initial located)))
+                        (fun base located => managed_fold_words compiler step scope word fuel length update base initial located)))
               end
             else ordinary MkUnit end
       end

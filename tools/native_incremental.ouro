@@ -1,0 +1,121 @@
+import "native_build_core.ouro", "native_build_output.ouro", "native_build_execution_contracts.ouro",
+  "../compiler/native/codegen.ouro", "../compiler/native/codegen_buffers.ouro",
+  "../compiler/native/codegen_piece.ouro", "../compiler/native/codegen_wire.ouro",
+  "../compiler/native/nat_index.ouro", "../compiler/native/mir_model.ouro",
+  "../compiler/native/pe_model.ouro", "../std/fs.ouro", "../std/stringx.ouro";
+
+private def native_cache_magic : String := "Ouro Win64 pieces v1\n";
+private def native_cache_capacity : Nat := 8 * 1024 * 1024;
+private def native_cache_function_capacity : Nat := 64 * 1024;
+private def native_cache_count : Nat := 32768;
+
+private def NativePieces : Type := NatIndex DevPiece;
+
+private def native_piece_index (packet : String) : NativePieces :=
+    let empty := NatIndexEmpty DevPiece in
+    match dev_split_limited native_cache_count native_cache_function_capacity packet with
+    | Nothing => empty
+    | Just rows => foldl String NativePieces (fun (index : NativePieces) (row : String) =>
+        match dev_read_piece row with
+        | Nothing => index
+        | Just piece => let (DevPieceOf id _ _ _ _) := piece in nat_index_set DevPiece id piece index
+        end) empty rows
+    end;
+
+private def native_piece_load (path : String) : IO (Maybe NativePieces) :=
+    let skip := io_pure (Maybe NativePieces) (Nothing NativePieces) in
+    let use (pieces : NativePieces) := io_pure (Maybe NativePieces) (Just NativePieces pieces) in
+    match! fs_kind_checked path with
+    | Left _ => skip
+    | Right kind => match kind with
+      | FsPathUnavailable => use (NatIndexEmpty DevPiece)
+      | FsUnsafeEntry | FsDirectory => skip
+      | FsRegularFile => match! fs_read_checked path with
+        | Left _ => skip
+        | Right bytes =>
+          if native_cache_capacity < str_len bytes || notb (str_starts bytes native_cache_magic) then skip
+          else use (native_piece_index (str_drop bytes (str_len native_cache_magic)))
+        end
+      end
+    end;
+
+private inductive NativePieceLog : Type :=
+  | NativePieceLogOf : Nat -> Nat -> List String -> NativePieceLog;
+
+private def native_piece_keep (log : NativePieceLog) (piece : DevPiece) : NativePieceLog :=
+    let (NativePieceLogOf slots space rows) := log in
+    match slots with
+    | Z => log
+    | S remaining => match dev_pack_piece piece with
+      | Nothing => log
+      | Just row => if native_cache_function_capacity < str_len row then log else
+          let record := dev_join_parts [row] in
+          if space < str_len record then log
+          else NativePieceLogOf remaining (space - str_len record) (Cons String record rows)
+      end
+    end;
+
+-- A symbol ID only locates a candidate. Its instructions, frame and relative
+-- fixups must match the selector for this build before any bytes enter the PE.
+private def native_piece_select (selector : CodegenSelector) (pieces : NativePieces) (function : MirFunction)
+    : Either NativeCodegenError DevPiece :=
+    let (MirFunctionDef id _ _ _ _ _ _) := function in
+    match nat_index_lookup DevPiece pieces id with
+    | Nothing => dev_encode_piece selector function
+    | Just piece => if dev_verified_piece selector function piece then Right NativeCodegenError DevPiece piece
+        else dev_encode_piece selector function
+    end;
+
+private def native_piece_image (policy : NativeOptimization) (program : MirProgram) (pieces : NativePieces)
+    : Either NativeCodegenError (Pair String NativePieceLog) :=
+    let (MirProgramDef functions _ _ _) := program in
+    let selector := codegen_select_function_optimized policy program in
+    let fail := Left NativeCodegenError (Pair String NativePieceLog) in
+    match codegen_buffers_begin with
+    | Left error => fail error
+    | Right initial =>
+      (fix encode (pending : List MirFunction) (work : CodegenBuffers) (log : NativePieceLog)
+          : Either NativeCodegenError (Pair String NativePieceLog) :=
+        match pending with
+        | Nil => mapRight NativeCodegenError String (Pair String NativePieceLog)
+            (fun (bytes : String) => MkPair String NativePieceLog bytes log)
+            (codegen_buffers_end program (fun (libs : List PeLibrary) => libs) work)
+        | Cons function rest =>
+          let (CodegenBuffersOf _ base _ _) := work in
+          match native_piece_select selector pieces function with
+          | Left error => fail error
+          | Right piece => match dev_place_piece function piece base with
+            | Left error => fail error
+            | Right placed => let (MkPair bytes fragment) := placed in
+              match codegen_buffers_add work fragment bytes with
+              | Left error => fail error
+              | Right next => encode rest next (native_piece_keep log piece)
+              end end end
+        end) functions initial
+          (NativePieceLogOf native_cache_count (native_cache_capacity - str_len native_cache_magic) [])
+    end;
+
+def native_publish_optimized (policy : NativeOptimization) (output : String) (program : MirProgram)
+    : IO (Either NativeBuildFailure Unit) :=
+    let fail (error : NativeCodegenError) := io_pure (Either NativeBuildFailure Unit)
+      (Left NativeBuildFailure Unit (execution_backend_error error)) in
+    let cold (_ : Unit) := match codegen_buffer_optimized policy program with
+      | Left error => fail error
+      | Right bytes => native_build_publish_bytes output bytes
+      end in
+    if notb (native_opt_incremental policy) then cold MkUnit else
+    let path := str_concat output ".ouro-cache" in
+    match! native_piece_load path with
+    | Nothing => cold MkUnit
+    | Just pieces => match native_piece_image policy program pieces with
+      | Left error => fail error
+      | Right result => let (MkPair bytes log) := result in
+        match! native_build_publish_bytes output bytes with
+        | Left cause => io_pure (Either NativeBuildFailure Unit) (Left NativeBuildFailure Unit cause)
+        | Right _ =>
+          let (NativePieceLogOf _ _ rows) := log in
+          let packet := str_join "" (Cons String native_cache_magic (reverse_lin String rows)) in
+          match! native_build_publish_checked path packet with
+          | Left _ | Right _ => io_pure (Either NativeBuildFailure Unit) (Right NativeBuildFailure Unit MkUnit)
+          end
+        end end end;

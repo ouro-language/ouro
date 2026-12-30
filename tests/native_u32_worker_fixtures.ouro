@@ -1,4 +1,5 @@
 import "../compiler/native/mir_live.ouro",
+  "../compiler/native/mir_managed.ouro",
   "../std/collections.ouro",
   "native_word_checked_fixtures.ouro",
   "compiler_program_lookup.ouro";
@@ -219,7 +220,73 @@ private def u32_worker_ordinary (fuel : Nat) (args : List CoreTerm) (compiler : 
     | Left error => if let LowerUnknownGlobal actual := (error : NativeLowerError) then eqNat actual 999 else False
     | Right _ => False end;
 
+private def u32_worker_link_source : String := prim_string_concat u32_worker_source
+    r#"inductive Nat : Type := | Z : Nat | S : Nat -> Nat;
+       representation Nat := "ouro.nat";
+       intrinsic bits : Nat -> W := "ouro.u32.literal";
+       def seed : W := bits 1;
+       def single_site : W := costly seed seed;
+       def two_sites : W := costly single_site seed;
+       def shared_site : W := plus_wrap single_site single_site;
+       def partial_site : W := let pending : W -> W := costly seed in single_site;
+       def captured_site : W := let pending : W -> W := fun (x : W) => costly x x in single_site;
+       def forward_site (x : W) : W := costly x x;
+       def via_forward : W := plus_wrap (forward_site seed) single_site;"#;
+
+private def u32_worker_link_emission (compiler : ManagedCompiler) (entry target : Nat) : Bool :=
+    let initial := ManagedStateOf 10000 [] [] [entry] [entry] (lower_empty_state 0) NativeOriginsDisabled in
+    match managed_global_functions compiler 2000 2000 initial with | Left _ => False
+    | Right finished =>
+        let (ManagedStateOf _ functions _ _ _ _ _) := finished in
+        let workers := filter MirFunction (fun (item : MirFunction) => eqNat (mir_function_id item) target) functions in
+        let instructions := mir_program_instructions (MirProgramDef functions [] [] (managed_global_symbol compiler entry)) in
+        let calls := filter MirInstruction (u32_worker_direct_to 2 target) instructions in
+        match mir_count_functions workers 15 with | Left _ => False | Right remaining =>
+          eqNat (length MirFunction workers) 1 && eqNat remaining 0 && eqNat (length MirInstruction calls) 2 end end;
+
+private def u32_worker_link_laws (compiler : ManagedCompiler) (target : Nat) : List StartupTest :=
+    let program := managed_compiler_program compiler in
+    let run (root : String) (mode : NativeLto) (check : ManagedCompiler -> Nat -> Bool) : Bool :=
+      if let Just entry := compiler_test_name program root then
+        let policy := NativeOptimizationOf NativeOpt3 mode True (fun (_ : List Nat) => 17) in
+        check (managed_compiler_for_link (managed_compiler_optimized policy entry compiler)) entry
+      else False in
+    let ordinary (selected : ManagedCompiler) (_ : Nat) : Bool :=
+      u32_worker_ordinary 2000 [CRel 0, CRel 1] selected target in
+    let reindex (selected : ManagedCompiler) (_ : Nat) : Bool :=
+      let environment := managed_compiler_environment selected in
+      if let Just id := compiler_test_name program "forward_site" then
+        if let Just signature := check_environment_type id environment then
+          match lower_make_contract_indexed 2000 environment id signature (Nothing PrimitiveBinding) with
+          | Left _ => False | Right contract =>
+              let changed := managed_compiler_with_raw selected [contract] in
+              let kept := managed_compiler_optimization changed in
+              u32_worker_binary selected target && ordinary changed 0 && native_opt_incremental kept &&
+                eqNat (native_opt_weight kept b"costly") 17 end
+        else False
+      else False in
+    [startup_test_assert "Two reachable sites share one 15-node scalar worker under Fat LTO"
+       (run "two_sites" NativeLtoFat (fun selected entry => u32_worker_link_emission selected entry target)),
+     startup_test_assert "A single site cannot spend the savings of unreachable globals"
+       (run "single_site" NativeLtoFat ordinary),
+     startup_test_assert "Two references to one accessor pay for one static call site"
+       (run "shared_site" NativeLtoFat ordinary),
+     startup_test_assert "Partial calls and calls inside escaping lambdas do not pay for a scalar worker"
+       (run "partial_site" NativeLtoFat ordinary && run "captured_site" NativeLtoFat ordinary),
+     startup_test_assert "Thin and disabled LTO retain the single-site worker budget"
+       (run "two_sites" NativeLtoThin ordinary && run "two_sites" NativeLtoOff ordinary),
+     startup_test_assert "A new raw contract removes calls inside its scalar body from the managed budget"
+       (run "via_forward" NativeLtoFat reindex)];
+
+private def u32_worker_link_tests (_ : Unit) : List StartupTest :=
+    let failed := [startup_test_assert "U32 link budget fixture checks and replays" False] in
+    match compile_checked_source 2000 (prim_string_to_char_codes u32_worker_link_source) with
+    | CErr _ => failed | COk program => match lower_recheck_program 2000 program with
+      | Left _ => failed | Right checked => match compiler_test_name checked "costly" with
+        | Nothing => failed | Just target => u32_worker_link_laws (checked_word_compiler checked) target end end end;
+
 def native_u32_worker_tests (_ : Unit) : List StartupTest :=
+    append StartupTest (u32_worker_link_tests MkUnit)
     [startup_test_assert "U32 wrap worker is a shared scalar callee with ordered add and subtract"
        (u32_worker_with "modular" u32_worker_lowered),
      startup_test_assert "U32 wrap worker inlines checked imported helpers and preserves operand order"

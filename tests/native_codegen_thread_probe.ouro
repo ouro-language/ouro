@@ -3,6 +3,8 @@ import "../runtime/platform/windows_codegen_threads.ouro", "../runtime/platform/
   "../std/listx.ouro", "../std/output.ouro", "../std/string.ouro",
   "../tools/native_dev_codegen.ouro", "../tools/native_dev_workers.ouro",
   "../compiler/native/codegen.ouro", "native_mir_fixtures.ouro";
+import "../compiler/native/diagnostics.ouro" exposing (managed_driver_error);
+import "native_word_access_fixtures.ouro" exposing (word_access_program);
 
 private extern probe_current_thread_id : Runtime U32 :=
     "windows-x86_64" "win64" "kernel32.dll" "GetCurrentThreadId" "nogc";
@@ -38,9 +40,18 @@ private def probe_pair (parent : String) (left right : List Nat) (outputs : Pair
 
 private def probe_fail (cause : String) : IO Unit := do eprintln cause; exit 1;
 
+private def probe_slots : List MirLocal := [MirLocalDef 0 MirRawPtr, MirLocalDef 1 MirRawPtr];
+
+private def probe_addresses (symbols : List Nat) : List MirInstruction :=
+    Cons MirInstruction (MirAddress 0 10)
+      ((fix write (items : List Nat) (offset : Nat) : List MirInstruction :=
+        match items with | Nil => [] | Cons symbol more =>
+          Cons MirInstruction (MirAddress 1 symbol) (Cons MirInstruction (MirStore (MirUse 0) (codegen_disp offset) (MirUse 1))
+            (write more (8 + offset))) end) symbols 0);
+
 private def probe_program (value : Nat) (reordered : Bool) : MirProgram :=
-    let entry := mir_fixture_function [MirLocalDef 0 MirRawPtr, MirLocalDef 1 MirRawPtr]
-      [MirBlockDef 0 [MirAddress 0 2, MirAddress 1 3, mir_fixture_exit_call 0] MirTrap] in
+    let entry := mir_fixture_function probe_slots
+      [MirBlockDef 0 (append MirInstruction (probe_addresses [2,3]) [mir_fixture_exit_call 0]) MirTrap] in
     let chain := (fix blocks (remaining : Nat) (id : Nat) : List MirBlock :=
       match remaining with
       | Z => [MirBlockDef id [] (MirReturn (Just MirValue (mir_fixture_nat MirU32 value)))]
@@ -49,27 +60,80 @@ private def probe_program (value : Nat) (reordered : Bool) : MirProgram :=
     let body := MirFunctionDef 2 b"chain" [] [] (Just MirType MirU32) 0 chain in
     let functions : List MirFunction := if reordered then [entry,mir_fixture_clobber,body]
       else [entry,body,mir_fixture_clobber] in
-    MirProgramDef functions [] [mir_fixture_kernel []] 1;
+    MirProgramDef functions [MirDataDef 10 True (pe_zeros 16)] [mir_fixture_kernel []] 1;
 
-private def probe_compare (cache : DevCache) (program : MirProgram) (expected_hits : Nat)
-    (next : DevCache -> IO Unit) : IO Unit :=
-    match codegen_program_bytes native_compiler_limits program with
+private def probe_layout_program (extended : Bool) (data_byte : Nat) : MirProgram :=
+    let entry := mir_fixture_function probe_slots [MirBlockDef 0 (probe_addresses [2,3,4,5]) MirTrap] in
+    let table := MirFunctionDef 2 b"table" [] probe_slots mir_fixture_void 0
+      [MirBlockDef 0 (probe_addresses [if extended then 4097 else 3]) (MirReturn mir_fixture_no_value)] in
+    let context := MirFunctionDef 4 b"context" [] [MirLocalDef 0 MirRawPtr] (Just MirType MirRawPtr) 0
+      [MirBlockDef 0 [MirManagedContext 0] (MirReturn (Just MirValue (MirUse 0)))] in
+    let root := MirFunctionDef 5 b"root" [MirLocalDef 0 MirManagedPtr] [] (Just MirType MirManagedPtr) 0
+      [MirBlockDef 0 [] (MirReturn (Just MirValue (MirUse 0)))] in
+    let high := MirFunctionDef 4097 b"high" [] [] mir_fixture_void 0 [MirBlockDef 0 [] (MirReturn mir_fixture_no_value)] in
+    let functions := append MirFunction [entry,table,mir_fixture_clobber,context,root] (if extended then [high] else []) in
+    MirProgramDef functions [MirDataDef 10 True (Cons Nat data_byte (pe_zeros 31))] [] 1;
+
+private def probe_compare (serial : Either NativeCodegenError String) (build : IO (Either String DevProduct))
+    (expected_hits expected_misses : Nat) (expected_mir_hit : Bool) (next : DevCache -> IO Unit) : IO Unit :=
+    match serial with
     | Left _ => probe_fail "serial code generation failed"
-    | Right expected => match! dev_compile cache program with
+    | Right expected => match! build with
       | Left cause => probe_fail cause
       | Right product =>
         let (DevProductOf saved bytes hits misses) := product in
-        if eq_nat hits expected_hits && eq_nat (hits + misses) 3 && prim_string_eq bytes expected then next saved
-        else probe_fail "worker image or cache counts differ"
+        let reused := if expected_mir_hit then dev_cache_mir_hit saved else notb (dev_cache_mir_hit saved) in
+        if notb (prim_string_eq bytes expected) then probe_fail "worker and serial PE bytes differ"
+        else if eq_nat hits expected_hits && eq_nat misses expected_misses && reused then next saved
+        else probe_fail (str_join " " ["unexpected cache counts", str_of_nat hits, str_of_nat misses,
+          "expected", str_of_nat expected_hits, str_of_nat expected_misses])
       end
     end;
 
+private def probe_default (cache : DevCache) (program : MirProgram) : Nat -> Nat -> Bool -> (DevCache -> IO Unit) -> IO Unit :=
+    probe_compare (codegen_program_bytes native_compiler_limits program) (dev_compile cache program);
+
+private def probe_optimized (policy : NativeOptimization) (cache : DevCache) (program : MirProgram)
+    : Nat -> Nat -> Bool -> (DevCache -> IO Unit) -> IO Unit :=
+    probe_compare (codegen_program_bytes_optimized policy native_compiler_limits program) (dev_compile_optimized policy cache program);
+
+private def probe_word_policy : IO Unit :=
+    let level0 := NativeOptimizationOf NativeOpt0 NativeLtoOff True (fun (_ : List Nat) => 0) in
+    let program := word_access_program MirNoGc in
+    probe_optimized level0 empty_dev_cache program 0 3 False (fun (cold : DevCache) =>
+      probe_optimized level0 cold program 3 0 True (fun (_ : DevCache) => println "NATIVE_CODEGEN_THREADS_OK"));
+
+private def probe_layout_images : IO Unit :=
+    let base := probe_layout_program False 0 in
+    let extended := probe_layout_program True 0 in
+    let changed := probe_layout_program True 42 in
+    let standard := NativeOptimizationOf NativeOpt2 NativeLtoOff True (fun (_ : List Nat) => 0) in
+    let compare := probe_optimized standard in
+    let checked (cache : DevCache) : IO Unit :=
+      let (MirProgramDef functions objects libraries entry) := changed in
+      let invalid := MirProgramDef (Cons MirFunction mir_fixture_clobber functions) objects libraries entry in
+      match! dev_compile_optimized standard cache invalid with | Right _ => probe_fail "warm cache accepted duplicate MIR symbol"
+      | Left cause => if str_eq cause (managed_driver_error (NativeMirError (MirDuplicateSymbol 3))) then
+          probe_word_policy else probe_fail cause end in
+    let policies (cache : DevCache) : IO Unit :=
+      let run (policy : NativeOptimization) (previous : DevCache) := probe_optimized policy previous changed in
+      let hot := NativeOptimizationOf NativeOpt2 NativeLtoOff True (fun (name : List Nat) =>
+        if pe_bytes_equal name b"clobber" then 9 else 0) in
+      let off := NativeOptimizationOf NativeOpt2 NativeLtoOff False (fun (_ : List Nat) => 0) in
+      run hot cache 5 1 False (fun (heated : DevCache) =>
+        run hot heated 6 0 True (fun (warm : DevCache) =>
+          run off warm 0 6 False (fun (disabled : DevCache) => compare disabled changed 0 6 False checked))) in
+    compare empty_dev_cache base 0 5 False (fun (cold : DevCache) =>
+      compare cold extended 1 5 False (fun (added : DevCache) =>
+        compare added changed 6 0 False (fun (relinked : DevCache) =>
+          compare relinked changed 6 0 True policies)));
+
 private def probe_images : IO Unit :=
     let original := probe_program 9 False in
-    probe_compare empty_dev_cache original 0 (fun (cold : DevCache) =>
-      probe_compare cold original 3 (fun (warm : DevCache) =>
-        probe_compare warm (probe_program 11 False) 2 (fun (edited : DevCache) =>
-          probe_compare edited (probe_program 11 True) 3 (fun (_ : DevCache) => println "NATIVE_CODEGEN_THREADS_OK"))));
+    probe_default empty_dev_cache original 0 3 False (fun (cold : DevCache) =>
+      probe_default cold original 3 0 False (fun (warm : DevCache) =>
+        probe_default warm (probe_program 11 False) 2 1 False (fun (edited : DevCache) =>
+          probe_default edited (probe_program 11 True) 3 0 False (fun (_ : DevCache) => probe_layout_images))));
 
 private def probe_controller : IO Unit :=
     do let! parent := probe_id;

@@ -1,4 +1,4 @@
-import "../compiler/native/managed_array_fold.ouro", "../compiler/native/managed_terms.ouro",
+import "../compiler/native/managed_array_fold.ouro", "../compiler/native/managed_terms.ouro", "../std/listx.ouro",
   "../compiler/native/mir_types.ouro", "compiler_program_lookup.ouro",
   "compiler_startup_test_support.ouro", "native_word_checked_fixtures.ouro";
 
@@ -37,6 +37,14 @@ private def array_fold_fixture_source : String :=
        def fold_xor : U16 := for value in words with total := 0 do flip_bits total value end;
        def fold_xor_rev : U16 := for value in words with total := 0 do flip_bits value total end;
        def fold_twice : U16 := for value in words with total := 7 do plus value value end;
+       def fold_mixed : U16 := for value in words with total := 7 do
+         minus (times total 2) (flip_bits (half 0x1ff00) value) end;
+       def fold_element_twice : U16 := for value in words with total := 7 do minus (plus total value) value end;
+       def fold_total_twice : U16 := for value in words with total := 7 do minus total (plus value total) end;
+       def fold_shift : U16 := for value in words with total := 7 do plus (shift total 1) value end;
+       def fold_deep : U16 := for value in words with total := 7 do minus (plus (times (plus total 1) 3) 2) value end;
+       def fold_computed : U16 := for value in words with total := 7 do
+         plus (times total (half (at_byte "x" 0))) value end;
        static def short_words : Array U16 3 := PackedArrayOf U16 3 "ab";
        def short_fold : U16 := for value in short_words with total := 0 do total + value end;
        static def empty_words : Array U16 0 := PackedArrayOf U16 0 "";
@@ -52,16 +60,16 @@ private def array_fold_fixture_address (base : Nat) (objects : List MirData) (bl
       if let MirAddress local symbol := instruction then andb (eqNat local base) (array_fold_fixture_payload symbol objects)
       else False) instructions;
 
-private def array_fold_fixture_size (size : Nat) (value : MirValue) : Bool :=
+private def array_fold_fixture_bits (expected : MirType) (size : Nat) (value : MirValue) : Bool :=
     if let MirBits typ word := value then
       match x64_word64_bytes word with | Left _ => False | Right bytes =>
-        mir_type_equal typ MirUSize && pe_bytes_equal bytes (pe_le64_rva size) end
+        mir_type_equal typ expected && pe_bytes_equal bytes (pe_le64_rva size) end
     else False;
 
 private def array_fold_fixture_stride (cursor : Nat) (instruction : MirInstruction) : Bool :=
     if let MirBinaryOp dest operation prior stride := instruction then
       if let MirAdd := (operation : MirBinary) then
-        eqNat cursor dest && checked_word_use cursor prior && array_fold_fixture_size 2 stride
+        eqNat cursor dest && checked_word_use cursor prior && array_fold_fixture_bits MirUSize 2 stride
       else False
     else False;
 
@@ -72,7 +80,7 @@ private def array_fold_fixture_header (target body cursor : Nat) (block : MirBlo
       eqNat (length MirInstruction instructions) 1 && any MirInstruction (fun (instruction : MirInstruction) =>
         if let MirCompare flag comparison index bound := instruction then
           if let MirLess := (comparison : MirComparison) then
-            checked_word_use flag condition && checked_word_use cursor index && array_fold_fixture_size 6 bound
+            checked_word_use flag condition && checked_word_use cursor index && array_fold_fixture_bits MirUSize 6 bound
           else False
         else False) instructions
     else False;
@@ -96,8 +104,31 @@ private def array_fold_fixture_update (expected : MirBinary) (reversed : Bool) (
         checked_word_use (if reversed then acc else loaded) right end
     else False;
 
-private def array_fold_fixture_loop (expected : MirBinary) (reversed : Bool) (objects : List MirData)
-    (function : MirFunction) : Bool :=
+private def array_fold_fixture_simple (expected : MirBinary) (reversed : Bool) (locals : List MirLocal)
+    (loaded : Nat) (rest : List MirInstruction) : Bool :=
+    eqNat (length MirInstruction rest) 2 && any MirInstruction (array_fold_fixture_update expected reversed locals loaded) rest;
+
+private def array_fold_fixture_nested (locals : List MirLocal) (loaded : Nat) (instructions : List MirInstruction) : Bool :=
+    let word_local (id : Nat) := match mir_type_of_local locals id with
+      | Left _ => False | Right typ => mir_type_equal typ MirU16 end in
+    match instructions with | Nil => False | Cons first rest => match rest with | Nil => False | Cons second more =>
+      match more with | Nil => False | Cons third stride =>
+        if let MirBinaryOp scaled multiply total two := (first : MirInstruction) then
+          if let MirBinaryOp masked xor mask value := (second : MirInstruction) then
+            if let MirBinaryOp acc subtract left right := (third : MirInstruction) then
+              let ids : List Nat := [loaded, scaled, masked, acc] in
+              eqNat (length MirInstruction stride) 1 && eqNat (length Nat (nub Nat eqNat ids)) 4 &&
+              all Nat word_local ids && array_fold_fixture_operation MirMul multiply &&
+              checked_word_use acc total && array_fold_fixture_bits MirU16 2 two &&
+              array_fold_fixture_operation MirXor xor && array_fold_fixture_bits MirU16 65280 mask &&
+              checked_word_use loaded value && array_fold_fixture_operation MirSub subtract &&
+              checked_word_use scaled left && checked_word_use masked right
+            else False
+          else False
+        else False end end end;
+
+private def array_fold_fixture_loop (check : List MirLocal -> Nat -> List MirInstruction -> Bool)
+    (objects : List MirData) (function : MirFunction) : Bool :=
     let (MirFunctionDef _ _ args local_vars _ _ blocks) := function in
     let locals : List MirLocal := append MirLocal args local_vars in
     any MirBlock (fun (block : MirBlock) =>
@@ -108,11 +139,9 @@ private def array_fold_fixture_loop (expected : MirBinary) (reversed : Bool) (ob
             if let MirUse base := (owner : MirValue) then
               if let MirUse cursor := (offset : MirValue) then
                 match mir_type_of_local locals loaded with | Left _ => False | Right typ =>
-                  ltb_nat target id && eqNat (length MirInstruction rest) 2 &&
-                  mir_type_equal typ MirU16 && any MirBlock (array_fold_fixture_address base objects) blocks &&
+                  ltb_nat target id && mir_type_equal typ MirU16 && any MirBlock (array_fold_fixture_address base objects) blocks &&
                   any MirBlock (array_fold_fixture_header target id cursor) blocks &&
-                  any MirInstruction (array_fold_fixture_stride cursor) rest &&
-                  any MirInstruction (array_fold_fixture_update expected reversed locals loaded) rest end
+                  any MirInstruction (array_fold_fixture_stride cursor) rest && check locals loaded rest end
               else False
             else False
           else False end
@@ -133,6 +162,13 @@ private def array_fold_fixture_check (compiler : ManagedCompiler) (name : String
         | Left _ => False | Right state => let (ManagedStateOf _ functions objects _ _ _ _) := state in
             match mir_find_function (managed_global_symbol compiler id) functions with | Nothing => False | Just function =>
               check objects function end end end;
+
+private def array_fold_fixture_baseline (compiler : ManagedCompiler) : Bool :=
+    match compiler_test_name (managed_compiler_program compiler) "fold_mixed" with | Nothing => False | Just id =>
+      let policy := NativeOptimizationOf NativeOpt0 NativeLtoOff False (fun (_ : List Nat) => 0) in
+      let plain := managed_compiler_optimized policy id compiler in
+      array_fold_fixture_check plain "fold_mixed" (array_fold_fixture_boxed plain) &&
+      array_fold_fixture_check plain "fold_sum" (array_fold_fixture_loop (array_fold_fixture_simple MirAdd False)) end;
 
 private def array_fold_fixture_uses_seed (compiler : ManagedCompiler) (name : String) (empty : Bool) : Bool :=
     match compiler_test_name (managed_compiler_program compiler) name with
@@ -159,7 +195,10 @@ def native_array_fold_tests (_ : Unit) : List StartupTest :=
           | COk compiler =>
             let reduction (name : String) (operation : MirBinary) (reversed : Bool) : StartupTest :=
               startup_test_assert (prim_string_concat "static U16 fold loads and reduces one word without boxing in " name)
-                (array_fold_fixture_check compiler name (array_fold_fixture_loop operation reversed)) in
+                (array_fold_fixture_check compiler name (array_fold_fixture_loop (array_fold_fixture_simple operation reversed))) in
+            let boxed (name : String) : StartupTest :=
+              startup_test_assert (prim_string_concat "static U16 fold keeps the boxed update in " name)
+                (array_fold_fixture_check compiler name (array_fold_fixture_boxed compiler)) in
             [reduction "fold_sum" MirAdd False, reduction "fold_sum_rev" MirAdd True,
              reduction "fold_sub" MirSub False, reduction "fold_sub_rev" MirSub True,
              reduction "fold_mul" MirMul False, reduction "fold_mul_rev" MirMul True,
@@ -168,6 +207,11 @@ def native_array_fold_tests (_ : Unit) : List StartupTest :=
              reduction "fold_xor" MirXor False, reduction "fold_xor_rev" MirXor True,
              startup_test_assert "a repeated element keeps the boxed update"
                (array_fold_fixture_check compiler "fold_twice" (array_fold_fixture_boxed compiler)),
+             startup_test_assert "nested U16 fold uses both source operands and the low literal bits in order"
+               (array_fold_fixture_check compiler "fold_mixed" (array_fold_fixture_loop array_fold_fixture_nested)),
+             startup_test_assert "level zero retains the single-operation fold and boxes the nested update"
+               (array_fold_fixture_baseline compiler),
+             boxed "fold_element_twice", boxed "fold_total_twice", boxed "fold_shift", boxed "fold_deep", boxed "fold_computed",
              startup_test_assert "a short payload retains ordinary checked indexing" (array_fold_fixture_uses_seed compiler "short_fold" False),
              startup_test_assert "an empty array fold returns its seed without a data object" (array_fold_fixture_uses_seed compiler "empty_fold" True)]
           end end end;

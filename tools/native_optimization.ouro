@@ -1,0 +1,205 @@
+import "native_build_args.ouro", "../compiler/native/mir_model.ouro",
+  "../compiler/source_name_index.ouro", "../std/fs.ouro", "../std/parse.ouro",
+  "../std/stringx.ouro", "../std/utf8_scalar.ouro";
+
+private def native_profile_kib : Nat := 1024;
+private def native_profile_config_bytes : Nat := 64 * native_profile_kib;
+private def native_profile_count_bytes : Nat := native_profile_kib * native_profile_kib;
+private def native_profile_count_rows : Nat := 4 * native_profile_kib;
+
+private def native_profile_lines (A : Type) (text : String) (byte_limit row_limit : Nat)
+    (initial : A) (step : A -> String -> Either String A) : Either String A :=
+    if byte_limit < str_len text then Left String A "byte limit exceeded"
+    else (fix read (rows : List String) (number left : Nat) (state : A) : Either String A :=
+      match rows with
+      | Nil => Right String A state
+      | Cons raw rest =>
+        let last := nullb String rest in
+        if last && str_null raw then Right String A state
+        else match left with
+        | Z => Left String A "row limit exceeded"
+        | S remaining =>
+          let line := if last then raw else fromMaybe String raw (str_strip_suffix raw "\r") in
+          match step state line with
+          | Left cause => Left String A (str_cat4 "line " (str_of_nat number) ": " cause)
+          | Right next => read rest (S number) remaining next
+          end
+        end
+      end) (str_split_str_go row_limit text "\n") 1 row_limit initial;
+
+private def native_profile_word (toml : Bool) (value expected : String) : Bool :=
+    if toml then str_eq value (str_cat3 "\"" expected "\"") || str_eq value (str_cat3 "'" expected "'")
+    else str_eq value expected;
+
+private def native_profile_level (toml : Bool) (value : String) : Maybe NativeOptLevel :=
+    if str_eq value "0" then Just NativeOptLevel NativeOpt0
+    else if str_eq value "1" then Just NativeOptLevel NativeOpt1
+    else if str_eq value "2" then Just NativeOptLevel NativeOpt2
+    else if str_eq value "3" then Just NativeOptLevel NativeOpt3
+    else if native_profile_word toml value "s" then Just NativeOptLevel NativeOptS
+    else if native_profile_word toml value "z" then Just NativeOptLevel NativeOptZ
+    else Nothing NativeOptLevel;
+
+private def native_profile_lto (toml : Bool) (value : String) : Maybe NativeLto :=
+    if native_profile_word toml value "off" then Just NativeLto NativeLtoOff
+    else if native_profile_word toml value "thin" then Just NativeLto NativeLtoThin
+    else if native_profile_word toml value "fat" then Just NativeLto NativeLtoFat
+    else Nothing NativeLto;
+
+private def native_profile_set (policy : NativeOptimization) (toml : Bool) (key value : String)
+    : Either String NativeOptimization :=
+    let (NativeOptimizationOf level lto incremental weight) := policy in
+    let bad := Left String NativeOptimization (str_cat4 "invalid " key " value: " value) in
+    if str_eq key "opt-level" then match native_profile_level toml value with
+      | Nothing => bad
+      | Just parsed => Right String NativeOptimization (NativeOptimizationOf parsed lto incremental weight)
+      end
+    else if str_eq key "lto" then match native_profile_lto toml value with
+      | Nothing => bad
+      | Just parsed => Right String NativeOptimization (NativeOptimizationOf level parsed incremental weight)
+      end
+    else if str_eq key "incremental" then
+      if str_eq value "true" || str_eq value "false" then Right String NativeOptimization
+        (NativeOptimizationOf level lto (str_eq value "true") weight)
+      else bad
+    else Left String NativeOptimization (str_concat "unknown key: " key);
+
+private def native_profile_preset (name : String) : Either String NativeOptimization :=
+    let preset (level : NativeOptLevel) (mode : NativeLto) (incremental : Bool) :=
+      Right String NativeOptimization (NativeOptimizationOf level mode incremental (native_opt_weight native_opt_default)) in
+    if str_eq name "dev" then preset NativeOpt1 NativeLtoOff True
+    else if str_eq name "release" then preset NativeOpt3 NativeLtoThin True
+    else if str_eq name "dist" then preset NativeOpt3 NativeLtoFat False
+    else Left String NativeOptimization (str_concat "unknown --profile: " name);
+
+private inductive NativeProfileTable : Type :=
+  | NativeProfileTableOf : String -> List String -> List String -> NativeOptimization -> NativeProfileTable;
+
+private def native_profile_row (selected : String) (table : NativeProfileTable) (raw : String)
+    : Either String NativeProfileTable :=
+    let (NativeProfileTableOf section sections keys policy) := table in
+    let bad := Left String NativeProfileTable in
+    let bytes := str_codes raw in
+    let allowed (c : Nat) := is_tab c || (ch_space <= c && neb_nat c ch_del) in
+    if notb (all Nat allowed bytes) then bad "invalid control byte"
+    else if let Nothing := utf8_length bytes then bad "invalid UTF-8"
+    else let line := str_trim (str_before raw "#") in
+      if str_null line then Right String NativeProfileTable table
+      else if str_starts line "[" then
+        if str_eq line "[profile.dev]" || str_eq line "[profile.release]" || str_eq line "[profile.dist]" then
+          if mem String str_eq line sections then bad (str_concat "duplicate table: " line)
+          else Right String NativeProfileTable (NativeProfileTableOf line (Cons String line sections) [] policy)
+        else bad (str_concat "unknown profile table: " line)
+      else if str_null section then bad "expected a profile table before its keys"
+      else match str_split_first line "=" with
+        | Nothing => bad "expected key = value"
+        | Just pair =>
+          let (MkPair left right) := pair in
+          let key := str_trim left in
+          if mem String str_eq key keys then bad (str_concat "duplicate key: " key)
+          else match native_profile_set policy True key (str_trim right) with
+            | Left cause => bad cause
+            | Right updated => Right String NativeProfileTable (NativeProfileTableOf section sections
+                (Cons String key keys) (if str_eq section selected then updated else policy))
+            end
+        end;
+
+def native_optimization_profile (profile config : Maybe String) : Either String NativeOptimization :=
+    match config with
+    | Nothing => match profile with
+      | Nothing => Right String NativeOptimization native_opt_default
+      | Just name => native_profile_preset name
+      end
+    | Just text =>
+      let name := fromMaybe String "dev" profile in
+      match native_profile_preset name with
+      | Left cause => Left String NativeOptimization cause
+      | Right preset =>
+        let selected := str_cat3 "[profile." name "]" in
+        let initial := NativeProfileTableOf "" [] [] preset in
+        match native_profile_lines NativeProfileTable text native_profile_config_bytes native_profile_kib
+            initial (native_profile_row selected) with
+        | Left cause => Left String NativeOptimization cause
+        | Right table => let (NativeProfileTableOf _ _ _ policy) := table in Right String NativeOptimization policy
+        end
+      end
+    end;
+
+private def native_profile_override (policy : NativeOptimization) (key : String) (value : Maybe String)
+    : Either String NativeOptimization := match value with
+    | Nothing => Right String NativeOptimization policy
+    | Just token => native_profile_set policy False key token
+    end;
+
+def native_optimization_overrides (tuning : NativeBuildTuning) (policy : NativeOptimization)
+    : Either String NativeOptimization :=
+    let (NativeBuildTuningOf _ level lto incremental _ _) := tuning in
+    let? (Left, Right) : Either String NativeOptimization do
+      let with_level : NativeOptimization := (native_profile_override policy "opt-level" level)?;
+      let with_lto : NativeOptimization := (native_profile_override with_level "lto" lto)?;
+      let result : NativeOptimization := (native_profile_override with_lto "incremental" incremental)?;
+      result
+    end;
+
+private def native_profile_count (digits : String) : Maybe Nat :=
+    let width := str_len digits in
+    if width < 20 || (eq_nat width 20 && str_le digits "18446744073709551615") then parse_nat digits
+    else Nothing Nat;
+
+private def native_profile_count_row (index : SourceNameIndex) (line : String) : Either String SourceNameIndex :=
+    let bad := Left String SourceNameIndex in
+    match str_split_first line "\t" with
+    | Nothing => bad "expected NAME<TAB>COUNT"
+    | Just pair =>
+      let (MkPair name digits) := pair in
+      if str_null name || 255 < str_len name then bad "invalid function name length"
+      else let bytes := str_codes name in
+        if notb (all Nat is_graph bytes) then bad "expected a printable ASCII function name without spaces"
+        else match native_profile_count digits with
+          | Nothing => bad "expected an unsigned 64-bit decimal count"
+          | Just count =>
+            let updated := source_name_index_insert_fresh bytes count index in
+            if let SourceNameIndexEmpty := updated then bad (str_concat "duplicate function: " name)
+            else Right String SourceNameIndex updated
+          end
+    end;
+
+def native_optimization_counts (policy : NativeOptimization) (text : String) : Either String NativeOptimization :=
+    match native_profile_lines SourceNameIndex text native_profile_count_bytes native_profile_count_rows
+        SourceNameIndexEmpty native_profile_count_row with
+    | Left cause => Left String NativeOptimization cause
+    | Right index =>
+      let weight (name : List Nat) := fromMaybe Nat 0 (source_name_index_lookup name index) in
+      Right String NativeOptimization (NativeOptimizationOf (native_opt_level policy) (native_opt_lto policy)
+        (native_opt_incremental policy) weight)
+    end;
+
+private def native_profile_file (option path : String) (parse : String -> Either String NativeOptimization)
+    : IO (Either String NativeOptimization) :=
+    let prefix := str_cat4 option " " path ": " in
+    let fail (cause : String) := io_pure (Either String NativeOptimization)
+      (Left String NativeOptimization (str_concat prefix cause)) in
+    if str_null path || str_contains path (str_of_codes [ch_nul]) then fail "invalid path"
+    else match! fs_read_checked path with
+    | Left cause => fail (fs_error_message cause)
+    | Right text => io_pure (Either String NativeOptimization)
+        (mapLeft String NativeOptimization String (str_concat prefix) (parse text))
+    end;
+
+def native_resolve_optimization (tuning : NativeBuildTuning) : IO (Either String NativeOptimization) :=
+    let (NativeBuildTuningOf profile _ _ _ path counts) := tuning in
+    let config := match path with
+      | Nothing => io_pure (Either String NativeOptimization) (native_optimization_profile profile (Nothing String))
+      | Just file => native_profile_file "--profile-file" file
+          (fun (text : String) => native_optimization_profile profile (Just String text))
+      end in
+    match! config with
+    | Left cause => io_pure (Either String NativeOptimization) (Left String NativeOptimization cause)
+    | Right preset => match native_optimization_overrides tuning preset with
+      | Left cause => io_pure (Either String NativeOptimization) (Left String NativeOptimization cause)
+      | Right result => match counts with
+        | Nothing => io_pure (Either String NativeOptimization) (Right String NativeOptimization result)
+        | Just file => native_profile_file "--profile-use" file (native_optimization_counts result)
+        end
+      end
+    end;

@@ -1,6 +1,6 @@
 -- Internal checked-Core managed lowering. Machine/raw functions retain their
 -- existing ABI; ordinary captured values use the managed object ABI v1.
-import "managed_symbol_index.ouro", "../erasure_checked.ouro", "nat_index.ouro", "../erasure.ouro", "../source_text.ouro", "mir_model.ouro", "lower_model.ouro",
+import "managed_symbol_index.ouro", "managed_u32_summary.ouro", "../erasure_checked.ouro", "nat_index.ouro", "../erasure.ouro", "../source_text.ouro", "mir_model.ouro", "lower_model.ouro",
   "x64.ouro", "pe_model.ouro", "codegen_model.ouro", "../primitive_model.ouro",
   "../file_check_model.ouro", "../file_check_environment.ouro", "../primitive_check.ouro",
   "lower_boundary.ouro", "lower_loop.ouro",
@@ -11,12 +11,15 @@ import "managed_symbol_index.ouro", "../erasure_checked.ouro", "nat_index.ouro",
 inductive ManagedProgramParts : Type :=
   | ManagedProgramOf : CheckedProgram -> List LowerContract -> MirProgram -> ManagedProgramParts;
 
+inductive ManagedBindingContext : Type :=
+  | ManagedBindingContextOf : List PrimitiveResolved -> NativeOptimization -> Maybe Nat -> NatIndex Nat -> ManagedBindingContext;
+
 -- Name and contract lookups keep the first occurrence. Role and intrinsic
 -- lists retain all matches in checked declaration order.
 inductive ManagedLookups : Type :=
   | ManagedLookupsOf : (Nat -> Maybe (Pair (List Nat) Nat)) -> (Nat -> Bool)
       -> (Nat -> CoreTerm -> CheckResult CoreTerm) -> List Entry -> (List Nat -> Maybe Nat)
-      -> List PrimitiveResolved -> ManagedLookups;
+      -> ManagedBindingContext -> ManagedLookups;
 
 inductive ManagedCompiler : Type :=
   | ManagedCompilerUsing : CheckedProgram -> List Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat
@@ -36,7 +39,7 @@ private def managed_compiler_from_symbols (program : CheckedProgram) (types : Li
     ManagedCompilerUsing program types allocator collector release inspect exit base
       (nat_index_lookup_from LowerContract lower_contract_id contracts) environment
       (ManagedLookupsOf names is_type (erasure_prepare_in environment is_type) roles symbols
-        (primitive_environment entries)) False;
+        (ManagedBindingContextOf (primitive_environment entries) native_opt_default (Nothing Nat) (NatIndexEmpty Nat))) False;
 
 def managed_compiler_from_program (program : CheckedProgram) (types : List Nat)
     (allocator collector release inspect exit base : Nat) (contracts : List LowerContract)
@@ -96,8 +99,34 @@ def managed_compiler_lookups (compiler : ManagedCompiler) : ManagedLookups :=
 def managed_compiler_roles (compiler : ManagedCompiler) : List Entry :=
     let (ManagedLookupsOf _ _ _ roles _ _) := managed_compiler_lookups compiler in roles;
 
+private def managed_compiler_context (compiler : ManagedCompiler) : ManagedBindingContext :=
+    let (ManagedLookupsOf _ _ _ _ _ context) := managed_compiler_lookups compiler in context;
+
 def managed_compiler_bindings (compiler : ManagedCompiler) : List PrimitiveResolved :=
-    let (ManagedLookupsOf _ _ _ _ _ bindings) := managed_compiler_lookups compiler in bindings;
+    let (ManagedBindingContextOf bindings _ _ _) := managed_compiler_context compiler in bindings;
+
+def managed_compiler_optimization (compiler : ManagedCompiler) : NativeOptimization :=
+    let (ManagedBindingContextOf _ policy _ _) := managed_compiler_context compiler in policy;
+
+def managed_compiler_optimized (policy : NativeOptimization) (entry : Nat) (compiler : ManagedCompiler) : ManagedCompiler :=
+    let (ManagedCompilerUsing program types allocator collector release inspect exit base raw environment lookups linked)
+        := compiler in
+    let (ManagedLookupsOf names is_type prepare roles symbols context) := lookups in
+    let (ManagedBindingContextOf bindings _ _ _) := context in
+    let global := match native_opt_lto policy with | NativeLtoFat => native_opt_unbox policy
+      | NativeLtoOff | NativeLtoThin => False end in
+    let updated := if global then
+      ManagedBindingContextOf bindings policy (Just Nat entry)
+        (managed_u32_link_sites environment (fun (id : Nat) => if let Just _ := raw id then True else False) entry)
+      else ManagedBindingContextOf bindings policy (Nothing Nat) (NatIndexEmpty Nat) in
+    ManagedCompilerUsing program types allocator collector release inspect exit base raw environment
+      (ManagedLookupsOf names is_type prepare roles symbols updated) linked;
+
+def managed_compiler_u32_sites (compiler : ManagedCompiler) (id : Nat) : Nat :=
+    if managed_compiler_linked compiler then
+      let (ManagedBindingContextOf _ _ _ counts) := managed_compiler_context compiler in
+      match nat_index_lookup Nat counts id with | Nothing => 1 | Just sites => sites end
+    else 1;
 
 def managed_descriptor (compiler : ManagedCompiler) (kind : Nat) : Nat :=
     match compiler with | ManagedCompilerUsing _ _ _ _ _ _ _ base _ _ _ _ => add base kind end;
@@ -112,9 +141,13 @@ def managed_compiler_label (compiler : ManagedCompiler) (id : Nat) : Either Nati
       | Just item => let (MkPair name _) := item in Right NativeLowerError (List Nat) name end end;
 
 def managed_compiler_with_raw (compiler : ManagedCompiler) (contracts : List LowerContract) : ManagedCompiler :=
-    match compiler with | ManagedCompilerUsing program types allocator collector release inspect exit base _ environment lookups linked =>
-      ManagedCompilerUsing program types allocator collector release inspect exit base
-        (nat_index_lookup_from LowerContract lower_contract_id contracts) environment lookups linked end;
+    let (ManagedCompilerUsing program types allocator collector release inspect exit base _ environment lookups linked)
+        := compiler in
+    let updated := ManagedCompilerUsing program types allocator collector release inspect exit base
+      (nat_index_lookup_from LowerContract lower_contract_id contracts) environment lookups linked in
+    -- Raw callees no longer contain managed bridges. Rebuild the counts for this contract set.
+    let (ManagedBindingContextOf _ policy entry _) := managed_compiler_context compiler in
+    match entry with | Nothing => updated | Just id => managed_compiler_optimized policy id updated end;
 
 -- Module envelopes select ordinary definitions. They do not prove source ownership.
 def managed_source_spelling (requested spelling : List Nat) : Bool :=

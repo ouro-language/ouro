@@ -4,7 +4,7 @@ import "codegen_model.ouro", "image_types.ouro", "x64.ouro", "pe_model.ouro", "m
   "../source_name_index.ouro";
 import "pe.ouro" exposing (pe_checked_fragment);
 import "../../std/string.ouro" exposing (str_join);
-import "../../std/string_prims.ouro" exposing (String, prim_string_length);
+import "../../std/string_prims.ouro" exposing (String, prim_string_length, prim_string_byte_at);
 
 def codegen_atom_instruction (atom : CodegenAtom) : Maybe X64Instruction := match atom with
     | CodegenInstruction instruction => Just X64Instruction instruction
@@ -193,6 +193,54 @@ def codegen_assemble (atoms : List CodegenAtom) (base : Nat) (initial : Nat) : E
     match codegen_measure atoms initial with | Left err => Left NativeCodegenError CodegenEncoded err
     | Right layout => match layout with | CodegenLayoutOf labels measured =>
       codegen_emit_measured labels base measured initial end end;
+
+private def codegen_match_body_bytes (body : String) (size : Nat) : List Nat -> Nat -> Maybe Nat :=
+    fix scan (bytes : List Nat) (position : Nat) : Maybe Nat := match bytes with
+      | Nil => Just Nat position
+      | Cons byte rest => if position < size && eq_nat byte (prim_string_byte_at body position)
+          then scan rest (S position) else Nothing Nat
+      end;
+
+private def codegen_same_relative_fixup (expected actual : PeFixup) : Bool :=
+    if let PeRel32 section field origin target := expected then
+      if let PeRel32 stored_section stored_field stored_origin stored_target := actual then
+        let same_target := match target with
+          | PeSymbolTarget id => if let PeSymbolTarget key := stored_target then eq_nat id key else False
+          | PeImportTarget id => if let PeImportTarget key := stored_target then eq_nat id key else False end in
+        pe_section_equal section stored_section && eq_nat field stored_field && eq_nat origin stored_origin && same_target
+      else False
+    else False;
+
+private def codegen_match_fixups : List PeFixup -> List PeFixup -> Maybe (List PeFixup) :=
+    fix consume (expected : List PeFixup) (stored : List PeFixup) : Maybe (List PeFixup) := match expected with
+      | Nil => Just (List PeFixup) stored
+      | Cons first rest => if let Cons actual tail := stored then
+          if codegen_same_relative_fixup first actual then consume rest tail else Nothing (List PeFixup)
+        else Nothing (List PeFixup)
+      end;
+
+-- The body cursor starts at zero. Labels and relative fixups include the prolog.
+def codegen_matches_body (atoms : List CodegenAtom) (initial : Nat) (body : String) (fixups : List PeFixup) : Bool :=
+    match codegen_measure atoms initial with | Left _ => False
+    | Right layout => let (CodegenLayoutOf labels measured) := layout in
+      let size := prim_string_length body in
+      let check_bytes := codegen_match_body_bytes body size in
+      let lookup := codegen_label_lookup labels in
+      (fix check (items : List CodegenMeasured) (position : Nat) (remaining : List PeFixup) : Bool :=
+        match items with
+        | Nil => eq_nat position size && nullb PeFixup remaining
+        | Cons item rest => let (CodegenMeasuredAtom atom saved) := item in
+          let offset := initial + position in
+          let bytes := match atom with
+            | CodegenJump _ | CodegenJumpIf _ _ => codegen_encode_atom_with lookup offset atom
+            | CodegenInstruction _ | CodegenDirectCall _ | CodegenImportCall _ | CodegenSymbolAddress _ _
+            | CodegenMark _ | CodegenBoundary _ _ => Right NativeCodegenError (List Nat) saved end in
+          match bytes with | Left _ => False | Right expected =>
+            match check_bytes expected position with | Nothing => False | Just next =>
+              match codegen_match_fixups (codegen_atom_fixups offset atom) remaining with
+              | Nothing => False | Just tail => check rest next tail end end end
+        end) measured 0 fixups
+    end;
 
 inductive CodegenBuffer : Type :=
   | CodegenBufferOf : String -> List PeFixup -> List NativeCallSite -> CodegenBuffer;
