@@ -10,8 +10,9 @@ import struct
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -156,6 +157,13 @@ def native_fixture(root: Path) -> dict:
             "inputs": inputs, "inputs_sha256": key,
             "producer": {"origin": "c-hosted", "image": producer, "receipt": receipt_ref,
                          "manifest": manifest_ref, "seed": seed, "seed_receipt": seed_receipt_ref}, "stages": stages, "behavior": behavior}
+
+
+@contextmanager
+def temporary_native_fixture():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        yield root, native_fixture(root)
 
 
 class SelfhostBootstrapEvidenceTests(unittest.TestCase):
@@ -372,9 +380,7 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
         return report
 
     def test_native_wire_protocol_requires_separate_equality_behavior_and_provenance(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            result = native_fixture(root)
+        with temporary_native_fixture() as (root, result):
             shared = result["behavior"][0]["stderr"]
             for row in [*result["stages"], *result["behavior"]]:
                 row["stderr"] = shared
@@ -392,9 +398,7 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
             self.assertFalse(report["summary"]["isolated_host_accepted"])
 
     def test_native_missing_or_skipped_behavior_cannot_use_stage_equality(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            result = native_fixture(root)
+        with temporary_native_fixture() as (root, result):
             mutations = [([], "behavior is missing"), (result["behavior"][:-1], "behavior is missing")]
             for behavior, message in mutations:
                 changed = {**result, "behavior": behavior}
@@ -407,9 +411,7 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
                 self.assert_native_failure(root, changed, message)
 
     def test_native_missing_failed_or_reordered_stages_are_rejected(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            result = native_fixture(root)
+        with temporary_native_fixture() as (root, result):
             for stages in ([], result["stages"][:-1], list(reversed(result["stages"])), [result["stages"][0]] * 3):
                 with self.subTest(stages=[row["stage"] for row in stages]):
                     self.assert_native_failure(root, {**result, "stages": stages}, "ordered N1, N2, N3")
@@ -431,15 +433,11 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
         for name, message in (("compiler/native_wire.ouro", "stale native evidence file"),
                               ("_build/P.exe", "stale native evidence file"), ("_build/N1.exe", "stale native evidence file"),
                               ("_build/seed", "stale native evidence file")):
-            with self.subTest(path=name), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                result = native_fixture(root)
+            with self.subTest(path=name), temporary_native_fixture() as (root, result):
                 with (root / name).open("ab") as stream:
                     stream.write(b"changed")
                 self.assert_native_failure(root, result, message)
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            result = native_fixture(root)
+        with temporary_native_fixture() as (root, result):
             self.assert_native_failure(root, {**result, "source_revision": "2" * 40}, "source revision")
             changed = copy.deepcopy(result)
             changed["producer"]["origin"] = "native-seed"
@@ -449,9 +447,7 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
             self.assert_native_failure(root, changed, "ordered source closure")
 
     def test_native_incomplete_p_and_failed_seed_receipts_are_rejected(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            result = native_fixture(root)
+        with temporary_native_fixture() as (root, result):
             ref = result["producer"]["receipt"]
             path = root / ref["path"]
             receipt = json.loads(path.read_text(encoding="utf-8"))
@@ -460,9 +456,7 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
             path.write_text(json.dumps(receipt), encoding="utf-8")
             ref["sha256"] = evidence.sha256_file(path)
             self.assert_native_failure(root, result, "P build source inventory is incomplete")
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            result = native_fixture(root)
+        with temporary_native_fixture() as (root, result):
             path = root / "_build/seed-work/report.json"
             seed_report = json.loads(path.read_text(encoding="utf-8"))
             seed_report["pass"] = False
@@ -484,16 +478,12 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
             result = inspect(path, *args, **kwargs)
             return {**result, "sha256": "0" * 64}
 
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            result = native_fixture(root)
+        with temporary_native_fixture() as (root, result):
             with patch.object(native, "inspect_image", side_effect=inspect_changed):
                 self.assert_native_failure(root, result, "image changed during inspection")
 
     def test_native_complete_image_comparison_rejects_changed_runtime_tail(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            result = native_fixture(root)
+        with temporary_native_fixture() as (root, result):
             path = root / "_build/N3.exe"
             data = bytearray(path.read_bytes())
             data[-1] = 1
@@ -507,18 +497,14 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
     def test_native_seed_receipt_must_bind_the_second_bridge_package(self):
         import bootstrap_inputs
 
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            result = native_fixture(root)
+        with temporary_native_fixture() as (root, result):
             for name in (bootstrap_inputs.BRIDGE2_ARCHIVE, bootstrap_inputs.BRIDGE2_MANIFEST):
                 (root / name).write_bytes(b"second bridge fixture")
             self.assert_native_failure(root, result, "C seed second bridge inventory is incomplete")
 
     def test_native_seed_truthy_non_boolean_pass_is_rejected(self):
         for value in ("false", 1, None):
-            with self.subTest(seed_pass=value), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                result = native_fixture(root)
+            with self.subTest(seed_pass=value), temporary_native_fixture() as (root, result):
                 path = root / "_build/seed-work/report.json"
                 seed_report = json.loads(path.read_text(encoding="utf-8"))
                 if value is None:
@@ -537,9 +523,7 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
     def test_native_stage_images_cannot_physically_alias_seeds_producers_or_stages(self):
         for kind in ("hardlink", "resolved"):
             for stage, target in ((1, 0), (2, 1), (2, 0)):
-                with self.subTest(kind=kind, stage=stage, target=target), tempfile.TemporaryDirectory() as tmp:
-                    root = Path(tmp)
-                    result = native_fixture(root)
+                with self.subTest(kind=kind, stage=stage, target=target), temporary_native_fixture() as (root, result):
                     name = result["stages"][stage]["image"]["path"]
                     other = result["stages"][target]["image"]["path"]
                     if kind == "hardlink":
@@ -555,9 +539,7 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
 
                         with patch.object(evidence, "native_path", side_effect=resolved_alias):
                             self.assert_native_failure(root, result, "image aliases another")
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            result = native_fixture(root)
+        with temporary_native_fixture() as (root, result):
             producer = result["producer"]
             output = root / producer["image"]["path"]
             output.unlink()
@@ -570,9 +552,7 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
             producer["receipt"]["sha256"] = evidence.sha256_file(receipt_path)
             result["stages"][0]["producer_after_sha256"] = producer["image"]["sha256"]
             self.assert_native_failure(root, result, "image aliases another")
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            result = native_fixture(root)
+        with temporary_native_fixture() as (root, result):
             original = evidence.native_units
             calls = 0
 
@@ -593,9 +573,7 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
     def test_native_program_images_cannot_physically_alias_stages_or_other_programs(self):
         for kind in ("hardlink", "resolved"):
             for target in ("producer", "previous-stage", "other-stage", "program"):
-                with self.subTest(kind=kind, target=target), tempfile.TemporaryDirectory() as tmp:
-                    root = Path(tmp)
-                    result = native_fixture(root)
+                with self.subTest(kind=kind, target=target), temporary_native_fixture() as (root, result):
                     row = result["behavior"][1 if target == "program" else 0]
                     program = row["programs"][0]
                     targets = {"producer": row["compiler"], "previous-stage": result["stages"][0]["image"],
@@ -618,9 +596,7 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
 
     def test_native_windows_case_and_resolved_oracle_alias_are_rejected(self):
         for directory in ("_BUILD", "_CACHE"):
-            with self.subTest(directory=directory), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                result = native_fixture(root)
+            with self.subTest(directory=directory), temporary_native_fixture() as (root, result):
                 name = directory + "/oracle.golden"
                 path = root / name
                 path.parent.mkdir(exist_ok=True)
@@ -630,9 +606,7 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
                 result["behavior"][0]["checks"][0]["expected_stdout"] = ref
                 with patch.object(evidence, "NATIVE_WINDOWS_PATHS", True):
                     self.assert_native_failure(root, result, "expectation is a build/cache output")
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            result = native_fixture(root)
+        with temporary_native_fixture() as (root, result):
             check = result["behavior"][0]["checks"][0]
             original = evidence.native_path
 
@@ -648,9 +622,7 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
 
     def test_native_source_owned_hardlink_oracle_cannot_alias_raw_output(self):
         for target in ("raw", "later-raw", "later-image", "build-manifest"):
-            with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                result = native_fixture(root)
+            with self.subTest(target=target), temporary_native_fixture() as (root, result):
                 row = result["behavior"][0]
                 check = row["checks"][0]
                 ref = check["expected_stdout"]
@@ -671,9 +643,7 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
     def test_native_emission_requires_exact_stdout_and_preserves_diagnostic_stderr(self):
         for label in ("stage", "program"):
             for transcript in ("generic", "wrong-path", "empty", "truncated", "crlf"):
-                with self.subTest(emission=label, transcript=transcript), tempfile.TemporaryDirectory() as tmp:
-                    root = Path(tmp)
-                    result = native_fixture(root)
+                with self.subTest(emission=label, transcript=transcript), temporary_native_fixture() as (root, result):
                     row = result["stages"][0] if label == "stage" else result["behavior"][0]["programs"][0]
                     path = root / row["stdout"]["path"]
                     transcripts = {"generic": b"EMIT_OK\n", "wrong-path": b"_build/wrong.exe\n", "empty": b"",
@@ -682,9 +652,7 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
                     path.write_bytes(transcripts[transcript])
                     row["stdout"]["sha256"] = evidence.sha256_file(path)
                     self.assert_native_failure(root, result, "stdout does not name the emitted image exactly")
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            result = native_fixture(root)
+        with temporary_native_fixture() as (root, result):
             ref = result["stages"][0]["stderr"]
             path = root / ref["path"]
             path.write_bytes(b"diagnostic: phase sample\n")
@@ -693,9 +661,7 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
             self.assertEqual((report["summary"]["status"], code), ("pass", 0), report)
 
     def test_native_dependency_addition_during_collection_fails_closed(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            result = native_fixture(root)
+        with temporary_native_fixture() as (root, result):
             original = evidence.native_units
             calls = 0
 
@@ -711,9 +677,7 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
                 self.assert_native_failure(root, result, "dependency inventory changed during collection")
 
     def test_native_behavior_assertions_reject_wrong_output_and_compiler(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            result = native_fixture(root)
+        with temporary_native_fixture() as (root, result):
             changed = copy.deepcopy(result)
             changed["behavior"][0]["compiler"] = result["producer"]["image"]
             self.assert_native_failure(root, changed, "compiler or inputs changed")
@@ -749,9 +713,7 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
             self.assert_native_failure(root, changed, "stdout differs")
 
     def test_native_invalid_paths_schema_and_signed_images_fail_closed(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            result = native_fixture(root)
+        with temporary_native_fixture() as (root, result):
             self.assert_native_failure(root, {**result, "kind": evidence.REPORT_KIND}, "unsupported native observation schema")
             self.assert_native_failure(root, {**result, "schema_version": True}, "unsupported native observation schema")
             changed = copy.deepcopy(result)
@@ -815,9 +777,7 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
         for role in ("golden", "raw"):
             for alias in ("direct", "hardlink"):
                 for status in ("pass", "failed"):
-                    with self.subTest(role=role, alias=alias, status=status), tempfile.TemporaryDirectory() as tmp:
-                        root = Path(tmp)
-                        result = native_fixture(root)
+                    with self.subTest(role=role, alias=alias, status=status), temporary_native_fixture() as (root, result):
                         if role == "golden":
                             ref = result["behavior"][0]["checks"][0]["expected_stdout"]
                             source = root / ref["path"]
@@ -863,9 +823,7 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
             self.assertEqual(output.read_bytes(), payload)
 
     def test_native_output_cannot_overwrite_a_stale_derived_seed_report(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            result = native_fixture(root)
+        with temporary_native_fixture() as (root, result):
             name = "_build/seed-work/report.json"
             output = root / name
             payload = (json.dumps({"kind": evidence.NATIVE_REPORT_KIND}) + "\n").encode()
@@ -886,9 +844,7 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
             self.assertEqual(output.read_bytes(), payload)
 
     def test_native_output_refreshes_an_independent_existing_report(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            result = native_fixture(root)
+        with temporary_native_fixture() as (root, result):
             observation = root / "_build/native-result.json"
             observation.write_text(json.dumps(result), encoding="utf-8")
             output = root / "_build/native-output.json"

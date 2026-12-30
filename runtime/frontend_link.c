@@ -6728,6 +6728,8 @@ static int cgb_may_select(ouro_v **instructions, int count, ouro_v *term)
 		ouro_v *left;
 		unsigned long dest, source;
 
+		if (last == 0)
+			return 0;
 		if (count == 2)
 			return cgb_register_candidate(last) && (last->tag == 0 || last->tag == 1);
 		left = OURO_F(last, 2);
@@ -8063,160 +8065,45 @@ ouro_v *ouro_wrap_pe_plan_fixups(ouro_v *raw)
 	return ouro_clos(pe_plan_sections, ouro_cons(raw, 0));
 }
 #else
-ouro_v *ouro_wrap_check_environment_from_entries(ouro_v *raw)
-{
-	return raw;
-}
+#define DEFINE_IDENTITY_WRAPPER(name)   \
+	ouro_v *name(ouro_v *raw)       \
+	{                               \
+		return raw;             \
+	}
 
-ouro_v *ouro_wrap_managed_source_symbol_using(ouro_v *raw)
-{
-	return raw;
-}
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_check_environment_from_entries)
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_managed_source_symbol_using)
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_managed_source_spelling)
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_managed_prepare_rechecked)
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_lower_function_indexed)
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_managed_finish_plan)
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_check_module)
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_lower_recheck_program)
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_lower_normalize)
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_lower_make_contract_indexed)
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_managed_global_function)
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_mir_check_bounds)
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_mir_reachable)
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_mir_check_function)
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_codegen_prepare_step)
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_x64_encode)
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_codegen_assemble)
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_mir_live_facts)
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_mir_live_summary_step)
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_codegen_parts)
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_codegen_live_instructions)
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_codegen_block_instructions)
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_codegen_clear_planned_roots)
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_codegen_instruction)
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_codegen_block)
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_codegen_body)
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_mir_gc_infer)
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_mir_gc_annotate)
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_mir_gc_check)
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_pe_run_byte_check)
+DEFINE_IDENTITY_WRAPPER(ouro_wrap_pe_plan_fixups)
 
-ouro_v *ouro_wrap_managed_source_spelling(ouro_v *raw)
-{
-	return raw;
-}
-
-ouro_v *ouro_wrap_managed_prepare_rechecked(ouro_v *raw)
-{
-	return raw;
-}
-
-ouro_v *ouro_wrap_lower_function_indexed(ouro_v *raw)
-{
-	return raw;
-}
-
-ouro_v *ouro_wrap_managed_finish_plan(ouro_v *raw)
-{
-	return raw;
-}
-
-ouro_v *ouro_wrap_check_module(ouro_v *raw)
-{
-	return raw;
-}
-
-ouro_v *ouro_wrap_lower_recheck_program(ouro_v *raw)
-{
-	return raw;
-}
-
-ouro_v *ouro_wrap_lower_normalize(ouro_v *raw)
-{
-	return raw;
-}
-
-ouro_v *ouro_wrap_lower_make_contract_indexed(ouro_v *raw)
-{
-	return raw;
-}
-
-ouro_v *ouro_wrap_managed_global_function(ouro_v *raw)
-{
-	return raw;
-}
-
-ouro_v *ouro_wrap_mir_check_bounds(ouro_v *raw)
-{
-	return raw;
-}
-
-ouro_v *ouro_wrap_mir_reachable(ouro_v *raw)
-{
-	return raw;
-}
-
-ouro_v *ouro_wrap_mir_check_function(ouro_v *raw)
-{
-	return raw;
-}
-
-ouro_v *ouro_wrap_codegen_prepare_step(ouro_v *raw)
-{
-	return raw;
-}
-
-ouro_v *ouro_wrap_x64_encode(ouro_v *raw)
-{
-	return raw;
-}
-
-ouro_v *ouro_wrap_codegen_assemble(ouro_v *raw)
-{
-	return raw;
-}
-
-ouro_v *ouro_wrap_mir_live_facts(ouro_v *raw)
-{
-	return raw;
-}
-
-ouro_v *ouro_wrap_mir_live_summary_step(ouro_v *raw)
-{
-	return raw;
-}
-
-ouro_v *ouro_wrap_codegen_parts(ouro_v *raw)
-{
-	return raw;
-}
-
-ouro_v *ouro_wrap_codegen_live_instructions(ouro_v *raw)
-{
-	return raw;
-}
-
-ouro_v *ouro_wrap_codegen_block_instructions(ouro_v *raw)
-{
-	return raw;
-}
-
-ouro_v *ouro_wrap_codegen_clear_planned_roots(ouro_v *raw)
-{
-	return raw;
-}
-
-ouro_v *ouro_wrap_codegen_instruction(ouro_v *raw)
-{
-	return raw;
-}
-
-ouro_v *ouro_wrap_codegen_block(ouro_v *raw)
-{
-	return raw;
-}
-
-ouro_v *ouro_wrap_codegen_body(ouro_v *raw)
-{
-	return raw;
-}
-
-ouro_v *ouro_wrap_mir_gc_infer(ouro_v *raw)
-{
-	return raw;
-}
-
-ouro_v *ouro_wrap_mir_gc_annotate(ouro_v *raw)
-{
-	return raw;
-}
-
-ouro_v *ouro_wrap_mir_gc_check(ouro_v *raw)
-{
-	return raw;
-}
-
-ouro_v *ouro_wrap_pe_run_byte_check(ouro_v *raw)
-{
-	return raw;
-}
-
-ouro_v *ouro_wrap_pe_plan_fixups(ouro_v *raw)
-{
-	return raw;
-}
+#undef DEFINE_IDENTITY_WRAPPER
 
 void ouro_fe_reset_mir_pins(void)
 {

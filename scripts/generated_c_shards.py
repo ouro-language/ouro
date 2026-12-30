@@ -246,6 +246,30 @@ def bannered_bytes(body: str, *, role: str, label: str, generator_hash: str, bou
     return b"".join((header, payload, b"\n"))
 
 
+def _c_shard(
+    body: str, *, path: Path, role: str, label: str, generator_hash: str, boundary: str,
+    provenance: str, symbols: Tuple[str, ...] = (), deps: Tuple[str, ...] = (),
+) -> ShardPlan:
+    content = bannered_bytes(
+        body, role=role, label=label, generator_hash=generator_hash, boundary=boundary, provenance=provenance,
+    )
+    return ShardPlan(
+        label=label, path=path, content=content, role=role, boundary=boundary,
+        provenance=provenance, symbols=symbols, deps=deps,
+    )
+
+
+def _whole_file_shard(
+    source: Path, body: str, out_dir: Path, label_prefix: str, generator_hash: str, *, role: str,
+) -> ShardPlan:
+    if '#include "ouro_rt.h"' not in body:
+        body = '#include "ouro_rt.h"\n' + body
+    return _c_shard(
+        body, path=out_dir / f"{role}__whole.c", role=role, label=f"{label_prefix}/{role}",
+        generator_hash=generator_hash, boundary="whole-file-fallback", provenance=rel(source),
+    )
+
+
 def frontend_lines(src: str, start: int, end: int) -> List[str]:
     # str.splitlines would also split inside C string literals at form feeds and similar separators.
     lines: List[str] = []
@@ -461,50 +485,19 @@ def split_frontend_module(
             else:
                 raw.append(line)
         items = f"{names[first - body_start]}..{names[stop - 1 - body_start]}"
-        label = f"{module_label}/p{number:02d}"
-        boundary = f"frontend-module-items:{module}:{items}"
-        piece_provenance = f"{provenance}&items={items}"
-        plans.append(
-            ShardPlan(
-                label=label,
-                path=out_dir / f"{stem}__p{number:02d}.c",
-                content=bannered_bytes(
-                    "".join(raw),
-                    role="frontend",
-                    label=label,
-                    generator_hash=generator_hash,
-                    boundary=boundary,
-                    provenance=piece_provenance,
-                ),
-                role="frontend",
-                boundary=boundary,
-                provenance=piece_provenance,
-                symbols=tuple(external),
-                deps=(header_name,),
-            )
-        )
-    label = f"{module_label}/exports"
-    boundary = f"frontend-module-exports:{module}"
-    export_provenance = f"{provenance}&exports"
-    plans.append(
-        ShardPlan(
-            label=label,
-            path=out_dir / f"{stem}__exports.c",
-            content=bannered_bytes(
-                include + "".join(lines[tail_start:]),
-                role="frontend",
-                label=label,
-                generator_hash=generator_hash,
-                boundary=boundary,
-                provenance=export_provenance,
-            ),
-            role="frontend",
-            boundary=boundary,
-            provenance=export_provenance,
-            symbols=tuple(f"ouro_export_{kind}_{module}" for kind in ("count", "name", "value")),
-            deps=(header_name,),
-        )
-    )
+        plans.append(_c_shard(
+            "".join(raw), path=out_dir / f"{stem}__p{number:02d}.c",
+            role="frontend", label=f"{module_label}/p{number:02d}", generator_hash=generator_hash,
+            boundary=f"frontend-module-items:{module}:{items}", provenance=f"{provenance}&items={items}",
+            symbols=tuple(external), deps=(header_name,),
+        ))
+    plans.append(_c_shard(
+        include + "".join(lines[tail_start:]), path=out_dir / f"{stem}__exports.c",
+        role="frontend", label=f"{module_label}/exports", generator_hash=generator_hash,
+        boundary=f"frontend-module-exports:{module}", provenance=f"{provenance}&exports",
+        symbols=tuple(f"ouro_export_{kind}_{module}" for kind in ("count", "name", "value")),
+        deps=(header_name,),
+    ))
     return plans, "split"
 
 
@@ -524,29 +517,7 @@ def frontend_shards(
                if match.start() == 0 or src[match.start() - 1] == "\n"]
     plans: List[ShardPlan] = []
     if not matches:
-        label = f"{label_prefix}/frontend"
-        body = src
-        if '#include "ouro_rt.h"' not in body:
-            body = '#include "ouro_rt.h"\n' + body
-        content = bannered_bytes(
-            body,
-            role="frontend",
-            label=label,
-            generator_hash=generator_hash,
-            boundary="whole-file-fallback",
-            provenance=rel(frontend_c),
-        )
-        plans.append(
-            ShardPlan(
-                label=label,
-                path=out_dir / "frontend__whole.c",
-                content=content,
-                role="frontend",
-                boundary="whole-file-fallback",
-                provenance=rel(frontend_c),
-            )
-        )
-        return plans
+        return [_whole_file_shard(frontend_c, src, out_dir, label_prefix, generator_hash, role="frontend")]
 
     module_counts = Counter(m.group(1) for m in matches)
     for i, m in enumerate(matches):
@@ -567,26 +538,12 @@ def frontend_shards(
         chunk = src[start:end].lstrip()
         if '#include "ouro_rt.h"' not in chunk:
             chunk = '#include "ouro_rt.h"\n' + chunk
-        label = f"{label_prefix}/frontend/{module}"
-        content = bannered_bytes(
-            chunk,
-            role="frontend",
-            label=label,
-            generator_hash=generator_hash,
-            boundary=f"frontend-module:{module}",
-            provenance=f"{rel(frontend_c)}#module={module}",
-        )
-        plans.append(
-            ShardPlan(
-                label=label,
-                path=out_dir / f"frontend__{i:03d}_{filename_fragment(module, 120, 'shard')}.c",
-                content=content,
-                role="frontend",
-                boundary=f"frontend-module:{module}",
-                provenance=f"{rel(frontend_c)}#module={module}",
-                symbols=(module,),
-            )
-        )
+        plans.append(_c_shard(
+            chunk, path=out_dir / f"frontend__{i:03d}_{filename_fragment(module, 120, 'shard')}.c",
+            role="frontend", label=f"{label_prefix}/frontend/{module}", generator_hash=generator_hash,
+            boundary=f"frontend-module:{module}", provenance=f"{rel(frontend_c)}#module={module}",
+            symbols=(module,),
+        ))
     return plans
 
 
@@ -715,29 +672,7 @@ def backend_shards(
                 shared_cache_lines[first] = shared_cache_lines[idx] = name
     del first_cache_indices
     if not clusters:
-        label = f"{label_prefix}/backend"
-        provenance = rel(backend_c)
-        body = src
-        if '#include "ouro_rt.h"' not in body:
-            body = '#include "ouro_rt.h"\n' + body
-        content = bannered_bytes(
-            body,
-            role="backend",
-            label=label,
-            generator_hash=generator_hash,
-            boundary="whole-file-fallback",
-            provenance=provenance,
-        )
-        return [
-            ShardPlan(
-                label=label,
-                path=out_dir / "backend__whole.c",
-                content=content,
-                role="backend",
-                boundary="whole-file-fallback",
-                provenance=provenance,
-            )
-        ]
+        return [_whole_file_shard(backend_c, src, out_dir, label_prefix, generator_hash, role="backend")]
 
     first = lines[start_idx].strip()
     if not (BACKEND_CACHE.fullmatch(first) or BACKEND_G_DEF.match(first) or BACKEND_LOCAL_DEF.match(first)):
@@ -767,26 +702,12 @@ def backend_shards(
         state_lines = [f'#include "{header_name}"\n']
         for cache_name in dup_sorted:
             state_lines.append(f"ouro_v *{cache_name};\n")
-        content = bannered_bytes(
-            "".join(state_lines),
-            role="backend",
-            label=f"{label_prefix}/backend/state",
-            generator_hash=generator_hash,
-            boundary="backend-duplicate-cache-state",
-            provenance=source_label,
-        )
-        plans.append(
-            ShardPlan(
-                label=f"{label_prefix}/backend/state",
-                path=out_dir / "backend__000_state.c",
-                content=content,
-                role="backend",
-                boundary="backend-duplicate-cache-state",
-                provenance=source_label,
-                symbols=tuple(dup_sorted),
-                deps=(header_name,),
-            )
-        )
+        plans.append(_c_shard(
+            "".join(state_lines), path=out_dir / "backend__000_state.c",
+            role="backend", label=f"{label_prefix}/backend/state", generator_hash=generator_hash,
+            boundary="backend-duplicate-cache-state", provenance=source_label,
+            symbols=tuple(dup_sorted), deps=(header_name,),
+        ))
 
     export_start = cluster_start
 
@@ -804,57 +725,27 @@ def backend_shards(
                 end=body_end,
                 out=raw,
             )
-        boundary = f"backend-functions:{names[0]}..{names[-1]}"
-        label = f"{label_prefix}/backend/g{chunk_start:03d}-{chunk_start + len(chunk) - 1:03d}"
-        provenance = f"{source_label}#functions={names[0]}..{names[-1]}"
-        content = bannered_bytes(
-            "".join(raw),
-            role="backend",
-            label=label,
-            generator_hash=generator_hash,
-            boundary=boundary,
-            provenance=provenance,
-        )
-        plans.append(
-            ShardPlan(
-                label=label,
-                path=out_dir / f"backend__{shard_no:03d}_{filename_fragment(names[0], 120, 'shard')}_{filename_fragment(names[-1], 120, 'shard')}.c",
-                content=content,
-                role="backend",
-                boundary=boundary,
-                provenance=provenance,
-                symbols=tuple(names),
-                deps=(header_name,),
-            )
-        )
+        first_name = filename_fragment(names[0], 120, "shard")
+        last_name = filename_fragment(names[-1], 120, "shard")
+        plans.append(_c_shard(
+            "".join(raw), path=out_dir / f"backend__{shard_no:03d}_{first_name}_{last_name}.c",
+            role="backend", label=f"{label_prefix}/backend/g{chunk_start:03d}-{chunk_start + len(chunk) - 1:03d}",
+            generator_hash=generator_hash, boundary=f"backend-functions:{names[0]}..{names[-1]}",
+            provenance=f"{source_label}#functions={names[0]}..{names[-1]}",
+            symbols=tuple(names), deps=(header_name,),
+        ))
         shard_no += 1
 
     if export_start < len(lines):
         raw = f'#include "{header_name}"\n' + "".join(
             lines[index] for index in range(export_start, len(lines))
         )
-        label = f"{label_prefix}/backend/exports"
-        provenance = f"{source_label}#exports"
-        content = bannered_bytes(
-            raw,
-            role="backend",
-            label=label,
-            generator_hash=generator_hash,
-            boundary="backend-export-table",
-            provenance=provenance,
-        )
-        plans.append(
-            ShardPlan(
-                label=label,
-                path=out_dir / f"backend__{shard_no:03d}_exports.c",
-                content=content,
-                role="backend",
-                boundary="backend-export-table",
-                provenance=provenance,
-                symbols=export_symbols,
-                deps=(header_name,),
-            )
-        )
+        plans.append(_c_shard(
+            raw, path=out_dir / f"backend__{shard_no:03d}_exports.c",
+            role="backend", label=f"{label_prefix}/backend/exports", generator_hash=generator_hash,
+            boundary="backend-export-table", provenance=f"{source_label}#exports",
+            symbols=export_symbols, deps=(header_name,),
+        ))
     return plans
 
 

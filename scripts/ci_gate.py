@@ -5778,30 +5778,28 @@ def run_gate(gate: Gate, *, out: Path, workspace: Path, allocation: Allocation,
         rc = int(p.returncode or 0)
         process_finished = time.perf_counter()
     gate_evidence = {}
+
+    def evidence_failure(message: str, error: Exception) -> int:
+        with log.open("a", encoding="utf-8") as stream:
+            stream.write(f"CI_GATE: FAIL {gate.name} {message}: {error}\n")
+        gate_evidence["process_returncode"] = rc
+        return 1
+
     if rc == 0 and smith_digest:
         try:
             gate_evidence.update(ci_results.smith_bundle_result(smith_path, gate.name, smith_digest))
         except (OSError, ValueError) as exc:
-            with log.open("a", encoding="utf-8") as stream:
-                stream.write(f"CI_GATE: FAIL {gate.name} tool or case evidence: {exc}\n")
-            gate_evidence["process_returncode"] = rc
-            rc = 1
+            rc = evidence_failure("tool or case evidence", exc)
     if rc == 0 and quality_cases:
         try:
             gate_evidence["quality_cases"] = ci_results.quality_case_results(workspace, gate.name, gate.cmd, os.environ)
         except (OSError, ValueError) as exc:
-            with log.open("a", encoding="utf-8") as stream:
-                stream.write(f"CI_GATE: FAIL {gate.name} cannot verify the quality contract results: {exc}\n")
-            gate_evidence["process_returncode"] = rc
-            rc = 1
+            rc = evidence_failure("cannot verify the quality contract results", exc)
     if rc == 0 and kernel_probe:
         try:
             gate_evidence["kernel_scale_scope"] = ci_results.kernel_scale_scope(workspace, gate.name)
         except (OSError, ValueError) as exc:
-            with log.open("a", encoding="utf-8") as stream:
-                stream.write(f"CI_GATE: FAIL {gate.name} cannot verify the kernel report: {exc}\n")
-            gate_evidence["process_returncode"] = rc
-            rc = 1
+            rc = evidence_failure("cannot verify the kernel report", exc)
     if rc == 0 and shard_report is not None:
         try:
             profile = ci_results.completed_fixture_report(
@@ -5810,18 +5808,12 @@ def run_gate(gate: Gate, *, out: Path, workspace: Path, allocation: Allocation,
             gate_evidence["fixture_ids"] = profile["completed_fixture_ids"]
             gate_evidence["compiler_shard_profile"] = profile
         except (OSError, ValueError) as exc:
-            with log.open("a", encoding="utf-8") as stream:
-                stream.write(f"CI_GATE: FAIL {gate.name} fixture evidence: {exc}\n")
-            gate_evidence["process_returncode"] = rc
-            rc = 1
+            rc = evidence_failure("fixture evidence", exc)
     if rc == 0 and capture_native_policy:
         try:
             gate_evidence["native_policy_sha256"] = native_policy_report_digest(workspace)
         except (OSError, ValueError, RuntimeError) as exc:
-            with log.open("a", encoding="utf-8") as stream:
-                stream.write(f"CI_GATE: FAIL {gate.name} cannot bind {HOST_BOUND_POLICY_REPORT}: {exc}\n")
-            gate_evidence["process_returncode"] = rc
-            rc = 1
+            rc = evidence_failure(f"cannot bind {HOST_BOUND_POLICY_REPORT}", exc)
     if rc == 0 and gate.cmd[1:2] == ["scripts/ci_policy_receipt.py"]:
         profile, directory, _ = ci_policy_receipt.PROFILES[gate.name]
         try:
@@ -5832,10 +5824,7 @@ def run_gate(gate: Gate, *, out: Path, workspace: Path, allocation: Allocation,
                 raise ValueError(f"{path}: missing native profile or parent evidence")
             gate_evidence["native_policy_source"] = source
         except (OSError, ValueError, RuntimeError) as exc:
-            with log.open("a", encoding="utf-8") as stream:
-                stream.write(f"CI_GATE: FAIL {gate.name} native policy evidence: {exc}\n")
-            gate_evidence["process_returncode"] = rc
-            rc = 1
+            rc = evidence_failure("native policy evidence", exc)
     status = "pass" if rc == 0 else "fail"
     show_tail = status == "fail" or os.environ.get("OURO_CI_TAIL_PASS") == "1"
     tail = read_log_tail(log) if show_tail else []

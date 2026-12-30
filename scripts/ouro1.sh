@@ -842,23 +842,14 @@ EOF
 		# contract (any OURO-* line means failure).
 		tmp="$ROOT/_build/analyze.last.out"
 		set +e
-		if [ "$want_drive" -eq 0 ]; then
-			# The extracted runtime owns a process-lifetime arena. Large safe
-			# profiles therefore run one native analyzer process per file plus
-			# a compact native architecture pass.
-			if [ -n "${PYTHON:-}" ]; then
-				"$PYTHON" "$ROOT/scripts/analyze_bounded.py" \
-					--bin "$BIN" --caller "$OLDPWD_OURO" -- "$@" >"$tmp"
-			else
-				"$BIN" "$@" >"$tmp"
-			fi
+		# The extracted runtime owns a process-lifetime arena. Large safe
+		# profiles therefore run one native analyzer process per file plus
+		# a compact native architecture pass.
+		if [ -n "${PYTHON:-}" ]; then
+			"$PYTHON" "$ROOT/scripts/analyze_bounded.py" \
+				--bin "$BIN" --caller "$OLDPWD_OURO" -- "$@" >"$tmp"
 		else
-			if [ -n "${PYTHON:-}" ]; then
-				"$PYTHON" "$ROOT/scripts/analyze_bounded.py" \
-					--bin "$BIN" --caller "$OLDPWD_OURO" -- "$@" >"$tmp"
-			else
-				"$BIN" "$@" >"$tmp"
-			fi
+			"$BIN" "$@" >"$tmp"
 		fi
 		st=$?
 		drive_tmp="$ROOT/_build/analyze.last.drive.out"
