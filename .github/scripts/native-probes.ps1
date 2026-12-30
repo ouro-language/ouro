@@ -1,7 +1,7 @@
 # Both the self-hosted and development producers must run the same suites.
 function Get-NativeProbeCounts {
     return [ordered]@{
-        native_tools = 10
+        native_tools = 11
         native_check = 125
         native_config = 24
         native_shard_summary = 72

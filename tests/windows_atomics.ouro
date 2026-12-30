@@ -1,0 +1,73 @@
+import "../std/output_prims.ouro", "../runtime/platform/windows_atomics.ouro", "../runtime/platform/windows_x64.ouro";
+
+private def atomic_check32 (base : RawPtr U8) : IO Bool :=
+    let one := u32_literal 1 in
+    let two := u32_literal 2 in
+    let three := u32_literal 3 in
+    let maximum := u32_sub (u32_literal 0) one in
+    match! windows_atomic32_init base (usize_literal 4) maximum with
+    | Left _ => io_pure Bool False
+    | Right cell =>
+      do let! previous := windows_atomic32_fetch_add cell two;
+         let! failed := windows_atomic32_compare_exchange cell two three;
+         let! stored := windows_atomic32_compare_exchange cell one three;
+         let! seen := windows_atomic32_load cell;
+         windows_atomic32_store cell two;
+         match! windows_atomic32_at base (usize_literal 4) with
+         | Left _ => io_pure Bool False
+         | Right alias => do let! last := windows_atomic32_load alias;
+                             io_pure Bool (u32_equal previous maximum && u32_equal failed one &&
+                               u32_equal stored one && u32_equal seen three && u32_equal last two)
+         end
+    end;
+
+private def atomic_equal64 (a b : U64) : Bool := usize_equal (u64_to_usize a) (u64_to_usize b);
+
+private def atomic_check64 (base : RawPtr U8) : IO Bool :=
+    let one := u64_literal 1 in
+    let two := u64_literal 2 in
+    let high := usize_to_u64 (usize_shift_left (usize_literal 1) (u32_literal 40)) in
+    let maximum := usize_to_u64 (usize_sub (usize_literal 0) (usize_literal 1)) in
+    match! windows_atomic64_init base (usize_literal 8) maximum with
+    | Left _ => io_pure Bool False
+    | Right cell =>
+      do let! previous := windows_atomic64_fetch_add cell two;
+         let! failed := windows_atomic64_compare_exchange cell two high;
+         let! stored := windows_atomic64_compare_exchange cell one high;
+         let! seen := windows_atomic64_load cell;
+         windows_atomic64_store cell maximum;
+         match! windows_atomic64_at base (usize_literal 8) with
+         | Left _ => io_pure Bool False
+         | Right alias => do let! last := windows_atomic64_load alias;
+                             io_pure Bool (atomic_equal64 previous maximum && atomic_equal64 failed one &&
+                               atomic_equal64 stored one && atomic_equal64 seen high && atomic_equal64 last maximum)
+         end
+    end;
+
+private def atomic_rejected (A : Type) (value : Either WindowsAtomicError A)
+    (accept : Win64LayoutError -> Bool) : Bool := match value with
+    | Left cause => accept cause | Right _ => False end;
+
+private def atomic_rejections (base : RawPtr U8) : IO Bool :=
+    let too_short (err : Win64LayoutError) := if let Win64BufferTooSmall := err then True else False in
+    let is_null (err : Win64LayoutError) := if let Win64NullAddress := err then True else False in
+    let misaligned (err : Win64LayoutError) := if let Win64MisalignedAddress := err then True else False in
+    do let! short := windows_atomic32_init base (usize_literal 3) (u32_literal 0);
+       let! null_cell := windows_atomic32_at (raw_null U8) (usize_literal 4);
+       let! half := raw_add U8 base (usize_literal 4);
+       let! unaligned := windows_atomic64_init half (usize_literal 8) (u64_literal 0);
+       let! last := raw_load_word_at base (usize_literal 0);
+       io_pure Bool (atomic_rejected WindowsAtomic32 short too_short && atomic_rejected WindowsAtomic32 null_cell is_null &&
+         atomic_rejected WindowsAtomic64 unaligned misaligned && u32_equal last (u32_literal 2));
+
+def main : Runtime U32 :=
+    do let! base := raw_pages_allocate (usize_literal 16) (usize_literal 8);
+       let! address := raw_to_bits U8 base;
+       if usize_equal address (usize_literal 0) then io_pure U32 (u32_literal 71)
+       else do let! upper := raw_add U8 base (usize_literal 8);
+               let! first := atomic_check32 base;
+               let! second := atomic_check64 upper;
+               let! rejected := atomic_rejections base;
+               let! freed := raw_pages_release base;
+               io_pure U32 (if notb first then u32_literal 1 else if notb second then u32_literal 2
+                 else if notb rejected then u32_literal 3 else if freed then u32_literal 0 else u32_literal 72);

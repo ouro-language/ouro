@@ -2056,6 +2056,12 @@ run without a complete allocation uses one C worker.
 The suite checks native binary64 and its DLL ABI, U64 boundaries shared with
 the browser fixture, and partial application in the U64 C runtime. The process
 tests cover parallel execution and U32 success, launch failure and join failure.
+The [Win64 ABI probe](../scripts/win32_file_layout.py) compares record
+layouts with the Windows SDK and calls a C DLL with structures and unions
+by value. The suite also builds the [Win64 application DLL](architecture.md#win64-application-apis)
+and runs native tests for SIMD, atomic operations, thread joins and a
+DirectX 12 offscreen clear on WARP. Each program must return zero and
+produce its complete report.
 The [kernel artifact test](../scripts/windows_kernel_artifact.py) uses the
 same producer to check [kernel images](tooling.md#windows-x64-kernel-image)
 as data. It requires no WDK or driver installation.

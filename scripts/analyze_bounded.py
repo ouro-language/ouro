@@ -7,9 +7,9 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, Sequence
 
@@ -138,9 +138,9 @@ def is_fixture(path: str) -> bool:
     return any(marker in p for marker in FIXTURE_INFIXES)
 
 
-def repo_relative(path: Path) -> str | None:
+def repo_relative(path: Path, root: Path | None = None) -> str | None:
     try:
-        return path.resolve().relative_to(ROOT).as_posix()
+        return path.resolve().relative_to(root or ROOT).as_posix()
     except (OSError, ValueError):
         return None
 
@@ -149,38 +149,66 @@ def walk_error(error: OSError) -> None:
     raise error
 
 
-def parse_analyzer_args(argv: Sequence[str], caller: Path) -> tuple[list[str], list[Path]] | None:
+def project_path(root: Path, name: str) -> Path:
+    if not name or "\x00" in name:
+        raise ValueError("empty or invalid project path")
+    path = resolve_repo_path(root, name).resolve()
+    parent = Path(*path.parts[:len(root.parts)])
+    if not path.is_relative_to(root) or (root.parts != parent.parts and not root.samefile(parent)):
+        raise ValueError(f"path outside project: {name}")
+    return path
+
+
+def parse_analyzer_args(argv: Sequence[str], caller: Path, *, project: Path | None = None) -> tuple[list[str], list[Path]] | None:
     passthrough: list[str] = []
     scopes: list[str] = []
     i = 0
     while i < len(argv):
         arg = argv[i]
+        if project is not None and arg == "--":
+            scopes.extend(argv[i + 1:])
+            break
         if arg in BOOL_FLAGS:
             passthrough.append(arg)
             i += 1
             continue
-        if arg in ("--api-baseline", "--scope"):
-            if i + 1 >= len(argv):
-                return None
-            if arg == "--scope":
-                scopes.append(argv[i + 1])
+        option, joined, value = arg.partition("=")
+        if option in ("--api-baseline", "--scope") and (not joined or project is not None):
+            if not joined:
+                i += 1
+                if i == len(argv):
+                    if project is not None:
+                        raise ValueError(f"{option} requires a path")
+                    return None
+                value = argv[i]
+            if option == "--scope":
+                scopes.append(value)
             else:
-                baseline = resolve_repo_path(caller, argv[i + 1])
-                passthrough.extend((arg, str(baseline.resolve())))
-            i += 2
+                if project is None:
+                    baseline = resolve_repo_path(caller, value).resolve()
+                else:
+                    baseline = project_path(project, value)
+                    if not baseline.is_file():
+                        raise ValueError(f"unavailable project API baseline: {value}")
+                    if "--api-baseline" in passthrough:
+                        passthrough = without_baseline_flag(passthrough)
+                passthrough.extend((option, str(baseline)))
+            i += 1
             continue
         if arg.startswith("-"):
+            if project is not None:
+                raise ValueError(f"unknown analyzer option in project: {arg}")
             return None
         scopes.append(arg)
         i += 1
 
-    roots = scopes or list(DEFAULT_SCOPES)
+    roots = scopes or (["."] if project is not None else list(DEFAULT_SCOPES))
     files: dict[Path, str] = {}
     # Keep exact spellings for case-sensitive directories on Windows.
     walked_directories: set[str] = set()
     include_fixtures = "--include-fixtures" in passthrough
     for raw in roots:
-        path = resolve_repo_path(caller, raw)
+        path = project_path(project, raw) if project is not None else resolve_repo_path(caller, raw)
         if path.is_dir():
             if str(path) in walked_directories:
                 continue
@@ -189,21 +217,33 @@ def parse_analyzer_args(argv: Sequence[str], caller: Path) -> tuple[list[str], l
             found = []
             for directory, children, names in os.walk(path, onerror=walk_error):
                 current = Path(directory)
-                walked_directories.add(directory)
-                children[:] = sorted(name for name in children
-                                     if name not in SKIP_DIR_NAMES and os.path.join(directory, name) not in walked_directories)
+                walked_directories.add(str(current.resolve()) if project is not None else directory)
+                pending = []
+                for name in sorted(children):
+                    if name in SKIP_DIR_NAMES:
+                        continue
+                    child = current / name
+                    if project is not None:
+                        child = project_path(project, str(child))
+                    if str(child) not in walked_directories:
+                        pending.append(name)
+                children[:] = pending
                 found.extend(current / name for name in names if name.endswith(".ouro"))
             found.sort()
         elif path.is_file() and path.suffix == ".ouro":
             found = [path]
         else:
+            if project is not None:
+                raise ValueError(f"unavailable project scope: {raw}")
             return None
         for item in found:
-            resolved = item.resolve()
+            resolved = project_path(project, str(item)) if project is not None else item.resolve()
             try:
-                rel = resolved.relative_to(ROOT).as_posix()
+                rel = resolved.relative_to(project or ROOT).as_posix()
             except ValueError:
                 return None
+            if project is not None and (resolved.suffix != ".ouro" or not resolved.is_file()):
+                raise ValueError(f"not an Ouro source file: {item}")
             if not include_fixtures and is_fixture(rel):
                 continue
             files.setdefault(resolved, rel)
@@ -368,9 +408,9 @@ def drive_banner(output: str) -> tuple[dict[str, int], str] | None:
     return dict(zip(DRIVE_COUNT_ORDER, map(int, original.groups()[:3]), strict=True)), banner["families"]
 
 
-def requested_drive_families(binary: Path, passthrough: Sequence[str]) -> str | None:
+def requested_drive_families(binary: Path, passthrough: Sequence[str], root: Path | None = None) -> str | None:
     """Ask the native profile owner; do not duplicate its family unions here."""
-    proc = run_native(binary, [*passthrough, "--print-families"], ROOT)
+    proc = run_native(binary, [*passthrough, "--print-families"], root or ROOT)
     match = DRIVE_FAMILIES_RE.fullmatch(proc.stdout)
     try:
         return _drive_report_response("families", stderr=proc.stderr, code=proc.returncode,
@@ -396,22 +436,22 @@ def drive_result_error(proc: subprocess.CompletedProcess[str], *, files: int | N
 
 
 def run_drive_bounded(
-    binary: Path, passthrough: Sequence[str], files: Sequence[Path]
+    binary: Path, passthrough: Sequence[str], files: Sequence[Path], *, project: Path | None = None
 ) -> int:
     """One native drive process per file; findings from every file are shown
     and a single aggregate banner replaces the per-process ones."""
     totals = {key: 0 for key in DRIVE_COUNT_ORDER}
-    families = requested_drive_families(binary, passthrough)
+    families = requested_drive_families(binary, passthrough, project)
     if not files or families is None:
         print("ANALYZE_FAIL: empty input or unavailable native family selection", file=sys.stderr)
         return 2
     failed = False
     for path in files:
-        rel = repo_relative(path)
+        rel = repo_relative(path, project)
         if rel is None:
             return 2
         trace(f"phase=drive file={rel}")
-        proc = run_native(binary, [*passthrough, "--scope", rel], ROOT)
+        proc = run_native(binary, [*passthrough, "--scope", rel], project or ROOT)
         if proc.stderr:
             sys.stderr.write(proc.stderr)
         banner, error = _verify_drive_result(proc, files=1, families=families, path=rel)
@@ -431,11 +471,11 @@ def run_drive_bounded(
     return 1 if failed else 0
 
 
-def baseline_path(passthrough: Sequence[str]) -> Path:
+def baseline_path(passthrough: Sequence[str], project: Path | None = None) -> Path:
     for index, flag in enumerate(passthrough):
         if flag == "--api-baseline" and index + 1 < len(passthrough):
             return Path(passthrough[index + 1])
-    return DEFAULT_API_BASELINE
+    return DEFAULT_API_BASELINE if project is None else project_path(project, "quality/api_surface.tsv")
 
 
 def without_baseline_flag(passthrough: Sequence[str]) -> list[str]:
@@ -493,11 +533,16 @@ def rows_for_scope(loaded: ApiBaselineRows, rel: str) -> list[str]:
 
 
 def filtered_baseline_flags(
-    passthrough: Sequence[str], rel: str, scratch: Path, cache: dict[Path, ApiBaselineRows]
+    passthrough: Sequence[str], rel: str, scratch: Path, cache: dict[Path, ApiBaselineRows], *,
+    project: Path | None = None
 ) -> list[str]:
-    source = baseline_path(passthrough)
+    if project is not None and "--include-fixtures" in passthrough and "--api-baseline" not in passthrough:
+        return list(passthrough)
+    source = baseline_path(passthrough, project)
     loaded = load_baseline_rows(source, cache)
     if loaded is None:
+        if project is not None and "--api-baseline" not in passthrough and source.exists():
+            return [*passthrough, "--api-baseline", str(source)]
         return list(passthrough)
     rows = rows_for_scope(loaded, rel)
     if loaded.data and not rows:
@@ -664,10 +709,10 @@ def write_skeleton_file(source: Path, target: Path, line_filter, *,
 
 
 def write_architecture_skeleton(root: Path, files: Sequence[Path],
-                                inputs: dict[str, ArchitectureSkeletonInput]) -> list[str]:
+                                inputs: dict[str, ArchitectureSkeletonInput], *, project: Path | None = None) -> list[str]:
     top_scopes: set[str] = set()
     for source in files:
-        rel = repo_relative(source)
+        rel = repo_relative(source, project)
         if rel is None:
             raise ValueError(f"analyzer input escaped repository: {source}")
         target = root / Path(rel)
@@ -688,7 +733,7 @@ def banner_counts(output: str) -> tuple[str, dict[str, int]] | None:
     return match.group(1), counts
 
 
-def check_base_phase(proc: subprocess.CompletedProcess[str], phase: str) -> bool:
+def check_base_phase(proc: subprocess.CompletedProcess[str], phase: str, *, files: int | None = None) -> bool:
     if proc.returncode != 0 or "OURO-" in proc.stdout:
         return False
     try:
@@ -697,6 +742,9 @@ def check_base_phase(proc: subprocess.CompletedProcess[str], phase: str) -> bool
         report = None
     if report is None:
         print(f"ANALYZE_FAIL: {phase}: missing or malformed completion report", file=sys.stderr)
+    elif files is not None and report[1]["files"] != files:
+        print(f"ANALYZE_FAIL: {phase}: expected {files} files, worker reported {report[1]['files']}", file=sys.stderr)
+        return False
     return report is not None
 
 
@@ -705,12 +753,12 @@ def aggregate_banner(profile: str, counts: dict[str, int]) -> str:
     return f"ANALYZE_OK profile={profile} {fields}"
 
 
-def should_batch(passthrough: Sequence[str], files: Sequence[Path]) -> bool:
+def should_batch(passthrough: Sequence[str], files: Sequence[Path], *, project: Path | None = None) -> bool:
     flags = set(passthrough)
     if flags & GLOBAL_FLAGS:
         return False
     shards_api_baseline = any(
-        (repo_relative(path) or "").startswith("std/") for path in files
+        (repo_relative(path, project) or "").startswith("std/") for path in files
     )
     if len(files) < 2 and not shards_api_baseline:
         return False
@@ -723,7 +771,9 @@ def should_batch(passthrough: Sequence[str], files: Sequence[Path]) -> bool:
     for path in files:
         try:
             text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
+        except (OSError, UnicodeError) as exc:
+            if project is not None:
+                raise ValueError(f"could not read Ouro source {path}: {exc}") from exc
             return False
         if SUPPRESSION_RE.search(text):
             return False
@@ -749,7 +799,7 @@ def global_scope_error(
 
 
 def drive_scope_error(
-    passthrough: Sequence[str], files: Sequence[Path]
+    passthrough: Sequence[str], files: Sequence[Path], *, project: Path | None = None
 ) -> str | None:
     drive_flags = sorted(set(passthrough) & DRIVE_FLAGS)
     if not drive_flags or ALLOW_UNBOUNDED:
@@ -758,7 +808,7 @@ def drive_scope_error(
         size = path.stat().st_size
         if size <= MAX_DRIVE_FILE_BYTES:
             continue
-        rel = repo_relative(path) or str(path)
+        rel = repo_relative(path, project) or str(path)
         return (
             "ANALYZE_FAIL: structured analyzer file exceeds the local safety "
             f"limit (file={rel} bytes={size} "
@@ -769,33 +819,49 @@ def drive_scope_error(
     return None
 
 
+def base_scope_args(path: str) -> tuple[str, ...]:
+    return (f"--scope={path}",) if path.startswith("-") else ("--scope", path)
+
+
 def _run_local(binary: Path, flags: Sequence[str], rel: str, cwd: Path) -> subprocess.CompletedProcess[str]:
-    proc = run_native(binary, [*flags, "--local-only", "--scope", rel], cwd)
+    proc = run_native(binary, [*flags, "--local-only", *base_scope_args(rel)], cwd)
     if proc.stderr:
         sys.stderr.write(proc.stderr)
     return proc
 
 
-def run_bounded(binary: Path, passthrough: Sequence[str], files: Sequence[Path]) -> int:
+def run_bounded(binary: Path, passthrough: Sequence[str], files: Sequence[Path], *, project: Path | None = None) -> int:
     totals = {key: 0 for key in COUNT_ORDER}
     strict_enabled = "--strict" in passthrough
     profile = "strict" if strict_enabled else "baseline"
     facts_line = ""
     failed_outputs: list[str] = []
-    scratch = ROOT / "_build" / "analyze-bounded" / f"run-{os.getpid()}"
+    scratch_parent = ROOT / "_build" / "analyze-bounded" if project is None else None
+    if scratch_parent is not None:
+        scratch_parent.mkdir(parents=True, exist_ok=True)
     local_flags = [flag for flag in passthrough if flag != "--strict"]
+    strict_flags = ["--strict"]
+    arch_args = ["--architecture-only"]
+    if strict_enabled:
+        arch_args.append("--strict")
+    if project is not None:
+        if "--include-fixtures" in passthrough:
+            strict_flags.append("--include-fixtures")
+            arch_args.append("--include-fixtures")
+        if "--api-baseline" in passthrough:
+            strict_flags.extend(("--api-baseline", str(baseline_path(passthrough, project))))
     use_local_skeleton = not any(flag in BASE_TEXT_FLAGS for flag in local_flags)
     baseline_cache: dict[Path, ApiBaselineRows] = {}
     architecture_inputs: dict[str, ArchitectureSkeletonInput] = {}
-    shutil.rmtree(scratch, ignore_errors=True)
-    try:
+    with tempfile.TemporaryDirectory(prefix="run-", dir=scratch_parent) as directory:
+        scratch = Path(directory)
         for path in files:
-            rel = repo_relative(path)
+            rel = repo_relative(path, project)
             if rel is None:
                 return 2
             trace(f"phase=local file={rel}")
-            file_flags = filtered_baseline_flags(local_flags, rel, scratch, baseline_cache)
-            local_root = ROOT
+            file_flags = filtered_baseline_flags(local_flags, rel, scratch, baseline_cache, project=project)
+            local_root = project or ROOT
             local_input = None
             if use_local_skeleton:
                 trace(f"phase=local-skeleton file={rel}")
@@ -809,6 +875,9 @@ def run_bounded(binary: Path, passthrough: Sequence[str], files: Sequence[Path])
             parsed = banner_counts(proc.stdout)
             if proc.returncode != 0 or "OURO-" in proc.stdout or parsed is None:
                 failed_outputs.append(proc.stdout)
+            elif project is not None and parsed[1]["files"] != 1:
+                print(f"ANALYZE_FAIL: {rel}: local worker reported {parsed[1]['files']} files", file=sys.stderr)
+                failed_outputs.append(proc.stdout)
             else:
                 _, counts = parsed
                 for key in COUNT_ORDER:
@@ -821,8 +890,10 @@ def run_bounded(binary: Path, passthrough: Sequence[str], files: Sequence[Path])
             if strict_enabled:
                 trace(f"phase=strict-format file={rel}")
                 target = scratch / Path(rel)
-                format_flags = filtered_baseline_flags(["--strict"], rel, scratch, baseline_cache)
-                format_rows = load_baseline_rows(DEFAULT_API_BASELINE, baseline_cache)
+                format_flags = filtered_baseline_flags(strict_flags, rel, scratch, baseline_cache, project=project)
+                base = baseline_path(strict_flags, project)
+                format_rows = (None if "--include-fixtures" in strict_flags and "--api-baseline" not in strict_flags
+                               else load_baseline_rows(base, baseline_cache))
                 # The format worker also checks the full public surface against its shard.
                 has_exports = format_rows is not None and bool(rows_for_scope(format_rows, rel))
                 formatted_input = write_skeleton_file(path, target, format_skeleton_line,
@@ -831,23 +902,18 @@ def run_bounded(binary: Path, passthrough: Sequence[str], files: Sequence[Path])
                 local_input = None
                 del formatted_input
                 fmt = _run_local(binary, format_flags, rel, scratch)
-                if not check_base_phase(fmt, f"strict-format file={rel}"):
+                if not check_base_phase(fmt, f"strict-format file={rel}", files=1 if project is not None else None):
                     failed_outputs.append(fmt.stdout)
 
-        scopes = write_architecture_skeleton(scratch, files, architecture_inputs)
+        scopes = write_architecture_skeleton(scratch, files, architecture_inputs, project=project)
         trace(f"phase=architecture files={len(files)}")
-        arch_args = ["--architecture-only"]
-        if strict_enabled:
-            arch_args.append("--strict")
         for scope in scopes:
-            arch_args.extend(("--scope", scope))
+            arch_args.extend(base_scope_args(scope))
         arch = run_native(binary, arch_args, scratch)
         if arch.stderr:
             sys.stderr.write(arch.stderr)
-        if not check_base_phase(arch, "architecture"):
+        if not check_base_phase(arch, "architecture", files=len(files) if project is not None else None):
             failed_outputs.append(arch.stdout)
-    finally:
-        shutil.rmtree(scratch, ignore_errors=True)
 
     if failed_outputs:
         for output in failed_outputs:
@@ -1079,8 +1145,103 @@ def skeleton_input_self_test(root: Path) -> None:
         assert stderr.getvalue() == result.stderr + diagnostic
 
 
+def project_scope_self_test(root: Path) -> None:
+    import contextlib
+    import io
+    from unittest.mock import patch
+
+    project = root / "client project"
+    caller = root / "other"
+    public = "src/main.ouro"
+    fixture = "tests/fixture.ouro"
+    for path in (public, fixture, "_build/ignored.ouro"):
+        write_source_fixture(project, path, "def value : Type := Type;\n")
+    write_source_fixture(caller, public, "def other : Nat := 0;\n")
+    args = ["--project", "../client project"]
+    binary = caller / "worker"
+    module = sys.modules[__name__]
+
+    def invoke(*words: str, drive: bool = False) -> int:
+        return main(["--bin", str(binary), "--caller", str(caller), *(["--drive"] if drive else []), "--", *words])
+
+    def clean(files: int) -> subprocess.CompletedProcess[str]:
+        counts = dict.fromkeys(COUNT_ORDER, 0)
+        counts["files"] = files
+        return subprocess.CompletedProcess([], 0, aggregate_banner("baseline", counts) + "\n", "")
+
+    with (patch.object(module, "ROOT", caller), patch.object(module, "ALLOW_UNBOUNDED", False),
+          patch.object(module, "run_direct") as fallback,
+          contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as errors):
+        with patch.object(module, "run_native", return_value=clean(1)) as worker:
+            for selection in ([], [public], ["--scope=src", "--scope", str(project / public)], ["--", public]):
+                assert invoke(*args, *selection) == 0
+                worker.assert_called_with(binary, ["--scope", public], project)
+            worker.return_value = clean(2)
+            assert invoke(*args, "--include-fixtures") == 0
+            worker.assert_called_with(binary, ["--include-fixtures", "--scope", public, "--scope", fixture], project)
+            assert invoke(*args, public) != 0
+            worker.reset_mock()
+            invalid = (["--project"], ["--project", public], ["--strict", *args], [*args, "--project", "."],
+                       [*args, "--unknown"], [*args, "--scope"], [*args, "--scope", "missing.ouro"],
+                       [*args, "--scope", "../other"], [*args, str(caller / public)], [*args, fixture],
+                       [*args, "--api-baseline=missing"], [*args, "--api-baseline", str(caller / public)])
+            for words in invalid:
+                assert invoke(*words) == 2, words
+            worker.assert_not_called()
+            alias = project / "alias.ouro"
+            try:
+                alias.symlink_to(caller / public)
+            except OSError as error:
+                if getattr(error, "winerror", None) != 1314:
+                    raise
+            else:
+                assert invoke(*args) == 2
+                assert invoke(*args, "--api-baseline", "alias.ouro", public) == 2
+                worker.assert_not_called()
+                alias.unlink()
+            dashed = "--sample.ouro"
+            write_source_fixture(project, dashed, "def dashed : Nat := 0;\n")
+            worker.return_value = clean(1)
+            assert invoke(*args, "--", dashed) == 0
+            worker.assert_called_once_with(binary, ["--scope=--sample.ouro"], project)
+        with (patch.object(module, "requested_drive_families", return_value="cfg") as select,
+              patch.object(module, "_verify_drive_result", return_value=({"files": "1", "findings": "0", "rejected": "0"}, "")),
+              patch.object(module, "run_native", return_value=subprocess.CompletedProcess([], 0, "", "")) as worker):
+            assert invoke(*args, "--enable-cfg", "--scope=src", drive=True) == 0
+            select.assert_called_once_with(binary, ["--enable-cfg"], project)
+            worker.assert_called_once_with(binary, ["--enable-cfg", "--scope", public], project)
+        api_source = "std/entry.ouro"
+        write_source_fixture(project, api_source, "def entry : Nat := 0;\n")
+        for name in ("quality/api_surface.tsv", "custom.tsv"):
+            write_source_fixture(project, name, f"# {name}\n{api_source}\tentry\n")
+
+            def batch_worker(_binary: Path, flags: list[str], cwd: Path, expected: str = name) -> subprocess.CompletedProcess[str]:
+                assert cwd != caller and (cwd / api_source).is_file()
+                if "--local-only" in flags:
+                    shard = Path(flags[flags.index("--api-baseline") + 1])
+                    assert shard.read_text(encoding="utf-8").splitlines() == [f"# {expected}", f"{api_source}\tentry"]
+                else:
+                    assert flags == ["--architecture-only", "--strict", "--scope", "std"]
+                return clean(1)
+
+            selection = [] if name == "quality/api_surface.tsv" else ["--api-baseline", name]
+            with patch.object(module, "run_native", side_effect=batch_worker) as worker:
+                assert invoke(*args, "--strict", *selection, api_source) == 0
+                assert worker.call_count == 3
+        for index in range(MAX_GLOBAL_FILES):
+            write_source_fixture(project, f"src/n{index}.ouro", "def tiny : Nat := 0;\n")
+        write_source_fixture(project, "large.ouro", " " * (1 + MAX_DRIVE_FILE_BYTES))
+        with patch.object(module, "run_native") as worker:
+            assert invoke(*args, "--dump-facts", "--scope=src") == 2
+            assert "global analyzer flags require a bounded scope" in errors.getvalue()
+            for drive in (False, True):
+                assert invoke(*args, "--enable-cfg", "--scope=large.ouro", drive=drive) == 2
+            assert "structured analyzer file exceeds" in errors.getvalue()
+            worker.assert_not_called()
+        fallback.assert_not_called()
+
+
 def self_test() -> int:
-    import tempfile
     from unittest.mock import patch
 
     (ROOT / "_build").mkdir(exist_ok=True)
@@ -1145,10 +1306,63 @@ def self_test() -> int:
         empty = filtered_baseline_flags(flags, sources[1], root, {})
         assert Path(empty[-1]).read_text(encoding="utf-8") == "# next run\n"
         skeleton_input_self_test(root)
+        project_scope_self_test(root)
     import_skeleton_self_test()
     header_cases = header_skeleton_self_test()
-    print(f"ANALYZE_DISCOVERY_SUITE rows=6 import-skeletons=18 api-header-skeletons={header_cases}")
+    print(f"ANALYZE_DISCOVERY_SUITE rows=6 import-skeletons=18 api-header-skeletons={header_cases} project-selection=ok")
     return 0
+
+
+def run_analysis(binary: Path, caller: Path, args: list[str], *, drive: bool) -> int:
+    project = None
+    if args[:1] == ["--project"]:
+        if len(args) < 2 or not args[1] or args[1].startswith("-"):
+            raise ValueError("--project requires a directory")
+        project = resolve_repo_path(caller, args[1]).resolve(strict=True)
+        if not project.is_dir():
+            raise ValueError(f"not a project directory: {args[1]}")
+        args = args[2:]
+    parsed = parse_analyzer_args(args, caller, project=project)
+    if parsed is None:
+        if project is not None:
+            raise ValueError("invalid analyzer option or project scope")
+        words = iter(args)
+        for word in words:
+            if word == "--":
+                break
+            if word in ("--api-baseline", "--scope"):
+                next(words, None)
+            elif word.partition("=")[0] == "--project":
+                raise ValueError("--project DIR must be the first option")
+        return run_direct(binary, args, caller)
+    passthrough, files = parsed
+    if project is not None:
+        if not files:
+            raise ValueError("project scope selected no Ouro source files")
+        base = baseline_path(passthrough, project)
+        if base.exists() and not base.is_file():
+            raise ValueError(f"invalid project API baseline: {base}")
+    if not drive:
+        scope_error = global_scope_error(passthrough, files)
+        if scope_error is not None:
+            print(scope_error, file=sys.stderr)
+            return 2
+    scope_error = drive_scope_error(passthrough, files, project=project)
+    if scope_error is not None:
+        print(scope_error, file=sys.stderr)
+        return 2
+    if drive:
+        return run_drive_bounded(binary, passthrough, files, project=project)
+    if should_batch(passthrough, files, project=project):
+        return run_bounded(binary, passthrough, files, project=project)
+    if project is None:
+        return run_direct(binary, args, caller)
+    direct_args = list(passthrough)
+    for path in files:
+        direct_args.extend(base_scope_args(path.relative_to(project).as_posix()))
+    proc = run_native(binary, direct_args, project)
+    emit_process(proc)
+    return proc.returncode or int(not check_base_phase(proc, "project", files=len(files)))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1173,30 +1387,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         analyzer_args.pop(0)
 
     try:
-        parsed = parse_analyzer_args(analyzer_args, caller)
-    except OSError as exc:
+        return run_analysis(binary, caller, analyzer_args, drive=ns.drive)
+    except (OSError, ValueError, RuntimeError) as exc:
         print(f"ANALYZE_FAIL: could not enumerate source scope: {exc}", file=sys.stderr)
         return 2
-    if parsed is None:
-        return run_direct(binary, analyzer_args, caller)
-    passthrough, files = parsed
-    # The global-scope guard protects the base runner, whose union modes hold
-    # every file in one process; the drive always runs one process per file,
-    # so only the per-file size guard applies to it.
-    if not ns.drive:
-        scope_error = global_scope_error(passthrough, files)
-        if scope_error is not None:
-            print(scope_error, file=sys.stderr)
-            return 2
-    scope_error = drive_scope_error(passthrough, files)
-    if scope_error is not None:
-        print(scope_error, file=sys.stderr)
-        return 2
-    if ns.drive:
-        return run_drive_bounded(binary, passthrough, files)
-    if not should_batch(passthrough, files):
-        return run_direct(binary, analyzer_args, caller)
-    return run_bounded(binary, passthrough, files)
 
 
 if __name__ == "__main__":

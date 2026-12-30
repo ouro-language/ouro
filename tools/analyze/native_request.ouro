@@ -274,6 +274,22 @@ def native_analyze_parse (words : List String) : Either NativeAnalyzeRequestErro
           else parse rest rev_flags (Cons String word rev_scopes) baseline
       end) expanded [] [] (Nothing String);
 
+def NativeAnalyzeCommand : Type := Pair (Maybe String) NativeAnalyzeRequest;
+
+def native_analyze_parse_command (words : List String) : Either NativeAnalyzeRequestError NativeAnalyzeCommand :=
+    let parse (directory : Maybe String) (args : List String) := mapRight
+      NativeAnalyzeRequestError NativeAnalyzeRequest NativeAnalyzeCommand
+      (MkPair (Maybe String) NativeAnalyzeRequest directory) (native_analyze_parse args) in
+    if str_eq (head String "" words) "--project" then
+      let missing := Left NativeAnalyzeRequestError NativeAnalyzeCommand (NativeAnalyzeMissingOptionValue "--project") in
+      match tail String words with
+      | Nil => missing
+      | Cons directory rest => if str_null directory then Left NativeAnalyzeRequestError NativeAnalyzeCommand
+          (NativeAnalyzeEmptyOptionValue "--project")
+        else if str_starts directory "-" then missing else parse (Just String directory) rest
+      end
+    else parse (Nothing String) words;
+
 def native_analyze_scope_roots (request : NativeAnalyzeRequest) : List String :=
     let scopes : List String := native_analyze_request_scopes request in
     if let Nil := scopes then default_scopes else scopes;
@@ -337,6 +353,7 @@ inductive NativeAnalyzeInputError : Type :=
   | NativeAnalyzeSourceRead : String -> FsError -> NativeAnalyzeInputError
   | NativeAnalyzeSourceBoundedRead : String -> FsBoundedReadError -> NativeAnalyzeInputError
   | NativeAnalyzeOutsideRoot : String -> NativeAnalyzeInputError
+  | NativeAnalyzeOutsideProject : String -> NativeAnalyzeInputError
   | NativeAnalyzeEmptySelection : NativeAnalyzeInputError
   | NativeAnalyzeGlobalFiles : Nat -> NativeAnalyzeInputError
   | NativeAnalyzeGlobalFileBound : String -> Nat -> NativeAnalyzeInputError
@@ -350,6 +367,7 @@ def native_analyze_input_message (error : NativeAnalyzeInputError) : String := m
     | NativeAnalyzeSourceRead path cause => str_cat3 path ": " (fs_error_message cause)
     | NativeAnalyzeSourceBoundedRead path cause => str_cat3 path ": " (fs_bounded_read_error_message cause)
     | NativeAnalyzeOutsideRoot path => str_concat "source is outside repository root: " path
+    | NativeAnalyzeOutsideProject path => str_concat "path is outside project directory: " path
     | NativeAnalyzeEmptySelection => "analyzer scope contains no selected source files"
     | NativeAnalyzeGlobalFiles files => str_cat3
         "global analyzer flags require a bounded scope (limit-files=8 files=" (str_of_nat files) ")"
@@ -362,6 +380,61 @@ def native_analyze_input_message (error : NativeAnalyzeInputError) : String := m
     | NativeAnalyzeDriveBound path bytes => str_cat4
         "structured analyzer file exceeds the local safety limit (limit-bytes=40960 file="
         path " bytes=" (str_concat (str_of_nat bytes) ")")
+    end;
+
+def native_analyze_project_arguments (request : NativeAnalyzeRequest) : List String :=
+    let scopes := native_analyze_request_scopes request in
+    append String (native_analyze_request_flags request) (concat_map String String
+      (fun (path : String) => ["--scope", path]) (if let Nil := scopes then ["."] else scopes));
+
+private def native_analyze_project_path (root : String) (path : String) (baseline : Bool) (optional : Bool)
+    : IO (Either NativeAnalyzeInputError String) :=
+    let absolute := native_analyze_absolute root path in
+    let result := io_pure (Either NativeAnalyzeInputError String) in
+    let reject := Left NativeAnalyzeInputError String in
+    let accept := Right NativeAnalyzeInputError String in
+    let invalid := result (reject (NativeAnalyzeInventoryError (QualityInvalidInput path))) in
+    let resolve : IO (Either NativeAnalyzeInputError String) :=
+      do let! resolved := prim_fs_realpath absolute;
+         let canonical := quality_normalize_path resolved in
+         if andb(native_analyze_root_path_valid canonical, path_under root canonical) then
+           let rel := path_relative root canonical in
+           result (accept (if str_null rel then "." else rel))
+         else result (reject (NativeAnalyzeOutsideProject path)) in
+    match! fs_kind_checked absolute with
+    | Left error => result (reject (NativeAnalyzeSourceRead path error))
+    | Right entry => match entry with
+      | FsRegularFile => resolve
+      | FsDirectory => if baseline then invalid else resolve
+      | FsPathUnavailable => if optional then result (accept path) else invalid
+      | FsUnsafeEntry => invalid
+      end
+    end;
+
+def native_analyze_project_request (root : String) (request : NativeAnalyzeRequest)
+    : IO (Either NativeAnalyzeInputError NativeAnalyzeRequest) :=
+    let result := io_pure (Either NativeAnalyzeInputError NativeAnalyzeRequest) in
+    let reject := Left NativeAnalyzeInputError NativeAnalyzeRequest in
+    let prepare := (fix resolve (args : List String) (rev : List String)
+        : IO (Either NativeAnalyzeInputError NativeAnalyzeRequest) := match args with
+      | Nil => result (mapLeft NativeAnalyzeRequestError NativeAnalyzeRequest NativeAnalyzeInputError
+          (fun (error : NativeAnalyzeRequestError) => NativeAnalyzeInventoryError
+            (QualityInvalidInput (native_analyze_request_error_message error)))
+          (native_analyze_parse (reverse_lin String rev)))
+      | Cons word rest => if native_analyze_option_takes_value word then match rest with
+          | Nil => result (reject (NativeAnalyzeInventoryError (QualityInvalidInput word)))
+          | Cons raw more => match! native_analyze_project_path root raw (str_eq word "--api-baseline") False with
+            | Left error => result (reject error)
+            | Right path => resolve more (Cons String path (Cons String word rev))
+            end
+          end
+        else resolve rest (Cons String word rev)
+      end) (native_analyze_project_arguments request) [] in
+    match native_analyze_request_baseline request with
+    | Just _ => prepare
+    | Nothing => match! native_analyze_project_path root "quality/api_surface.tsv" True True with
+      | Left error => result (reject error) | Right _ => prepare
+      end
     end;
 
 def native_analyze_source_read (flags : List String) (rel : String) (path : String)

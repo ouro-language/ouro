@@ -140,4 +140,25 @@ for fault in second-launch join; do
 done
 "$PYTHON" scripts/frontend_native_parallel_u32.py --binary "$work/u32.exe" \
     --second-launch-fault-image "$work/second-launch.exe" --join-fault-image "$work/join.exe" --out "$work/u32.json"
+"$PYTHON" scripts/win32_file_layout.py --builder "$producer" --cc "$cc" --out "$work"
+"$cc" -std=c11 -O2 -Wall -Wextra -Werror -msse2 -shared runtime/windows_simd.c \
+    runtime/windows_atomics.c runtime/windows_d3d12.c -o "$work/ouro-win64.dll" -ld3d12 -ldxgi -ldxguid -luuid
+"$cc" -std=c11 -O2 -Wall -Wextra -Werror -shared tests/windows_threads.c -o "$work/ouro-threads-test.dll"
+for feature in simd atomics threads d3d12; do
+    "$producer" "tests/windows_$feature.ouro" "$work/$feature.exe"
+    "$PYTHON" - "$work/$feature.exe" "$feature" <<'PY'
+import subprocess
+import sys
+
+image, feature = sys.argv[1:]
+expected = {"simd": 18, "atomics": 0, "threads": 4, "d3d12": 18}[feature]
+result = subprocess.run([image], capture_output=True, timeout=60)
+rows = result.stdout.splitlines()
+if (result.returncode or result.stderr or len(rows) != expected
+        or any(not row.startswith(b"ok ") for row in rows)):
+    raise SystemExit(f"WINDOWS_TARGETED: FAIL {feature} exit={result.returncode} "
+                     f"stdout={result.stdout!r} stderr={result.stderr!r}")
+print(f"WINDOWS_TARGETED: {feature} exit=0 rows={len(rows)}")
+PY
+done
 echo "WINDOWS_TARGETED: PASS $work"

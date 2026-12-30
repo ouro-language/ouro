@@ -558,8 +558,11 @@ After changing an installed entry point, import, source or required document,
 run the [generator](../tools/native_source_inventory.ouro) with a freshly
 built toolchain. It walks the import graph from the compiler, every
 catalog entry including the workers, and all `.ouro` files under `std/`.
-This includes modules used only by applications. Start with a clean
-standard library directory and review any new paths. The exporter checks
+The [source policy](../tools/native_source_policy.ouro) also names the
+application roots for Win64 by-value calls, threads, atomics, SIMD and
+DirectX 12. It includes the three C sources for the optional application
+DLL as data. They do not enter the compiler import graph. Start with a
+clean standard library directory and review any new paths. The exporter checks
 the standard library inventory and the list of API fragments even in a
 larger checkout. When adding a fragment, update the [source policy](../tools/native_source_policy.ouro)
 and the [transfer](../scripts/native_selfhost.py) and [receiver](../.github/scripts/native-rebuild.ps1)

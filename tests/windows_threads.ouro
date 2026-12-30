@@ -1,0 +1,82 @@
+import "../std/string_prims.ouro", "../runtime/platform/windows_stderr.ouro",
+  "../runtime/platform/windows_threads.ouro", "../runtime/platform/windows_atomics.ouro";
+
+private intrinsic probe_write : String -> Runtime Unit := "ouro.runtime.stdout.write";
+
+private extern probe_worker : Runtime (RawPtr U8) :=
+    "windows-x86_64" "win64" "ouro-threads-test.dll" "ouro_probe_thread_entry" "nogc";
+private extern probe_status_worker : Runtime (RawPtr U8) :=
+    "windows-x86_64" "win64" "ouro-threads-test.dll" "ouro_probe_status_entry" "nogc";
+private extern probe_release : RawPtr U8 -> Runtime U32 :=
+    "windows-x86_64" "win64" "ouro-threads-test.dll" "ouro_probe_thread_release" "nogc";
+private extern probe_handles : Runtime U32 :=
+    "windows-x86_64" "win64" "ouro-threads-test.dll" "ouro_probe_handle_count" "nogc";
+
+private def probe_require (phase : U32) (ok : Bool) : Runtime Unit :=
+    if ok then runtime_pure Unit MkUnit else raw_windows_panic_code phase;
+
+private def probe_null : Runtime Unit :=
+    match! windows_thread_with Unit (raw_null U8) (raw_null U8)
+        (fun (_ : Unit) => raw_windows_panic_code (u32_literal 70)) with
+    | Left cause => if let WindowsThreadNullEntry := (cause : WindowsThreadError) then
+        probe_write "ok null entry rejected before foreground\n" else raw_windows_panic_code (u32_literal 71)
+    | Right _ => raw_windows_panic_code (u32_literal 72)
+    end;
+
+private def probe_exit_code : Runtime Unit :=
+    do let! entry := probe_status_worker;
+       match! windows_thread_with String entry (raw_null U8)
+           (fun (_ : Unit) => runtime_pure String "foreground") with
+       | Left _ => raw_windows_panic_code (u32_literal 73)
+       | Right joined => let (WindowsThreadJoined id code value) := joined in
+           do probe_require (u32_literal 74) (raw_bool_not (u32_equal id (u32_literal 0)));
+              probe_require (u32_literal 75) (u32_equal code (u32_literal 259));
+              probe_require (u32_literal 76) (prim_string_eq value "foreground")
+       end;
+
+private def probe_add (cell : WindowsAtomic32) : Nat -> Runtime Unit :=
+  fix add_words (remaining : Nat) : Runtime Unit := match remaining with
+    | Z => runtime_pure Unit MkUnit
+    | S rest => do let! _old := windows_atomic32_fetch_add cell (u32_literal 1);
+                   add_words rest
+    end;
+
+private def probe_run_workers (base : RawPtr U8) (cell : WindowsAtomic32) : Runtime Unit :=
+    do let! entry := probe_worker;
+       let! both := windows_thread_with (WindowsThreadRun U32) entry base (fun (_ : Unit) =>
+         windows_thread_with U32 entry base (fun (_ : Unit) =>
+           do let! released := probe_release base;
+              probe_add cell 64;
+              runtime_pure U32 released));
+       match both with
+       | Left _ => raw_windows_panic_code (u32_literal 77)
+       | Right outer => let (WindowsThreadJoined outer_id outer_code inner) := outer in
+           match (inner : WindowsThreadRun U32) with
+           | Left _ => raw_windows_panic_code (u32_literal 78)
+           | Right joined => let (WindowsThreadJoined inner_id inner_code ready) := joined in
+               do probe_require (u32_literal 79) (u32_equal ready (u32_literal 1));
+                  probe_require (u32_literal 80) (raw_bool_not (u32_equal outer_id inner_id));
+                  probe_require (u32_literal 81) (u32_equal inner_id inner_code);
+                  probe_require (u32_literal 82) (u32_equal outer_id outer_code);
+                  let! total := windows_atomic32_load cell;
+                  probe_require (u32_literal 83) (u32_equal total (u32_literal 40064));
+                  probe_write "ok concurrent workers, thread IDs and 40064 atomic increments\n"
+           end
+       end;
+
+def main : Runtime Unit :=
+    do probe_null;
+       probe_exit_code;
+       probe_write "ok exit status 259 and foreground result\n";
+       let! before := probe_handles;
+       let bytes := usize_literal 12;
+       let! base := raw_pages_allocate bytes (usize_literal 4);
+       match! windows_atomic32_init base bytes (u32_literal 0) with
+       | Left _ => raw_windows_panic_code (u32_literal 84)
+       | Right cell => do probe_run_workers base cell;
+                          raw_process_release base (usize_literal 1);
+                          let! after := probe_handles;
+                          probe_require (u32_literal 85) (raw_bool_not (u32_equal before (u32_literal 0)));
+                          probe_require (u32_literal 86) (u32_equal before after);
+                          probe_write "ok thread handles released\n"
+       end;

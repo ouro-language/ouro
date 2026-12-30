@@ -780,6 +780,11 @@ def hosted_plan_contract_failures(ci) -> list[str]:
                 failures.append(f"canonical and compatibility launcher routing differs: {launcher}, {wrapper}")
         production_gates = {gate for gate in ci.PR_FALLBACK_LINT_GROUPS if gate.startswith("lint-production-")}
         required_platforms = {"portable-kernel-smoke", "windows-validation"}
+        for path in ("tests/win64_value.c", "tests/win64_layout_tests.ouro", "scripts/win32_file_layout.py",
+                     "tests/windows_simd.ouro", "tests/windows_atomics.ouro", "tests/windows_threads.c",
+                     "tests/windows_threads.ouro", "tests/windows_d3d12.ouro"):
+            if not ci.hosted_pr_selection([path]).windows:
+                failures.append(f"Win64 fixture missing Windows validation: {path}")
         guard = {"syntax-quality-firewall", "lint-semantic-contracts", "compiler-depth-contracts"}
         compiler = {"compiler-boundary", "frontend-security", "kernel-hardening", "runtime-io", "test",
                     "syntax-quality-firewall", "ouro-smith"}

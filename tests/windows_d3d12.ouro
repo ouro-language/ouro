@@ -1,0 +1,117 @@
+import "../runtime/platform/windows_d3d12.ouro", "../std/text.ouro";
+import "../std/runtime.ouro" exposing (prim_argv);
+
+private def dx_test (label : String) (passed : Bool) : Runtime Unit :=
+    if passed then prim_stdout_write (str_cat3 "ok " label "\n")
+    else do prim_stderr_write (str_cat3 "fail " label "\n"); prim_exit 1;
+
+private intrinsic dx_test_code : U32 -> Nat := "ouro.u32.to_nat.bits";
+
+private def dx_report (label : String) (error : D3D12Error) : Runtime Unit :=
+    match error with
+    | D3D12HResult _ status =>
+        do prim_stderr_write (str_cat3 label " HRESULT " (prim_string_concat (str_of_nat (dx_test_code status)) "\n"));
+           prim_exit 1
+    | D3D12NoOutputSlot | D3D12EmptyOutput _ | D3D12InvalidHostRange _ => dx_test label False
+    end;
+
+private def dx_test_ok (label : String) (action : Runtime (D3D12Result Unit)) : Runtime Unit :=
+    match! action with | Left error => dx_report label error | Right _ => dx_test label True end;
+
+private def dx_is_hresult (outcome : D3D12Result Unit) (wanted : U32) : Bool :=
+    match outcome with
+    | Left error => if let D3D12HResult _ status := (error : D3D12Error) then u32_equal status wanted else False
+    | Right _ => False end;
+
+private def dx_test_read (buffer : D3D12Handle D3D12Readback) (offset : U64) (cell : RawPtr U8) (expected : U32)
+    : Runtime Bool :=
+    do let! read := d3d12_read buffer offset cell (usize_literal 4) (usize_literal 4);
+       match read with
+       | Left error => do dx_report "map readback" error; io_pure Bool False
+       | Right _ => do let! value := raw_load_word_at cell (usize_literal 0); io_pure Bool (u32_equal value expected)
+       end;
+
+private def dx_test_channel (cell : RawPtr U8) (offset : USize) (expected : U8) : Runtime Bool :=
+    do let! field := raw_add U8 cell offset;
+       let! value := raw_load_u8 field;
+       io_pure Bool (u8_equal value expected);
+
+private def dx_test_commands (queue : D3D12Handle D3D12Queue) (commands : D3D12Handle D3D12List)
+    (fence : D3D12Handle D3D12Fence) (upload : D3D12Handle D3D12Upload) (readback : D3D12Handle D3D12Readback)
+    (target : D3D12Handle D3D12Target) (cell : RawPtr U8) : Runtime (D3D12Result Unit) :=
+    let bytes := usize_literal 4 in
+    let zero := u64_literal 0 in
+    let one := u64_literal 1 in
+    let color := d3d12_rgba8 (u8_literal 12) (u8_literal 31) (u8_literal 52) (u8_literal 73) in
+    let marker := u32_literal 91 in
+    let timeout := d3d12_rgba8 (u8_literal 2) (u8_literal 1) (u8_literal 7) (u8_literal 128) in
+    let invalid := d3d12_rgba8 (u8_literal 87) (u8_literal 0) (u8_literal 7) (u8_literal 128) in
+    let state := d3d12_rgba8 (u8_literal 255) (u8_literal 255) (u8_literal 0) (u8_literal 128) in
+    do let! waiting := d3d12_wait fence one (u32_literal 0);
+       dx_test "unsignaled fence times out" (dx_is_hresult waiting timeout);
+       let! recording := d3d12_execute queue commands;
+       dx_test "reject open command list" (dx_is_hresult recording state);
+       let! short := d3d12_write upload zero cell (usize_literal 3) bytes;
+       dx_test "reject short host buffer" (match short with
+         | Left error => if let D3D12InvalidHostRange _ := (error : D3D12Error) then True else False
+         | Right _ => False end);
+       let! outside := d3d12_copy_buffer commands readback zero upload (u64_literal 7) (u64_literal 4);
+       dx_test "reject device buffer overrun" (dx_is_hresult outside invalid);
+       raw_store_word_at cell (usize_literal 0) marker;
+       dx_test_ok "upload at offset" (d3d12_write upload (u64_literal 4) cell bytes bytes);
+       dx_test_ok "record buffer copy" (d3d12_copy_buffer commands readback (u64_literal 512) upload
+         (u64_literal 4) (u64_literal 4));
+       dx_test_ok "clear RGBA8 target" (d3d12_clear_target commands target color);
+       dx_test_ok "copy texture to readback" (d3d12_copy_target commands readback target);
+       dx_test_ok "close command list" (d3d12_close commands);
+       dx_test_ok "submit command list" (d3d12_execute queue commands);
+       dx_test_ok "signal fence" (d3d12_signal queue fence one);
+       dx_test_ok "await GPU completion" (d3d12_wait fence one (u32_shift_left (u32_literal 1) (u32_literal 14)));
+       let! submitted := d3d12_execute queue commands;
+       dx_test "reject second submission" (dx_is_hresult submitted state);
+       raw_store_word_at cell (usize_literal 0) (u32_literal 0);
+       let! preserved := dx_test_read readback (u64_literal 512) cell marker;
+       dx_test "upload bytes reached readback" preserved;
+       let pitch := d3d12_rgba8_row_pitch (u32_literal 2);
+       dx_test "RGBA8 row pitch" (usize_equal pitch (usize_literal 256));
+       let! first := dx_test_read readback zero cell color;
+       let! second := dx_test_read readback (u64_literal 4) cell color;
+       let! third := dx_test_read readback (usize_to_u64 pitch) cell color;
+       let! fourth := dx_test_read readback (usize_to_u64 (usize_add pitch bytes)) cell color;
+       dx_test "all four cleared pixels match RGBA" (andb (andb first second) (andb third fourth));
+       let! red := dx_test_channel cell (usize_literal 0) (u8_literal 12);
+       let! green := dx_test_channel cell (usize_literal 1) (u8_literal 31);
+       let! blue := dx_test_channel cell (usize_literal 2) (u8_literal 52);
+       let! alpha := dx_test_channel cell (usize_literal 3) (u8_literal 73);
+       dx_test "RGBA channel byte order" (andb (andb red green) (andb blue alpha));
+       io_pure (D3D12Result Unit) (Right D3D12Error Unit MkUnit);
+
+private def dx_test_buffers (cell : RawPtr U8) (device : D3D12Handle D3D12Device) (queue : D3D12Handle D3D12Queue)
+    (commands : D3D12Handle D3D12List) (fence : D3D12Handle D3D12Fence) : Runtime (D3D12Result Unit) :=
+    d3d12_using D3D12Upload Unit (d3d12_create_upload device (u64_literal 8)) (fun (upload : D3D12Handle D3D12Upload) =>
+      d3d12_using D3D12Readback Unit (d3d12_create_readback device (u64_literal 516)) (fun (readback : D3D12Handle D3D12Readback) =>
+        d3d12_using D3D12Target Unit (d3d12_create_target device (u32_literal 2) (u32_literal 2)) (fun (target : D3D12Handle D3D12Target) =>
+          dx_test_commands queue commands fence upload readback target cell)));
+
+private def dx_test_device (cell : RawPtr U8) (device : D3D12Handle D3D12Device) : Runtime (D3D12Result Unit) :=
+    d3d12_using D3D12Queue Unit (d3d12_create_queue device) (fun (queue : D3D12Handle D3D12Queue) =>
+      d3d12_using D3D12Allocator Unit (d3d12_create_allocator device) (fun (allocator : D3D12Handle D3D12Allocator) =>
+        d3d12_using D3D12List Unit (d3d12_create_list device allocator) (fun (commands : D3D12Handle D3D12List) =>
+          d3d12_using D3D12Fence Unit (d3d12_create_fence device (u64_literal 0)) (dx_test_buffers cell device queue commands))));
+
+def d3d12_probe (adapter : D3D12Adapter) : Runtime Unit :=
+    do let! cell := raw_pages_allocate (usize_literal 4) (usize_literal 4);
+       let! bits := raw_to_bits U8 cell;
+       if usize_equal bits (usize_literal 0) then dx_test "host allocation" False else
+       do let! outcome := d3d12_using D3D12Device Unit (d3d12_create_device adapter) (dx_test_device cell);
+          let! freed := raw_pages_release cell;
+          dx_test "release host buffer" freed;
+          match outcome with | Left error => dx_report "D3D12 setup" error | Right _ => io_pure Unit MkUnit end;
+
+def main : Runtime Unit :=
+    do let! argv := prim_argv;
+       match tail String argv with
+       | Nil => d3d12_probe D3D12Warp
+       | Cons mode rest => if nullb String rest && prim_string_eq mode "--hardware" then d3d12_probe D3D12Hardware
+           else do prim_stderr_write "usage: windows-d3d12 [--hardware]\n"; prim_exit 2
+       end;

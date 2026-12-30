@@ -487,10 +487,13 @@ subtraction, AND, OR or XOR as a 32-bit immediate. This works for every
 `U32` and `I32` value. For `U64`, `USize` and `I64`, sign extension of the
 low 32 bits must reproduce the full 64-bit value.
 
-For a recognized loop over consecutive `U32` words in managed storage, the
-Win64 backend can reduce four lanes at a time with SSE2 wrapping addition,
-XOR, OR or AND. It combines the lanes with the original accumulator and
-leaves the remaining words to the scalar loop. The C-hosted Win64 builder
+For a recognized loop over consecutive `U32` words in managed storage
+or a static array, the Win64 backend can reduce four lanes at a time
+with SSE2 wrapping addition, XOR, OR or AND, in either operand order.
+For a static array the selector checks the byte limit against the size
+of the read-only object. A different address at run time takes the scalar
+path. The vector loop combines the lanes with the original accumulator
+and leaves remaining words to the scalar loop. The C-hosted Win64 builder
 uses the same selector. The C runtime primitive for dense `U32` sums has
 its own SSE2 implementation.
 [Reduction selector](../compiler/native/codegen_u32_sum.ouro)
@@ -909,8 +912,27 @@ The caller supplies the true allocation extent and keeps the allocation live
 for every access. Loads require initialized bytes. Stores and foreign calls
 must meet the allocation's permission and aliasing requirements and the
 function's contract. A stored pointer also requires a live target when
-dereferenced. Bit fields, unions, flexible arrays, explicit packing and
-aggregate-by-value calls are unsupported.
+dereferenced. Bit fields and flexible array members remain unsupported.
+
+`win64_union_layout fields` places every member at offset zero. The caller
+tracks the active member. `win64_packed_struct_layout pack fields` and
+`win64_packed_union_layout pack fields` cap each member alignment at 1, 2,
+4, 8 or 16 bytes. They preserve the internal layout of nested members.
+A typed pointer still needs natural alignment. For an unaligned member,
+`win64_read_scalar_into` and `win64_write_scalar_from` copy bytes between
+the field and a separate aligned scratch buffer.
+
+[By-value adapters](../runtime/win64_value.ouro) use the default Win64 C
+calling convention for plain records and unions. Declare the foreign
+function with its ABI slots. For sizes 1, 2, 4 and 8 bytes,
+`win64_value_read_register` and `win64_value_write_register` transfer the
+low bytes of a `U64`. Initialize all bytes, including padding, before
+passing a value. For other sizes, use `win64_value_copy_argument` with
+a separate 16-byte-aligned temporary and pass its pointer. For a large
+return, place the output pointer first in the signature.
+`win64_value_receive_indirect` checks the returned address. These adapters
+do not change which types an `extern` declaration accepts.
+[Ouro calls](../tests/win64_value.ouro) · [C declarations](../tests/win64_value.c)
 
 `windows_file_metadata_into path units base capacity` validates the output
 buffer and calls `GetFileAttributesExW` with `GetFileExInfoStandard` (0).
@@ -938,12 +960,64 @@ python -B scripts/win32_file_layout.py --builder _build/native/ouro-native-build
 The C fixture checks the structure, field offsets and calling convention
 against `windows.h`. The probe compares all nine words read by the C and
 Ouro fixtures for the same file and the status for a missing file. It checks
-rejection of the by-value signature and direct use of the private location
-constructor. The layout tests cover nested arrays, padding, machine
+rejection of a managed aggregate in an extern signature and direct use of
+the private location constructor. A separate C DLL checks register and
+indirect by-value calls, including a packed record and a union. The layout tests cover nested arrays, padding, machine
 overflow, address checks and typed memory access. They also check the
 compiler's two layout constants against the computed record.
 [Probe](../scripts/win32_file_layout.py) · [C fixture](../tests/win32_file_layout.c) ·
 [Ouro fixture](../tests/win32_file_layout.ouro) · [Layout tests](../tests/win64_layout_tests.ouro)
+
+### Win64 application APIs
+
+Windows x86-64 programs can import the following modules directly.
+The vector, atomic and DirectX 12 APIs use `ouro-win64.dll`. Build it with
+a Win64 MinGW-w64 toolchain and place it beside the program. The following
+example also builds and runs the offscreen graphics test on WARP.
+
+```powershell
+gcc -std=c11 -O2 -msse2 -shared runtime/windows_simd.c runtime/windows_atomics.c runtime/windows_d3d12.c -o _build/ouro-win64.dll -ld3d12 -ldxgi -ldxguid -luuid
+.\_build\native\ouro-native-build.exe tests/windows_d3d12.ouro _build/d3d12.exe
+.\_build\d3d12.exe
+```
+
+[SIMD](../runtime/platform/windows_simd.ouro) · [Example](../tests/windows_simd.ouro).
+`simd128_apply operation vectors left right output` processes four lanes
+per vector. Use `Simd128Bytes pointer capacity` for each byte range.
+Both `U32` and `F32` support addition, subtraction and multiplication.
+Integers also support AND, OR and XOR. Floats support division and use
+the current SSE floating-point mode. Inputs may be unaligned. Output may
+exactly match an input. Partial overlap with the output is an error.
+
+[Threads](../runtime/platform/windows_threads.ouro) · [Example](../tests/windows_threads.ouro).
+`windows_thread_with A entry context foreground` starts a native
+`DWORD WINAPI worker(void *)` and runs `foreground MkUnit` on the caller.
+It joins the worker, closes its handle and returns the thread ID, exit code
+and foreground result. The calls can nest. Keep the entry code loaded and
+the context live until join. Only unmanaged data may cross this boundary.
+An unconfirmed wait terminates the process to avoid returning live storage
+to the caller while a worker may still be using it.
+
+[Atomics](../runtime/platform/windows_atomics.ouro) · [Example](../tests/windows_atomics.ouro).
+Use `windows_atomic32_init` or `windows_atomic64_init` to initialize a
+naturally aligned cell before sharing it. Use the corresponding `_at`
+function for an existing initialized cell. All concurrent accesses must
+use the same width and atomic operations. Load, store, fetch-add and
+compare-exchange use Windows interlocked operations. Fetch-add and
+compare-exchange return the previous value. Compare-exchange succeeds
+when that value equals the expected word.
+
+[DirectX 12](../runtime/platform/windows_d3d12.ouro) · [Example](../tests/windows_d3d12.ouro).
+Select `D3D12Hardware` or `D3D12Warp` when creating a device.
+`D3D12Handle kind` exposes the type of the object and keeps the raw COM
+pointer private. The module
+provides a direct queue, allocator, single-use command list, fence,
+upload and readback buffers, and offscreen RGBA8 targets. Use
+`d3d12_using` to release each acquired object on return. Keep every object
+referenced by a submitted list alive until its fence completes. A timeout
+does not establish completion. The example clears a texture, copies its
+rows with the required pitch and checks all four pixels after the wait.
+This interface does not cover swap chains or shader pipelines.
 
 ### Experimental Linux backend
 

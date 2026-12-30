@@ -1,0 +1,126 @@
+import "win64_layout_pointer.ouro";
+
+inductive Win64ValueClass : Type :=
+  | Win64RegisterBytes : Nat -> Win64ValueClass
+  | Win64IndirectBytes : Win64ValueClass;
+
+inductive Win64ValueError : Type :=
+  | Win64ValueExpectedRecord : Win64ValueError
+  | Win64ValueWrongClass : Win64ValueError
+  | Win64ValueStorage : Win64LayoutError -> Win64ValueError
+  | Win64ValueAliasedCopy : Win64ValueError
+  | Win64ValueWrongReturnAddress : Win64ValueError;
+
+-- The default Win64 C ABI uses one integer slot or a pointer to a private copy.
+def win64_value_class (layout : Win64Layout) : Either Win64ValueError Win64ValueClass :=
+    let accept := Right Win64ValueError Win64ValueClass in
+    let size := win64_layout_size layout in
+    if notb (win64_layout_is_record layout) then Left Win64ValueError Win64ValueClass Win64ValueExpectedRecord
+    else if usize_equal size (usize_literal 1) then accept (Win64RegisterBytes 1)
+    else if usize_equal size (usize_literal 2) then accept (Win64RegisterBytes 2)
+    else if usize_equal size (usize_literal 4) then accept (Win64RegisterBytes 4)
+    else if usize_equal size (usize_literal 8) then accept (Win64RegisterBytes 8)
+    else accept Win64IndirectBytes;
+
+private def win64_value_fail (A : Type) (error : Win64ValueError) : Runtime (Either Win64ValueError A) :=
+    runtime_pure (Either Win64ValueError A) (Left Win64ValueError A error);
+
+private def win64_value_at (A : Type) (layout : Win64Layout) (base : RawPtr U8) (capacity : USize)
+    (use : RawPtr U8 -> Runtime (Either Win64ValueError A)) : Runtime (Either Win64ValueError A) :=
+    runtime_bind (Either Win64LayoutError (RawPtr U8)) (Either Win64ValueError A)
+      (win64_address base capacity (win64_root layout))
+      (fun (checked : Either Win64LayoutError (RawPtr U8)) => match checked with
+        | Left issue => win64_value_fail A (Win64ValueStorage issue)
+        | Right address => use address end);
+
+private intrinsic win64_value_low_byte : USize -> U8 := "ouro.convert.usize.u8.narrow.wrap";
+private intrinsic win64_value_shift_right : USize -> U32 -> USize := "ouro.usize.shr";
+
+private def win64_value_load_bytes (base : RawPtr U8) : Nat -> USize -> USize -> Runtime U64 :=
+    fix load (remaining : Nat) (past bits : USize) : Runtime U64 := match remaining with
+      | Z => runtime_pure U64 (usize_to_u64 bits)
+      | S rest => let index := usize_sub past (usize_literal 1) in
+          runtime_bind (RawPtr U8) U64 (raw_add U8 base index) (fun (at : RawPtr U8) =>
+            runtime_bind U8 U64 (raw_load_u8 at) (fun (byte : U8) =>
+              load rest index (usize_add (usize_shift_left bits (u32_literal 8)) (raw_u32_to_size (u8_to_u32 byte)))))
+      end;
+
+private def win64_value_store_bytes (base : RawPtr U8) : Nat -> USize -> USize -> Runtime Unit :=
+    fix store (remaining : Nat) (index bits : USize) : Runtime Unit := match remaining with
+      | Z => runtime_pure Unit MkUnit
+      | S rest => runtime_bind (RawPtr U8) Unit (raw_add U8 base index) (fun (at : RawPtr U8) =>
+          runtime_bind Unit Unit (raw_store_u8 at (win64_value_low_byte bits)) (fun (_ : Unit) =>
+            store rest (usize_add index (usize_literal 1)) (win64_value_shift_right bits (u32_literal 8))))
+      end;
+
+-- The caller owns a live record with every byte initialized, including padding.
+-- Byte loads also support records whose natural alignment is one.
+def win64_value_read_register (layout : Win64Layout) (base : RawPtr U8) (capacity : USize)
+    : Runtime (Either Win64ValueError U64) :=
+    match win64_value_class layout with
+    | Left issue => win64_value_fail U64 issue
+    | Right shape => match (shape : Win64ValueClass) with
+        | Win64IndirectBytes => win64_value_fail U64 Win64ValueWrongClass
+        | Win64RegisterBytes count => win64_value_at U64 layout base capacity (fun (address : RawPtr U8) =>
+            runtime_bind U64 (Either Win64ValueError U64)
+              (win64_value_load_bytes address count (win64_layout_size layout) (usize_literal 0))
+              (fun (bits : U64) => runtime_pure (Either Win64ValueError U64) (Right Win64ValueError U64 bits)))
+        end end;
+
+-- A small result occupies the low bytes of RAX. The other bits are unspecified.
+def win64_value_write_register (layout : Win64Layout) (base : RawPtr U8) (capacity : USize) (bits : U64)
+    : Runtime (Either Win64ValueError Unit) :=
+    match win64_value_class layout with
+    | Left issue => win64_value_fail Unit issue
+    | Right shape => match (shape : Win64ValueClass) with
+        | Win64IndirectBytes => win64_value_fail Unit Win64ValueWrongClass
+        | Win64RegisterBytes count => win64_value_at Unit layout base capacity (fun (address : RawPtr U8) =>
+            runtime_bind Unit (Either Win64ValueError Unit)
+              (win64_value_store_bytes address count (usize_literal 0) (u64_to_usize bits))
+              (fun (_ : Unit) => runtime_pure (Either Win64ValueError Unit) (Right Win64ValueError Unit MkUnit)))
+        end end;
+
+private def win64_value_copy (source temporary : RawPtr U8) (size : USize)
+    : Runtime (Either Win64ValueError (RawPtr U8)) :=
+    let pointer := RawPtr U8 in
+    let result := Either Win64ValueError pointer in
+    runtime_bind USize result (raw_to_bits U8 temporary) (fun (dest : USize) =>
+      if usize_equal (usize_and dest (usize_literal 15)) (usize_literal 0) then
+        runtime_bind USize result (raw_to_bits U8 source) (fun (src : USize) =>
+          if raw_buffer_disjoint src size dest size then
+            runtime_bind Bool result (raw_buffer_copy temporary size source size size) (fun (copied : Bool) =>
+              if copied then runtime_pure result (Right Win64ValueError pointer temporary)
+              else win64_value_fail pointer (Win64ValueStorage Win64AddressOverflow))
+          else win64_value_fail pointer Win64ValueAliasedCopy)
+      else win64_value_fail pointer (Win64ValueStorage Win64MisalignedAddress));
+
+-- Keep the initialized source and the exclusive, 16-byte-aligned temporary live
+-- through the call. The foreign function may change the temporary.
+def win64_value_copy_argument (layout : Win64Layout) (source : RawPtr U8) (capacity : USize)
+    (temporary : RawPtr U8) (available : USize) : Runtime (Either Win64ValueError (RawPtr U8)) :=
+    let pointer := RawPtr U8 in
+    match win64_value_class layout with
+    | Left issue => win64_value_fail pointer issue
+    | Right shape => match (shape : Win64ValueClass) with
+        | Win64RegisterBytes _ => win64_value_fail pointer Win64ValueWrongClass
+        | Win64IndirectBytes => win64_value_at pointer layout source capacity (fun (from : RawPtr U8) =>
+            win64_value_at pointer layout temporary available (fun (to : RawPtr U8) =>
+              win64_value_copy from to (win64_layout_size layout)))
+        end end;
+
+-- Place the destination first in the extern signature. Keep it separate from
+-- the other arguments and live through the call. A bad return may have written it.
+def win64_value_receive_indirect (layout : Win64Layout) (destination : RawPtr U8) (capacity : USize)
+    (call : RawPtr U8 -> Runtime (RawPtr U8)) : Runtime (Either Win64ValueError Unit) :=
+    let result := Either Win64ValueError Unit in
+    match win64_value_class layout with
+    | Left issue => win64_value_fail Unit issue
+    | Right shape => match (shape : Win64ValueClass) with
+        | Win64RegisterBytes _ => win64_value_fail Unit Win64ValueWrongClass
+        | Win64IndirectBytes => win64_value_at Unit layout destination capacity (fun (buffer : RawPtr U8) =>
+            runtime_bind (RawPtr U8) result (call buffer) (fun (returned : RawPtr U8) =>
+              runtime_bind USize result (raw_to_bits U8 returned) (fun (actual : USize) =>
+                runtime_bind USize result (raw_to_bits U8 buffer) (fun (expected : USize) =>
+                  if usize_equal actual expected then runtime_pure result (Right Win64ValueError Unit MkUnit)
+                  else win64_value_fail Unit Win64ValueWrongReturnAddress))))
+        end end;
