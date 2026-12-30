@@ -1081,8 +1081,11 @@ checks. It parses the shared result once and bounds expansion by parser fuel.
 
 [Range loops](syntax.md#ranges-and-loops) lower to a structural fixpoint
 on the number of remaining iterations. The [managed Win64 path](../compiler/native/managed_for.ouro)
-recognizes the checked tail call and emits a loop backedge. For computed
-endpoints, [distance selection](../compiler/native/managed_for_align.ouro)
+recognizes the checked tail call and emits a loop backedge. A literal
+iteration count that fits in `U64` can stay unboxed. This requires both
+the index step and the accumulator update to ignore the remaining count
+and its predecessor. The loop tests for zero before subtracting one.
+For computed endpoints, [distance selection](../compiler/native/managed_for_align.ouro)
 recognizes the matching two-argument recursion and uses the existing
 multiword comparison and subtraction. Other shapes use ordinary lowering.
 
@@ -1097,9 +1100,12 @@ the ordinary managed representation.
 [Array loops](../compiler/lower_array.ouro) project the bytes once and
 advance a byte offset by the element width. The [Win64 loop](../compiler/native/managed_array_fold.ouro)
 requires a checked static projection, a matching reader and stride, and
-an exact payload size. It uses a single word load per iteration. A wrapping
-sum keeps the accumulator unboxed across iterations. Other arrays use the
-ordinary byte reads and structural loop.
+an exact payload size. It uses a single word load per iteration. The
+accumulator stays unboxed for wrapping addition, subtraction and multiplication
+and for bitwise AND, OR and XOR on `U8`, `U16`, `U32` and `U64`. The update
+must apply one operation to the accumulator and the loaded word, in either
+order. Other updates keep the boxed accumulator. Unrecognized loops use
+ordinary byte reads and structural recursion.
 
 An integer `.literal` intrinsic takes a `Nat` and retains its low bits.
 Signed types interpret these bits in two's complement. The floating-point
