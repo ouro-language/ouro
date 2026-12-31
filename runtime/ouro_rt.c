@@ -1753,7 +1753,7 @@ static ouro_v *finish_call_env(unsigned long nb0, char *block0, unsigned long u0
 		char *base = block0 + u_base;
 		if (bytes == 0)
 			return res;
-		if (!ptr_in_block(res, base, bytes)) {
+		if (res == 0 || !ptr_in_block(res, base, bytes)) {
 			phase_pop(bytes);
 			return res;
 		}
