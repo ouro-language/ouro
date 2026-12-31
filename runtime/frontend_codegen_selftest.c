@@ -88,18 +88,25 @@ static int test_lower_def_index(void)
 	ouro_v *second = ouro_ctor(0, 3, (ouro_v *[]){key, ouro_nat(1), test_nil()});
 	ouro_v *tail = test_cons(second, test_nil());
 	ouro_v *rows = test_cons(first, tail);
-	ouro_v *hit, *miss = 0, *other, *fallback;
+	ouro_v *hit, *other, *fallback;
 	int i;
 	index->source = index->rows.next = rows;
 	index->pages = pages;
 	lower_name_indexes = indexes;
-	for (i = 0; i < LOWER_INDEX_LOOKUPS; ++i)
-		miss = ouro_apply(ouro_apply(lookup, missing), rows);
+	for (i = 0; i < LOWER_INDEX_LOOKUPS; ++i) {
+		ouro_v *miss = ouro_apply(ouro_apply(lookup, missing), rows);
+		if (miss == 0 || miss->tag != 0 || miss->n != 0 ||
+		    (i == 0 && (index->rows.next != rows || page[7] != 0)) ||
+		    (i + 1 == LOWER_INDEX_LOOKUPS && page[7] != first)) {
+			lower_name_indexes = previous;
+			return test_fail("lower definition index changed the first or repeated miss");
+		}
+	}
 	hit = ouro_apply(ouro_apply(lookup, key), rows);
 	other = ouro_apply(ouro_apply(lookup, key), tail);
 	fallback = ouro_apply(ouro_apply(lookup, test_nil()), rows);
 	lower_name_indexes = previous;
-	if (miss->tag != 0 || miss->n != 0 || page[7] != first ||
+	if (page[7] != first ||
 	    hit->tag != 1 || hit->n != 1 || OURO_F(hit, 0) != first)
 		return test_fail("lower definition index lost the first unmarked definition");
 	if (other->tag != 1 || other->n != 1 || OURO_F(other, 0) != second)

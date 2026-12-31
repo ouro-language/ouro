@@ -1650,6 +1650,20 @@ static void phase_rewind_to(unsigned long nb0, unsigned long u0)
 
 #define EVAC_MAX 32
 
+static int movable_cell(const ouro_v *v)
+{
+	if (has_fields(v))
+		return v->n <= OURO_INLINE_FIELDS;
+	return v->tag != OURO_TAG_CLOS && v->tag != OURO_TAG_THUNK &&
+	       v->tag != OURO_TAG_STR && v->tag != OURO_TAG_BYTES && v->tag != OURO_TAG_BIG_NAT;
+}
+
+/* A clear bit rules out a shared cell. A set bit still needs an exact pointer check. */
+static unsigned long long evac_bit(const ouro_v *v)
+{
+	return 1ULL << (((uintptr_t)v / OURO_ALIGN) & 63U);
+}
+
 /* Copy a small constructor tree allocated after (nb0, u0) onto that mark
    and drop everything else from the call. Closures, strings, packed bytes,
    wide field vectors, and graphs larger than EVAC_MAX stay in place. */
@@ -1657,39 +1671,45 @@ static ouro_v *evacuate_bounded_tree(ouro_v *root, unsigned long nb0, unsigned l
 {
 	const ouro_v *orig[EVAC_MAX];
 	ouro_v copies[EVAC_MAX];
-	int child_idx[EVAC_MAX][2];
-	int count = 0;
+	int child_idx[EVAC_MAX][OURO_INLINE_FIELDS];
+	unsigned long long seen = evac_bit(root);
+	int count = 1;
 	int head = 0;
+	const char *base = nb0 == ouro_nblocks && ouro_used >= u0 ? ouro_block + u0 : 0;
+	unsigned long bytes = base != 0 ? ouro_used - u0 : 0;
 	int i, j;
 
+	if (base != 0 && bytes <= sizeof(ouro_v))
+		return root;
 	orig[0] = root;
-	count = 1;
 	while (head < count) {
 		const ouro_v *v = orig[head];
-		if (v == 0 || v->tag == OURO_TAG_CLOS || v->tag == OURO_TAG_THUNK ||
-		    v->tag == OURO_TAG_STR || v->tag == OURO_TAG_BYTES || v->tag == OURO_TAG_BIG_NAT)
+		if (v == 0 || !movable_cell(v))
 			return 0;
-		if (has_fields(v) && v->n > OURO_INLINE_FIELDS)
-			return 0;
-		copies[head] = *v;
 		child_idx[head][0] = -1;
 		child_idx[head][1] = -1;
 		if (has_fields(v)) {
 			for (j = 0; j < v->n; j++) {
 				const ouro_v *ch = v->u.inl[j];
-				if (ch != 0 && ptr_in_since(ch, nb0, u0)) {
+				if (ch != 0 && (base != 0 ? ptr_in_block(ch, base, bytes) : ptr_in_since(ch, nb0, u0))) {
 					int found = -1;
-					for (i = 0; i < count; i++) {
-						if (orig[i] == ch) {
-							found = i;
-							break;
+					unsigned long long bit = evac_bit(ch);
+					if (seen & bit) {
+						for (i = 0; i < count; i++) {
+							if (orig[i] == ch) {
+								found = i;
+								break;
+							}
 						}
 					}
+					seen |= bit;
 					if (found < 0) {
 						if (count >= EVAC_MAX)
 							return 0;
 						found = count++;
 						orig[found] = ch;
+						if (base != 0 && bytes <= (unsigned long)count * sizeof(ouro_v))
+							return root;
 					}
 					child_idx[head][j] = found;
 				}
@@ -1697,8 +1717,23 @@ static ouro_v *evacuate_bounded_tree(ouro_v *root, unsigned long nb0, unsigned l
 		}
 		head++;
 	}
-	if (ouro_nblocks == nb0 && ouro_used - u0 <= (unsigned long)count * sizeof(ouro_v))
-		return root;
+	for (i = 0; i < count; i++)
+		copies[i] = *orig[i];
+	/* All cells fit below the old bump. Keep the same reverse order as the block allocator. */
+	if (base != 0) {
+		ouro_v *top;
+		phase_pop(bytes);
+		top = (ouro_v *)alloc_fast((unsigned long)count * sizeof(ouro_v)) + count - 1;
+		for (i = 0; i < count; i++) {
+			ouro_v *dst = top - i;
+			*dst = copies[i];
+			for (j = 0; j < OURO_INLINE_FIELDS; j++) {
+				if (child_idx[i][j] >= 0)
+					dst->u.inl[j] = top - child_idx[i][j];
+			}
+		}
+		return top;
+	}
 	phase_rewind_to(nb0, u0);
 	{
 		ouro_v *placed[EVAC_MAX];
@@ -1708,7 +1743,7 @@ static ouro_v *evacuate_bounded_tree(ouro_v *root, unsigned long nb0, unsigned l
 			placed[i] = dst;
 		}
 		for (i = 0; i < count; i++) {
-			for (j = 0; j < 2; j++) {
+			for (j = 0; j < OURO_INLINE_FIELDS; j++) {
 				if (child_idx[i][j] >= 0)
 					placed[i]->u.inl[j] = placed[child_idx[i][j]];
 			}
@@ -1757,11 +1792,11 @@ static ouro_v *finish_call_env(unsigned long nb0, char *block0, unsigned long u0
 			phase_pop(bytes);
 			return res;
 		}
-		if (bytes <= sizeof(*res))
+		if (bytes <= sizeof(*res) || !movable_cell(res))
 			return res;
-		if (has_fields(res) && res->n <= OURO_INLINE_FIELDS &&
-		    (res->n < 1 || !ptr_in_block(res->u.inl[0], base, bytes)) &&
-		    (res->n < 2 || !ptr_in_block(res->u.inl[1], base, bytes))) {
+		if (!has_fields(res) ||
+		    ((res->n < 1 || !ptr_in_block(res->u.inl[0], base, bytes)) &&
+		     (res->n < 2 || !ptr_in_block(res->u.inl[1], base, bytes)))) {
 			ouro_v copy = *res;
 			ouro_v *dst;
 			phase_pop(bytes);

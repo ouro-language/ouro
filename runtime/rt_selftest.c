@@ -267,6 +267,13 @@ static ouro_v *return_pair(ouro_env *env, ouro_v *arg)
 	return ouro_ctor(9, 2, (ouro_v *[]){arg, env->v});
 }
 
+static ouro_v *return_split_pair(ouro_env *env, ouro_v *arg)
+{
+	ouro_v *child = return_pair(env, arg);
+	(void)ouro_alloc(64UL * 1024UL);
+	return ouro_ctor(9, 2, (ouro_v *[]){child, child});
+}
+
 static void check_call_result_lifetime(void)
 {
 	ouro_heap_context *context = ouro_heap_context_enter();
@@ -318,6 +325,14 @@ static void check_call_result_lifetime(void)
 	if (result == 0 || result->tag != 20 || result->n != 1 ||
 	    !pair_matches(OURO_F(result, 0), caller, caller)) {
 		fputs("rt_selftest: fresh child lost from a unary result\n", stderr);
+		exit(1);
+	}
+	bump = ouro_alloc(0);
+	result = ouro_app(ouro_clos(return_split_pair, capture), left);
+	if ((void *)result != (char *)bump + sizeof(ouro_v) || result->tag != 9 || result->n != 2 ||
+	    (void *)OURO_F(result, 0) != bump || OURO_F(result, 0) != OURO_F(result, 1) ||
+	    !pair_matches(OURO_F(result, 0), left, caller)) {
+		fputs("rt_selftest: split result lost its shared child\n", stderr);
 		exit(1);
 	}
 	(void)ouro_heap_context_leave(context, 0);

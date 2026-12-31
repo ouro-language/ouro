@@ -16,19 +16,180 @@ env:
   OURO_C_BUILD_DIR: _build/c
   OURO_CCACHE: disabled
 jobs:
-  lookups:
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      sha256: ${{ steps.bundle.outputs.sha256 }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
+      - name: Cold compiler build, verify all stages
+        run: python3 scripts/ouro_build.py build --verbosity normal --bootstrap-report _build/bootstrap/build-timing.json
+      - name: Check current runtime flags, generated C parity and cache hit
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import json, hashlib
+          cfg=json.loads(Path("_build/c/ouro1.bootstrap.json").read_text())
+          work=Path(cfg["work"])
+          selected=json.loads((work/"inputs.json").read_text())["selected"]
+          print(selected["cflags"],selected["current_source_cflags"])
+          assert selected["current_source_cflags"]=={"static/ouro_rt":["-O2"]}
+          for f in ("driver_u.c","backend_u.c"):
+              hashes=[hashlib.sha256((work/"out"/phase/f).read_bytes()).hexdigest() for phase in ("p1","p2")]
+              assert hashes[0]==hashes[1]
+              print(f,hashes[0])
+          PY
+          sha256sum _build/c/ouro1 > "$RUNNER_TEMP/sha"
+          python3 scripts/ouro_build.py build --verbosity normal --bootstrap-report _build/bootstrap/cache-hit.json
+          sha256sum -c "$RUNNER_TEMP/sha"
+          python3 -c 'import json; d=json.load(open("_build/bootstrap/cache-hit.json")); print(d["current"]); assert d["current"]["cache"]=="hit"'
+      - id: bundle
+        run: python3 scripts/ci_gate.py --compiler-artifact export >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: verified-host
+          path: _build/ci/host-compiler.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: bootstrap
+          path: |
+            _build/bootstrap/*.json
+            _build/bootstrap/*/report.json
+            _build/bootstrap/*/out/p*/link.json
+          retention-days: 5
+  control:
+    env:
+      OURO_OPT_LEVEL: O1
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      sha256: ${{ steps.bundle.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
+      - name: Cold compiler build, verify all stages
+        run: python3 scripts/ouro_build.py build --verbosity normal --bootstrap-report _build/bootstrap/build-timing.json
+      - name: Check current runtime flags, generated C parity and cache hit
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import json, hashlib
+          cfg=json.loads(Path("_build/c/ouro1.bootstrap.json").read_text())
+          work=Path(cfg["work"])
+          selected=json.loads((work/"inputs.json").read_text())["selected"]
+          print(selected["cflags"],selected["current_source_cflags"])
+          assert selected["cflags"][0]=="-O1"
+          assert selected["current_source_cflags"]=={}
+          for f in ("driver_u.c","backend_u.c"):
+              hashes=[hashlib.sha256((work/"out"/phase/f).read_bytes()).hexdigest() for phase in ("p1","p2")]
+              assert hashes[0]==hashes[1]
+              print(f,hashes[0])
+          PY
+          sha256sum _build/c/ouro1 > "$RUNNER_TEMP/sha"
+          python3 scripts/ouro_build.py build --verbosity normal --bootstrap-report _build/bootstrap/cache-hit.json
+          sha256sum -c "$RUNNER_TEMP/sha"
+          python3 -c 'import json; d=json.load(open("_build/bootstrap/cache-hit.json")); print(d["current"]); assert d["current"]["cache"]=="hit"'
+      - id: bundle
+        run: python3 scripts/ci_gate.py --compiler-artifact export >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: verified-o1
+          path: _build/ci/host-compiler.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: bootstrap-o1
+          path: |
+            _build/bootstrap/*.json
+            _build/bootstrap/*/report.json
+            _build/bootstrap/*/out/p*/link.json
+          retention-days: 5
+  runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: python3 scripts/c_static_analysis_suite.py --out _build/c_static_analysis
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: runtime
+          path: |
+            _build/c_static_analysis/**/*.json
+            _build/c_static_analysis/logs/*.log
+          retention-days: 3
+  compare:
+    needs: [build, control]
+    runs-on: ubuntu-latest
+    timeout-minutes: 155
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: verified-o1
+          path: _build/ci
+      - name: Verify the compiler archive and its input evidence
+        env:
+          OURO_OPT_LEVEL: O1
+          COMPILER_SHA256: ${{ needs.control.outputs.sha256 }}
+        run: python3 scripts/ci_gate.py --compiler-artifact import --compiler-sha256 "$COMPILER_SHA256"
+      - name: Retain the fully verified O1 host
+        run: |
+          cp -p _build/c/ouro1 "$RUNNER_TEMP/ouro-o1"
+          cmp _build/c/ouro1 "$RUNNER_TEMP/ouro-o1"
+          mv _build/ci/host-compiler.tar.gz "$RUNNER_TEMP/verified-o1.tar.gz"
+          sha256sum "$RUNNER_TEMP/ouro-o1" > "$RUNNER_TEMP/o1.sha256"
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+          work=pathlib.Path(json.loads(pathlib.Path('_build/c/ouro1.bootstrap.json').read_text())['work'])
+          hashes=[hashlib.sha256((work/'out/p2'/name).read_bytes()).hexdigest() for name in ('driver_u.c','backend_u.c')]
+          (pathlib.Path(os.environ['RUNNER_TEMP'])/'o1.json').write_text(json.dumps(hashes))
+          PY
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: verified-host
+          path: _build/ci
+      - name: Verify the compiler archive and its input evidence
+        env:
+          COMPILER_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: python3 scripts/ci_gate.py --compiler-artifact import --compiler-sha256 "$COMPILER_SHA256"
+      - name: Require identical generated C from the two builds
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+          work=pathlib.Path(json.loads(pathlib.Path('_build/c/ouro1.bootstrap.json').read_text())['work'])
+          hashes=[hashlib.sha256((work/'out/p2'/name).read_bytes()).hexdigest() for name in ('driver_u.c','backend_u.c')]
+          assert hashes==json.loads((pathlib.Path(os.environ['RUNNER_TEMP'])/'o1.json').read_text()), hashes
+          print("Identical P2 C",hashes)
+          PY
+      - name: Preserve the verified compiler across checkouts
+        run: |
+          cp -p _build/c/ouro1 "$RUNNER_TEMP/ouro-branch"
+          cmp _build/c/ouro1 "$RUNNER_TEMP/ouro-branch"
+          sha256sum "$RUNNER_TEMP/ouro-branch" > "$RUNNER_TEMP/branch.sha256"
+          echo "OURO_CI_VERIFIED_COMPILER_SHA256=" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: 4fbb4a51495c0fa0a91bb80ad60a864e42da6307
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          path: _build/changes
-          persist-credentials: false
-      - run: python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
       - id: inputs
         run: python3 scripts/ci_gate.py --compiler-artifact key >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -46,35 +207,23 @@ jobs:
           python3 scripts/ouro_build.py build --verbosity normal --bootstrap-report _build/bootstrap/build-timing.json
           sh scripts/build_tool.sh tools/collect.ouro _build/c/ouro-collect
           sha256sum _build/c/ouro1
-      - name: Compare name lookup paths on the same host
+      - name: Verify the benchmark input and the comparison binary
+        run: |
+          test "$(git rev-parse HEAD)" = 4fbb4a51495c0fa0a91bb80ad60a864e42da6307
+          sha256sum -c "$RUNNER_TEMP/branch.sha256" "$RUNNER_TEMP/o1.sha256"
+      - name: Compare twelve identical source closures with alternating order
         run: |
           python3 -u - <<'PY'
-          import argparse, hashlib, json, os, pathlib, subprocess, sys, time
+          import hashlib, json, os, pathlib, sys, subprocess, time
           sys.path.insert(0,"scripts")
-          import stage_loop as stage, compiler_shards as s
-          root = stage.ROOT
-          work = root / "_build/changes"
-          c = root / "_build/c"
-          p2 = pathlib.Path(json.loads((c / "ouro1.bootstrap.json").read_text())["work"]) / "out/p2"
-          cfg = stage.build_config(argparse.Namespace(promote=False))
-          sources, report = stage.GCS.materialize_generated_c_shards(frontend_c=p2/"driver_u.c", backend_c=p2/"backend_u.c",
-              out_dir=cfg.work/"bench-c", label_prefix="stage1", cache_enabled=True, report_path=cfg.work/"bench-c.json")
-          assert (root/"runtime/ouro_rt.h").read_bytes() == (work/"runtime/ouro_rt.h").read_bytes()
-          current=(work/"runtime/frontend_link.c").read_text()
-          assert current.count('LOWER_INDEX_LOOKUPS = 8')==1
-          repo=c/"early"
-          (repo/"runtime").mkdir(parents=True)
-          (repo/"runtime/frontend_link.c").write_text(current.replace('LOWER_INDEX_LOOKUPS = 8','LOWER_INDEX_LOOKUPS = 2'))
-          variants=[("stock",work,["-O2"]),("early",repo,["-O2"])]
-          for name, repo, flags in variants:
-              runtime = [(key, (repo if key == "static/fe_link" else work if key == "static/ouro_rt" else root)/path) for key,path in stage.C_LINK_SOURCES.items()]
-              result = stage.OB.build_c_executable(cfg.build_cfg, name="source_bench", sources=list(sources)+runtime,
-                  output=c/(name+".bin"), object_dir=cfg.work/"comparisons", include_dirs=[root/"runtime"],
-                  extra_cflags=["-Werror=implicit-function-declaration"], source_cflags={"static/ouro_rt":flags},
-                  jobs=stage.OB.jobs_value(cfg.build_cfg), report_path=cfg.work/(name+".json"))
-              print(name, hashlib.sha256((c/(name+".bin")).read_bytes()).hexdigest(), result["compile_misses"])
-          roots = s.fixture_plan(root)["compiler-checking-9"]
-          times = {key:0. for key,_,_ in variants}
+          import compiler_shards as s
+          roots = s.fixture_plan(s.ROOT)["compiler-checking-9"]
+          assert len(roots) == len(set(roots)) == 12
+          host = s.ROOT / "_build/c"
+          tmp=pathlib.Path(os.environ["RUNNER_TEMP"])
+          compilers = {"base": host/"ouro1", "o1": tmp/"ouro-o1", "new": tmp/"ouro-branch"}
+          order=[("base","o1","new"),("new","base","o1"),("o1","new","base"),("new","o1","base"),("o1","base","new"),("base","new","o1")]
+          assert len({hashlib.sha256(v.read_bytes()).hexdigest() for v in compilers.values()})==3
           measure = """
           import resource, subprocess, sys, json, time
           start=time.perf_counter()
@@ -85,13 +234,229 @@ jobs:
           assert r.ru_maxrss>0
           print(json.dumps(dict(seconds=elapsed,peak_rss_kib=r.ru_maxrss,user_s=r.ru_utime,sys_s=r.ru_stime)))
           """
-          for shift,idx in enumerate((0,7,3,2,4,9,10,6)):
-              fixture=roots[idx]
-              for name in (["stock","early"] if shift % 2 == 0 else ["early","stock"]):
-                  env=dict(os.environ, OURO1_COMPILER=str(c/(name+".bin")), OURO_PREPARED_COLLECTOR=str(c/"ouro-collect"))
-                  sample=json.loads(subprocess.check_output([sys.executable,"-c",measure,"sh","scripts/ouro1.sh","check",fixture,"999999"],env=env))
-                  print("CHECK",fixture,name,sample)
-                  times[name]+=sample["seconds"]
-              print("SUBTOTAL",times)
-          print("TOTAL",times)
+          import statistics,platform
+          def contents(name):
+              path=pathlib.Path(name)
+              return path.read_text().strip() if path.exists() else None
+          cpu=next((x.split(":",1)[1].strip() for x in contents("/proc/cpuinfo").splitlines() if x.startswith("model name")), "unknown")
+          host_info=dict(system=platform.platform(),cpu=cpu,processors=os.cpu_count(),
+                         cpu_max=contents('/sys/fs/cgroup/cpu.max'),memory_max=contents('/sys/fs/cgroup/memory.max'),
+                         gcc=subprocess.check_output(['gcc','--version'],text=True).splitlines()[0],
+                         collector_sha256=hashlib.sha256((host/'ouro-collect').read_bytes()).hexdigest())
+          print(host_info)
+          hashes={k:hashlib.sha256(v.read_bytes()).hexdigest() for k,v in compilers.items()}
+          rounds=[]
+          for trial in range(3):
+              samples=[]
+              for i,fixture in enumerate(roots):
+                  init=order[i%6]
+                  trialorder=init[trial:]+init[:trial]
+                  sample=dict(source=fixture,order=trialorder)
+                  for name in trialorder:
+                      env=dict(os.environ,OURO1_COMPILER=str(compilers[name]),OURO_PREPARED_COLLECTOR=str(host/"ouro-collect"))
+                      call=[sys.executable,"-c",measure,"sh","scripts/ouro1.sh","check",fixture,"999999"]
+                      obs=sample[name]=json.loads(subprocess.check_output(call,env=env))
+                      print("CHECK",trial+1,fixture,name,obs)
+                  samples.append(sample)
+              round_totals={name:sum(row[name]["seconds"] for row in samples) for name in compilers}
+              print("ROUND",trial+1,round_totals)
+              rounds.append(dict(seconds=round_totals,samples=samples))
+              (s.ROOT/f"_build/round-{trial+1}.json").write_text(json.dumps(rounds[-1],indent=2))
+          rows=[]
+          for i,fixture in enumerate(roots):
+              row=dict(source=fixture,order=order[i%6])
+              for name in compilers:
+                  row[name]=statistics.median(r["samples"][i][name]["seconds"] for r in rounds)
+              rows.append(row)
+          totals={name:sum(row[name] for row in rows) for name in compilers}
+          peak={name:max(sample[name]["peak_rss_kib"] for r in rounds for sample in r["samples"]) for name in compilers}
+          assert hashes=={k:hashlib.sha256(v.read_bytes()).hexdigest() for k,v in compilers.items()}
+          print("TOTAL medians",totals,"peak KiB",peak)
+          data=dict(seconds=totals,rows=rows,sha256=hashes,peak_rss_kib=peak,host=host_info,rounds=rounds)
+          (s.ROOT/"_build/comparison.json").write_text(json.dumps(data,indent=2))
           PY
+      - name: Exercise rejection and diagnostic parity in an imported unit
+        run: |
+          python3 -u - <<'PY'
+          import os, pathlib, subprocess
+          path=pathlib.Path("_build/source-rejection")
+          path.mkdir()
+          entry=path/"root.ouro"
+          entry.write_text('import "input.ouro";\ndef root : Nat := Z;\n')
+          for text in ['def hidden : Nat := Z;','def hidden : Nat := False;', 'def hidden : Nat := unknown;', 'def broken : Nat := ;']:
+              (path/"input.ouro").write_text('import "../../std/prelude.ouro";\n'+text+'\n')
+              outcomes=[]
+              for exe in ["_build/c/ouro1",os.path.join(os.environ["RUNNER_TEMP"],"ouro-o1"),os.path.join(os.environ["RUNNER_TEMP"],"ouro-branch")]:
+                  env=dict(os.environ,OURO1_COMPILER=str(pathlib.Path(exe).resolve()),OURO_PREPARED_COLLECTOR=str(pathlib.Path("_build/c/ouro-collect").resolve()))
+                  p=subprocess.run(["sh","scripts/ouro1.sh","check",str(entry),"999999"],capture_output=True,env=env,timeout=1800)
+                  outcomes.append((p.returncode,p.stdout,p.stderr))
+              print(text,outcomes[0])
+              assert outcomes[0]==outcomes[1]==outcomes[2] and outcomes[0][0]==(0 if text.endswith(":= Z;") else 1),outcomes
+          PY
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: timings
+          path: |
+            _build/comparison.json
+            _build/round-*.json
+          if-no-files-found: error
+          retention-days: 5
+  shard:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: verified-host
+          path: _build/ci
+      - name: Verify the compiler archive and its input evidence
+        env:
+          COMPILER_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: python3 scripts/ci_gate.py --compiler-artifact import --compiler-sha256 "$COMPILER_SHA256"
+      - name: Run compiler-9 including check, build and execution
+        env:
+          TEST_SUITE_OUT: _build/compiler_check_suite_9
+          OURO_CI_SUITE_CACHE_MISS: 'true'
+          OURO_CI_COMPILER_SHARD_PREWARM: '1'
+        run: sh scripts/test_suite.sh --compiler-checking --shard=9/16
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: compiler-9
+          path: |
+            _build/compiler_check_suite_9/shard.json
+            _build/compiler_check_suite_9/**/prewarm.json
+            _build/compiler_check_suite_9/**/*.check
+            _build/compiler_check_suite_9/**/*.err
+          if-no-files-found: error
+          retention-days: 5
+  checker:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: verified-host
+          path: _build/ci
+      - name: Verify the compiler archive and its input evidence
+        env:
+          COMPILER_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: python3 scripts/ci_gate.py --compiler-artifact import --compiler-sha256 "$COMPILER_SHA256"
+      - name: Compile the checker and run its laws
+        run: |
+          mkdir -p _build/checks
+          sh scripts/ouro1.sh check tests/compiler_check_tests.ouro 999999
+          sh scripts/build_tool.sh tests/compiler_check_tests.ouro _build/checks/compiler_check 999999
+          _build/checks/compiler_check
+      - name: Check hardening contracts using the verified host
+        run: python3 scripts/kernel_hardening_suite.py
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: checker
+          path: _build/kernel/kernel-hardening.json
+          if-no-files-found: error
+          retention-days: 5
+      - name: Lint updated compiler definitions
+        run: sh scripts/ouro1.sh lint --deny --profile project -- compiler/file_elab_infer.ouro
+  limits:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [scale, depth]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: verified-host
+          path: _build/ci
+      - name: Verify the compiler archive and its input evidence
+        env:
+          COMPILER_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: python3 scripts/ci_gate.py --compiler-artifact import --compiler-sha256 "$COMPILER_SHA256"
+      - run: python3 scripts/kernel_scale.py --profile ${{ matrix.profile }} --out _build/kernel_scale/${{ matrix.profile }}
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: limits-${{ matrix.profile }}
+          path: _build/kernel_scale/**/*.json
+          retention-days: 5
+  portable:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-2025]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 4fbb4a51495c0fa0a91bb80ad60a864e42da6307
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: _build/changes
+          persist-credentials: false
+      - name: Check both runtime implementations and compare results
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p _build/checks
+          cc=gcc
+          if [ "$RUNNER_OS" = macOS ]; then cc=clang; fi
+          "$cc" --version
+          for level in O1 O2; do
+            for source in old new; do
+              runtime=runtime
+              if [ "$source" = new ]; then runtime=_build/changes/runtime; fi
+              "$cc" -std=c99 -D_POSIX_C_SOURCE=200809L "-$level" -Werror=implicit-function-declaration "$runtime/ouro_rt.c" _build/changes/runtime/rt_selftest.c -o _build/checks/rt.exe
+              _build/checks/rt.exe > "_build/checks/$source.$level"
+            done
+            cmp "_build/checks/old.$level" "_build/checks/new.$level"
+          done
+          cmp _build/checks/old.O1 _build/checks/new.O2
+          tail -10 _build/checks/new.O2
+  integration:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: verified-host
+          path: _build/ci
+      - name: Verify the compiler archive and its input evidence
+        id: verified
+        env:
+          COMPILER_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: python3 scripts/ci_gate.py --compiler-artifact import --compiler-sha256 "$COMPILER_SHA256"
+      - name: Check lookup wrappers
+        run: python3 scripts/frontend_lower_lookup_test.py
+      - name: Check public compiler rejections and host code generation
+        run: sh scripts/frontend_security_suite.sh
+      - name: Check runtime IO
+        if: (success() || failure()) && steps.verified.outcome == 'success'
+        env:
+          OURO_CI_GATE_NAME: runtime-io
+        run: sh scripts/runtime_io_suite.sh
