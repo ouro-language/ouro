@@ -245,6 +245,141 @@ static int pair_matches(ouro_v *value, ouro_v *left, ouro_v *right)
 		OURO_F(value, 0) == left && OURO_F(value, 1) == right;
 }
 
+static ouro_v *return_argument(ouro_env *env, ouro_v *arg)
+{
+	if (env != 0)
+		(void)ouro_alloc(64UL * 1024UL);
+	(void)ouro_ctor(9, 2, (ouro_v *[]){arg, arg});
+	return arg;
+}
+
+static ouro_v *return_nested(ouro_env *env, ouro_v *arg)
+{
+	ouro_v *child = ouro_ctor(9, 2, (ouro_v *[]){arg, arg});
+	(void)ouro_ctor(20, 2, (ouro_v *[]){arg, arg});
+	if (env != 0)
+		return ouro_ctor(20, 1, (ouro_v *[]){child});
+	return ouro_ctor(9, 2, (ouro_v *[]){arg, child});
+}
+
+static ouro_v *return_pair(ouro_env *env, ouro_v *arg)
+{
+	return ouro_ctor(9, 2, (ouro_v *[]){arg, env->v});
+}
+
+static ouro_v *return_split_pair(ouro_env *env, ouro_v *arg)
+{
+	ouro_v *child = return_pair(env, arg);
+	(void)ouro_alloc(64UL * 1024UL);
+	return ouro_ctor(9, 2, (ouro_v *[]){child, child});
+}
+
+static void check_call_result_lifetime(void)
+{
+	ouro_heap_context *context = ouro_heap_context_enter();
+	ouro_v *left = ouro_nat(3), *right = ouro_nat(5);
+	ouro_v *caller = ouro_ctor(9, 2, (ouro_v *[]){left, right});
+	ouro_env *capture = ouro_cons(caller, 0);
+	ouro_v *result;
+	unsigned long long before, allocated;
+	void *bump;
+	ouro_heap_mark();
+	bump = ouro_alloc(0);
+	before = ouro_heap_reclaimed_bytes();
+	result = ouro_app(ouro_clos(return_argument, 0), caller);
+	if (result != caller || ouro_alloc(0) != bump ||
+	    ouro_heap_reclaimed_bytes() - before != 2UL * sizeof(ouro_v)) {
+		fputs("rt_selftest: borrowed result changed the phase position or count\n", stderr);
+		exit(1);
+	}
+	result = ouro_app(ouro_clos(return_argument, capture), caller);
+	if (result != caller || ouro_alloc(0) != bump || !pair_matches(caller, left, right)) {
+		fputs("rt_selftest: borrowed result across a block boundary\n", stderr);
+		exit(1);
+	}
+	before = ouro_heap_reclaimed_bytes();
+	allocated = ouro_heap_total_alloc_bytes();
+	result = ouro_app(ouro_clos(discard_temps, 0), caller);
+	if ((void *)result != bump || result->tag != 4 || result->n != 2 ||
+	    OURO_F(result, 0) != caller || OURO_F(result, 1) != caller ||
+	    ouro_heap_total_alloc_bytes() - allocated != 11UL * sizeof(ouro_v) ||
+	    ouro_heap_reclaimed_bytes() - before != 10UL * sizeof(ouro_v)) {
+		fputs("rt_selftest: flat result did not retain both borrowed fields\n", stderr);
+		exit(1);
+	}
+	bump = ouro_alloc(0);
+	allocated = ouro_heap_total_alloc_bytes();
+	result = ouro_app(ouro_clos(return_pair, capture), left);
+	if ((void *)result != bump || !pair_matches(result, left, caller) ||
+	    ouro_heap_total_alloc_bytes() - allocated != 2UL * sizeof(ouro_v)) {
+		fputs("rt_selftest: single fresh cell moved or copied\n", stderr);
+		exit(1);
+	}
+	result = ouro_app(ouro_clos(return_nested, 0), caller);
+	if (result == 0 || result->tag != 9 || result->n != 2 || OURO_F(result, 0) != caller ||
+	    !pair_matches(OURO_F(result, 1), caller, caller) || !pair_matches(caller, left, right)) {
+		fputs("rt_selftest: fresh child lost during result compaction\n", stderr);
+		exit(1);
+	}
+	result = ouro_app(ouro_clos(return_nested, capture), caller);
+	if (result == 0 || result->tag != 20 || result->n != 1 ||
+	    !pair_matches(OURO_F(result, 0), caller, caller)) {
+		fputs("rt_selftest: fresh child lost from a unary result\n", stderr);
+		exit(1);
+	}
+	bump = ouro_alloc(0);
+	result = ouro_app(ouro_clos(return_split_pair, capture), left);
+	if ((void *)result != (char *)bump + sizeof(ouro_v) || result->tag != 9 || result->n != 2 ||
+	    (void *)OURO_F(result, 0) != bump || OURO_F(result, 0) != OURO_F(result, 1) ||
+	    !pair_matches(OURO_F(result, 0), left, caller)) {
+		fputs("rt_selftest: split result lost its shared child\n", stderr);
+		exit(1);
+	}
+	(void)ouro_heap_context_leave(context, 0);
+}
+
+static ouro_v *return_shared_chain(ouro_env *env, ouro_v *arg)
+{
+	ouro_v *child = arg;
+	int i;
+	for (i = 0; i < env->v->n; i++) {
+		/* Separate two cells by 512 bytes so their address bits collide. */
+		if (i == 1)
+			(void)ouro_alloc(512UL - sizeof(ouro_v));
+		child = ouro_ctor(20, 1, (ouro_v *[]){child});
+	}
+	return ouro_ctor(9, 2, (ouro_v *[]){child, child});
+}
+
+static void check_shared_chain(void)
+{
+	ouro_heap_context *context = ouro_heap_context_enter();
+	ouro_v *arg = ouro_nat(3);
+	int length;
+	for (length = 31; length <= 32; length++) {
+		ouro_env *env = ouro_cons(ouro_nat((unsigned long)length), 0);
+		unsigned long long before = ouro_heap_reclaimed_bytes();
+		ouro_v *result = ouro_app(ouro_clos(return_shared_chain, env), arg);
+		ouro_v *child;
+		int i;
+		if (result == 0 || result->tag != 9 || result->n != 2 ||
+		    OURO_F(result, 0) != OURO_F(result, 1) ||
+		    ouro_heap_reclaimed_bytes() - before !=
+		        (length == 31 ? 512UL + 32UL * sizeof(ouro_v) : sizeof(ouro_v))) {
+			fputs("rt_selftest: shared result lost its alias or crossed the move limit\n", stderr);
+			exit(1);
+		}
+		child = OURO_F(result, 0);
+		for (i = 0; i < length && child != 0 && child->tag == 20 && child->n == 1; i++)
+			child = OURO_F(child, 0);
+		if (i != length || child != arg) {
+			fputs("rt_selftest: shared chain changed during compaction\n", stderr);
+			exit(1);
+		}
+	}
+	(void)ouro_heap_context_leave(context, 0);
+}
+
 static void check_cloned_call_env(void)
 {
 	ouro_v *a = ouro_nat(3), *b = ouro_nat(5), *c = ouro_nat(7);
@@ -1630,6 +1765,8 @@ int main(int argc, char **argv)
 	ouro_show_line(ouro_g_four());
 	check_phase_apply();
 	check_call_env_reclaim();
+	check_call_result_lifetime();
+	check_shared_chain();
 	check_null_call_env();
 	check_cloned_call_env();
 	check_list_lookup();

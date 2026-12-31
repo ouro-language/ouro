@@ -65,7 +65,7 @@ enum {
 	LOWER_INDEX_COUNT,
 	LOWER_INDEX_PAGE_SIZE = 256,
 	LOWER_INDEX_PAGE_COUNT = 256,
-	LOWER_INDEX_LOOKUPS = 8
+	LOWER_INDEX_LOOKUPS = 2
 };
 
 struct lower_list_cursor {
@@ -171,7 +171,7 @@ static int lower_index_lookup(int kind, ouro_v *source, ouro_v *name, ouro_v **f
 	    !lower_ctor_lookup_packed_name(name, &wanted) ||
 	    wanted / LOWER_INDEX_PAGE_SIZE >= LOWER_INDEX_PAGE_COUNT)
 		return 0;
-	/* Small expressions do not amortize building the index. */
+	/* A single lookup does not repay the cost of the index. */
 	if (index->lookups < LOWER_INDEX_LOOKUPS) {
 		index->lookups++;
 		if (index->lookups < LOWER_INDEX_LOOKUPS)

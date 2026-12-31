@@ -191,6 +191,18 @@ def test_generated_c_object_cache(tmp: Path) -> None:
         assert cold["link"]["reason"] == "cache_disabled"
         assert all(row["reason"] == "cache_disabled" for row in cold["sources"])
 
+    with patch.dict(os.environ, {**env, "OURO_OPT_LEVEL": "O1"}):
+        cfg = make_cfg(mod, repo)
+        original = mod.build_stage_binary(fe, be, out, 1, cfg)
+        flags = {"static/ouro_rt": ["-O2"]}
+        tuned = mod.build_stage_binary(fe, be, out, 1, cfg, source_cflags=flags)
+        assert [row["label"] for row in tuned["sources"] if row["cache"] == "miss"] == ["static/ouro_rt"]
+        assert tuned["link_cache"] == "miss" and tuned["link"]["output_sha256"] != original["link"]["output_sha256"]
+        repeat = mod.build_stage_binary(fe, be, out, 1, cfg, source_cflags=flags)
+        assert repeat["compile_hits"] == 5 and repeat["link_cache"] == "hit"
+        restored = mod.build_stage_binary(fe, be, out, 1, cfg)
+        assert restored["link"]["output_sha256"] == original["link"]["output_sha256"]
+
 
 def test_stage_promotion(tmp: Path) -> None:
     import bootstrap_compiler as bootstrap

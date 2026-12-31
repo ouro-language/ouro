@@ -1489,9 +1489,13 @@ class BootstrapCompilerTests(unittest.TestCase):
             snapshot = self.fixture(pipeline=True)
             with scheduler_host(cpus), patch.object(build.os, "cpu_count", return_value=cpus):
                 snapshot["config"]["jobs"] = bootstrap.bootstrap_workers({"jobs": requested}, build)
+            flags = {"static/ouro_rt": ["-O2"]} if index % 2 == 0 else {}
+            snapshot["selected"]["current_source_cflags"] = flags
+            snapshot["key"] = hash_json(snapshot["selected"])
             write_json_atomic(self.work / "inputs.json", snapshot)
             for action, phase in (("c0", "c0"), ("frontend", "bridge"), ("frontend", "p1"),
-                                  ("frontend", "p2"), ("link", "p1"), ("abi-build", "p2")):
+                                  ("frontend", "p2"), ("link", "bridge"), ("link", "p1"),
+                                  ("link", "p2"), ("abi-build", "p2")):
                 with self.subTest(jobs=requested, action=action, phase=phase):
                     out = self.work / "out" / phase
                     out.mkdir(parents=True, exist_ok=True)
@@ -1532,6 +1536,8 @@ class BootstrapCompilerTests(unittest.TestCase):
                         continue
                     elif action == "link":
                         self.assertEqual(stage.build_stage_binary.call_args.args[3], 1)
+                        self.assertEqual(stage.build_stage_binary.call_args.kwargs["source_cflags"],
+                                         {} if phase == "bridge" else flags)
                         config = stage.build_stage_binary.call_args.args[4]
                         self.assertFalse(config.cache_enabled)
                         values = config.build_cfg.values
@@ -1731,6 +1737,20 @@ class BootstrapCompilerTests(unittest.TestCase):
                      self.assertRaisesRegex(RuntimeError, "worker source root or frozen input mismatch"):
                     bootstrap.worker(args)
                 compile_c.assert_not_called()
+
+    def test_current_link_rejects_unexpected_per_source_flags(self):
+        from types import SimpleNamespace
+
+        snapshot = self.fixture()
+        args = SimpleNamespace(snapshot=self.work / "inputs.json", phase="p1", action="link")
+        root = (self.work / snapshot["roots"]["p1"]).resolve()
+        for flags in ({"stage1/frontend": ["-O2"]}, {"static/ouro_rt": ["-O3"]}):
+            with self.subTest(flags=flags), patch.object(bootstrap, "ROOT", root):
+                snapshot["selected"]["current_source_cflags"] = flags
+                snapshot["key"] = hash_json(snapshot["selected"])
+                write_json_atomic(args.snapshot, snapshot)
+                with self.assertRaisesRegex(RuntimeError, "unexpected current runtime compiler flags"):
+                    bootstrap.worker(args)
 
     def test_abi_build_worker_requires_current_p2(self):
         from types import SimpleNamespace
@@ -2023,7 +2043,7 @@ class BootstrapCompilerTests(unittest.TestCase):
                 path.write_bytes(f'-- key fixture\rimport "{spelling}";\r\n'.encode())
         compiler = self.root / "selected-host-cc"
         compiler.write_bytes(b"fixed host C compiler")
-        cfg = build.ResolvedConfig(dict(build.DEFAULTS), {})
+        cfg = build.ResolvedConfig(dict(build.DEFAULTS), {"opt_level": "defaults"})
         with patch.object(build, "locate_cc", return_value=(str(compiler), None)), \
              patch.object(build, "compiler_id", return_value="fixed fixture version"):
             with patch.object(Path, "open", autospec=True, side_effect=Path.open) as reads:
@@ -2034,6 +2054,14 @@ class BootstrapCompilerTests(unittest.TestCase):
                                   paths)
             self.assertEqual(selected["sources"]["std/data.ouro"], sha256_file(root / "std/data.ouro"))
             key = hash_json(selected)
+            self.assertEqual(selected["current_source_cflags"], {"static/ouro_rt": ["-O2"]})
+            for source in ("CLI", "environment:OURO_OPT_LEVEL", "project config:Ouro.seal"):
+                explicit = build.ResolvedConfig(dict(cfg.values), {"opt_level": source})
+                other = bootstrap.current_inputs(root, explicit, build)
+                self.assertEqual(other["current_source_cflags"], {})
+                self.assertEqual(other["cflags"], selected["cflags"])
+                self.assertNotEqual(hash_json(other), key)
+                self.assertEqual(bootstrap.historical_key(other, 1), bootstrap.historical_key(selected, 1))
             compact = bootstrap.current_inputs(root, cfg, build, compact_sources=True)
             self.assertNotEqual(hash_json(compact), key)
             for name in ("std/prelude.ouro", "std/data.ouro", "runtime/host-key-extra.h", "scripts/bootstrap_compiler.py",

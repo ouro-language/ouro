@@ -470,6 +470,7 @@ def emit_frontend(prev: Path, out: Path, err: Path, stage: int, cfg: StageConfig
 
 
 def build_stage_binary(frontend_c: Path, backend_c: Path, out: Path, stage: int, cfg: StageConfig, *,
+                       source_cflags: Mapping[str, Sequence[str]] | None = None,
                        object_reuse: dict[str, tuple[str, str]] | None = None) -> dict:
     """Incrementally build one generated stage executable.
 
@@ -499,6 +500,7 @@ def build_stage_binary(frontend_c: Path, backend_c: Path, out: Path, stage: int,
         object_dir=cfg.work / "c_objects",
         include_dirs=[ROOT / "runtime"],
         extra_cflags=["-Werror=implicit-function-declaration"],
+        source_cflags=source_cflags,
         jobs=OB.jobs_value(cfg.build_cfg),
         report_path=report_path,
         generated_c_shards=shard_report,

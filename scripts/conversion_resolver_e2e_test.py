@@ -103,7 +103,7 @@ class ResolverE2eTests(SourceFixture):
         self.assertFalse(any(self.options.out.glob(".source-*")))
         return json.loads((self.options.out / "report.json").read_bytes())
 
-    def product_images(self, *, treatment_opt="-O1", external_outputs=False, overlap_outputs=False):
+    def product_images(self, *, treatment_opt="-O1", source_flags=None, external_outputs=False, overlap_outputs=False):
         cc = self.work / "gcc"
         cc.write_bytes(b"matched C compiler")
         cc_sha = sha256_bytes(cc.read_bytes())
@@ -141,6 +141,8 @@ class ResolverE2eTests(SourceFixture):
                         "cc_executable": str(cc), "cc_id": json.dumps({"cc": "gcc", "path": str(cc), "version": ["test GCC"]}),
                         "cc_sha256": cc_sha, "cflags": [treatment_opt if mode == "treatment" else "-O1"],
                         "link_flags": [], "environment": {}}
+            if source_flags is not None and mode in source_flags:
+                selected["current_source_cflags"] = source_flags[mode]
             key = hash_json(selected)
             snapshot = {"kind": bootstrap.KIND + ".inputs", "key": key, "selected": selected, "inputs": frozen,
                         "roots": phase_sources, "config": {"build_dir": build_dir, "c_build_dir": c_dir}}
@@ -259,6 +261,26 @@ class ResolverE2eTests(SourceFixture):
     def test_p2_rejects_a_pair_with_different_c_flags(self):
         self.product_images(treatment_opt="-O2")
         with patch.object(bootstrap, "_checked_backend_exports"), self.assertRaisesRegex(ValueError, r"protocols differ \(cflags\)"):
+            e2e.measure(self.options)
+        self.assertEqual(self.calls, [])
+
+    def test_p2_rejects_a_pair_with_different_runtime_flags(self):
+        self.product_images(source_flags={"treatment": {"static/ouro_rt": ["-O2"]}})
+        with patch.object(bootstrap, "_checked_backend_exports"), self.assertRaisesRegex(
+                ValueError, r"protocols differ \(current_source_cflags\)"):
+            e2e.measure(self.options)
+        self.assertEqual(self.calls, [])
+
+    def test_p2_treats_legacy_runtime_flags_as_no_override(self):
+        self.product_images(source_flags={"treatment": {}})
+        with patch.object(bootstrap, "_checked_backend_exports"):
+            report = e2e.measure(self.options)
+        self.assertEqual(report["build"]["protocol"]["current_source_cflags"], {})
+
+    def test_p2_rejects_matching_but_invalid_runtime_flags(self):
+        self.product_images(source_flags={mode: {"stage1/frontend": ["-O2"]} for mode in e2e.MODES})
+        with patch.object(bootstrap, "_checked_backend_exports"), self.assertRaisesRegex(
+                ValueError, "invalid current runtime compiler flags"):
             e2e.measure(self.options)
         self.assertEqual(self.calls, [])
 
