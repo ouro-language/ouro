@@ -323,6 +323,48 @@ static void check_call_result_lifetime(void)
 	(void)ouro_heap_context_leave(context, 0);
 }
 
+static ouro_v *return_shared_chain(ouro_env *env, ouro_v *arg)
+{
+	ouro_v *child = arg;
+	int i;
+	for (i = 0; i < env->v->n; i++) {
+		/* Separate two cells by 512 bytes so their address bits collide. */
+		if (i == 1)
+			(void)ouro_alloc(512UL - sizeof(ouro_v));
+		child = ouro_ctor(20, 1, (ouro_v *[]){child});
+	}
+	return ouro_ctor(9, 2, (ouro_v *[]){child, child});
+}
+
+static void check_shared_chain(void)
+{
+	ouro_heap_context *context = ouro_heap_context_enter();
+	ouro_v *arg = ouro_nat(3);
+	int length;
+	for (length = 31; length <= 32; length++) {
+		ouro_env *env = ouro_cons(ouro_nat((unsigned long)length), 0);
+		unsigned long long before = ouro_heap_reclaimed_bytes();
+		ouro_v *result = ouro_app(ouro_clos(return_shared_chain, env), arg);
+		ouro_v *child;
+		int i;
+		if (result == 0 || result->tag != 9 || result->n != 2 ||
+		    OURO_F(result, 0) != OURO_F(result, 1) ||
+		    ouro_heap_reclaimed_bytes() - before !=
+		        (length == 31 ? 512UL + 32UL * sizeof(ouro_v) : sizeof(ouro_v))) {
+			fputs("rt_selftest: shared result lost its alias or crossed the move limit\n", stderr);
+			exit(1);
+		}
+		child = OURO_F(result, 0);
+		for (i = 0; i < length && child != 0 && child->tag == 20 && child->n == 1; i++)
+			child = OURO_F(child, 0);
+		if (i != length || child != arg) {
+			fputs("rt_selftest: shared chain changed during compaction\n", stderr);
+			exit(1);
+		}
+	}
+	(void)ouro_heap_context_leave(context, 0);
+}
+
 static void check_cloned_call_env(void)
 {
 	ouro_v *a = ouro_nat(3), *b = ouro_nat(5), *c = ouro_nat(7);
@@ -1709,6 +1751,7 @@ int main(int argc, char **argv)
 	check_phase_apply();
 	check_call_env_reclaim();
 	check_call_result_lifetime();
+	check_shared_chain();
 	check_null_call_env();
 	check_cloned_call_env();
 	check_list_lookup();
