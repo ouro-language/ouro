@@ -256,8 +256,9 @@ static ouro_v *return_argument(ouro_env *env, ouro_v *arg)
 static ouro_v *return_nested(ouro_env *env, ouro_v *arg)
 {
 	ouro_v *child = ouro_ctor(9, 2, (ouro_v *[]){arg, arg});
-	(void)env;
 	(void)ouro_ctor(20, 2, (ouro_v *[]){arg, arg});
+	if (env != 0)
+		return ouro_ctor(20, 1, (ouro_v *[]){child});
 	return ouro_ctor(9, 2, (ouro_v *[]){arg, child});
 }
 
@@ -311,6 +312,12 @@ static void check_call_result_lifetime(void)
 	if (result == 0 || result->tag != 9 || result->n != 2 || OURO_F(result, 0) != caller ||
 	    !pair_matches(OURO_F(result, 1), caller, caller) || !pair_matches(caller, left, right)) {
 		fputs("rt_selftest: fresh child lost during result compaction\n", stderr);
+		exit(1);
+	}
+	result = ouro_app(ouro_clos(return_nested, capture), caller);
+	if (result == 0 || result->tag != 20 || result->n != 1 ||
+	    !pair_matches(OURO_F(result, 0), caller, caller)) {
+		fputs("rt_selftest: fresh child lost from a unary result\n", stderr);
 		exit(1);
 	}
 	(void)ouro_heap_context_leave(context, 0);

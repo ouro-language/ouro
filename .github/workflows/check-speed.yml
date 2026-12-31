@@ -5,7 +5,6 @@ on:
     paths: [ .github/workflows/check-speed.yml ]
 permissions:
   contents: read
-  actions: read
 env:
   OURO_CI: "1"
   OURO_REPRODUCIBLE: "1"
@@ -16,55 +15,18 @@ env:
   OURO_C_BUILD_DIR: _build/c
   OURO_CCACHE: disabled
 jobs:
-  build:
+  host:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    outputs:
-      sha256: ${{ steps.bundle.outputs.sha256 }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - run: python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
-      - name: Cold compiler build, verify all stages
-        run: python3 scripts/ouro_build.py build --verbosity normal --bootstrap-report _build/bootstrap/build-timing.json
-      - name: Check current runtime flags, generated C parity and cache hit
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          import json, hashlib
-          cfg=json.loads(Path("_build/c/ouro1.bootstrap.json").read_text())
-          work=Path(cfg["work"])
-          selected=json.loads((work/"inputs.json").read_text())["selected"]
-          print(selected["cflags"],selected["current_source_cflags"])
-          assert selected["current_source_cflags"]=={"static/ouro_rt":["-O2"]}
-          for f in ("driver_u.c","backend_u.c"):
-              hashes=[hashlib.sha256((work/"out"/phase/f).read_bytes()).hexdigest() for phase in ("p1","p2")]
-              assert hashes[0]==hashes[1]
-              print(f,hashes[0])
-          PY
-          sha256sum _build/c/ouro1 > "$RUNNER_TEMP/sha"
-          python3 scripts/ouro_build.py build --verbosity normal --bootstrap-report _build/bootstrap/cache-hit.json
-          sha256sum -c "$RUNNER_TEMP/sha"
-          python3 -c 'import json; d=json.load(open("_build/bootstrap/cache-hit.json")); print(d["current"]); assert d["current"]["cache"]=="hit"'
-      - id: bundle
-        run: python3 scripts/ci_gate.py --compiler-artifact export >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: verified-host
-          path: _build/ci/host-compiler.tar.gz
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 2
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        if: always()
-        with:
-          name: bootstrap
-          path: |
-            _build/bootstrap/*.json
-            _build/bootstrap/*/report.json
-            _build/bootstrap/*/out/p*/link.json
-          retention-days: 5
+      - run: python3 -B scripts/docs_text_gate.py
+      - run: python3 -B scripts/bootstrap_compiler_test.py
+        if: success() || failure()
+      - run: python3 -B scripts/stage_loop_generated_c_object_cache_suite.py
+        if: success() || failure()
   runtime:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -81,8 +43,42 @@ jobs:
             _build/c_static_analysis/**/*.json
             _build/c_static_analysis/logs/*.log
           retention-days: 3
-  compare:
-    needs: build
+  portable:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-2025]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 4fbb4a51495c0fa0a91bb80ad60a864e42da6307
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: _build/changes
+          persist-credentials: false
+      - name: Check both runtime implementations and compare results
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p _build/checks
+          cc=gcc
+          if [ "$RUNNER_OS" = macOS ]; then cc=clang; fi
+          "$cc" --version
+          for level in O1 O2; do
+            for source in old new; do
+              runtime=runtime
+              if [ "$source" = new ]; then runtime=_build/changes/runtime; fi
+              "$cc" -std=c99 -D_POSIX_C_SOURCE=200809L "-$level" -Werror=implicit-function-declaration "$runtime/ouro_rt.c" _build/changes/runtime/rt_selftest.c -o _build/checks/rt.exe
+              _build/checks/rt.exe > "_build/checks/$source.$level"
+            done
+            cmp "_build/checks/old.$level" "_build/checks/new.$level"
+          done
+          cmp _build/checks/old.O1 _build/checks/new.O2
+          tail -10 _build/checks/new.O2
+  trial:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -112,160 +108,56 @@ jobs:
           python3 scripts/ouro_build.py build --verbosity normal --bootstrap-report _build/bootstrap/build-timing.json
           sh scripts/build_tool.sh tools/collect.ouro _build/c/ouro-collect
           sha256sum _build/c/ouro1
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: verified-host
-          path: _build/changes/_build/ci
-      - name: Verify the compiler archive and its input evidence
-        working-directory: _build/changes
-        env:
-          COMPILER_SHA256: ${{ needs.build.outputs.sha256 }}
-        run: python3 scripts/ci_gate.py --compiler-artifact import --compiler-sha256 "$COMPILER_SHA256"
-      - name: Compare twelve identical source closures with alternating order
+      - name: Compare live calls and compiler results
         run: |
           python3 -u - <<'PY'
-          import hashlib, json, os, pathlib, sys, subprocess, time
+          import argparse, hashlib, json, os, pathlib, subprocess, sys, time
           sys.path.insert(0,"scripts")
-          import compiler_shards as s
-          roots = s.fixture_plan(s.ROOT)["compiler-checking-9"]
-          assert len(roots) == len(set(roots)) == 12
-          host = s.ROOT / "_build/c"
-          compilers = {"base": host/"ouro1", "new": s.ROOT/"_build/changes/_build/c/ouro1"}
-          rows=[]
-          for i,fixture in enumerate(roots):
-              row={"source":fixture}
-              results=[]
-              for name in (list(reversed(compilers)) if i % 2 else compilers):
-                  env=dict(os.environ,OURO1_COMPILER=str(compilers[name]),OURO_PREPARED_COLLECTOR=str(host/"ouro-collect"))
+          import stage_loop as stage, compiler_shards as s
+          root = stage.ROOT
+          work = root / "_build/changes"
+          c = root / "_build/c"
+          p2 = pathlib.Path(json.loads((c / "ouro1.bootstrap.json").read_text())["work"]) / "out/p2"
+          cfg = stage.build_config(argparse.Namespace(promote=False))
+          sources, report = stage.GCS.materialize_generated_c_shards(frontend_c=p2/"driver_u.c", backend_c=p2/"backend_u.c",
+              out_dir=cfg.work/"bench-c", label_prefix="stage1", cache_enabled=True, report_path=cfg.work/"bench-c.json")
+          assert (root/"runtime/ouro_rt.h").read_bytes() == (work/"runtime/ouro_rt.h").read_bytes()
+          current=(work/"runtime/ouro_rt.c").read_text()
+          start=current.index("#define EVAC_MAX ")
+          end=current.index("\nouro_v *ouro_app(",start)
+          versions = {
+              "scan": "#define EVAC_MAX 32\n\nstatic int movable_cell(const ouro_v *v)\n{\n\tif (has_fields(v))\n\t\treturn v->n <= OURO_INLINE_FIELDS;\n\treturn v->tag != OURO_TAG_CLOS && v->tag != OURO_TAG_THUNK &&\n\t       v->tag != OURO_TAG_STR && v->tag != OURO_TAG_BYTES && v->tag != OURO_TAG_BIG_NAT;\n}\n\n/* Copy a small constructor tree allocated after (nb0, u0) onto that mark\n   and drop everything else from the call. Closures, strings, packed bytes,\n   wide field vectors, and graphs larger than EVAC_MAX stay in place. */\nstatic ouro_v *evacuate_bounded_tree(ouro_v *root, unsigned long nb0, unsigned long u0)\n{\n\tconst ouro_v *orig[EVAC_MAX];\n\touro_v copies[EVAC_MAX];\n\tint child_idx[EVAC_MAX][2];\n\tint count = 1;\n\tint head = 0;\n\tconst char *base = nb0 == ouro_nblocks && ouro_used >= u0 ? ouro_block + u0 : 0;\n\tunsigned long bytes = base != 0 ? ouro_used - u0 : 0;\n\tint i, j;\n\n\torig[0] = root;\n\twhile (head < count) {\n\t\tconst ouro_v *v = orig[head];\n\t\tif (v == 0 || !movable_cell(v))\n\t\t\treturn 0;\n\t\tcopies[head] = *v;\n\t\tchild_idx[head][0] = -1;\n\t\tchild_idx[head][1] = -1;\n\t\tif (has_fields(v)) {\n\t\t\tfor (j = 0; j < v->n; j++) {\n\t\t\t\tconst ouro_v *ch = v->u.inl[j];\n\t\t\t\tif (ch != 0 && (base != 0 ? ptr_in_block(ch, base, bytes) : ptr_in_since(ch, nb0, u0))) {\n\t\t\t\t\tint found = -1;\n\t\t\t\t\tfor (i = 0; i < count; i++) {\n\t\t\t\t\t\tif (orig[i] == ch) {\n\t\t\t\t\t\t\tfound = i;\n\t\t\t\t\t\t\tbreak;\n\t\t\t\t\t\t}\n\t\t\t\t\t}\n\t\t\t\t\tif (found < 0) {\n\t\t\t\t\t\tif (count >= EVAC_MAX)\n\t\t\t\t\t\t\treturn 0;\n\t\t\t\t\t\tfound = count++;\n\t\t\t\t\t\torig[found] = ch;\n\t\t\t\t\t\tif (base != 0 && bytes <= (unsigned long)count * sizeof(ouro_v))\n\t\t\t\t\t\t\treturn root;\n\t\t\t\t\t}\n\t\t\t\t\tchild_idx[head][j] = found;\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t\thead++;\n\t}\n\tif (ouro_nblocks == nb0 && ouro_used - u0 <= (unsigned long)count * sizeof(ouro_v))\n\t\treturn root;\n\tphase_rewind_to(nb0, u0);\n\t{\n\t\touro_v *placed[EVAC_MAX];\n\t\tfor (i = count - 1; i >= 0; i--) {\n\t\t\touro_v *dst = (ouro_v *)alloc_fast(sizeof(ouro_v));\n\t\t\t*dst = copies[i];\n\t\t\tplaced[i] = dst;\n\t\t}\n\t\tfor (i = 0; i < count; i++) {\n\t\t\tfor (j = 0; j < 2; j++) {\n\t\t\t\tif (child_idx[i][j] >= 0)\n\t\t\t\t\tplaced[i]->u.inl[j] = placed[child_idx[i][j]];\n\t\t\t}\n\t\t}\n\t\treturn placed[0];\n\t}\n}\n\n/* Drop the env spine that produced a single-use closure, then compact a\n   small constructor result onto that mark. Closure n records how many\n   ouro_env cells sit immediately below a generated partial; generated code\n   never reads that field. The rewind mark stays at those env cells: sliding\n   past a still-reachable argument would leave dangling fields. */\nstatic ouro_v *finish_call_env(unsigned long nb0, char *block0, unsigned long u0,\n\t\t\t      int curry_envs, unsigned long long str0, ouro_v *res)\n{\n\tunsigned long env_bytes = (unsigned long)curry_envs * sizeof(ouro_env);\n\tunsigned long u_base;\n\tif (ouro_static_depth != 0 || ouro_perm_depth != 0 || nb0 == 0 || nb0 > ouro_nblocks)\n\t\treturn res;\n\tif (ouro_mark_n > nb0)\n\t\treturn res;\n\tif (res != 0 && ouro_nblocks == nb0 && ouro_block == block0 &&\n\t    ouro_used == u0 + sizeof(ouro_env) + sizeof(ouro_v) &&\n\t    res == (ouro_v *)(block0 + u0 + sizeof(ouro_env)) &&\n\t    res->tag == OURO_TAG_CLOS &&\n\t    res->u.c.env == (ouro_env *)(block0 + u0) &&\n\t    curry_envs < 1024) {\n\t\tres->n = curry_envs + 1;\n\t\treturn res;\n\t}\n\tif (ouro_str_allocs != str0)\n\t\treturn res;\n\tu_base = u0;\n\tif (curry_envs > 0 && u_base >= env_bytes &&\n\t    (nb0 > ouro_mark_n || u_base - env_bytes >= ouro_mark_used))\n\t\tu_base -= env_bytes;\n\t/* In the same block, a borrowed result needs only a bump rewind.\n\t   A flat cell with borrowed fields can move without a graph walk. */\n\tif (ouro_nblocks == nb0 && ouro_block == block0 && ouro_used >= u_base) {\n\t\tunsigned long bytes = ouro_used - u_base;\n\t\tchar *base = block0 + u_base;\n\t\tif (bytes == 0)\n\t\t\treturn res;\n\t\tif (res == 0 || !ptr_in_block(res, base, bytes)) {\n\t\t\tphase_pop(bytes);\n\t\t\treturn res;\n\t\t}\n\t\tif (bytes <= sizeof(*res) || !movable_cell(res))\n\t\t\treturn res;\n\t\tif (!has_fields(res) ||\n\t\t    ((res->n < 1 || !ptr_in_block(res->u.inl[0], base, bytes)) &&\n\t\t     (res->n < 2 || !ptr_in_block(res->u.inl[1], base, bytes)))) {\n\t\t\touro_v copy = *res;\n\t\t\touro_v *dst;\n\t\t\tphase_pop(bytes);\n\t\t\tdst = (ouro_v *)alloc_fast(sizeof(*dst));\n\t\t\t*dst = copy;\n\t\t\treturn dst;\n\t\t}\n\t} else if (!ptr_in_since(res, nb0, u_base)) {\n\t\tphase_rewind_to(nb0, u_base);\n\t\treturn res;\n\t}\n\t{\n\t\touro_v *moved = evacuate_bounded_tree(res, nb0, u_base);\n\t\tif (moved != 0)\n\t\t\treturn moved;\n\t}\n\treturn res;\n}",
+              "batch": "#define EVAC_MAX 32\n\nstatic int movable_cell(const ouro_v *v)\n{\n\tif (has_fields(v))\n\t\treturn v->n <= OURO_INLINE_FIELDS;\n\treturn v->tag != OURO_TAG_CLOS && v->tag != OURO_TAG_THUNK &&\n\t       v->tag != OURO_TAG_STR && v->tag != OURO_TAG_BYTES && v->tag != OURO_TAG_BIG_NAT;\n}\n\n/* Copy a small constructor tree allocated after (nb0, u0) onto that mark\n   and drop everything else from the call. Closures, strings, packed bytes,\n   wide field vectors, and graphs larger than EVAC_MAX stay in place. */\nstatic ouro_v *evacuate_bounded_tree(ouro_v *root, unsigned long nb0, unsigned long u0)\n{\n\tconst ouro_v *orig[EVAC_MAX];\n\touro_v copies[EVAC_MAX];\n\tint child_idx[EVAC_MAX][2];\n\tint count = 1;\n\tint head = 0;\n\tconst char *base = nb0 == ouro_nblocks && ouro_used >= u0 ? ouro_block + u0 : 0;\n\tunsigned long bytes = base != 0 ? ouro_used - u0 : 0;\n\tint i, j;\n\n\torig[0] = root;\n\twhile (head < count) {\n\t\tconst ouro_v *v = orig[head];\n\t\tif (v == 0 || !movable_cell(v))\n\t\t\treturn 0;\n\t\tchild_idx[head][0] = -1;\n\t\tchild_idx[head][1] = -1;\n\t\tif (has_fields(v)) {\n\t\t\tfor (j = 0; j < v->n; j++) {\n\t\t\t\tconst ouro_v *ch = v->u.inl[j];\n\t\t\t\tif (ch != 0 && (base != 0 ? ptr_in_block(ch, base, bytes) : ptr_in_since(ch, nb0, u0))) {\n\t\t\t\t\tint found = -1;\n\t\t\t\t\tfor (i = 0; i < count; i++) {\n\t\t\t\t\t\tif (orig[i] == ch) {\n\t\t\t\t\t\t\tfound = i;\n\t\t\t\t\t\t\tbreak;\n\t\t\t\t\t\t}\n\t\t\t\t\t}\n\t\t\t\t\tif (found < 0) {\n\t\t\t\t\t\tif (count >= EVAC_MAX)\n\t\t\t\t\t\t\treturn 0;\n\t\t\t\t\t\tfound = count++;\n\t\t\t\t\t\torig[found] = ch;\n\t\t\t\t\t\tif (base != 0 && bytes <= (unsigned long)count * sizeof(ouro_v))\n\t\t\t\t\t\t\treturn root;\n\t\t\t\t\t}\n\t\t\t\t\tchild_idx[head][j] = found;\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t\thead++;\n\t}\n\tif (base != 0 && bytes <= sizeof(ouro_v))\n\t\treturn root;\n\tfor (i = 0; i < count; i++)\n\t\tcopies[i] = *orig[i];\n\tif (base != 0) {\n\t\touro_v *top;\n\t\tphase_pop(bytes);\n\t\ttop = (ouro_v *)alloc_fast((unsigned long)count * sizeof(ouro_v)) + count - 1;\n\t\tfor (i = 0; i < count; i++) {\n\t\t\touro_v *dst = top - i;\n\t\t\t*dst = copies[i];\n\t\t\tfor (j = 0; j < OURO_INLINE_FIELDS; j++) {\n\t\t\t\tif (child_idx[i][j] >= 0)\n\t\t\t\t\tdst->u.inl[j] = top - child_idx[i][j];\n\t\t\t}\n\t\t}\n\t\treturn top;\n\t}\n\tphase_rewind_to(nb0, u0);\n\t{\n\t\touro_v *placed[EVAC_MAX];\n\t\tfor (i = count - 1; i >= 0; i--) {\n\t\t\touro_v *dst = (ouro_v *)alloc_fast(sizeof(ouro_v));\n\t\t\t*dst = copies[i];\n\t\t\tplaced[i] = dst;\n\t\t}\n\t\tfor (i = 0; i < count; i++) {\n\t\t\tfor (j = 0; j < 2; j++) {\n\t\t\t\tif (child_idx[i][j] >= 0)\n\t\t\t\t\tplaced[i]->u.inl[j] = placed[child_idx[i][j]];\n\t\t\t}\n\t\t}\n\t\treturn placed[0];\n\t}\n}\n\n/* Drop the env spine that produced a single-use closure, then compact a\n   small constructor result onto that mark. Closure n records how many\n   ouro_env cells sit immediately below a generated partial; generated code\n   never reads that field. The rewind mark stays at those env cells: sliding\n   past a still-reachable argument would leave dangling fields. */\nstatic ouro_v *finish_call_env(unsigned long nb0, char *block0, unsigned long u0,\n\t\t\t      int curry_envs, unsigned long long str0, ouro_v *res)\n{\n\tunsigned long env_bytes = (unsigned long)curry_envs * sizeof(ouro_env);\n\tunsigned long u_base;\n\tif (ouro_static_depth != 0 || ouro_perm_depth != 0 || nb0 == 0 || nb0 > ouro_nblocks)\n\t\treturn res;\n\tif (ouro_mark_n > nb0)\n\t\treturn res;\n\tif (res != 0 && ouro_nblocks == nb0 && ouro_block == block0 &&\n\t    ouro_used == u0 + sizeof(ouro_env) + sizeof(ouro_v) &&\n\t    res == (ouro_v *)(block0 + u0 + sizeof(ouro_env)) &&\n\t    res->tag == OURO_TAG_CLOS &&\n\t    res->u.c.env == (ouro_env *)(block0 + u0) &&\n\t    curry_envs < 1024) {\n\t\tres->n = curry_envs + 1;\n\t\treturn res;\n\t}\n\tif (ouro_str_allocs != str0)\n\t\treturn res;\n\tu_base = u0;\n\tif (curry_envs > 0 && u_base >= env_bytes &&\n\t    (nb0 > ouro_mark_n || u_base - env_bytes >= ouro_mark_used))\n\t\tu_base -= env_bytes;\n\t/* In the same block, a borrowed result needs only a bump rewind.\n\t   A flat cell with borrowed fields can move without a graph walk. */\n\tif (ouro_nblocks == nb0 && ouro_block == block0 && ouro_used >= u_base) {\n\t\tunsigned long bytes = ouro_used - u_base;\n\t\tchar *base = block0 + u_base;\n\t\tif (bytes == 0)\n\t\t\treturn res;\n\t\tif (res == 0 || !ptr_in_block(res, base, bytes)) {\n\t\t\tphase_pop(bytes);\n\t\t\treturn res;\n\t\t}\n\t\tif (bytes <= sizeof(*res) || !movable_cell(res))\n\t\t\treturn res;\n\t\tif (!has_fields(res) ||\n\t\t    ((res->n < 1 || !ptr_in_block(res->u.inl[0], base, bytes)) &&\n\t\t     (res->n < 2 || !ptr_in_block(res->u.inl[1], base, bytes)))) {\n\t\t\touro_v copy = *res;\n\t\t\touro_v *dst;\n\t\t\tphase_pop(bytes);\n\t\t\tdst = (ouro_v *)alloc_fast(sizeof(*dst));\n\t\t\t*dst = copy;\n\t\t\treturn dst;\n\t\t}\n\t} else if (!ptr_in_since(res, nb0, u_base)) {\n\t\tphase_rewind_to(nb0, u_base);\n\t\treturn res;\n\t}\n\t{\n\t\touro_v *moved = evacuate_bounded_tree(res, nb0, u_base);\n\t\tif (moved != 0)\n\t\t\treturn moved;\n\t}\n\treturn res;\n}",
+              "mask": "#define EVAC_MAX 32\n\nstatic int movable_cell(const ouro_v *v)\n{\n\tif (has_fields(v))\n\t\treturn v->n <= OURO_INLINE_FIELDS;\n\treturn v->tag != OURO_TAG_CLOS && v->tag != OURO_TAG_THUNK &&\n\t       v->tag != OURO_TAG_STR && v->tag != OURO_TAG_BYTES && v->tag != OURO_TAG_BIG_NAT;\n}\n\n/* Copy a small constructor tree allocated after (nb0, u0) onto that mark\n   and drop everything else from the call. Closures, strings, packed bytes,\n   wide field vectors, and graphs larger than EVAC_MAX stay in place. */\nstatic ouro_v *evacuate_bounded_tree(ouro_v *root, unsigned long nb0, unsigned long u0)\n{\n\tconst ouro_v *orig[EVAC_MAX];\n\touro_v copies[EVAC_MAX];\n\tint child_idx[EVAC_MAX][2];\n\tunsigned long long seen = 1ULL << (((uintptr_t)root / OURO_ALIGN) & 63U);\n\tint count = 1;\n\tint head = 0;\n\tconst char *base = nb0 == ouro_nblocks && ouro_used >= u0 ? ouro_block + u0 : 0;\n\tunsigned long bytes = base != 0 ? ouro_used - u0 : 0;\n\tint i, j;\n\n\torig[0] = root;\n\twhile (head < count) {\n\t\tconst ouro_v *v = orig[head];\n\t\tif (v == 0 || !movable_cell(v))\n\t\t\treturn 0;\n\t\tchild_idx[head][0] = -1;\n\t\tchild_idx[head][1] = -1;\n\t\tif (has_fields(v)) {\n\t\t\tfor (j = 0; j < v->n; j++) {\n\t\t\t\tconst ouro_v *ch = v->u.inl[j];\n\t\t\t\tif (ch != 0 && (base != 0 ? ptr_in_block(ch, base, bytes) : ptr_in_since(ch, nb0, u0))) {\n\t\t\t\t\tint found = -1;\n\t\t\t\t\tunsigned long long bit = 1ULL << (((uintptr_t)ch / OURO_ALIGN) & 63U);\n\t\t\t\t\tif (seen & bit) {\n\t\t\t\t\t\tfor (i = 0; i < count; i++) {\n\t\t\t\t\t\t\tif (orig[i] == ch) {\n\t\t\t\t\t\t\t\tfound = i;\n\t\t\t\t\t\t\t\tbreak;\n\t\t\t\t\t\t\t}\n\t\t\t\t\t\t}\n\t\t\t\t\t}\n\t\t\t\t\tseen |= bit;\n\t\t\t\t\tif (found < 0) {\n\t\t\t\t\t\tif (count >= EVAC_MAX)\n\t\t\t\t\t\t\treturn 0;\n\t\t\t\t\t\tfound = count++;\n\t\t\t\t\t\torig[found] = ch;\n\t\t\t\t\t\tif (base != 0 && bytes <= (unsigned long)count * sizeof(ouro_v))\n\t\t\t\t\t\t\treturn root;\n\t\t\t\t\t}\n\t\t\t\t\tchild_idx[head][j] = found;\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t\thead++;\n\t}\n\tif (base != 0 && bytes <= sizeof(ouro_v))\n\t\treturn root;\n\tfor (i = 0; i < count; i++)\n\t\tcopies[i] = *orig[i];\n\tif (base != 0) {\n\t\touro_v *top;\n\t\tphase_pop(bytes);\n\t\ttop = (ouro_v *)alloc_fast((unsigned long)count * sizeof(ouro_v)) + count - 1;\n\t\tfor (i = 0; i < count; i++) {\n\t\t\touro_v *dst = top - i;\n\t\t\t*dst = copies[i];\n\t\t\tfor (j = 0; j < OURO_INLINE_FIELDS; j++) {\n\t\t\t\tif (child_idx[i][j] >= 0)\n\t\t\t\t\tdst->u.inl[j] = top - child_idx[i][j];\n\t\t\t}\n\t\t}\n\t\treturn top;\n\t}\n\tphase_rewind_to(nb0, u0);\n\t{\n\t\touro_v *placed[EVAC_MAX];\n\t\tfor (i = count - 1; i >= 0; i--) {\n\t\t\touro_v *dst = (ouro_v *)alloc_fast(sizeof(ouro_v));\n\t\t\t*dst = copies[i];\n\t\t\tplaced[i] = dst;\n\t\t}\n\t\tfor (i = 0; i < count; i++) {\n\t\t\tfor (j = 0; j < 2; j++) {\n\t\t\t\tif (child_idx[i][j] >= 0)\n\t\t\t\t\tplaced[i]->u.inl[j] = placed[child_idx[i][j]];\n\t\t\t}\n\t\t}\n\t\treturn placed[0];\n\t}\n}\n\n/* Drop the env spine that produced a single-use closure, then compact a\n   small constructor result onto that mark. Closure n records how many\n   ouro_env cells sit immediately below a generated partial; generated code\n   never reads that field. The rewind mark stays at those env cells: sliding\n   past a still-reachable argument would leave dangling fields. */\nstatic ouro_v *finish_call_env(unsigned long nb0, char *block0, unsigned long u0,\n\t\t\t      int curry_envs, unsigned long long str0, ouro_v *res)\n{\n\tunsigned long env_bytes = (unsigned long)curry_envs * sizeof(ouro_env);\n\tunsigned long u_base;\n\tif (ouro_static_depth != 0 || ouro_perm_depth != 0 || nb0 == 0 || nb0 > ouro_nblocks)\n\t\treturn res;\n\tif (ouro_mark_n > nb0)\n\t\treturn res;\n\tif (res != 0 && ouro_nblocks == nb0 && ouro_block == block0 &&\n\t    ouro_used == u0 + sizeof(ouro_env) + sizeof(ouro_v) &&\n\t    res == (ouro_v *)(block0 + u0 + sizeof(ouro_env)) &&\n\t    res->tag == OURO_TAG_CLOS &&\n\t    res->u.c.env == (ouro_env *)(block0 + u0) &&\n\t    curry_envs < 1024) {\n\t\tres->n = curry_envs + 1;\n\t\treturn res;\n\t}\n\tif (ouro_str_allocs != str0)\n\t\treturn res;\n\tu_base = u0;\n\tif (curry_envs > 0 && u_base >= env_bytes &&\n\t    (nb0 > ouro_mark_n || u_base - env_bytes >= ouro_mark_used))\n\t\tu_base -= env_bytes;\n\t/* In the same block, a borrowed result needs only a bump rewind.\n\t   A flat cell with borrowed fields can move without a graph walk. */\n\tif (ouro_nblocks == nb0 && ouro_block == block0 && ouro_used >= u_base) {\n\t\tunsigned long bytes = ouro_used - u_base;\n\t\tchar *base = block0 + u_base;\n\t\tif (bytes == 0)\n\t\t\treturn res;\n\t\tif (res == 0 || !ptr_in_block(res, base, bytes)) {\n\t\t\tphase_pop(bytes);\n\t\t\treturn res;\n\t\t}\n\t\tif (bytes <= sizeof(*res) || !movable_cell(res))\n\t\t\treturn res;\n\t\tif (!has_fields(res) ||\n\t\t    ((res->n < 1 || !ptr_in_block(res->u.inl[0], base, bytes)) &&\n\t\t     (res->n < 2 || !ptr_in_block(res->u.inl[1], base, bytes)))) {\n\t\t\touro_v copy = *res;\n\t\t\touro_v *dst;\n\t\t\tphase_pop(bytes);\n\t\t\tdst = (ouro_v *)alloc_fast(sizeof(*dst));\n\t\t\t*dst = copy;\n\t\t\treturn dst;\n\t\t}\n\t} else if (!ptr_in_since(res, nb0, u_base)) {\n\t\tphase_rewind_to(nb0, u_base);\n\t\treturn res;\n\t}\n\t{\n\t\touro_v *moved = evacuate_bounded_tree(res, nb0, u_base);\n\t\tif (moved != 0)\n\t\t\treturn moved;\n\t}\n\treturn res;\n}"}
+          variants = [("stock",work,["-O2"])]
+          for name, section in versions.items():
+              repo=c/name
+              (repo/"runtime").mkdir(parents=True)
+              rt=repo/"runtime/ouro_rt.c"
+              rt.write_text(current[:start]+section+"\n"+current[end:])
+              subprocess.run(["gcc","-O2","-std=c99","-Iruntime","-D_POSIX_C_SOURCE=200809L",rt,work/"runtime/rt_selftest.c","-o",repo/"test"],check=True)
+              subprocess.run([repo/"test"],check=True,stdout=subprocess.DEVNULL)
+              variants.append((name,repo,["-O2"]))
+          for name, repo, flags in variants:
+              runtime = [(key, (repo if key == "static/ouro_rt" else root)/path) for key,path in stage.C_LINK_SOURCES.items()]
+              result = stage.OB.build_c_executable(cfg.build_cfg, name="source_bench", sources=list(sources)+runtime,
+                  output=c/(name+".bin"), object_dir=cfg.work/"comparisons", include_dirs=[root/"runtime"],
+                  extra_cflags=["-Werror=implicit-function-declaration"], source_cflags={"static/ouro_rt":flags},
+                  jobs=stage.OB.jobs_value(cfg.build_cfg), report_path=cfg.work/(name+".json"))
+              print(name, hashlib.sha256((c/(name+".bin")).read_bytes()).hexdigest(), result["compile_misses"])
+          roots = s.fixture_plan(root)["compiler-checking-9"]
+          times = {key:0. for key,_,_ in variants}
+          for shift,idx in enumerate((8,1,5,6,6,5,1,8)):
+              fixture = roots[idx]
+              order = (["stock","scan","mask","batch"],["scan","batch","stock","mask"],["batch","mask","scan","stock"],["mask","stock","batch","scan"])
+              for name in order[shift % 4]:
+                  env = dict(os.environ, OURO1_COMPILER=str(c/(name+".bin")), OURO_PREPARED_COLLECTOR=str(c/"ouro-collect"))
                   start = time.perf_counter()
-                  result = subprocess.run(["sh","scripts/ouro1.sh","check",fixture,"999999"],env=env,capture_output=True,timeout=1800)
-                  row[name] = time.perf_counter()-start
-                  results.append((result.returncode,result.stdout,result.stderr))
-                  print("CHECK",fixture,name,round(row[name],3),result.returncode)
-              assert results[0] == results[1] == (0,b"CHECK_OK\n",b""), (fixture,results)
-              rows.append(row)
-          totals={name: sum(row[name] for row in rows) for name in compilers}
-          print("TOTAL",totals)
-          data={"seconds":totals, "rows":rows, "sha256":{k:hashlib.sha256(v.read_bytes()).hexdigest() for k,v in compilers.items()}}
-          (s.ROOT/"_build/comparison.json").write_text(json.dumps(data,indent=2))
+                  p = subprocess.run(["sh", "scripts/ouro1.sh", "check", fixture, "999999"], env=env, capture_output=True, timeout=1800)
+                  seconds = time.perf_counter()-start
+                  assert (p.returncode, p.stdout, p.stderr)==(0,b"CHECK_OK\n",b""), (fixture,name,p.returncode,p.stdout,p.stderr[-1000:])
+                  times[name] += seconds
+                  print("CHECK", fixture, name, round(seconds,3))
+              print("SUBTOTAL",times)
+          print("TOTAL",times)
           PY
-      - name: Exercise rejection and diagnostic parity in an imported unit
-        run: |
-          python3 -u - <<'PY'
-          import os, pathlib, subprocess
-          path=pathlib.Path("_build/source-rejection")
-          path.mkdir()
-          entry=path/"root.ouro"
-          entry.write_text('import "input.ouro";\ndef root : Nat := Z;\n')
-          for text in ['def hidden : Nat := Z;','def hidden : Nat := False;', 'def hidden : Nat := unknown;', 'def broken : Nat := ;']:
-              (path/"input.ouro").write_text('import "../../std/prelude.ouro";\n'+text+'\n')
-              outcomes=[]
-              for exe in ["_build/c/ouro1","_build/changes/_build/c/ouro1"]:
-                  env=dict(os.environ,OURO1_COMPILER=str(pathlib.Path(exe).resolve()),OURO_PREPARED_COLLECTOR=str(pathlib.Path("_build/c/ouro-collect").resolve()))
-                  p=subprocess.run(["sh","scripts/ouro1.sh","check",str(entry),"999999"],capture_output=True,env=env,timeout=1800)
-                  outcomes.append((p.returncode,p.stdout,p.stderr))
-              print(text,outcomes[0])
-              assert outcomes[0]==outcomes[1] and outcomes[0][0]==(0 if text.endswith(":= Z;") else 1),outcomes
-          PY
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        if: always()
-        with:
-          name: timings
-          path: _build/comparison.json
-          if-no-files-found: error
-          retention-days: 5
-  shard:
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - run: python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: verified-host
-          path: _build/ci
-      - name: Verify the compiler archive and its input evidence
-        env:
-          COMPILER_SHA256: ${{ needs.build.outputs.sha256 }}
-        run: python3 scripts/ci_gate.py --compiler-artifact import --compiler-sha256 "$COMPILER_SHA256"
-      - name: Run compiler-9 including check, build and execution
-        env:
-          TEST_SUITE_OUT: _build/compiler_check_suite_9
-          OURO_CI_SUITE_CACHE_MISS: 'true'
-          OURO_CI_COMPILER_SHARD_PREWARM: '1'
-        run: sh scripts/test_suite.sh --compiler-checking --shard=9/16
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        if: always()
-        with:
-          name: compiler-9
-          path: |
-            _build/compiler_check_suite_9/shard.json
-            _build/compiler_check_suite_9/**/prewarm.json
-            _build/compiler_check_suite_9/**/*.check
-            _build/compiler_check_suite_9/**/*.err
-          if-no-files-found: error
-          retention-days: 5
-  checker:
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - run: python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: verified-host
-          path: _build/ci
-      - name: Verify the compiler archive and its input evidence
-        env:
-          COMPILER_SHA256: ${{ needs.build.outputs.sha256 }}
-        run: python3 scripts/ci_gate.py --compiler-artifact import --compiler-sha256 "$COMPILER_SHA256"
-      - name: Compile the checker and run its laws
-        run: |
-          mkdir -p _build/checks
-          sh scripts/ouro1.sh check tests/compiler_check_tests.ouro 999999
-          sh scripts/build_tool.sh tests/compiler_check_tests.ouro _build/checks/compiler_check 999999
-          _build/checks/compiler_check
-      - name: Check hardening contracts using the verified host
-        run: python3 scripts/kernel_hardening_suite.py
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        if: always()
-        with:
-          name: checker
-          path: _build/kernel/report.json
-          retention-days: 5
-      - name: Lint updated compiler definitions
-        run: sh scripts/ouro1.sh lint --deny --profile project -- compiler/file_elab_infer.ouro
-  limits:
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        profile: [scale, depth]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - run: python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: verified-host
-          path: _build/ci
-      - name: Verify the compiler archive and its input evidence
-        env:
-          COMPILER_SHA256: ${{ needs.build.outputs.sha256 }}
-        run: python3 scripts/ci_gate.py --compiler-artifact import --compiler-sha256 "$COMPILER_SHA256"
-      - run: python3 scripts/kernel_scale.py --profile ${{ matrix.profile }} --out _build/kernel_scale/${{ matrix.profile }}
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        if: always()
-        with:
-          name: limits-${{ matrix.profile }}
-          path: _build/kernel_scale/**/*.json
-          retention-days: 5

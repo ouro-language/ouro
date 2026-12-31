@@ -1738,6 +1738,20 @@ class BootstrapCompilerTests(unittest.TestCase):
                     bootstrap.worker(args)
                 compile_c.assert_not_called()
 
+    def test_current_link_rejects_unexpected_per_source_flags(self):
+        from types import SimpleNamespace
+
+        snapshot = self.fixture()
+        args = SimpleNamespace(snapshot=self.work / "inputs.json", phase="p1", action="link")
+        root = (self.work / snapshot["roots"]["p1"]).resolve()
+        for flags in ({"stage1/frontend": ["-O2"]}, {"static/ouro_rt": ["-O3"]}):
+            with self.subTest(flags=flags), patch.object(bootstrap, "ROOT", root):
+                snapshot["selected"]["current_source_cflags"] = flags
+                snapshot["key"] = hash_json(snapshot["selected"])
+                write_json_atomic(args.snapshot, snapshot)
+                with self.assertRaisesRegex(RuntimeError, "unexpected current runtime compiler flags"):
+                    bootstrap.worker(args)
+
     def test_abi_build_worker_requires_current_p2(self):
         from types import SimpleNamespace
 
