@@ -16,42 +16,103 @@ env:
   OURO_C_BUILD_DIR: _build/c
   OURO_CCACHE: disabled
 jobs:
-  platform-checks:
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 12
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-2025]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
-        with:
-          python-version: '3.12'
-      - if: runner.os == 'Windows'
-        run: >-
-          python -B scripts/bootstrap_compiler_test.py -v
-          BootstrapCompilerTests.test_shared_memory_failure_closes_abi_permission
-          BootstrapCompilerTests.test_windows_reproducible_links_preserve_source_date_epoch
-          BootstrapCompilerTests.test_current_link_rejects_unexpected_per_source_flags
-          BootstrapCompilerTests.test_current_key_tracks_content_and_host_inputs_without_using_timestamps
-          BootstrapCompilerTests.test_worker_actions_receive_the_same_bounded_budget
-      - if: runner.os == 'macOS'
-        run: |
-          python -c "import platform; print(platform.machine()); assert platform.machine() == 'arm64'"
-          python -B scripts/bootstrap_compiler_test.py -v \
-            BootstrapCompilerTests.test_darwin_reproducible_links_same_signed_bytes \
-            BootstrapCompilerTests.test_current_link_rejects_unexpected_per_source_flags \
-            BootstrapCompilerTests.test_current_key_tracks_content_and_host_inputs_without_using_timestamps \
-            BootstrapCompilerTests.test_worker_actions_receive_the_same_bounded_budget
-  protocol:
+  lookups:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: 4fbb4a51495c0fa0a91bb80ad60a864e42da6307
           persist-credentials: false
-      - run: python3 -B scripts/conversion_resolver_e2e_test.py -v
-      - run: python3 -B scripts/docs_text_gate.py
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: _build/changes
+          persist-credentials: false
+      - run: python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
+      - id: inputs
+        run: python3 scripts/ci_gate.py --compiler-artifact key >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            _build/c/ouro1
+            _build/c/ouro1.bootstrap.json
+            _build/bootstrap/*/report.json
+            _build/bootstrap/*/inputs.json
+            _build/bootstrap/*/out/p1/*.c
+            _build/bootstrap/*/out/p2/*.c
+          key: ouro-host-compiler-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.inputs.outputs.key }}
+      - name: Verify the compiler and build the collector
+        run: |
+          python3 scripts/ouro_build.py build --verbosity normal --bootstrap-report _build/bootstrap/build-timing.json
+          sh scripts/build_tool.sh tools/collect.ouro _build/c/ouro-collect
+          sha256sum _build/c/ouro1
+      - name: Compare name lookup paths on the same host
+        run: |
+          python3 -u - <<'PY'
+          import argparse, hashlib, json, os, pathlib, subprocess, sys, time
+          sys.path.insert(0,"scripts")
+          import stage_loop as stage, compiler_shards as s
+          root = stage.ROOT
+          work = root / "_build/changes"
+          c = root / "_build/c"
+          p2 = pathlib.Path(json.loads((c / "ouro1.bootstrap.json").read_text())["work"]) / "out/p2"
+          cfg = stage.build_config(argparse.Namespace(promote=False))
+          sources, report = stage.GCS.materialize_generated_c_shards(frontend_c=p2/"driver_u.c", backend_c=p2/"backend_u.c",
+              out_dir=cfg.work/"bench-c", label_prefix="stage1", cache_enabled=True, report_path=cfg.work/"bench-c.json")
+          assert (root/"runtime/ouro_rt.h").read_bytes() == (work/"runtime/ouro_rt.h").read_bytes()
+          current=(work/"runtime/frontend_link.c").read_text()
+          def tune(threshold,inline):
+              text=current.replace('LOWER_INDEX_LOOKUPS = 8',f'LOWER_INDEX_LOOKUPS = {threshold}')
+              if inline:
+                  start=text.index('static int lower_ctor_lookup_packed_name(')
+                  end=text.index('enum {',start)
+                  text=text[:start]+'''static int lower_big_name(ouro_v *value, unsigned long *name)
+          {
+              if (value == 0 || value->tag != OURO_TAG_BIG_NAT || value->n < 1 || value->n > 2 ||
+                  ((const uint32_t *)(value + 1))[value->n - 1] == 0)
+                  return 0;
+              return ouro_nat_to_ulong(value, name);
+          }
+
+          static inline int lower_ctor_lookup_packed_name(ouro_v *value, unsigned long *name)
+          {
+              if (value != 0 && value->tag == OURO_TAG_NAT && value->n >= 0) {
+                  *name = (unsigned long)value->n;
+                  return 1;
+              }
+              return lower_big_name(value, name);
+          }
+
+          '''+text[end:]
+                  text=text.replace('static int lower_list_next(', 'static inline int lower_list_next(')
+              return text
+          variants=[("stock",work,["-O2"])]
+          for name,threshold,inline in [("early",2,False),("inline",8,True),("both",2,True)]:
+              repo=c/name
+              (repo/"runtime").mkdir(parents=True)
+              source=repo/"runtime/frontend_link.c"
+              source.write_text(tune(threshold,inline))
+              variants.append((name,repo,["-O2"]))
+          for name, repo, flags in variants:
+              runtime = [(key, (repo if key == "static/fe_link" else work if key == "static/ouro_rt" else root)/path) for key,path in stage.C_LINK_SOURCES.items()]
+              result = stage.OB.build_c_executable(cfg.build_cfg, name="source_bench", sources=list(sources)+runtime,
+                  output=c/(name+".bin"), object_dir=cfg.work/"comparisons", include_dirs=[root/"runtime"],
+                  extra_cflags=["-Werror=implicit-function-declaration"], source_cflags={"static/ouro_rt":flags},
+                  jobs=stage.OB.jobs_value(cfg.build_cfg), report_path=cfg.work/(name+".json"))
+              print(name, hashlib.sha256((c/(name+".bin")).read_bytes()).hexdigest(), result["compile_misses"])
+          roots = s.fixture_plan(root)["compiler-checking-9"]
+          times = {key:0. for key,_,_ in variants}
+          for shift,idx in enumerate((8,1,5,11)):
+              fixture = roots[idx]
+              order = (["stock","early","both","inline"],["early","inline","stock","both"],["inline","both","early","stock"],["both","stock","inline","early"])
+              for name in order[shift % 4]:
+                  env = dict(os.environ, OURO1_COMPILER=str(c/(name+".bin")), OURO_PREPARED_COLLECTOR=str(c/"ouro-collect"))
+                  start = time.perf_counter()
+                  p = subprocess.run(["sh", "scripts/ouro1.sh", "check", fixture, "999999"], env=env, capture_output=True, timeout=1800)
+                  seconds = time.perf_counter()-start
+                  assert (p.returncode, p.stdout, p.stderr)==(0,b"CHECK_OK\n",b""), (fixture,name,p.returncode,p.stdout,p.stderr[-1000:])
+                  times[name] += seconds
+                  print("CHECK", fixture, name, round(seconds,3))
+              print("SUBTOTAL",times)
+          print("TOTAL",times)
+          PY
