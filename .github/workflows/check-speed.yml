@@ -16,19 +16,35 @@ env:
   OURO_C_BUILD_DIR: _build/c
   OURO_CCACHE: disabled
 jobs:
-  lookups:
+  compare:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 4fbb4a51495c0fa0a91bb80ad60a864e42da6307
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          path: _build/changes
+          ref: 18f5a66f116cb14b4a4cfbf708d7834781f4a65b
           persist-credentials: false
       - run: python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: verified-host
+          path: _build/ci
+          github-token: ${{ github.token }}
+          run-id: 52867719187
+      - name: Verify the compiler archive and its input evidence
+        env:
+          COMPILER_SHA256: 87686d537d5aaaa5f4ba1e3275da81d57d160036ff49e00ed7dc9189484cef45
+        run: python3 scripts/ci_gate.py --compiler-artifact import --compiler-sha256 "$COMPILER_SHA256"
+      - name: Preserve the verified compiler across checkouts
+        run: |
+          cp -p _build/c/ouro1 "$RUNNER_TEMP/ouro-branch"
+          cmp _build/c/ouro1 "$RUNNER_TEMP/ouro-branch"
+          sha256sum "$RUNNER_TEMP/ouro-branch" > "$RUNNER_TEMP/branch.sha256"
+          echo "OURO_CI_VERIFIED_COMPILER_SHA256=" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 4fbb4a51495c0fa0a91bb80ad60a864e42da6307
+          persist-credentials: false
       - id: inputs
         run: python3 scripts/ci_gate.py --compiler-artifact key >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -46,73 +62,60 @@ jobs:
           python3 scripts/ouro_build.py build --verbosity normal --bootstrap-report _build/bootstrap/build-timing.json
           sh scripts/build_tool.sh tools/collect.ouro _build/c/ouro-collect
           sha256sum _build/c/ouro1
-      - name: Compare name lookup paths on the same host
+      - name: Verify the benchmark input and the comparison binary
+        run: |
+          test "$(git rev-parse HEAD)" = 4fbb4a51495c0fa0a91bb80ad60a864e42da6307
+          sha256sum -c "$RUNNER_TEMP/branch.sha256"
+      - name: Compare twelve identical source closures with alternating order
         run: |
           python3 -u - <<'PY'
-          import argparse, hashlib, json, os, pathlib, subprocess, sys, time
+          import hashlib, json, os, pathlib, sys, subprocess, time
           sys.path.insert(0,"scripts")
-          import stage_loop as stage, compiler_shards as s
-          root = stage.ROOT
-          work = root / "_build/changes"
-          c = root / "_build/c"
-          p2 = pathlib.Path(json.loads((c / "ouro1.bootstrap.json").read_text())["work"]) / "out/p2"
-          cfg = stage.build_config(argparse.Namespace(promote=False))
-          sources, report = stage.GCS.materialize_generated_c_shards(frontend_c=p2/"driver_u.c", backend_c=p2/"backend_u.c",
-              out_dir=cfg.work/"bench-c", label_prefix="stage1", cache_enabled=True, report_path=cfg.work/"bench-c.json")
-          assert (root/"runtime/ouro_rt.h").read_bytes() == (work/"runtime/ouro_rt.h").read_bytes()
-          current=(work/"runtime/frontend_link.c").read_text()
-          def tune(threshold,inline):
-              text=current.replace('LOWER_INDEX_LOOKUPS = 8',f'LOWER_INDEX_LOOKUPS = {threshold}')
-              if inline:
-                  start=text.index('static int lower_ctor_lookup_packed_name(')
-                  end=text.index('enum {',start)
-                  text=text[:start]+'''static int lower_big_name(ouro_v *value, unsigned long *name)
-          {
-              if (value == 0 || value->tag != OURO_TAG_BIG_NAT || value->n < 1 || value->n > 2 ||
-                  ((const uint32_t *)(value + 1))[value->n - 1] == 0)
-                  return 0;
-              return ouro_nat_to_ulong(value, name);
-          }
-
-          static inline int lower_ctor_lookup_packed_name(ouro_v *value, unsigned long *name)
-          {
-              if (value != 0 && value->tag == OURO_TAG_NAT && value->n >= 0) {
-                  *name = (unsigned long)value->n;
-                  return 1;
-              }
-              return lower_big_name(value, name);
-          }
-
-          '''+text[end:]
-                  text=text.replace('static int lower_list_next(', 'static inline int lower_list_next(')
-              return text
-          variants=[("stock",work,["-O2"])]
-          for name,threshold,inline in [("early",2,False),("inline",8,True),("both",2,True)]:
-              repo=c/name
-              (repo/"runtime").mkdir(parents=True)
-              source=repo/"runtime/frontend_link.c"
-              source.write_text(tune(threshold,inline))
-              variants.append((name,repo,["-O2"]))
-          for name, repo, flags in variants:
-              runtime = [(key, (repo if key == "static/fe_link" else work if key == "static/ouro_rt" else root)/path) for key,path in stage.C_LINK_SOURCES.items()]
-              result = stage.OB.build_c_executable(cfg.build_cfg, name="source_bench", sources=list(sources)+runtime,
-                  output=c/(name+".bin"), object_dir=cfg.work/"comparisons", include_dirs=[root/"runtime"],
-                  extra_cflags=["-Werror=implicit-function-declaration"], source_cflags={"static/ouro_rt":flags},
-                  jobs=stage.OB.jobs_value(cfg.build_cfg), report_path=cfg.work/(name+".json"))
-              print(name, hashlib.sha256((c/(name+".bin")).read_bytes()).hexdigest(), result["compile_misses"])
-          roots = s.fixture_plan(root)["compiler-checking-9"]
-          times = {key:0. for key,_,_ in variants}
-          for shift,idx in enumerate((8,1,5,11)):
-              fixture = roots[idx]
-              order = (["stock","early","both","inline"],["early","inline","stock","both"],["inline","both","early","stock"],["both","stock","inline","early"])
-              for name in order[shift % 4]:
-                  env = dict(os.environ, OURO1_COMPILER=str(c/(name+".bin")), OURO_PREPARED_COLLECTOR=str(c/"ouro-collect"))
+          import compiler_shards as s
+          roots = s.fixture_plan(s.ROOT)["compiler-checking-9"]
+          assert len(roots) == len(set(roots)) == 12
+          host = s.ROOT / "_build/c"
+          compilers = {"base": host/"ouro1", "new": pathlib.Path(os.environ["RUNNER_TEMP"])/"ouro-branch"}
+          rows=[]
+          for i,fixture in enumerate(roots):
+              row={"source":fixture}
+              results=[]
+              for name in (list(reversed(compilers)) if i % 2 else compilers):
+                  env=dict(os.environ,OURO1_COMPILER=str(compilers[name]),OURO_PREPARED_COLLECTOR=str(host/"ouro-collect"))
                   start = time.perf_counter()
-                  p = subprocess.run(["sh", "scripts/ouro1.sh", "check", fixture, "999999"], env=env, capture_output=True, timeout=1800)
-                  seconds = time.perf_counter()-start
-                  assert (p.returncode, p.stdout, p.stderr)==(0,b"CHECK_OK\n",b""), (fixture,name,p.returncode,p.stdout,p.stderr[-1000:])
-                  times[name] += seconds
-                  print("CHECK", fixture, name, round(seconds,3))
-              print("SUBTOTAL",times)
-          print("TOTAL",times)
+                  result = subprocess.run(["sh","scripts/ouro1.sh","check",fixture,"999999"],env=env,capture_output=True,timeout=1800)
+                  row[name] = time.perf_counter()-start
+                  results.append((result.returncode,result.stdout,result.stderr))
+                  print("CHECK",fixture,name,round(row[name],3),result.returncode)
+              assert results[0] == results[1] == (0,b"CHECK_OK\n",b""), (fixture,results)
+              rows.append(row)
+          totals={name: sum(row[name] for row in rows) for name in compilers}
+          print("TOTAL",totals)
+          data={"seconds":totals, "rows":rows, "sha256":{k:hashlib.sha256(v.read_bytes()).hexdigest() for k,v in compilers.items()}}
+          (s.ROOT/"_build/comparison.json").write_text(json.dumps(data,indent=2))
           PY
+      - name: Exercise rejection and diagnostic parity in an imported unit
+        run: |
+          python3 -u - <<'PY'
+          import os, pathlib, subprocess
+          path=pathlib.Path("_build/source-rejection")
+          path.mkdir()
+          entry=path/"root.ouro"
+          entry.write_text('import "input.ouro";\ndef root : Nat := Z;\n')
+          for text in ['def hidden : Nat := Z;','def hidden : Nat := False;', 'def hidden : Nat := unknown;', 'def broken : Nat := ;']:
+              (path/"input.ouro").write_text('import "../../std/prelude.ouro";\n'+text+'\n')
+              outcomes=[]
+              for exe in ["_build/c/ouro1",os.path.join(os.environ["RUNNER_TEMP"],"ouro-branch")]:
+                  env=dict(os.environ,OURO1_COMPILER=str(pathlib.Path(exe).resolve()),OURO_PREPARED_COLLECTOR=str(pathlib.Path("_build/c/ouro-collect").resolve()))
+                  p=subprocess.run(["sh","scripts/ouro1.sh","check",str(entry),"999999"],capture_output=True,env=env,timeout=1800)
+                  outcomes.append((p.returncode,p.stdout,p.stderr))
+              print(text,outcomes[0])
+              assert outcomes[0]==outcomes[1] and outcomes[0][0]==(0 if text.endswith(":= Z;") else 1),outcomes
+          PY
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: timings
+          path: _build/comparison.json
+          if-no-files-found: error
+          retention-days: 5
