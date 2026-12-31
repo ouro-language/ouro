@@ -180,7 +180,10 @@ def product_build(image: Path, source: Path | None, source_flag: str) -> tuple[d
                   f"installed P2 image or generated C comparison differs from its receipt ({image})")
     trace.require(sha256_file(receipt) == receipt_digest, f"bootstrap receipt changed during verification ({receipt})")
     abi = verify_abi(work, p2, p1["binary_sha256"], selected["cc_sha256"])
+    source_flags = selected.get("current_source_cflags", {})
+    trace.require(source_flags in ({}, bootstrap.CURRENT_RUNTIME_FLAGS), "invalid current runtime compiler flags")
     protocol = {**{field: selected[field] for field in PROTOCOL_FIELDS}, "bridge2": selected.get("bridge2"),
+                "current_source_cflags": source_flags,
                 "cc_version": cc_id["version"], "bootstrap_fuel": int(bootstrap.FUEL),
                 "historical_c": {name: digest for name, digest in historical_artifacts.items() if name.endswith(".c")}}
     evidence = {"path": str(image), "sha256": record["binary_sha256"], "receipt": str(receipt), "key": key,

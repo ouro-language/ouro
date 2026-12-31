@@ -1626,8 +1626,10 @@ python -B scripts/conversion_trace_windows.py --cpus 1 --memory-mib 4096 `
 Build each source version with `scripts/ouro_build.py build` in its own
 checkout. Keep the two source trees, compiler installations and bootstrap
 work directories until the comparison finishes. Use the same host, C
-compiler, profile, optimization level and resource limits for both. For a
-cold bootstrap, select fresh build, C output and cache directories, pass
+compiler, profile, optimization level and resource limits for both. The
+comparison checks the runtime override too. Pass `--opt-level O1` to both
+builds to match a revision that used `-O1` for every source by default.
+For a cold bootstrap, select fresh build, C output and cache directories, pass
 `--no-cache --ccache disabled`, and time the entire build command. Short
 absolute build paths matter on Windows. The tested MinGW GCC wrote a
 259-character dependency path and failed at 260 characters.
