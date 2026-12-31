@@ -44,6 +44,7 @@ TIMEOUT_S = 900
 SINGLE_COMMAND = Allocation(1, MEMORY_MIB)
 LOCAL_CACHE_ENV = "OURO_CI_BOOTSTRAP_CACHE"
 FRONTEND_ABI_SLOT_ENV = "OURO_BOOTSTRAP_FRONTEND_ABI_SLOT"
+CURRENT_RUNTIME_FLAGS = {"static/ouro_rt": ["-O2"]}
 CURRENT_EVIDENCE = ("report.json", "inputs.json",
                     *(f"out/{phase}/{name}" for phase in ("p1", "p2") for name in ("driver_u.c", "backend_u.c")))
 HISTORICAL_HELPERS = (
@@ -209,6 +210,7 @@ def current_inputs(root: Path, cfg, build, *, compact_sources: bool = False) -> 
         "cc_id": build.compiler_id(cc, location=location or str(cc_path)), "cc_sha256": sha256_file(cc_path),
         "platform": sys.platform, "machine": sysconfig.get_platform(),
         "cflags": build.profile_cflags(cfg), "link_flags": build.host_link_flags(cfg),
+        "current_source_cflags": CURRENT_RUNTIME_FLAGS if cfg.sources.get("opt_level") == "defaults" else {},
         "environment": c_toolchain_environment()}
 
 
@@ -1353,14 +1355,19 @@ def worker(args) -> None:
             wait_for_abi_slot=read_abi_slot if deferred else None,
             parse_bytes=parse_bytes, checked_pipeline=checked_pipeline)
     elif args.action == "link":
+        source_cflags = {}
         if args.phase in {"p1", "p2"}:
+            source_cflags = snapshot["selected"]["current_source_cflags"]
+            if source_cflags not in ({}, CURRENT_RUNTIME_FLAGS):
+                fail("unexpected current runtime compiler flags")
             text = (out / "backend_u.c").read_text(encoding="utf-8")
             _checked_backend_exports(text, graph[BACKEND_ROOT], ROOT, snapshot["inputs"],
                                      prefix=snapshot["roots"][args.phase] + "/", installed=True)
         config = stage_loop.build_config(argparse.Namespace(promote=False))
         config.build_cfg = cfg
         config.work, config.cache_enabled = out / "b/stage_loop", False
-        result = stage_loop.build_stage_binary(out / "driver_u.c", out / "backend_u.c", out / "ouro1", 1, config)
+        result = stage_loop.build_stage_binary(out / "driver_u.c", out / "backend_u.c", out / "ouro1", 1, config,
+                                               source_cflags=source_cflags)
         write_json_atomic(out / "link.json", result)
     elif args.action == "abi-build":
         if args.phase != "p2":

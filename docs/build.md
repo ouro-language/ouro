@@ -837,6 +837,12 @@ uses the same labels for separate project milestones.
    also pass the positive and exact negative String-index checks before it is
    published as the current compiler.
 
+By default, P1 and P2 compile `runtime/ouro_rt.c` with `-O2`. Generated C
+and other host sources keep `-O1`. Setting `--opt-level`, `OURO_OPT_LEVEL`
+or the build option `opt` in `Ouro.seal` applies that level to all sources,
+including the runtime. The current compiler cache key includes the runtime
+override. The historical stages use the original build flags.
+
 The release workflow explicitly passes `--compact-sources` to emit P2 from a
 separately checked compact copy while retaining P1's original inputs.
 Selecting `--profile release` alone keeps the original sources. See
